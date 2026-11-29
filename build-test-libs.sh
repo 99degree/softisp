@@ -92,8 +92,8 @@ if [ ! -f "$CORE_LIB" ]; then
     echo "ERROR: expected core cdylib $CORE_LIB was not produced" >&2
     exit 1
 fi
-if [ ! -f "$MNN_DIR/libvulkan.so" ]; then
-    echo "ERROR: expected Vulkan loader $MNN_DIR/libvulkan.so was not produced" >&2
+if [ ! -f "$MNN_DIR/vulkan.system.so" ]; then
+    echo "ERROR: expected Vulkan loader $MNN_DIR/vulkan.system.so was not produced" >&2
     exit 1
 fi
 

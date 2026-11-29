@@ -1133,6 +1133,34 @@ extern "C" int mnn_rebind_ahb_device_memory(
     return 0;
 }
 
+extern "C" int mnn_tensor_ahb_binding(
+    MnnInterpreter interpreter,
+    MnnSession session,
+    const char* tensor_name,
+    void** out_ahb)
+{
+    if (out_ahb != nullptr) {
+        *out_ahb = nullptr;
+    }
+    if (!interpreter || !session || !tensor_name || !out_ahb) return -1;
+
+    auto* net = reinterpret_cast<MNN::Interpreter*>(interpreter);
+    auto* sess = reinterpret_cast<MNN::Session*>(session);
+    auto* tensor = net->getSessionInput(sess, tensor_name);
+    if (tensor == nullptr) {
+        tensor = net->getSessionOutput(sess, tensor_name);
+    }
+    if (tensor == nullptr) {
+        set_last_error("binding query: tensor '%s' not found in session", tensor_name);
+        return -2;
+    }
+    if (tensor->buffer().flags == MNN_MEMORY_AHARDWAREBUFFER) {
+        *out_ahb = reinterpret_cast<void*>(
+            static_cast<std::uintptr_t>(tensor->buffer().device));
+    }
+    return 0;
+}
+
 extern "C" int mnn_ahb_capacity_bytes(void* ahb, uint64_t* out_bytes) {
     ensure_ahb_import_loaded();
     size_t bytes = 0;

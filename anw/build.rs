@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
@@ -81,39 +81,53 @@ fn build_vulkan_loader() {
         }
     }
 
-    let output = lib_dirs[0].join("libvulkan.so");
-    let compiler = find_clangpp().expect("NDK clang++ is required to build libvulkan.so");
-    let status = Command::new(&compiler)
-        .arg("-shared")
-        .arg("-fPIC")
-        .arg("-std=c++17")
-        .arg("-O2")
-        .arg("-Wl,-soname,libvulkan.so")
-        .arg("-o")
-        .arg(&output)
-        .arg(&source)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to run {}: {e}", compiler.display()));
-    assert!(
-        status.success(),
-        "building {} from {} failed",
-        output.display(),
-        source.display()
-    );
+    let compiler = find_clangpp().expect("NDK clang++ is required to build the Vulkan loader");
+    let variants = [
+        ("libvulkan.so", 0, "libvulkan.so"),
+        ("vulkan.system.so", 0, "vulkan.system.so"),
+        ("vulkan.turnip.so", 1, "vulkan.system.so"),
+        ("vulkan.freedreno.so", 2, "vulkan.system.so"),
+        ("vulkan.panvk.so", 3, "vulkan.system.so"),
+        ("vulkan.panfork.so", 4, "vulkan.system.so"),
+        ("vulkan.mali.so", 5, "vulkan.system.so"),
+        ("vulkan.adreno.so", 6, "vulkan.system.so"),
+    ];
+    for (name, variant, soname) in variants {
+        let output = lib_dirs[0].join(name);
+        let status = Command::new(&compiler)
+            .arg("-shared")
+            .arg("-fPIC")
+            .arg("-std=c++17")
+            .arg("-O2")
+            .arg(format!("-DSOFTISP_VULKAN_VARIANT={variant}"))
+            .arg(format!("-Wl,-soname,{soname}"))
+            .arg("-o")
+            .arg(&output)
+            .arg(&source)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", compiler.display()));
+        assert!(
+            status.success(),
+            "building {} from {} failed",
+            output.display(),
+            source.display()
+        );
 
-    for dir in lib_dirs.iter().skip(1) {
-        let target = dir.join("libvulkan.so");
-        std::fs::copy(&output, &target).unwrap_or_else(|e| {
-            panic!(
-                "cannot copy {} to {}: {e}",
-                output.display(),
-                target.display()
-            )
-        });
+        for dir in lib_dirs.iter().skip(1) {
+            let target = dir.join(name);
+            std::fs::copy(&output, &target).unwrap_or_else(|e| {
+                panic!(
+                    "cannot copy {} to {}: {e}",
+                    output.display(),
+                    target.display()
+                )
+            });
+        }
     }
 
-    stage_adreno_hal(&lib_dirs);
-    eprintln!("[softisp-anw] build: packaged {}", output.display());
+    println!("cargo:rerun-if-env-changed=SOFTISP_MESA_HWVULKAN");
+    stage_hwvulkan_hals(&lib_dirs);
+    eprintln!("[softisp-anw] build: packaged Vulkan loader variants");
 }
 
 fn find_clangpp() -> Option<PathBuf> {
@@ -139,24 +153,68 @@ fn find_clangpp() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.exists())
 }
 
-fn stage_adreno_hal(lib_dirs: &[PathBuf]) {
-    let installed = Path::new("/vendor/lib64/hw/vulkan.adreno.so");
-    if !installed.exists() {
-        for dir in lib_dirs {
-            let _ = std::fs::remove_file(dir.join("libsoftisp_vulkan_adreno.so"));
+fn stage_hwvulkan_hals(lib_dirs: &[PathBuf]) {
+    let mut mesa_sources = Vec::new();
+    if let Some(path) = std::env::var_os("SOFTISP_MESA_HWVULKAN") {
+        if !path.is_empty() {
+            let path = PathBuf::from(path);
+            println!("cargo:rerun-if-changed={}", path.display());
+            mesa_sources.push(path);
         }
-        eprintln!("[softisp-anw] build: no installed Adreno HAL to stage");
-        return;
     }
-    for dir in lib_dirs {
-        let target = dir.join("libsoftisp_vulkan_adreno.so");
-        std::fs::copy(installed, &target).unwrap_or_else(|e| {
-            panic!(
-                "cannot stage {} to {}: {e}",
-                installed.display(),
-                target.display()
-            )
-        });
+    let groups: [(&str, Vec<PathBuf>); 6] = [
+        (
+            "libsoftisp_vulkan_turnip.so",
+            [
+                mesa_sources,
+                vec![PathBuf::from("/vendor/lib64/hw/vulkan.turnip.so")],
+            ]
+            .concat(),
+        ),
+        (
+            "libsoftisp_vulkan_freedreno.so",
+            vec![PathBuf::from("/vendor/lib64/hw/vulkan.freedreno.so")],
+        ),
+        (
+            "libsoftisp_vulkan_panvk.so",
+            vec![PathBuf::from("/vendor/lib64/hw/vulkan.panvk.so")],
+        ),
+        (
+            "libsoftisp_vulkan_panfork.so",
+            vec![PathBuf::from("/vendor/lib64/hw/vulkan.panfork.so")],
+        ),
+        (
+            "libsoftisp_vulkan_mali.so",
+            vec![PathBuf::from("/vendor/lib64/hw/vulkan.mali.so")],
+        ),
+        (
+            "libsoftisp_vulkan_adreno.so",
+            vec![PathBuf::from("/vendor/lib64/hw/vulkan.adreno.so")],
+        ),
+    ];
+
+    for (target_name, sources) in groups {
+        let source = sources.into_iter().find(|path| path.exists());
+        let Some(source) = source else {
+            for dir in lib_dirs {
+                let _ = std::fs::remove_file(dir.join(target_name));
+            }
+            eprintln!("[softisp-anw] build: no hwvulkan HAL for {target_name}");
+            continue;
+        };
+        for dir in lib_dirs {
+            let target = dir.join(target_name);
+            std::fs::copy(&source, &target).unwrap_or_else(|e| {
+                panic!(
+                    "cannot stage {} to {}: {e}",
+                    source.display(),
+                    target.display()
+                )
+            });
+        }
+        eprintln!(
+            "[softisp-anw] build: staged {} as {target_name}",
+            source.display()
+        );
     }
-    eprintln!("[softisp-anw] build: staged Adreno HAL into APK runtime libs");
 }

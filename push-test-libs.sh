@@ -15,8 +15,9 @@
 #
 # Device system libs (plain libc++_shared.so) are NOT bundled in the APK by
 # design. The shim stages these from /sdcard/download:
-#   - libvulkan.so: the project's Adreno/generic loader, built by anw/build.rs
-#     into cam-rust/lib/arm64-v8a/ (MNN's NEEDED entry resolves to this file)
+#   - vulkan.*.so: the project's property-directed loader variants, built by
+#     anw/build.rs into cam-rust/lib/arm64-v8a/ (MNN's NEEDED resolves to the
+#     internal SONAME vulkan.system.so; the shim preselects the best variant)
 #   - libc++_shared.so: copied unchanged from Termux; the shim preloads it
 #     before libsoftisp_cpp_shared.so and the MNN libs
 #   - libsoftisp_cpp_shared.so: built by scripts/build_mnn_libs.sh from Termux
@@ -69,14 +70,20 @@ fi
 # ── Push the app core ──
 cp -f "$CORE" "$DEST/libsoftisp.so"
 
-# ── Push the project Vulkan loader ──
-PROJECT_VULKAN="$MNN_DIR/libvulkan.so"
-if [ ! -f "$PROJECT_VULKAN" ]; then
-    echo "ERROR: missing $PROJECT_VULKAN; rebuild with ./build-test-libs.sh" >&2
+# ── Push the project Vulkan loader variants ──
+SYSTEM_WRAPPER="$MNN_DIR/vulkan.system.so"
+if [ ! -f "$SYSTEM_WRAPPER" ]; then
+    echo "ERROR: missing $SYSTEM_WRAPPER; rebuild with ./build-test-libs.sh" >&2
     exit 1
 fi
-cp -f "$PROJECT_VULKAN" "$DEST/libvulkan.so"
-echo "  pushed libvulkan.so (project loader) -> $DEST/libvulkan.so"
+rm -f "$DEST/libvulkan.so"
+wrapper_count=0
+for wrapper in "$MNN_DIR"/vulkan.*.so; do
+    [ -f "$wrapper" ] || continue
+    cp -f "$wrapper" "$DEST/"
+    wrapper_count=$((wrapper_count + 1))
+done
+echo "  pushed $wrapper_count vulkan.*.so loader wrappers (SONAME vulkan.system.so) -> $DEST/"
 
 # ── Push plain libc++_shared.so from the selected developer source ──
 if readelf -d "$LIBCPP_SOURCE" | grep -Fq 'Library soname: [libc++_shared.so]'; then

@@ -174,6 +174,15 @@ extern "C" {
         storage_type: c_int,
     ) -> c_int;
 
+    /// Report the AHardwareBuffer currently backing a session tensor. A null
+    /// output pointer means MNN dropped or replaced the AHB binding.
+    pub fn mnn_tensor_ahb_binding(
+        interpreter: *mut c_void,
+        session: *mut c_void,
+        tensor_name: *const c_char,
+        out_ahb: *mut *mut c_void,
+    ) -> c_int;
+
     /// Query the true byte capacity of an AHardwareBuffer. Unlike a caller's
     /// inferred length, this uses `AHardwareBuffer_describe` and mirrors the
     /// format-aware capacity calculation used by the Vulkan importer.

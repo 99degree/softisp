@@ -388,6 +388,16 @@ int mnn_rebind_ahb_device_memory(
     int storage_type);
 
 /**
+ * Report the AHardwareBuffer currently backing a named session tensor.
+ * `*out_ahb` is null when MNN has dropped or replaced the AHB binding.
+ */
+int mnn_tensor_ahb_binding(
+    MnnInterpreter interpreter,
+    MnnSession session,
+    const char* tensor_name,
+    void** out_ahb);
+
+/**
  * Report the byte capacity of an AHardwareBuffer as MNN's Vulkan importer sees
  * it. BLOB buffers encode capacity in width; pixel formats use their real
  * bytes-per-pixel. Returns 0 on success and -1 when `ahb` is not usable.

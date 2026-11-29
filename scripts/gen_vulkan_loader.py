@@ -59,30 +59,72 @@ lines.append('#include <cstdlib>')
 lines.append('#include <cstring>')
 lines.append('#include <string>')
 lines.append('')
+lines.append(r'''#ifndef SOFTISP_VULKAN_VARIANT
+#define SOFTISP_VULKAN_VARIANT 0
+#endif
+#define SOFTISP_VARIANT_AUTO 0
+#define SOFTISP_VARIANT_TURNIP 1
+#define SOFTISP_VARIANT_FREEDRENO 2
+#define SOFTISP_VARIANT_PANVK 3
+#define SOFTISP_VARIANT_PANFORK 4
+#define SOFTISP_VARIANT_MALI 5
+#define SOFTISP_VARIANT_ADRENO 6''')
+lines.append('')
 lines.append('static PFN_vkGetInstanceProcAddr g_hal_gipa = nullptr;')
 lines.append('static PFN_vkGetInstanceProcAddr g_fallback_gipa = nullptr;')
 lines.append('static void* g_hal_handle = nullptr;')
 lines.append('static void* g_fallback_handle = nullptr;')
 lines.append('static VkInstance g_instance = VK_NULL_HANDLE;')
 lines.append('')
-lines.append(r'''static bool is_adreno_platform() {
+lines.append(r'''enum class PlatformFamily { Unknown, Adreno, Mali };
+
+static std::string lower_copy(const char* value) {
+    std::string result(value == nullptr ? "" : value);
+    for (char& c : result) c = static_cast<char>(std::tolower(c));
+    return result;
+}
+
+static PlatformFamily family_from_value(const std::string& value) {
+    if (value.find("adreno") != std::string::npos ||
+        value.find("qcom") != std::string::npos) {
+        return PlatformFamily::Adreno;
+    }
+    if (value.find("mali") != std::string::npos ||
+        value.find("panvk") != std::string::npos ||
+        value.find("panfork") != std::string::npos ||
+        value.find("bifrost") != std::string::npos ||
+        value.find("midgard") != std::string::npos ||
+        value.find("valhall") != std::string::npos) {
+        return PlatformFamily::Mali;
+    }
+    return PlatformFamily::Unknown;
+}
+
+static PlatformFamily detect_platform(bool* force_system) {
+    *force_system = false;
     const char* override = getenv("SOFTISP_VULKAN_PLATFORM");
     if (override != nullptr && override[0] != '\0') {
-        std::string value(override);
-        for (char& c : value) c = static_cast<char>(std::tolower(c));
-        return value.find("adreno") != std::string::npos ||
-               value.find("qcom") != std::string::npos;
+        std::string value = lower_copy(override);
+        fprintf(stderr, "[softisp-vulkan] platform override=%s\n", override);
+        if (value.find("generic") != std::string::npos ||
+            value.find("system") != std::string::npos) {
+            *force_system = true;
+            return PlatformFamily::Unknown;
+        }
+        return family_from_value(value);
     }
-    const char* keys[] = {"ro.hardware.vulkan", "ro.hardware", "ro.board.platform"};
+
+    const char* keys[] = {"ro.hardware.vulkan", "ro.hardware", "ro.board.platform",
+                          "ro.product.board", "ro.chipname", "ro.hardware.gpu"};
     for (const char* key : keys) {
         char value[PROP_VALUE_MAX] = {0};
         if (__system_property_get(key, value) <= 0) continue;
-        for (char* p = value; *p != '\0'; ++p) *p = static_cast<char>(std::tolower(*p));
-        if (std::strstr(value, "adreno") != nullptr || std::strstr(value, "qcom") != nullptr) {
-            return true;
-        }
+        std::string lowered = lower_copy(value);
+        fprintf(stderr, "[softisp-vulkan] getprop %s=%s\n", key, lowered.c_str());
+        PlatformFamily family = family_from_value(lowered);
+        if (family != PlatformFamily::Unknown) return family;
     }
-    return false;
+    return PlatformFamily::Unknown;
 }''')
 lines.append('')
 lines.append(r'''static void init_fallback_loader() {
@@ -101,49 +143,200 @@ lines.append(r'''static void init_fallback_loader() {
         fprintf(stderr, "[softisp-vulkan] system loader has no vkGetInstanceProcAddr\n");
         return;
     }
-    fprintf(stderr, "[softisp-vulkan] system loader ready\n");
+    fprintf(stderr, "[softisp-vulkan] system loader ready (last resort)\n");
+}''')
+lines.append('')
+lines.append(r'''struct HalCandidate {
+    const char* path;
+    const char* label;
+};
+
+static bool probe_hal(const char* path, const char* label) {
+    if (path == nullptr || path[0] == '\0') return false;
+    void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (handle == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] %s probe: dlopen %s failed: %s\n", label, path,
+                dlerror());
+        return false;
+    }
+
+    auto* module = reinterpret_cast<uint64_t*>(dlsym(handle, "HMI"));
+    if (module == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] %s probe: %s has no HMI\n", label, path);
+        dlclose(handle);
+        return false;
+    }
+    auto* methods = reinterpret_cast<uint64_t*>(module[4]);
+    if (methods == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] %s probe: %s has no HAL methods\n", label, path);
+        dlclose(handle);
+        return false;
+    }
+    auto open_fn = reinterpret_cast<int (*)(uint64_t*, const char*, uint64_t**)>(methods[0]);
+    if (open_fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] %s probe: %s has no HAL open method\n", label, path);
+        dlclose(handle);
+        return false;
+    }
+
+    uint64_t* device = nullptr;
+    const char* chosen_id = nullptr;
+    const char* device_id = getenv("SOFTISP_HWVULKAN_DEVICE_ID");
+    if (device_id != nullptr && device_id[0] != '\0') {
+        if (open_fn(module, device_id, &device) == 0 && device != nullptr) {
+            chosen_id = device_id;
+        }
+    } else {
+        const char* ids[] = {"vulkan", "vk0", nullptr};
+        for (int i = 0; ids[i] != nullptr; ++i) {
+            device = nullptr;
+            if (open_fn(module, ids[i], &device) == 0 && device != nullptr) {
+                chosen_id = ids[i];
+                break;
+            }
+        }
+    }
+    if (device == nullptr || chosen_id == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] %s probe: HAL open failed for %s\n", label, path);
+        dlclose(handle);
+        return false;
+    }
+
+    auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(device[17]);
+    if (gipa == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] %s probe: %s has no vkGetInstanceProcAddr\n", label,
+                path);
+        dlclose(handle);
+        return false;
+    }
+    g_hal_handle = handle;
+    g_hal_gipa = gipa;
+    fprintf(stderr, "[softisp-vulkan] HAL ready: %s (%s) id=%s\n", path, label, chosen_id);
+    return true;
+}''')
+lines.append('')
+lines.append(r'''static bool probe_candidates(const HalCandidate* candidates) {
+    for (const HalCandidate* candidate = candidates; candidate->path != nullptr; ++candidate) {
+        if (probe_hal(candidate->path, candidate->label)) return true;
+    }
+    return false;
 }''')
 lines.append('')
 lines.append(r'''static void init_backend() {
     if (g_hal_gipa != nullptr || g_fallback_gipa != nullptr) return;
-    if (!is_adreno_platform()) {
+    bool force_system = false;
+    PlatformFamily family = detect_platform(&force_system);
+    if (force_system) {
         init_fallback_loader();
         return;
     }
 
     const char* override = getenv("SOFTISP_VULKAN_DRIVER");
-    const char* path = (override != nullptr && override[0] != '\0')
-                           ? override
-                           : "libsoftisp_vulkan_adreno.so";
-    g_hal_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (g_hal_handle == nullptr && (override == nullptr || override[0] == '\0')) {
-        path = "/vendor/lib64/hw/vulkan.adreno.so";
-        g_hal_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    }
-    if (g_hal_handle == nullptr) {
-        fprintf(stderr, "[softisp-vulkan] Adreno HAL unavailable (%s): %s\n", path, dlerror());
-        init_fallback_loader();
-        return;
-    }
+    if (override != nullptr && override[0] != '\0' && probe_hal(override, "override")) return;
 
-    auto* module = reinterpret_cast<uint64_t*>(dlsym(g_hal_handle, "HMI"));
-    if (module == nullptr) {
-        fprintf(stderr, "[softisp-vulkan] %s has no HMI\n", path);
-        init_fallback_loader();
-        return;
+#if SOFTISP_VULKAN_VARIANT != SOFTISP_VARIANT_AUTO
+#if SOFTISP_VULKAN_VARIANT == SOFTISP_VARIANT_TURNIP
+    static const HalCandidate kPreferred[] = {
+        {"libsoftisp_vulkan_turnip.so", "Mesa Turnip (variant)"},
+        {"/vendor/lib64/hw/vulkan.turnip.so", "vendor Turnip (variant)"},
+        {nullptr, nullptr},
+    };
+#elif SOFTISP_VULKAN_VARIANT == SOFTISP_VARIANT_FREEDRENO
+    static const HalCandidate kPreferred[] = {
+        {"libsoftisp_vulkan_freedreno.so", "Mesa Freedreno (variant)"},
+        {"/vendor/lib64/hw/vulkan.freedreno.so", "vendor Freedreno (variant)"},
+        {nullptr, nullptr},
+    };
+#elif SOFTISP_VULKAN_VARIANT == SOFTISP_VARIANT_PANVK
+    static const HalCandidate kPreferred[] = {
+        {"libsoftisp_vulkan_panvk.so", "Mesa Panvk (variant)"},
+        {"/vendor/lib64/hw/vulkan.panvk.so", "vendor Panvk (variant)"},
+        {nullptr, nullptr},
+    };
+#elif SOFTISP_VULKAN_VARIANT == SOFTISP_VARIANT_PANFORK
+    static const HalCandidate kPreferred[] = {
+        {"libsoftisp_vulkan_panfork.so", "Mesa Panfork (variant)"},
+        {"/vendor/lib64/hw/vulkan.panfork.so", "vendor Panfork (variant)"},
+        {nullptr, nullptr},
+    };
+#elif SOFTISP_VULKAN_VARIANT == SOFTISP_VARIANT_MALI
+    static const HalCandidate kPreferred[] = {
+        {"libsoftisp_vulkan_mali.so", "Mesa Mali (variant)"},
+        {"/vendor/lib64/hw/vulkan.mali.so", "vendor Mali (variant)"},
+        {nullptr, nullptr},
+    };
+#else
+    static const HalCandidate kPreferred[] = {
+        {"libsoftisp_vulkan_turnip.so", "Mesa Turnip (variant)"},
+        {"libsoftisp_vulkan_freedreno.so", "Mesa Freedreno (variant)"},
+        {"libsoftisp_vulkan_adreno.so", "built-in Adreno (app-private, variant)"},
+        {"/vendor/lib64/hw/vulkan.turnip.so", "vendor Turnip (variant)"},
+        {"/vendor/lib64/hw/vulkan.freedreno.so", "vendor Freedreno (variant)"},
+        {"/vendor/lib64/hw/vulkan.adreno.so", "built-in Adreno (system, variant)"},
+        {nullptr, nullptr},
+    };
+#endif
+    if (probe_candidates(kPreferred)) return;
+#endif
+
+    static const HalCandidate kAppAdreno[] = {
+        {"libsoftisp_vulkan_turnip.so", "Mesa Turnip"},
+        {"libsoftisp_vulkan_freedreno.so", "Mesa Freedreno"},
+        {"libsoftisp_vulkan_adreno.so", "built-in Adreno (app-private)"},
+        {nullptr, nullptr},
+    };
+    static const HalCandidate kVendorAdreno[] = {
+        {"/vendor/lib64/hw/vulkan.turnip.so", "vendor Turnip"},
+        {"/vendor/lib64/hw/vulkan.freedreno.so", "vendor Freedreno"},
+        {"/vendor/lib64/hw/vulkan.adreno.so", "built-in Adreno (system)"},
+        {nullptr, nullptr},
+    };
+    static const HalCandidate kAppMali[] = {
+        {"libsoftisp_vulkan_panvk.so", "Mesa Panvk"},
+        {"libsoftisp_vulkan_panfork.so", "Mesa Panfork"},
+        {"libsoftisp_vulkan_mali.so", "Mesa Mali"},
+        {nullptr, nullptr},
+    };
+    static const HalCandidate kVendorMali[] = {
+        {"/vendor/lib64/hw/vulkan.panvk.so", "vendor Panvk"},
+        {"/vendor/lib64/hw/vulkan.panfork.so", "vendor Panfork"},
+        {"/vendor/lib64/hw/vulkan.mali.so", "vendor Mali"},
+        {nullptr, nullptr},
+    };
+    static const HalCandidate kAppAny[] = {
+        {"libsoftisp_vulkan_turnip.so", "Mesa Turnip"},
+        {"libsoftisp_vulkan_freedreno.so", "Mesa Freedreno"},
+        {"libsoftisp_vulkan_panvk.so", "Mesa Panvk"},
+        {"libsoftisp_vulkan_panfork.so", "Mesa Panfork"},
+        {"libsoftisp_vulkan_mali.so", "Mesa Mali"},
+        {"libsoftisp_vulkan_adreno.so", "built-in Adreno (app-private)"},
+        {nullptr, nullptr},
+    };
+    static const HalCandidate kVendorAny[] = {
+        {"/vendor/lib64/hw/vulkan.turnip.so", "vendor Turnip"},
+        {"/vendor/lib64/hw/vulkan.freedreno.so", "vendor Freedreno"},
+        {"/vendor/lib64/hw/vulkan.panvk.so", "vendor Panvk"},
+        {"/vendor/lib64/hw/vulkan.panfork.so", "vendor Panfork"},
+        {"/vendor/lib64/hw/vulkan.mali.so", "vendor Mali"},
+        {"/vendor/lib64/hw/vulkan.adreno.so", "built-in Adreno (system)"},
+        {nullptr, nullptr},
+    };
+
+    switch (family) {
+        case PlatformFamily::Adreno:
+            if (probe_candidates(kAppAdreno)) return;
+            if (probe_candidates(kVendorAdreno)) return;
+            break;
+        case PlatformFamily::Mali:
+            if (probe_candidates(kAppMali)) return;
+            if (probe_candidates(kVendorMali)) return;
+            break;
+        case PlatformFamily::Unknown:
+            if (probe_candidates(kAppAny)) return;
+            if (probe_candidates(kVendorAny)) return;
+            break;
     }
-    auto* methods = reinterpret_cast<uint64_t*>(module[4]);
-    auto open_fn = reinterpret_cast<int (*)(uint64_t*, const char*, uint64_t**)>(methods[0]);
-    uint64_t* device = nullptr;
-    const char* device_id = getenv("SOFTISP_HWVULKAN_DEVICE_ID");
-    if (device_id == nullptr || device_id[0] == '\0') device_id = "vulkan";
-    if (open_fn(module, device_id, &device) != 0 || device == nullptr) {
-        fprintf(stderr, "[softisp-vulkan] HAL open failed for id=%s\n", device_id);
-        init_fallback_loader();
-        return;
-    }
-    g_hal_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(device[17]);
-    fprintf(stderr, "[softisp-vulkan] HAL ready: %s id=%s\n", path, device_id);
+    init_fallback_loader();
 }''')
 lines.append('')
 lines.append('__attribute__((constructor)) static void init_early() { init_backend(); }')

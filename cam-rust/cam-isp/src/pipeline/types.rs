@@ -661,7 +661,7 @@ impl GraphComposer {
         // unpack_cfa` (and `blc` variant) chains are auto-replaced — their
         // semantics are fully representable by `NormalizeBlcUnpackCfa`.
         // Everything else passes through unchanged (conservative).
-        let fused_pipeline: Vec<&dyn IspBlock> = Self::auto_fuse_pipeline(pipeline);
+        let fused_pipeline: Vec<&dyn IspBlock> = Self::auto_fuse_pipeline(pipeline, force_mode);
         let pipeline: &[&dyn IspBlock] = fused_pipeline.as_slice();
 
         // 1. Validate chain count
@@ -1069,8 +1069,13 @@ impl GraphComposer {
     ///
     /// The fused block preserves the first block's graph input and the last
     /// block's frame tensor so downstream wiring still resolves. All other
-    /// blocks pass through unchanged.
-    fn auto_fuse_pipeline<'a>(pipeline: &'a [&'a dyn IspBlock]) -> Vec<&'a dyn IspBlock> {
+    /// blocks pass through unchanged. A global `Primitive` override is carried
+    /// into the replacement block so consumers that cannot execute `isp.*`
+    /// still receive a standard ONNX graph.
+    fn auto_fuse_pipeline<'a>(
+        pipeline: &'a [&'a dyn IspBlock],
+        force_mode: Option<BlockOpsetMode>,
+    ) -> Vec<&'a dyn IspBlock> {
         use crate::blocks::NormalizeBlcUnpackCfa;
         use crate::pipeline::IspFusionPatterns;
 
@@ -1086,7 +1091,10 @@ impl GraphComposer {
                 && IspFusionPatterns::match_fused(&ids[i..i + 3]).is_some();
             if matched {
                 let chain: [&dyn IspBlock; 3] = [pipeline[i], pipeline[i + 1], pipeline[i + 2]];
-                let fused = NormalizeBlcUnpackCfa::from_chain(&chain);
+                let mut fused = NormalizeBlcUnpackCfa::from_chain(&chain);
+                if force_mode == Some(BlockOpsetMode::Primitive) {
+                    fused.set_opset_mode(BlockOpsetMode::Primitive);
+                }
                 info!(
                     "{}: auto-fused {} + {} + {} → {}",
                     Self::TAG,

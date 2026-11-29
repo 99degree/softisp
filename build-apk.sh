@@ -118,28 +118,40 @@ if command -v unzip >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; the
     rm -f "$tmp_apk_lib"
     echo "  verified: $APK_LIB sha256 $apk_sha"
 
-    APK_LOADER="lib/arm64-v8a/libvulkan.so"
+    APK_LOADER="lib/arm64-v8a/vulkan.system.so"
     if ! unzip -Z1 "$APK" | grep -Fxq "$APK_LOADER"; then
         echo "ERROR: $APK is missing $APK_LOADER" >&2
         exit 1
     fi
-    loader_sha=$(unzip -p "$APK" "$APK_LOADER" | sha256sum | awk '{print $1}')
-    local_loader_sha=$(sha256sum "cam-rust/lib/arm64-v8a/libvulkan.so" | awk '{print $1}')
-    if [ "$local_loader_sha" != "$loader_sha" ]; then
-        echo "ERROR: $APK_LOADER hash mismatch (target $local_loader_sha, APK $loader_sha)" >&2
-        exit 1
-    fi
-    echo "  verified: $APK_LOADER sha256 $loader_sha"
-
-    if [ -f /vendor/lib64/hw/vulkan.adreno.so ]; then
-        APK_HAL="lib/arm64-v8a/libsoftisp_vulkan_adreno.so"
-        LOCAL_HAL="cam-rust/lib/arm64-v8a/libsoftisp_vulkan_adreno.so"
-        if ! unzip -Z1 "$APK" | grep -Fxq "$APK_HAL"; then
-            echo "ERROR: $APK is missing $APK_HAL" >&2
+    for LOCAL_WRAPPER in cam-rust/lib/arm64-v8a/vulkan.*.so; do
+        [ -f "$LOCAL_WRAPPER" ] || continue
+        WRAPPER_NAME=$(basename "$LOCAL_WRAPPER")
+        APK_WRAPPER="lib/arm64-v8a/$WRAPPER_NAME"
+        if ! unzip -Z1 "$APK" | grep -Fxq "$APK_WRAPPER"; then
+            echo "ERROR: $APK is missing $APK_WRAPPER" >&2
             exit 1
         fi
-        if [ ! -f "$LOCAL_HAL" ]; then
-            echo "ERROR: expected staged Adreno HAL $LOCAL_HAL is missing" >&2
+        wrapper_sha=$(unzip -p "$APK" "$APK_WRAPPER" | sha256sum | awk '{print $1}')
+        local_wrapper_sha=$(sha256sum "$LOCAL_WRAPPER" | awk '{print $1}')
+        if [ "$local_wrapper_sha" != "$wrapper_sha" ]; then
+            echo "ERROR: $APK_WRAPPER hash mismatch (target $local_wrapper_sha, APK $wrapper_sha)" >&2
+            exit 1
+        fi
+        echo "  verified: $APK_WRAPPER sha256 $wrapper_sha"
+    done
+
+    for HAL_NAME in \
+        libsoftisp_vulkan_turnip.so \
+        libsoftisp_vulkan_freedreno.so \
+        libsoftisp_vulkan_panvk.so \
+        libsoftisp_vulkan_panfork.so \
+        libsoftisp_vulkan_mali.so \
+        libsoftisp_vulkan_adreno.so; do
+        LOCAL_HAL="cam-rust/lib/arm64-v8a/$HAL_NAME"
+        [ -f "$LOCAL_HAL" ] || continue
+        APK_HAL="lib/arm64-v8a/$HAL_NAME"
+        if ! unzip -Z1 "$APK" | grep -Fxq "$APK_HAL"; then
+            echo "ERROR: $APK is missing $APK_HAL" >&2
             exit 1
         fi
         hal_sha=$(unzip -p "$APK" "$APK_HAL" | sha256sum | awk '{print $1}')
@@ -149,5 +161,5 @@ if command -v unzip >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; the
             exit 1
         fi
         echo "  verified: $APK_HAL sha256 $hal_sha"
-    fi
+    done
 fi
