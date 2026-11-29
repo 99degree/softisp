@@ -1,18 +1,19 @@
 # SoftISP Vulkan loader
 
-SoftISP packages its own Vulkan loader as `libsoftisp_vulkan.so` for the
-compute-only Vulkan path — the platform loader's name `libvulkan.so` is never
-shipped, so the bundled file cannot shadow `/system/lib64/libvulkan.so`. The
-loader is a generated full entry-point passthrough; it selects one of two
-backends at load time:
+SoftISP packages generated Vulkan loader wrappers named `vulkan.*.so`. Every
+wrapper is a full entry-point passthrough with internal SONAME
+`vulkan.system.so`; the core and MNN libraries link to that name. A wrapper
+probes hwvulkan HALs that export `HMI` (`hw_module_t`) and falls back to the
+Android system loader:
 
-- **Adreno**: load a hwvulkan HAL that exports `HMI` (`hw_module_t`), open the
-  HAL device, and call its `vkGetInstanceProcAddr` directly. This bypasses the
-  Android loader's ICD filtering and lets MNN/direct-Vulkan use the vendor
-  driver for AHB/storage-image compute.
-- **Other platforms**: `dlopen` the system `/system/lib64/libvulkan.so` and
-  forward all entry points to it. The existing SIMD de-stride copy into a
-  worker-owned BLOB AHB and Vulkan buffer/image remains unchanged.
+- **Mesa / vendor HAL**: open a hwvulkan device and call its
+  `vkGetInstanceProcAddr` directly. This bypasses the Android loader's ICD
+  filtering and lets MNN/direct-Vulkan use the driver for AHB/storage-image
+  compute.
+- **System loader (last resort)**: `dlopen` `/system/lib64/libvulkan.so` and
+  forward all entry points to it. This path may lack dma_buf external memory,
+  so direct Vulkan keeps the SIMD de-stride copy into a worker-owned BLOB AHB
+  and Vulkan buffer/image.
 
 ## Source and generation
 
@@ -30,49 +31,70 @@ Do not hand-edit the generated file; change the generator and regenerate.
 
 ## Packaging
 
-`anw/build.rs` compiles the generated source with NDK `clang++` into
-`cam-rust/lib/aarch64-v8a/libsoftisp_vulkan.so` and copies it to
-`cam-rust/lib/arm64-v8a/`. The shared object's SONAME is `libsoftisp_vulkan.so`,
-and every local `DT_NEEDED` entry is retuned to that name (the direct-Vulkan
-link in `cam-isp/build.rs` links `-lsoftisp_vulkan` directly; the MNN libs are
-patchelf'd by `scripts/build_mnn_libs.sh`), so the core's `DT_NEEDED` resolves
-to the staged project loader. Both directories are sources for cargo-apk2's
-`runtime_libs`, so the APK and shim-test staging both receive the loader.
+`anw/build.rs` compiles the generated source with NDK `clang++` once per
+variant and copies every result into both `cam-rust/lib/{aarch64-v8a,arm64-v8a}/`:
 
-When the build host has `/vendor/lib64/hw/vulkan.adreno.so`, the build script
-also stages it as `libsoftisp_vulkan_adreno.so` in both runtime-lib directories.
-An app-private copy is required because the app's namespace cannot `dlopen` the
-vendor path directly. The staged HAL is not committed to git; it is copied at
-build time.
+- `vulkan.system.so` — property-directed generic probing (default linkage)
+- `vulkan.turnip.so`, `vulkan.freedreno.so` — prefer Mesa Adreno drivers
+- `vulkan.panvk.so`, `vulkan.panfork.so`, `vulkan.mali.so` — prefer Mali drivers
+- `vulkan.adreno.so` — prefer built-in Adreno after Mesa alternatives
 
-`build-apk.sh` verifies that the APK's `libsoftisp_vulkan.so` hash matches the
-build output and, on Adreno build hosts, that the staged HAL hash matches too.
-`push-test-libs.sh` pushes the project loader; `shim-debug.sh verify` hashes it
-along with the core, `libc++_shared.so`, and all MNN runtime libraries.
-`softisp-shim` preloads `libsoftisp_vulkan.so` before the core so hot-reload
-tests use the project loader instead of Android's system loader. This requires
-a one-time rebuild and user-side install of `target/debug/apk/softisp-test.apk`
-after changing that dependency list.
+Every `vulkan.*.so` wrapper has SONAME `vulkan.system.so`, so the core's
+`DT_NEEDED` resolves to whichever variant is loaded first. A separate
+`libvulkan.so` is still built with SONAME `libvulkan.so` for host `-lvulkan`
+linking only; it is skipped by APK verification and shim staging. The `libc++`
+rustc wrapper and `scripts/build_mnn_libs.sh` retune `libvulkan.so` /
+`libvulkan.so.1` NEEDED entries to `vulkan.system.so`.
+
+The build script stages installed `/vendor/lib64/hw/vulkan.{turnip,freedreno,panvk,panfork,mali,adreno}.so`
+HALs into app-private `libsoftisp_vulkan_<driver>.so` names in both runtime-lib
+directories. An optional Mesa HAL can be supplied with
+`SOFTISP_MESA_HWVULKAN=<path>`; it is staged as
+`libsoftisp_vulkan_turnip.so`. An app-private copy is required because the
+app's namespace cannot reliably `dlopen` the vendor path directly. Staged HALs
+are build artifacts and are not committed to git.
+
+`build-apk.sh` verifies every `vulkan.*.so` wrapper and every staged hwvulkan
+HAL hash. `push-test-libs.sh` pushes all wrappers; `shim-debug.sh verify`
+hashes them along with the core, `libc++_shared.so`, and all MNN runtime
+libraries. `softisp-shim` scans `/sdcard/download` (then its native library
+directory) for `vulkan.*.so`, ranks them with the same property-derived family
+as the loader, and memfd-loads the winner under identity `vulkan.system.so`
+before MNN and the core. Changing the shim dependency list requires a one-time
+rebuild and user-side install of `target/debug/apk/softisp-test.apk`.
 
 ## Selection and overrides
 
-The loader checks in order:
+The loader reads Android properties with the in-process property API (the same
+values as `getprop`): `ro.hardware.vulkan`, `ro.hardware`,
+`ro.board.platform`, `ro.product.board`, `ro.chipname`, and
+`ro.hardware.gpu`. `SOFTISP_VULKAN_PLATFORM` overrides this detection:
+`adreno`/`qcom` selects the Adreno family, `mali`/`panvk`/`panfork`/`bifrost`/
+`midgard`/`valhall` selects the Mali family, and `generic`/`system` forces the
+system loader.
 
-1. `SOFTISP_VULKAN_PLATFORM` — set to a string containing `adreno` or `qcom`
-   to force the Adreno HAL path, or `generic` to force the system loader.
-2. Android properties `ro.hardware.vulkan`, `ro.hardware`, and
-   `ro.board.platform` — any value containing `adreno` or `qcom` selects Adreno.
-3. Non-Adreno platforms use the system loader.
+With no override, the first matching property value selects the family:
 
-On Adreno:
+- **Adreno family**: app-private Turnip → Freedreno → built-in Adreno, then
+  vendor Turnip → Freedreno → built-in Adreno, then the system loader.
+- **Mali family**: app-private Panvk → Panfork → Mali, then vendor Panvk →
+  Panfork → Mali, then the system loader.
+- **Unknown family**: all app-private candidates (Turnip, Freedreno, Panvk,
+  Panfork, Mali, Adreno), then their vendor-path equivalents, then the system
+  loader.
 
-- `SOFTISP_VULKAN_DRIVER=<path>` overrides the HAL path.
-- Otherwise the loader tries `libsoftisp_vulkan_adreno.so` from the app's
-  native library directory, then `/vendor/lib64/hw/vulkan.adreno.so`.
-- `SOFTISP_HWVULKAN_DEVICE_ID` overrides the HAL device id; the default is
-  `vulkan`. Some Turnip builds require `vk0`.
+A family-specific wrapper (`vulkan.turnip.so`, `vulkan.panvk.so`, …) probes its
+named HAL first, then resumes the normal family order above. `vulkan.system.so`
+skips that extra probe and starts directly with the family order. The shim uses
+the wrapper file name to pick the best available variant before linking; the
+loader's own property probe still handles devices where the shim is not used.
 
-Any HAL-open failure falls back to the system loader instead of aborting.
+`SOFTISP_VULKAN_DRIVER=<path>` always probes that exact HAL first. Each probe
+requires `HMI`, a working `open`, and a non-null `vkGetInstanceProcAddr`.
+`SOFTISP_HWVULKAN_DEVICE_ID` overrides the HAL device id; otherwise the probe
+tries `vulkan` then `vk0` (some Turnip builds expose only `vk0`). Any failed
+probe closes that HAL and moves to the next candidate; the loader never aborts
+because one driver is unusable.
 
 ## Scope
 

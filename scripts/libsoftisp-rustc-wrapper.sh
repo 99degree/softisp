@@ -89,6 +89,13 @@ for target in "${targets[@]}"; do
         echo "  patchelf: $target libc++_shared.so -> libsoftisp_cpp_shared.so"
         patched=1
     fi
+    for old_vulkan in libvulkan.so.1 libvulkan.so; do
+        if readelf -d "$target" 2>/dev/null | grep -Fq "[$old_vulkan]"; then
+            patchelf --replace-needed "$old_vulkan" vulkan.system.so "$target"
+            echo "  patchelf: $target $old_vulkan -> vulkan.system.so"
+            patched=1
+        fi
+    done
 done
 
 if [ "$patched" -eq 0 ] && [ ${#targets[@]} -gt 0 ]; then

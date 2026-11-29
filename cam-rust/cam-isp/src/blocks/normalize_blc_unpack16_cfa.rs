@@ -317,6 +317,10 @@ impl IspBlock for NormalizeBlcUnpack16Cfa {
         self.forced_mode.unwrap_or(BlockOpsetMode::Custom)
     }
 
+    fn set_opset_mode(&mut self, mode: BlockOpsetMode) {
+        self.forced_mode = Some(mode);
+    }
+
     /// Declares this block as fusion-capable, which is what makes
     /// `MnnEngine::chain_has_fused_op` force fp32 tensor storage for the session.
     ///

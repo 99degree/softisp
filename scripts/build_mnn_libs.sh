@@ -8,9 +8,8 @@
 #
 # After a successful build every libMNN*.so produced under build_isp/ is
 # installed into cam-rust/lib/<abi>/ and patchelf'd (libvulkan.so.1 ->
-# libsoftisp_vulkan.so — the project loader, so MNN never DT_NEEDs the
-# platform loader's name). The same arm64 build is installed under BOTH
-# directory names the Rust side uses:
+# vulkan.system.so). The same arm64 build is installed under BOTH directory
+# names the Rust side uses:
 #
 #   arm64-v8a    — cargo-apk2's runtime_libs/<android_abi>: bundled into the APK
 #   aarch64-v8a  — cam-isp build.rs abi_dir(): rustc -L search path + rpath
@@ -98,18 +97,18 @@ build_and_copy() {
             copied=$((copied + 1))
         done
 
-        # libMNN_Vulkan.so / libMNNConvertDeps.so link against libvulkan.so.1.
-        # Resolving that on-device would hit /system/lib64/libvulkan.so — the
-        # platform loader, bypassing our project loader (Adreno-HAL hand-off)
-        # and mixing the two. Retune each NEEDED entry to libsoftisp_vulkan.so
-        # so MNN binds to the bundled loader (which runtime_libs ships in the
-        # APK; the platform loader name is deliberately never shipped).
+        # MNN links against libvulkan.so.1. Retune every MNN library to the
+        # SoftISP loader's internal SONAME so the APK and shim both resolve our
+        # property-directed wrapper instead of Android's system ICD loader.
         if command -v patchelf >/dev/null 2>&1; then
-            for target in "$dest/libMNN_Vulkan.so" "$dest/libMNNConvertDeps.so"; do
-                if [ -f "$target" ]; then
-                    patchelf --replace-needed libvulkan.so.1 libsoftisp_vulkan.so "$target"
-                    echo "  patchelf: $target libvulkan.so.1 -> libsoftisp_vulkan.so"
-                fi
+            for target in "$dest"/libMNN*.so; do
+                [ -f "$target" ] || continue
+                for old_vulkan in libvulkan.so.1 libvulkan.so; do
+                    if readelf -d "$target" 2>/dev/null | grep -Fq "[$old_vulkan]"; then
+                        patchelf --replace-needed "$old_vulkan" vulkan.system.so "$target"
+                        echo "  patchelf: $target $old_vulkan -> vulkan.system.so"
+                    fi
+                done
             done
 
             # MNN is built by NDK clang against its libc++_shared, which needs

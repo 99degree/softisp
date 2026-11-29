@@ -392,6 +392,11 @@ pub struct MnnEngine {
     /// Computed at build() and used in process() for output decoding.
     #[cfg(feature = "mnn")]
     has_fused_display: bool,
+    /// Verify and restore the frame input AHB binding before every inference.
+    /// MNN can drop the flag during tensor re-acquisition, which would silently
+    /// reintroduce a host upload while the caller still expects zero-copy.
+    #[cfg(feature = "mnn")]
+    ahb_input_rebind: bool,
 }
 
 #[cfg(feature = "mnn")]
@@ -456,6 +461,15 @@ impl MnnEngine {
             missing_inputs_reported: Mutex::new(HashSet::new()),
             #[cfg(feature = "mnn")]
             has_fused_display: false,
+            #[cfg(feature = "mnn")]
+            ahb_input_rebind: !std::env::var("SOFTISP_MNN_AHB_INPUT")
+                .ok()
+                .is_some_and(|value| {
+                    matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "0" | "false" | "off" | "no"
+                    )
+                }),
         }
     }
 
@@ -2746,6 +2760,41 @@ impl MnnEngine {
                         );
                         meta.input_ahb_ptr = null_mut();
                         self.ahb_import_available.store(false, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        // MNN can replace a tensor's backend memory during execution. Verify
+        // the frame input immediately before inference so a dropped AHB flag
+        // cannot silently turn the run into a host upload. The host bytes stay
+        // intact as the fallback when this rebind fails.
+        if self.ahb_input_rebind && !frame_name_ptr.is_null() && !meta.input_ahb_ptr.is_null() {
+            let mut bound_ptr = null_mut();
+            let rc = unsafe {
+                crate::mnn_sys::mnn_tensor_ahb_binding(
+                    interp.as_ptr(),
+                    slot.sess.as_ptr(),
+                    frame_name_ptr,
+                    &mut bound_ptr,
+                )
+            };
+            if rc != 0 {
+                warn!("input AHB binding query failed: rc={rc}; using host upload");
+            } else if bound_ptr != meta.input_ahb_ptr {
+                match slot.sess.rebind_ahb(meta.input_ahb_ptr, frame_name_ptr, 0) {
+                    Ok(()) => slot.refresh_tensors(interp),
+                    Err((rc, detail)) => {
+                        if rc == -7 {
+                            return Err(crate::error::IspError::Config(format!(
+                                "input AHB rebind left tensor without device memory: {detail}"
+                            )));
+                        }
+                        warn!(
+                            "input AHB binding was lost and rebind failed: rc={rc}; {detail}; \
+                             using host upload"
+                        );
+                        meta.input_ahb_ptr = null_mut();
                     }
                 }
             }

@@ -15,11 +15,9 @@
 #
 # Device system libs (plain libc++_shared.so) are NOT bundled in the APK by
 # design. The shim stages these from /sdcard/download:
-#   - libsoftisp_vulkan.so: the project's Adreno/generic loader, built by
-#     anw/build.rs into cam-rust/lib/arm64-v8a/ (MNN's NEEDED entry resolves
-#     to this file; the platform loader's name libvulkan.so is never staged)
-#   - libvulkan_freedreno.so: Mesa Turnip hwvulkan HAL with no vendor-only
-#     DT_NEEDED entries; libsoftisp_vulkan.so links to it before its constructor
+#   - vulkan.*.so: the project's property-directed loader variants, built by
+#     anw/build.rs into cam-rust/lib/arm64-v8a/ (MNN's NEEDED resolves to the
+#     internal SONAME vulkan.system.so; the shim preselects the best variant)
 #   - libc++_shared.so: copied unchanged from Termux; the shim preloads it
 #     before libsoftisp_cpp_shared.so and the MNN libs
 #   - libsoftisp_cpp_shared.so: built by scripts/build_mnn_libs.sh from Termux
@@ -85,48 +83,20 @@ fi
 # ── Push the app core ──
 cp -f "$CORE" "$DEST/libsoftisp.so"
 
-# ── Push the project Vulkan loader ──
-PROJECT_VULKAN="$MNN_DIR/libsoftisp_vulkan.so"
-if [ ! -f "$PROJECT_VULKAN" ]; then
-    echo "ERROR: missing $PROJECT_VULKAN; rebuild with ./build-test-libs.sh" >&2
+# ── Push the project Vulkan loader variants ──
+SYSTEM_WRAPPER="$MNN_DIR/vulkan.system.so"
+if [ ! -f "$SYSTEM_WRAPPER" ]; then
+    echo "ERROR: missing $SYSTEM_WRAPPER; rebuild with ./build-test-libs.sh" >&2
     exit 1
 fi
-if ! readelf -d "$PROJECT_VULKAN" | grep -Fq 'Shared library: [libvulkan_freedreno.so]'; then
-    echo "ERROR: $PROJECT_VULKAN does not depend on libvulkan_freedreno.so" >&2
-    echo "       rebuild with ./build-test-libs.sh so anw/build.rs stages the Freedreno HAL" >&2
-    exit 1
-fi
-cp -f "$PROJECT_VULKAN" "$DEST/libsoftisp_vulkan.so"
-echo "  pushed libsoftisp_vulkan.so (project loader) -> $DEST/libsoftisp_vulkan.so"
-
-# ── Push the Freedreno hwvulkan HAL under the loader's DT_NEEDED name ──
-FREEDRENO_VULKAN="$MNN_DIR/libvulkan_freedreno.so"
-if [ ! -f "$FREEDRENO_VULKAN" ]; then
-    echo "ERROR: missing $FREEDRENO_VULKAN; rebuild with ./build-test-libs.sh" >&2
-    exit 1
-fi
-if ! readelf -d "$FREEDRENO_VULKAN" | grep -Fq 'Library soname: [libvulkan_freedreno.so]'; then
-    echo "ERROR: $FREEDRENO_VULKAN has the wrong SONAME" >&2
-    echo "       rebuild with ./build-test-libs.sh so anw/build.rs stages the Freedreno HAL" >&2
-    exit 1
-fi
-cp -f "$FREEDRENO_VULKAN" "$DEST/libvulkan_freedreno.so"
-echo "  pushed libvulkan_freedreno.so (Turnip hwvulkan HAL) -> $DEST/libvulkan_freedreno.so"
-
-# A staged copy under the platform loader's name would shadow
-# /system/lib64/libvulkan.so; nothing loads it any more, so drop it.
-if [ -f "$DEST/libvulkan.so" ]; then
-    rm -f "$DEST/libvulkan.so"
-    echo "  removed stale $DEST/libvulkan.so (legacy loader name)"
-fi
-if [ -f "$DEST/vulkan.system.so" ]; then
-    rm -f "$DEST/vulkan.system.so"
-    echo "  removed stale $DEST/vulkan.system.so (legacy vendor HAL alias)"
-fi
-if [ -f "$DEST/libsoftisp_vulkan_adreno.so" ]; then
-    rm -f "$DEST/libsoftisp_vulkan_adreno.so"
-    echo "  removed stale $DEST/libsoftisp_vulkan_adreno.so (legacy vendor HAL copy)"
-fi
+rm -f "$DEST/libvulkan.so"
+wrapper_count=0
+for wrapper in "$MNN_DIR"/vulkan.*.so; do
+    [ -f "$wrapper" ] || continue
+    cp -f "$wrapper" "$DEST/"
+    wrapper_count=$((wrapper_count + 1))
+done
+echo "  pushed $wrapper_count vulkan.*.so loader wrappers (SONAME vulkan.system.so) -> $DEST/"
 
 # ── Push plain libc++_shared.so from the selected developer source ──
 if readelf -d "$LIBCPP_SOURCE" | grep -Fq 'Library soname: [libc++_shared.so]'; then

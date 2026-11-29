@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -85,119 +84,53 @@ fn build_vulkan_loader() {
         }
     }
 
-    // The loader must NOT be named or stamped `libvulkan.so`: a bundled file
-    // with the platform loader's name would shadow /system/lib64/libvulkan.so
-    // for the whole process namespace. Ship it as `libsoftisp_vulkan.so` and
-    // retune every local DT_NEEDED entry to match (see cam-isp/build.rs and
-    // scripts/build_mnn_libs.sh).
-    for dir in &lib_dirs {
-        let stale = dir.join("libvulkan.so");
-        if stale.exists() {
-            std::fs::remove_file(&stale)
-                .unwrap_or_else(|e| panic!("cannot remove stale {}: {e}", stale.display()));
-        }
-    }
-
-    let output = lib_dirs[0].join("libsoftisp_vulkan.so");
-    let compiler = find_clangpp().expect("NDK clang++ is required to build libsoftisp_vulkan.so");
-    let status = Command::new(&compiler)
-        .arg("-shared")
-        .arg("-fPIC")
-        .arg("-std=c++17")
-        .arg("-O2")
-        .arg("-Wl,-soname,libsoftisp_vulkan.so")
-        .arg("-o")
-        .arg(&output)
-        .arg(&source)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to run {}: {e}", compiler.display()));
-    assert!(
-        status.success(),
-        "building {} from {} failed",
-        output.display(),
-        source.display()
-    );
-
-    for dir in lib_dirs.iter().skip(1) {
-        let target = dir.join("libsoftisp_vulkan.so");
-        std::fs::copy(&output, &target).unwrap_or_else(|e| {
-            panic!(
-                "cannot copy {} to {}: {e}",
-                output.display(),
-                target.display()
-            )
-        });
-    }
-
-    let freedreno_sources = [
-        PathBuf::from("/sdcard/download/libvulkan_freedreno.so"),
-        PathBuf::from("/data/data/com.termux/files/usr/lib/libvulkan_freedreno.so"),
+    let compiler = find_clangpp().expect("NDK clang++ is required to build the Vulkan loader");
+    let variants = [
+        ("libvulkan.so", 0, "libvulkan.so"),
+        ("vulkan.system.so", 0, "vulkan.system.so"),
+        ("vulkan.turnip.so", 1, "vulkan.system.so"),
+        ("vulkan.freedreno.so", 2, "vulkan.system.so"),
+        ("vulkan.panvk.so", 3, "vulkan.system.so"),
+        ("vulkan.panfork.so", 4, "vulkan.system.so"),
+        ("vulkan.mali.so", 5, "vulkan.system.so"),
+        ("vulkan.adreno.so", 6, "vulkan.system.so"),
     ];
-    let freedreno_source = freedreno_sources
-        .iter()
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| {
-            panic!(
-                "libvulkan_freedreno.so not found in {}",
-                freedreno_sources
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        });
-    let freedreno_output = lib_dirs[0].join("libvulkan_freedreno.so");
-    std::fs::copy(freedreno_source, &freedreno_output).unwrap_or_else(|e| {
-        panic!(
-            "cannot stage {} to {}: {e}",
-            freedreno_source.display(),
-            freedreno_output.display()
-        )
-    });
-    let status = Command::new("patchelf")
-        .arg("--set-soname")
-        .arg("libvulkan_freedreno.so")
-        .arg(&freedreno_output)
-        .status()
-        .unwrap_or_else(|e| panic!("patchelf SONAME {} failed: {e}", freedreno_output.display()));
-    assert!(
-        status.success(),
-        "cannot set SONAME on {}",
-        freedreno_output.display()
-    );
-    for dir in lib_dirs.iter().skip(1) {
-        let target = dir.join("libvulkan_freedreno.so");
-        std::fs::copy(&freedreno_output, &target).unwrap_or_else(|e| {
-            panic!(
-                "cannot copy {} to {}: {e}",
-                freedreno_output.display(),
-                target.display()
-            )
-        });
-    }
-
-    for dir in &lib_dirs {
-        for stale_name in ["vulkan.system.so", "libsoftisp_vulkan_adreno.so"] {
-            let stale = dir.join(stale_name);
-            if stale.exists() {
-                std::fs::remove_file(&stale)
-                    .unwrap_or_else(|e| panic!("cannot remove stale {}: {e}", stale.display()));
-            }
-        }
-        let loader = dir.join("libsoftisp_vulkan.so");
-        let status = Command::new("patchelf")
-            .arg("--add-needed")
-            .arg("libvulkan_freedreno.so")
-            .arg(&loader)
+    for (name, variant, soname) in variants {
+        let output = lib_dirs[0].join(name);
+        let status = Command::new(&compiler)
+            .arg("-shared")
+            .arg("-fPIC")
+            .arg("-std=c++17")
+            .arg("-O2")
+            .arg(format!("-DSOFTISP_VULKAN_VARIANT={variant}"))
+            .arg(format!("-Wl,-soname,{soname}"))
+            .arg("-o")
+            .arg(&output)
+            .arg(&source)
             .status()
-            .unwrap_or_else(|e| panic!("patchelf {} failed: {e}", loader.display()));
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", compiler.display()));
         assert!(
             status.success(),
-            "cannot add libvulkan_freedreno.so dependency to {}",
-            loader.display()
+            "building {} from {} failed",
+            output.display(),
+            source.display()
         );
+
+        for dir in lib_dirs.iter().skip(1) {
+            let target = dir.join(name);
+            std::fs::copy(&output, &target).unwrap_or_else(|e| {
+                panic!(
+                    "cannot copy {} to {}: {e}",
+                    output.display(),
+                    target.display()
+                )
+            });
+        }
     }
-    eprintln!("[softisp-anw] build: packaged {}", output.display());
+
+    println!("cargo:rerun-if-env-changed=SOFTISP_MESA_HWVULKAN");
+    stage_hwvulkan_hals(&lib_dirs);
+    eprintln!("[softisp-anw] build: packaged Vulkan loader variants");
 }
 
 fn find_clangpp() -> Option<PathBuf> {
@@ -239,4 +172,70 @@ fn find_clangpp() -> Option<PathBuf> {
         bin.join("aarch64-linux-android-clang++"),
     ];
     candidates.into_iter().find(|path| path.exists())
+}
+
+fn stage_hwvulkan_hals(lib_dirs: &[PathBuf]) {
+    let mut mesa_sources = Vec::new();
+    if let Some(path) = std::env::var_os("SOFTISP_MESA_HWVULKAN") {
+        if !path.is_empty() {
+            let path = PathBuf::from(path);
+            println!("cargo:rerun-if-changed={}", path.display());
+            mesa_sources.push(path);
+        }
+    }
+    let groups: [(&str, Vec<PathBuf>); 6] = [
+        (
+            "libsoftisp_vulkan_turnip.so",
+            [
+                mesa_sources,
+                vec![PathBuf::from("/vendor/lib64/hw/vulkan.turnip.so")],
+            ]
+            .concat(),
+        ),
+        (
+            "libsoftisp_vulkan_freedreno.so",
+            vec![PathBuf::from("/vendor/lib64/hw/vulkan.freedreno.so")],
+        ),
+        (
+            "libsoftisp_vulkan_panvk.so",
+            vec![PathBuf::from("/vendor/lib64/hw/vulkan.panvk.so")],
+        ),
+        (
+            "libsoftisp_vulkan_panfork.so",
+            vec![PathBuf::from("/vendor/lib64/hw/vulkan.panfork.so")],
+        ),
+        (
+            "libsoftisp_vulkan_mali.so",
+            vec![PathBuf::from("/vendor/lib64/hw/vulkan.mali.so")],
+        ),
+        (
+            "libsoftisp_vulkan_adreno.so",
+            vec![PathBuf::from("/vendor/lib64/hw/vulkan.adreno.so")],
+        ),
+    ];
+
+    for (target_name, sources) in groups {
+        let source = sources.into_iter().find(|path| path.exists());
+        let Some(source) = source else {
+            for dir in lib_dirs {
+                let _ = std::fs::remove_file(dir.join(target_name));
+            }
+            eprintln!("[softisp-anw] build: no hwvulkan HAL for {target_name}");
+            continue;
+        };
+        for dir in lib_dirs {
+            let target = dir.join(target_name);
+            std::fs::copy(&source, &target).unwrap_or_else(|e| {
+                panic!(
+                    "cannot stage {} to {}: {e}",
+                    source.display(),
+                    target.display()
+                )
+            });
+        }
+        eprintln!(
+            "[softisp-anw] build: staged {} as {target_name}",
+            source.display()
+        );
+    }
 }

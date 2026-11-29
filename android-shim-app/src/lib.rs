@@ -44,11 +44,12 @@ use log::{error, info, warn};
 use jni::{objects::JObject, refs::Global, sys::jobject, JavaVM};
 
 const CORE_NAMES: &[&str] = &["libsoftisp.so", "libsoftisp_core.so", "libsoftisp_hot.so"];
+const VULKAN_LINK_NAME: &str = "vulkan.system.so";
+const VULKAN_WRAPPER_PREFIX: &str = "vulkan.";
+const VULKAN_WRAPPER_SUFFIX: &str = ".so";
 const RUNTIME_DEPENDENCIES: &[&str] = &[
     "libc++_shared.so",
     "libsoftisp_cpp_shared.so",
-    "libvulkan_freedreno.so",
-    "libsoftisp_vulkan.so",
     "libMNN.so",
     "libMNN_Express.so",
     "libMNN_Vulkan.so",
@@ -86,6 +87,7 @@ unsafe extern "C" {
         flags: c_int,
         info: *const AndroidDlextInfo,
     ) -> *mut c_void;
+    fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
 }
 // Dedicated action so a launcher tap or another app's intent can never be
 // mistaken for a debug command.
@@ -477,6 +479,181 @@ fn find_core(roots: &[PathBuf]) -> Option<PathBuf> {
 fn find_library(dir: &Path, name: &str) -> Option<PathBuf> {
     let candidate = dir.join(name);
     candidate.is_file().then_some(candidate)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VulkanFamily {
+    System,
+    Adreno,
+    Mali,
+    Unknown,
+}
+
+fn vulkan_family_from_value(value: &str) -> VulkanFamily {
+    let value = value.to_ascii_lowercase();
+    if value.contains("adreno") || value.contains("qcom") {
+        VulkanFamily::Adreno
+    } else if value.contains("mali")
+        || value.contains("panvk")
+        || value.contains("panfork")
+        || value.contains("bifrost")
+        || value.contains("midgard")
+        || value.contains("valhall")
+    {
+        VulkanFamily::Mali
+    } else {
+        VulkanFamily::Unknown
+    }
+}
+
+fn detect_vulkan_family() -> VulkanFamily {
+    if let Ok(override_value) = std::env::var("SOFTISP_VULKAN_PLATFORM") {
+        if !override_value.is_empty() {
+            let value = override_value.to_ascii_lowercase();
+            if value.contains("generic") || value.contains("system") {
+                return VulkanFamily::System;
+            }
+            return vulkan_family_from_value(&value);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        const PROP_VALUE_MAX: usize = 92;
+        for key in [
+            "ro.hardware.vulkan",
+            "ro.hardware",
+            "ro.board.platform",
+            "ro.product.board",
+            "ro.chipname",
+            "ro.hardware.gpu",
+        ] {
+            let Ok(name) = CString::new(key) else {
+                continue;
+            };
+            let mut value = [0; PROP_VALUE_MAX];
+            let len = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr()) };
+            if len <= 0 {
+                continue;
+            }
+            let property = unsafe { CStr::from_ptr(value.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            let family = vulkan_family_from_value(&property);
+            if family != VulkanFamily::Unknown {
+                return family;
+            }
+        }
+    }
+
+    VulkanFamily::Unknown
+}
+
+fn is_vulkan_wrapper(name: &str) -> bool {
+    name.starts_with(VULKAN_WRAPPER_PREFIX)
+        && name.ends_with(VULKAN_WRAPPER_SUFFIX)
+        && name.len() > VULKAN_WRAPPER_PREFIX.len() + VULKAN_WRAPPER_SUFFIX.len()
+}
+
+fn vulkan_wrapper_rank(family: VulkanFamily, name: &str) -> Option<u16> {
+    let specific = match name {
+        "vulkan.turnip.so" => Some(0),
+        "vulkan.freedreno.so" => Some(1),
+        "vulkan.panvk.so" => Some(2),
+        "vulkan.panfork.so" => Some(3),
+        "vulkan.mali.so" => Some(4),
+        "vulkan.adreno.so" => Some(5),
+        _ => None,
+    };
+    let rank = match family {
+        VulkanFamily::System => {
+            if name == VULKAN_LINK_NAME {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        VulkanFamily::Adreno => match name {
+            "vulkan.turnip.so" => Some(0),
+            "vulkan.freedreno.so" => Some(1),
+            "vulkan.adreno.so" => Some(2),
+            _ => Some(90),
+        },
+        VulkanFamily::Mali => match name {
+            "vulkan.panvk.so" => Some(0),
+            "vulkan.panfork.so" => Some(1),
+            "vulkan.mali.so" => Some(2),
+            _ => Some(90),
+        },
+        VulkanFamily::Unknown => specific.or(Some(90)),
+    };
+    if name == VULKAN_LINK_NAME {
+        Some(200)
+    } else {
+        rank
+    }
+}
+
+fn find_vulkan_wrapper(roots: &[PathBuf], family: VulkanFamily, log: &ShimLog) -> Option<PathBuf> {
+    let mut candidates: Vec<(u16, usize, String, PathBuf)> = Vec::new();
+    for (root_index, root) in roots.iter().enumerate() {
+        let entries = match fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(err) => {
+                log.line(
+                    "WARN",
+                    "shim",
+                    &format!("cannot scan Vulkan wrappers in {}: {err}", root.display()),
+                );
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_vulkan_wrapper(&name) || candidates.iter().any(|(_, _, seen, _)| *seen == name) {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(rank) = vulkan_wrapper_rank(family, &name) else {
+                continue;
+            };
+            candidates.push((rank, root_index, name, path));
+        }
+    }
+    candidates.sort_by(|left, right| (left.0, left.1, &left.2).cmp(&(right.0, right.1, &right.2)));
+    if candidates.is_empty() {
+        log.line(
+            "FATAL",
+            "shim",
+            &format!(
+                "no vulkan.*.so loader wrapper found; scanned: {}",
+                format_roots(roots)
+            ),
+        );
+        return None;
+    }
+    log.line(
+        "INFO",
+        "shim",
+        &format!(
+            "Vulkan wrappers: {}",
+            candidates
+                .iter()
+                .map(|(rank, _, name, _)| format!("{name}(rank {rank})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    );
+    Some(candidates.remove(0).3)
+}
+
+fn vulkan_identity(native_dir: Option<&Path>) -> PathBuf {
+    native_dir
+        .map(|dir| dir.join(VULKAN_LINK_NAME))
+        .unwrap_or_else(|| PathBuf::from(VULKAN_LINK_NAME))
 }
 
 struct LoadedLibrary {
@@ -1006,6 +1183,34 @@ pub fn android_rust_shim(app: AndroidApp) {
     log_library_md5s(load_dir, &log);
 
     let mut loaded = Vec::new();
+    let family = detect_vulkan_family();
+    log.line(
+        "INFO",
+        "shim",
+        &format!("Vulkan platform family: {family:?}"),
+    );
+    let mut vulkan_roots = vec![load_dir.to_path_buf()];
+    if let Some(dir) = native_dir.as_deref() {
+        push_unique(&mut vulkan_roots, dir.to_path_buf());
+    }
+    let Some(vulkan_path) = find_vulkan_wrapper(&vulkan_roots, family, &log) else {
+        return;
+    };
+    let vulkan_identity = vulkan_identity(native_dir.as_deref());
+    let Some(vulkan) = load_library(&vulkan_path, &vulkan_identity, &log) else {
+        return;
+    };
+    log.line(
+        "INFO",
+        "shim",
+        &format!(
+            "loaded Vulkan wrapper {} as {}",
+            vulkan_path.display(),
+            VULKAN_LINK_NAME
+        ),
+    );
+    loaded.push(vulkan);
+
     for name in RUNTIME_DEPENDENCIES {
         let Some(path) = find_library(load_dir, name) else {
             log.line(
@@ -1056,8 +1261,9 @@ pub fn android_rust_shim(app: AndroidApp) {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_roots, md5::hex_of_bytes, search_roots, ShimLog, CORE_NAMES, LOG_MEM_CAP_BYTES,
-        RUNTIME_DEPENDENCIES,
+        format_roots, md5::hex_of_bytes, search_roots, vulkan_family_from_value,
+        vulkan_wrapper_rank, ShimLog, VulkanFamily, CORE_NAMES, LOG_MEM_CAP_BYTES,
+        RUNTIME_DEPENDENCIES, VULKAN_LINK_NAME,
     };
     use std::path::PathBuf;
 
@@ -1111,14 +1317,7 @@ mod tests {
         assert!(!RUNTIME_DEPENDENCIES
             .iter()
             .any(|name| CORE_NAMES.contains(name)));
-        let system_vulkan = RUNTIME_DEPENDENCIES
-            .iter()
-            .position(|name| *name == "libvulkan_freedreno.so")
-            .unwrap();
-        let vulkan = RUNTIME_DEPENDENCIES
-            .iter()
-            .position(|name| *name == "libsoftisp_vulkan.so")
-            .unwrap();
+        assert!(!RUNTIME_DEPENDENCIES.contains(&"libvulkan.so"));
         let mnn = RUNTIME_DEPENDENCIES
             .iter()
             .position(|name| *name == "libMNN.so")
@@ -1127,9 +1326,55 @@ mod tests {
             .iter()
             .position(|name| *name == "libMNNConvertDeps.so")
             .unwrap();
-        assert!(system_vulkan < vulkan);
-        assert!(vulkan < mnn);
         assert!(mnn < convert);
+    }
+
+    #[test]
+    fn vulkan_family_detection_matches_loader_tokens() {
+        assert_eq!(
+            vulkan_family_from_value("Adreno (TM) 618"),
+            VulkanFamily::Adreno
+        );
+        assert_eq!(vulkan_family_from_value("qcom"), VulkanFamily::Adreno);
+        assert_eq!(vulkan_family_from_value("Mali-G720"), VulkanFamily::Mali);
+        assert_eq!(vulkan_family_from_value("panfork"), VulkanFamily::Mali);
+        assert_eq!(vulkan_family_from_value("unknown"), VulkanFamily::Unknown);
+    }
+
+    #[test]
+    fn vulkan_wrapper_ranks_follow_detected_family() {
+        let adreno = VulkanFamily::Adreno;
+        assert!(
+            vulkan_wrapper_rank(adreno, "vulkan.turnip.so").unwrap()
+                < vulkan_wrapper_rank(adreno, "vulkan.freedreno.so").unwrap()
+        );
+        assert!(
+            vulkan_wrapper_rank(adreno, "vulkan.freedreno.so").unwrap()
+                < vulkan_wrapper_rank(adreno, "vulkan.adreno.so").unwrap()
+        );
+        assert!(
+            vulkan_wrapper_rank(adreno, "vulkan.adreno.so").unwrap()
+                < vulkan_wrapper_rank(adreno, VULKAN_LINK_NAME).unwrap()
+        );
+
+        let mali = VulkanFamily::Mali;
+        assert!(
+            vulkan_wrapper_rank(mali, "vulkan.panvk.so").unwrap()
+                < vulkan_wrapper_rank(mali, "vulkan.mali.so").unwrap()
+        );
+        assert!(
+            vulkan_wrapper_rank(mali, "vulkan.mali.so").unwrap()
+                < vulkan_wrapper_rank(mali, VULKAN_LINK_NAME).unwrap()
+        );
+
+        assert_eq!(
+            vulkan_wrapper_rank(VulkanFamily::System, "vulkan.turnip.so"),
+            None
+        );
+        assert_eq!(
+            vulkan_wrapper_rank(VulkanFamily::System, VULKAN_LINK_NAME),
+            Some(0)
+        );
     }
 
     #[test]

@@ -140,9 +140,10 @@ expected_sums() {
     declare -A seen=()
     libcpp="$TERMUX_LIBCPP"
     [ -f "$libcpp" ] || libcpp="$MNN_DIR/libc++_shared.so"
-    for file in "$CORE" "$MNN_DIR"/lib*.so "$libcpp"; do
+    for file in "$CORE" "$MNN_DIR"/lib*.so "$MNN_DIR"/vulkan.*.so "$libcpp"; do
         [ -f "$file" ] || continue
         name="$(basename "$file")"
+        [ "$name" = "libvulkan.so" ] && continue
         [ -z "${seen[$name]:-}" ] || continue
         seen[$name]=1
         printf '%s %s\n' "$name" "$(md5sum "$file" | cut -d' ' -f1)"

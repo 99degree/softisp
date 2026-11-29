@@ -118,54 +118,48 @@ if command -v unzip >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; the
     rm -f "$tmp_apk_lib"
     echo "  verified: $APK_LIB sha256 $apk_sha"
 
-    APK_LOADER="lib/arm64-v8a/libsoftisp_vulkan.so"
+    APK_LOADER="lib/arm64-v8a/vulkan.system.so"
     if ! unzip -Z1 "$APK" | grep -Fxq "$APK_LOADER"; then
         echo "ERROR: $APK is missing $APK_LOADER" >&2
         exit 1
     fi
-    if unzip -Z1 "$APK" | grep -Fxq "lib/arm64-v8a/libvulkan.so"; then
-        echo "ERROR: $APK must not bundle the platform loader name libvulkan.so" >&2
-        exit 1
-    fi
-    loader_sha=$(unzip -p "$APK" "$APK_LOADER" | sha256sum | awk '{print $1}')
-    local_loader_sha=$(sha256sum "cam-rust/lib/arm64-v8a/libsoftisp_vulkan.so" | awk '{print $1}')
-    if [ "$local_loader_sha" != "$loader_sha" ]; then
-        echo "ERROR: $APK_LOADER hash mismatch (target $local_loader_sha, APK $loader_sha)" >&2
-        exit 1
-    fi
-    echo "  verified: $APK_LOADER sha256 $loader_sha"
+    for LOCAL_WRAPPER in cam-rust/lib/arm64-v8a/vulkan.*.so; do
+        [ -f "$LOCAL_WRAPPER" ] || continue
+        WRAPPER_NAME=$(basename "$LOCAL_WRAPPER")
+        APK_WRAPPER="lib/arm64-v8a/$WRAPPER_NAME"
+        if ! unzip -Z1 "$APK" | grep -Fxq "$APK_WRAPPER"; then
+            echo "ERROR: $APK is missing $APK_WRAPPER" >&2
+            exit 1
+        fi
+        wrapper_sha=$(unzip -p "$APK" "$APK_WRAPPER" | sha256sum | awk '{print $1}')
+        local_wrapper_sha=$(sha256sum "$LOCAL_WRAPPER" | awk '{print $1}')
+        if [ "$local_wrapper_sha" != "$wrapper_sha" ]; then
+            echo "ERROR: $APK_WRAPPER hash mismatch (target $local_wrapper_sha, APK $wrapper_sha)" >&2
+            exit 1
+        fi
+        echo "  verified: $APK_WRAPPER sha256 $wrapper_sha"
+    done
 
-    APK_FREEDRENO="lib/arm64-v8a/libvulkan_freedreno.so"
-    LOCAL_FREEDRENO="cam-rust/lib/arm64-v8a/libvulkan_freedreno.so"
-    if ! unzip -Z1 "$APK" | grep -Fxq "$APK_FREEDRENO"; then
-        echo "ERROR: $APK is missing $APK_FREEDRENO" >&2
-        exit 1
-    fi
-    if [ ! -f "$LOCAL_FREEDRENO" ]; then
-        echo "ERROR: expected staged Freedreno HAL $LOCAL_FREEDRENO is missing" >&2
-        exit 1
-    fi
-    freedreno_sha=$(unzip -p "$APK" "$APK_FREEDRENO" | sha256sum | awk '{print $1}')
-    local_freedreno_sha=$(sha256sum "$LOCAL_FREEDRENO" | awk '{print $1}')
-    if [ "$local_freedreno_sha" != "$freedreno_sha" ]; then
-        echo "ERROR: $APK_FREEDRENO hash mismatch (target $local_freedreno_sha, APK $freedreno_sha)" >&2
-        exit 1
-    fi
-    tmp_apk_freedreno=$(mktemp /data/data/com.termux/files/usr/tmp/opencode/freedreno.XXXXXX.so)
-    unzip -p "$APK" "$APK_FREEDRENO" > "$tmp_apk_freedreno"
-    if ! readelf -d "$tmp_apk_freedreno" | grep -Fq 'Library soname: [libvulkan_freedreno.so]'; then
-        rm -f "$tmp_apk_freedreno"
-        echo "ERROR: $APK_FREEDRENO must have SONAME libvulkan_freedreno.so" >&2
-        exit 1
-    fi
-    rm -f "$tmp_apk_freedreno"
-    tmp_apk_loader=$(mktemp /data/data/com.termux/files/usr/tmp/opencode/softisp-vulkan.XXXXXX.so)
-    unzip -p "$APK" "$APK_LOADER" > "$tmp_apk_loader"
-    if ! readelf -d "$tmp_apk_loader" | grep -Fq 'Shared library: [libvulkan_freedreno.so]'; then
-        rm -f "$tmp_apk_loader"
-        echo "ERROR: $APK_LOADER must depend on libvulkan_freedreno.so" >&2
-        exit 1
-    fi
-    rm -f "$tmp_apk_loader"
-    echo "  verified: $APK_FREEDRENO sha256 $freedreno_sha (SONAME + loader dependency)"
+    for HAL_NAME in \
+        libsoftisp_vulkan_turnip.so \
+        libsoftisp_vulkan_freedreno.so \
+        libsoftisp_vulkan_panvk.so \
+        libsoftisp_vulkan_panfork.so \
+        libsoftisp_vulkan_mali.so \
+        libsoftisp_vulkan_adreno.so; do
+        LOCAL_HAL="cam-rust/lib/arm64-v8a/$HAL_NAME"
+        [ -f "$LOCAL_HAL" ] || continue
+        APK_HAL="lib/arm64-v8a/$HAL_NAME"
+        if ! unzip -Z1 "$APK" | grep -Fxq "$APK_HAL"; then
+            echo "ERROR: $APK is missing $APK_HAL" >&2
+            exit 1
+        fi
+        hal_sha=$(unzip -p "$APK" "$APK_HAL" | sha256sum | awk '{print $1}')
+        local_hal_sha=$(sha256sum "$LOCAL_HAL" | awk '{print $1}')
+        if [ "$local_hal_sha" != "$hal_sha" ]; then
+            echo "ERROR: $APK_HAL hash mismatch (target $local_hal_sha, APK $hal_sha)" >&2
+            exit 1
+        fi
+        echo "  verified: $APK_HAL sha256 $hal_sha"
+    done
 fi
