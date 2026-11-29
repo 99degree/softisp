@@ -922,8 +922,7 @@ fn test_mnn_input_ahb_zero_copy_dummy() {
     // ── Build ONNX model and convert in-memory (no MNNConvert binary) ──────
     let blocks = PipelineProfile::TEST.build_blocks(64, 64, 0);
     let refs: Vec<&dyn IspBlock> = blocks.iter().map(|b| b.as_ref()).collect();
-    let onnx =
-        GraphComposer::compose_from_vec(&refs, &[], 16).expect("TEST profile ONNX compose");
+    let onnx = GraphComposer::compose_from_vec(&refs, &[], 16).expect("TEST profile ONNX compose");
     let mnn_bytes = convert_onnx_buffer(&onnx).expect("ONNX→MNN buffer conversion");
     assert!(!mnn_bytes.is_empty(), "expected non-empty MNN bytes");
 
@@ -966,7 +965,9 @@ fn test_mnn_input_ahb_zero_copy_dummy() {
     params.target_height = h;
     params.input_ahb = Some(dummy_ahb);
 
-    let prepared = engine.prepare(&params).expect("prepare with dummy input AHB");
+    let prepared = engine
+        .prepare(&params)
+        .expect("prepare with dummy input AHB");
     // The prepared metadata should carry the input AHB generation.
     assert_eq!(
         prepared.prepare_params().input_generation,
@@ -976,7 +977,9 @@ fn test_mnn_input_ahb_zero_copy_dummy() {
 
     // run_prepared must not crash: the import failed (invalid AHB) so MNN
     // uses host upload instead.
-    let (frame, pending) = engine.run_prepared(prepared, &params).expect("run_prepared");
+    let (frame, pending) = engine
+        .run_prepared(prepared, &params)
+        .expect("run_prepared");
     // Output must be non-empty — the graph produced real pixels. Exact size
     // depends on the graph's declared output format (PackedRgb = 2 bpp, etc.),
     // so just verify it produced something.
@@ -994,7 +997,10 @@ fn test_mnn_input_ahb_zero_copy_dummy() {
     params2.target_width = w;
     params2.target_height = h;
     let result2 = engine.process(&params2);
-    assert!(result2.is_ok(), "second frame after dummy AHB should succeed");
+    assert!(
+        result2.is_ok(),
+        "second frame after dummy AHB should succeed"
+    );
 
     let _ = std::fs::remove_file(mnn_path);
     // `dummy_ptr` is intentionally never dereferenced.
