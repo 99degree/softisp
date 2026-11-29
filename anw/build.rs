@@ -1,3 +1,4 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -117,6 +118,24 @@ fn build_vulkan_loader() {
 }
 
 fn find_clangpp() -> Option<PathBuf> {
+    // Prefer a natively-executable cross clang++ found on PATH (e.g. the
+    // Termux `aarch64-linux-android-clang++` package). NDK wrapper scripts
+    // such as `aarch64-linux-android35-clang++` are `#!/usr/bin/env bash`
+    // wrappers, which fail to execute on systems without /usr/bin/env
+    // (Termux), so PATH-native binaries are tried first.
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':') {
+            let candidate = PathBuf::from(dir).join("aarch64-linux-android-clang++");
+            if candidate.is_file() {
+                if let Ok(meta) = candidate.metadata() {
+                    if meta.permissions().mode() & 0o111 != 0 {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+
     let ndk = std::env::var_os("ANDROID_NDK_ROOT")
         .map(PathBuf::from)
         .or_else(|| {
