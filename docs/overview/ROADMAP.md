@@ -1,6 +1,23 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-11-28. See [`AGENTS.md`](../AGENTS.md) §14 for the canonical pointer.
+> Last updated: 2026-11-29. See [`AGENTS.md`](../AGENTS.md) §14 for the canonical pointer.
+
+## Status (2026-11-29) — Burn inference engine crate
+
+- **Burn engine crate landed**: `cam-rust/cam-burn` is a workspace crate that
+  imports the existing 267→20 rectifier ONNX model with the official
+  `burn-onnx` 0.22 importer. Generated Rust and embedded BurnPack weights are
+  committed, so default builds never compile the ONNX importer or need network
+  access.
+- **Runtime contract**: `BurnEngine` predicts WB/CCM/tone/zoom parameters with
+  the generated model and feeds them through a modified `ProcessParams` into
+  the existing `CpuEngine`; MNN remains the default image-pipeline GPU backend.
+- **Opt-in app wiring**: `softisp-anw` has a `burn` feature that registers the
+  factory and selects `burn_cpu`. Burn factories have `priority() == 0`, so
+  `auto` selection and existing MNN/CPU builds are unchanged.
+- Hermetic feature/model/engine/factory tests pass 6/6. Focused clippy for
+  `cam-burn` and `softisp-anw --all-features` is clean. See P2i and
+  `docs/isp/20261128-burn-onnx-engine.md`.
 
 ## Status (2026-11-28) — Vulkan loader integration
 
@@ -683,6 +700,35 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   cancel + restart is non-blank with sequence 0 (`softisp-anw`, `--ignored`);
   user-side log confirmation is still required. Still TODO: app-level
   timestamps for capture-fill and display handoff.
+
+### P2i — Burn neural ISP engine crate ✅ (implemented 2026-11-29)
+
+- **User request**: add a separate Burn-based inference engine crate analogous
+  to the MNN engine, using the official `burn-onnx` importer for the existing
+  rectifier model.
+- **New crate**: `cam-rust/cam-burn` owns the generated model, feature builder,
+  inference wrapper, engine implementation and hermetic tests. It is a separate
+  workspace crate, not a module inside `cam-isp`.
+- **Import isolation**: `burn-onnx` is an optional build dependency behind the
+  `onnx-import` feature. Generated source and weights are committed under
+  `cam-rust/cam-burn/src/generated`; normal builds use only `burn/ndarray`.
+  Regeneration requires `RUSTFLAGS="-C target-feature=+fullfp16"` on hosts whose
+  default AArch64 features omit `fullfp16`.
+- **Runtime scope**: the model predicts the 20 rectifier parameters (3 WB, 9
+  CCM, 7 tone, 1 zoom). `BurnEngine` applies them to `ProcessParams` and reuses
+  `CpuEngine` for image processing; Burn Vulkan remains an optional backend and
+  is not enabled by the APK.
+- **Engine selection**: `register_factories()` exposes `burn_cpu` (and
+  `burn_vulkan` with the crate's `vulkan` feature) at priority zero. `softisp-anw`
+  registers it only with its opt-in `burn` feature, which also selects
+  `burn_cpu`; default `mnn`/`direct_vulkan`/`cpu` behaviour is unchanged.
+- **Findings**: `docs/isp/20261128-burn-onnx-engine.md`.
+- **Verification**: `cargo fmt --all -- --check`;
+  `cargo test -p cam-burn --lib --no-fail-fast` (6 passed, 0 failed);
+  `cargo clippy -p cam-burn --lib -- -D warnings`;
+  `cargo clippy -p softisp-anw --all-features --no-deps -- -D warnings`.
+  The importer regeneration command was exercised once with the `onnx-import`
+  feature and `fullfp16` before the generated sources were committed.
 
 ### P4 — Multi-Frontend IPA Plugin Architecture ✅ (implemented 2026-11-25)
 

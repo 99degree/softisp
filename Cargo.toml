@@ -13,6 +13,7 @@ members = [
     "cam-rust/cam-binder",
     "cam-rust/cam-disp",
     "cam-rust/cam-ipa",
+    "cam-rust/cam-burn",
     "libcamera-ipa",
     "anw",
     "android-shim-app",
