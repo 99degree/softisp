@@ -1,0 +1,15 @@
+//! Burn-based inference engine for the SoftISP pipeline.
+//!
+//! The neural controller model is imported from ONNX with `burn-onnx` and
+//! committed as generated Rust plus embedded BurnPack weights, so normal builds
+//! do not need the ONNX importer toolchain.
+
+pub mod engine;
+pub mod error;
+pub mod features;
+pub mod model;
+
+pub use engine::{register_factories, BurnBackend, BurnEngine};
+pub use error::BurnEngineError;
+pub use features::{RectifierFeatures, HISTOGRAM_LEN, METADATA_LEN};
+pub use model::{IspRectifier, RectifierConfig, RectifierOutput};

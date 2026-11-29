@@ -842,13 +842,17 @@ pub(crate) fn raw_to_grayscale_bgra(frame: &RawFrame) -> Vec<u8> {
 /// ISP backend requested at build time.
 ///
 /// `mnn` builds name the Vulkan MNN engine, whose runtime libraries are bundled
-/// into the APK's `lib/arm64-v8a` by `runtime_libs`; without that feature the
-/// crate has no MNN code compiled in, so the CPU engine is the only choice.
-#[cfg(feature = "direct_vulkan")]
+/// into the APK's `lib/arm64-v8a` by `runtime_libs`. The `burn` feature opts in
+/// to the neural rectifier engine and takes precedence so an explicit Burn
+/// build does not silently keep selecting MNN. Without either feature the CPU
+/// engine is the only choice.
+#[cfg(feature = "burn")]
+const ENGINE_NAME: &str = "burn_cpu";
+#[cfg(all(feature = "direct_vulkan", not(feature = "burn")))]
 const ENGINE_NAME: &str = "direct_vulkan";
-#[cfg(all(feature = "mnn", not(feature = "direct_vulkan")))]
+#[cfg(all(feature = "mnn", not(any(feature = "burn", feature = "direct_vulkan"))))]
 const ENGINE_NAME: &str = "mnn_vulkan";
-#[cfg(not(any(feature = "mnn", feature = "direct_vulkan")))]
+#[cfg(not(any(feature = "burn", feature = "mnn", feature = "direct_vulkan")))]
 const ENGINE_NAME: &str = "cpu";
 
 /// Log where the loader's `$ORIGIN` actually resolves at runtime.
@@ -910,6 +914,8 @@ fn android_main(app: AndroidApp) {
     // matches nothing, and the first frame dies with "no ISP engine matching
     // ...". It is idempotent, so a recreated activity may call it again.
     cam_isp::init();
+    #[cfg(feature = "burn")]
+    cam_burn::register_factories();
 
     let sdk = AndroidApp::sdk_version();
     log::info!("softisp camera starting (sdk {sdk}, engine {ENGINE_NAME})");

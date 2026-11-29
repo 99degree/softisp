@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 cam-ipa = { path = "../cam-rust/cam-ipa" }
 cam-isp = { path = "../cam-rust/cam-isp", features = ["rectifier"] }
+cam-burn = { path = "../cam-rust/cam-burn", optional = true }
 cam-types = { path = "../cam-rust/cam-types" }
 libc = { workspace = true }
 ndk-sys = { workspace = true, features = ["nativewindow"] }
@@ -34,6 +35,10 @@ mnn = ["cam-isp/mnn"]
 # Standalone Vulkan compute path. This bypasses MNN and runs a direct
 # RAW16-word -> packed BGRA compute shader over VkBuffer-backed AHBs.
 direct_vulkan = ["cam-isp/direct_vulkan"]
+
+# Burn neural-controller engine. Opt-in: the generated rectifier model is
+# committed in cam-burn, so this adds no ONNX importer or network dependency.
+burn = ["dep:cam-burn"]
 
 # ── APK packaging (cargo-apk2) ───────────────────────────────────────────
 

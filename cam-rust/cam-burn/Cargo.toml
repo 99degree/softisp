@@ -1,0 +1,25 @@
+[package]
+name = "cam-burn"
+version = "0.1.0"
+edition = "2021"
+description = "Burn-based neural ISP engine for softisp"
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+cam-isp = { path = "../cam-isp" }
+cam-types = { path = "../cam-types" }
+log = { workspace = true }
+thiserror = { workspace = true }
+burn = { version = "0.22.1", default-features = false, features = ["std", "ndarray"] }
+burn-store = "0.22.1"
+
+[build-dependencies]
+burn-onnx = { version = "0.22.0", optional = true }
+
+[features]
+default = []
+onnx-import = ["dep:burn-onnx"]
+vulkan = ["burn/vulkan"]
