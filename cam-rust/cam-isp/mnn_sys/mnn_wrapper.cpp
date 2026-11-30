@@ -29,6 +29,7 @@
 #include <MNN/MNNForwardType.h>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <mutex>
 #include <unistd.h>
 #include <android/hardware_buffer.h>
@@ -139,9 +140,43 @@ static void diag_mem(const char* tag) {
     fclose(f);
 }
 #define DIAG_MEM(tag) diag_mem(tag)
+
+struct DiagStdioCapture {
+    int out;
+    int err;
+
+    DiagStdioCapture() : out(-1), err(-1) {
+        fflush(stdout);
+        fflush(stderr);
+        out = dup(STDOUT_FILENO);
+        err = dup(STDERR_FILENO);
+        int fd = open("/sdcard/download/mnn-create-diag.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd >= 0) {
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+            close(fd);
+            DIAG_LOG("stdio capture active");
+        }
+    }
+
+    ~DiagStdioCapture() {
+        fflush(stdout);
+        fflush(stderr);
+        if (out >= 0) {
+            dup2(out, STDOUT_FILENO);
+            close(out);
+        }
+        if (err >= 0) {
+            dup2(err, STDERR_FILENO);
+            close(err);
+        }
+    }
+};
+#define DIAG_STDIO_CAPTURE() DiagStdioCapture diag_capture
 #else
 #define DIAG_LOG(...) ((void)0)
 #define DIAG_MEM(tag) ((void)0)
+#define DIAG_STDIO_CAPTURE() ((void)0)
 #endif
 
 /// Returns the message from the most recent `mnn_run_with_output` failure,
@@ -433,11 +468,21 @@ MnnSession mnn_session_create(MnnInterpreter interpreter, MnnBackendType backend
     // so watch peak memory if sessions are ever pooled by the dozen.
     net->setSessionMode(MNN::Interpreter::Session_Memory_Cache);
 
-    DIAG_LOG("mnn_session_create: calling createSession type=%d precision=%d threads=%d mode=%d",
+    DIAG_LOG("mnn_session_create: splitting runtime/session creation type=%d precision=%d threads=%d mode=%d",
              (int)config.type, (int)backendConfig.precision, num_threads,
              (int)MNN::Interpreter::Session_Memory_Cache);
     DIAG_MEM("session_create:before_createSession");
-    auto* session = net->createSession(config);
+    DIAG_STDIO_CAPTURE();
+    DIAG_LOG("mnn_session_create: calling Interpreter::createRuntime");
+    auto runtime = MNN::Interpreter::createRuntime({config});
+    DIAG_LOG("mnn_session_create: createRuntime returned backends=%zu fallback=%p",
+             runtime.first.size(), static_cast<void*>(runtime.second.get()));
+    for (const auto& entry : runtime.first) {
+        DIAG_LOG("mnn_session_create: runtime backend=%d ptr=%p", (int)entry.first,
+                 static_cast<void*>(entry.second.get()));
+    }
+    DIAG_LOG("mnn_session_create: calling createSession with runtime");
+    auto* session = net->createSession(config, runtime);
     DIAG_LOG("mnn_session_create: createSession returned %p", static_cast<void*>(session));
     DIAG_MEM("session_create:after_createSession");
     if (!session) {

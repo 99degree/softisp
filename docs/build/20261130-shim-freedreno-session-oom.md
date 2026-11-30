@@ -102,10 +102,23 @@ The instrumented launch (15:56/15:57 UTC, core md5
 
 So `mnn_session_create` does not return a clean nullptr; the process dies inside
 the MNN Vulkan `createSession` call. No tombstone or logcat crash record is
-available from Termux. A debug-only sink in `mnn_wrapper.cpp` now writes
-`/sdcard/download/mnn-create-diag.log`, recording the Vulkan runtime-creator
-pointer around plugin load, process memory immediately before `createSession`,
-and the exact `createSession` return value. It compiles out of release builds.
+available from Termux.
+
+The first side-file run (two launches at 16:10 UTC, core md5
+`3091df455f56713f6e6c197862dee8b2`) ruled out the plugin layer:
+
+- Vulkan runtime creator was non-null before and after `ensure_vulkan_loaded`
+- `bare dlopen OK` succeeded; memory before `createSession` was ~17.8 GB VmSize
+  and ~160 MB VmRSS
+- `mnn_session_create: calling createSession type=7 precision=1 threads=4 mode=11`
+  is the last line; no `createSession returned` follows
+
+The wrapper now splits `MNN::Interpreter::createRuntime({config})` from
+`net->createSession(config, runtime)` and temporarily captures stdout/stderr into
+the side file around both calls. This distinguishes Vulkan runtime creation
+(device/instance/fuse registration) from `Schedule`/`Session::prepare`, and keeps
+MNN's own `[MNN-ISP-SESSION]`/`MNN_ERROR` output when the process dies. All of
+this is debug-only and compiles out of release builds.
 
 `shim-debug.sh verify` also mismatched because it derived expected MD5s from
 `cam-rust/lib/arm64-v8a`, which `build-apk.sh` refreshes with unretuned MNN
@@ -122,9 +135,9 @@ run in the default hermetic path, so the test is marked `#[ignore]` and remains
 available explicitly with `--ignored`.
 
 The diagnostic debug core staged for the next launch is
-`3091df455f56713f6e6c197862dee8b2`. After that launch, grab both
+`b7503d4e9004f299416716f876614c24`. After that launch, grab both
 `/sdcard/download/softisp-app.log` and `/sdcard/download/mnn-create-diag.log`;
-the side file should show whether the death happens before, inside, or after
-`net->createSession(config)`. Confirm the app log contains the pool-cap line,
-then `MNN engine loaded ... 1 sessions`, followed by increasing `[stats] frames
-processed`.
+the side file should show whether the death happens in `createRuntime`, in the
+runtime-backed `createSession`, or after both return. Confirm the app log
+contains the pool-cap line, then `MNN engine loaded ... 1 sessions`, followed by
+increasing `[stats] frames processed`.
