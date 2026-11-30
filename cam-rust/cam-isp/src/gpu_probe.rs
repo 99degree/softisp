@@ -129,6 +129,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a working Vulkan loader/device"]
     fn test_probe_is_cached_and_stable() {
         // The probe must not report a different answer on the second call;
         // this is what lets the GPU tests gate on it without flaking.
