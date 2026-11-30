@@ -144,11 +144,25 @@ Regenerate `vulkan_loader/softisp_vulkan_loader.cpp`; do not hand-edit generated
 
 The build and push steps pass. `libsoftisp_vulkan.so` now has
 `NEEDED libvulkan_freedreno.so`, and the staged Freedreno HAL has the matching
-SONAME and only system-library dependencies. The stale `vulkan.system.so` alias
-is removed from `/sdcard/download`. On-device verification needs the rebuilt
-shim APK to be installed, because its runtime dependency list now loads
-`libvulkan_freedreno.so` before the project loader. Termux `am start` still
-cannot create the process; a user-side launcher start is required.
+SONAME and only system-library dependencies. The stale `vulkan.system.so` and
+`libsoftisp_vulkan_adreno.so` copies are removed from `/sdcard/download`.
+
+The user installed shim APK `559e4545f7adac402a77d3e6b93dfadb` and launched it
+at 18:53. That session logged successful memfd loads of
+`libvulkan_freedreno.so` and `libsoftisp_vulkan.so`, forwarded `android_main` to
+`libsoftisp.so`, selected `mnn_vulkan_a`, and reached ONNX→MNN conversion at
+392 ms. There were no `dlopen failed`, `libadreno_utils.so`, invalid
+`vkGetInstanceProcAddr`, unresolved `vkCreateFence`, tombstone, or `SIGSEGV`
+lines. It did not reach `[stats] frames processed`; the process was gone by
+18:56 and no crash buffer entry was available. That log still contained the
+old session's stale `vulkan.system.so` / `libsoftisp_vulkan_adreno.so` MD5
+lines, so `shim-debug.sh verify` cannot be considered clean for that run.
+
+After rebuilding MNN runtime libs and pushing the cleaned 9-library set,
+`push-test-libs.sh` succeeded and `shim-debug.sh verify` reported MD5 PASS for
+those 9 files. Termux `am start` still cannot create `com.softisp.camera`, so a
+fresh user-side launcher start is required before frame-increment verification
+is complete.
 
 ## Follow-up: shim APK not logging to file
 
