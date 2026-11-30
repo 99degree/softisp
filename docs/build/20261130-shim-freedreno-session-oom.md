@@ -1,0 +1,70 @@
+# Shim Freedreno launch stops before MNN sessions
+
+## Symptom
+
+After installing shim APK `559e4545f7adac402a77d3e6b93dfadb`, the 20:25 launch
+loads all nine staged libraries from `/sdcard/download`, forwards
+`android_main`, selects `mnn_vulkan_a`, and reaches ONNX→MNN conversion at
+331 ms. The app log then stops at:
+
+- `ONNX [tid=ThreadId(1)]: 25608 bytes for MNN conversion`
+- `chain contains fused isp.* ops — forcing fp32 tensor storage ...`
+- `preserve_input_type: false, optimize_level: 1`
+
+No `[stats] frames processed`, `MNN engine loaded`, tombstone, Rust panic, or
+`SIGSEGV` line follows. The process is gone within ~30 s. There is no
+`libadreno_utils.so`, `dlopen failed`, invalid `vkGetInstanceProcAddr`, or
+unresolved `vkCreateFence` line, so the Freedreno dependency fix is holding.
+
+## Evidence
+
+- Fresh session at 12:25 UTC from `/sdcard/download/softisp-app.log`, 25,377
+  bytes. MD5s in the log match the nine pushed libraries.
+- `ps -A` shows no `com.softisp.camera` process afterward.
+- `logcat -b crash` and `/data/tombstones` are empty; Android's low-memory
+  killer or a native abort outside Termux's log visibility is not captured
+  there.
+- `cam-rust/cam-isp/src/mnnengine.rs` sets `self.fp16_storage = false` when a
+  fused `isp.*` chain is present, but still passes `self.pool_size.max(1)` (four
+  by default) to `SessionPool::new`.
+- `docs/isp/ISP_FUSION_VERIFICATION.md` records that a 2592×1940 pipeline fits
+  in fp16 but OOMs in fp32, and recommends a pool of one session with fused
+  fp32. `history.md` records an earlier four-session fp32 death mid-frame.
+
+## Root cause
+
+The Freedreno HAL chain is no longer the failing component. The fused profile
+now selects fp32 storage for correctness, but keeps four full-resolution Vulkan
+sessions. Each session allocates the whole graph; at 1940×2592 that exhausts
+device memory during session creation, so the process disappears before any
+frame can be processed.
+
+## Fix applied
+
+`MnnEngine::build` now tracks whether the chain contains a fused `isp.*` op.
+When it does, the session pool is capped to one regardless of the configured
+pool size, and the cap is logged as
+`fused fp32 chain — capping MNN session pool from 4 to 1`. This keeps the fp32
+correctness fix while respecting the single-session memory budget recorded in
+`ISP_FUSION_VERIFICATION.md`.
+
+`./build-test-libs.sh --core-only` rebuilt the core with MD5
+`6c0d49e97a2b23fae3a0135aab1624cf`, and `./push-test-libs.sh` restaged all
+nine libraries into `/sdcard/download`. The shim APK itself is unchanged
+(`559e4545f7adac402a77d3e6b93dfadb`), so relaunching the installed APK is
+enough.
+
+## Verification notes
+
+`cargo test -p cam-isp --lib --features rectifier` crashed in
+`gpu_probe::tests::test_probe_is_cached_and_stable`: that default-path test calls
+the Vulkan probe, which SIGSEGVs in Termux's host process because the loader
+directory contains Android `.so` files. Per `AGENTS.md` GPU-only tests must not
+run in the default hermetic path, so the test is marked `#[ignore]` and remains
+available explicitly with `--ignored`.
+
+On the next user-side launch, confirm the log contains the pool-cap line, then
+`MNN engine loaded ... 1 sessions`, followed by increasing `[stats] frames
+processed`. The previous log still carries the old core MD5, so
+`shim-debug.sh verify` will only pass after a fresh launch records the new
+`6c0d49e97a2b23fae3a0135aab1624cf` MD5.

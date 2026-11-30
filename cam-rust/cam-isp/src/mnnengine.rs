@@ -1884,6 +1884,7 @@ impl IspEngine for MnnEngine {
             use crate::mnn_converter::{convert_onnx_buffer, MnnConvertOptions};
             use std::path::Path;
 
+            let mut fused_requires_fp32 = false;
             #[allow(clippy::type_complexity)]
             let mnn_result: (Vec<u8>, Option<Vec<(String, Vec<u8>)>>) = match &self.model_path {
                 Some(p) => {
@@ -1955,12 +1956,15 @@ impl IspEngine for MnnEngine {
                     // `custom_op_types()` is the precise signal: exactly the five
                     // blocks that can emit an `isp.*` Extra op declare it.
                     let has_fused = chain_has_fused_op(&all);
-                    if has_fused && self.fp16_storage {
-                        warn!(
-                            "chain contains fused isp.* ops — forcing fp32 tensor storage \
-                             (their shaders declare float buffers; fp16 would hand them halves)"
-                        );
-                        self.fp16_storage = false;
+                    if has_fused {
+                        if self.fp16_storage {
+                            warn!(
+                                "chain contains fused isp.* ops — forcing fp32 tensor storage \
+                                 (their shaders declare float buffers; fp16 would hand them halves)"
+                            );
+                            self.fp16_storage = false;
+                        }
+                        fused_requires_fp32 = true;
                     }
 
                     // Record whether the chain has fused display ops for output decoding.
@@ -1997,6 +2001,19 @@ impl IspEngine for MnnEngine {
                     (bytes, Some(block_defaults))
                 }
             };
+
+            let requested_pool_size = self.pool_size.max(1);
+            let pool_size = if fused_requires_fp32 {
+                1
+            } else {
+                requested_pool_size
+            };
+            if pool_size != requested_pool_size {
+                info!(
+                    "fused fp32 chain — capping MNN session pool from {} to 1",
+                    requested_pool_size
+                );
+            }
 
             if mnn_result.0.is_empty() {
                 error!("MNN model bytes are empty");
@@ -2147,7 +2164,7 @@ impl IspEngine for MnnEngine {
             let pool = SessionPool::new(
                 interp,
                 self.backend.to_sys(),
-                self.pool_size.max(1),
+                pool_size,
                 4,
                 self.fp16_storage,
                 extra_names,
