@@ -82,15 +82,32 @@ impl SessionPool {
             let mut slots = VecDeque::with_capacity(wanted);
             let mut failed = false;
             for i in 0..wanted {
+                log::info!(
+                    "SessionPool: creating session {} of {} (backend={:?}, fp16={})",
+                    i + 1,
+                    wanted,
+                    backend,
+                    fp16_storage
+                );
                 let Some(sess) = interp.create_session(backend, num_threads, fp16_storage) else {
+                    let last_err = unsafe { crate::mnn_sys::mnn_last_error() };
+                    let last_err = if last_err.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { std::ffi::CStr::from_ptr(last_err) }
+                            .to_string_lossy()
+                            .into_owned()
+                    };
                     log::warn!(
-                        "SessionPool: session {} of {} failed to allocate",
+                        "SessionPool: session {} of {} failed to allocate: {}",
                         i + 1,
-                        wanted
+                        wanted,
+                        last_err
                     );
                     failed = true;
                     break;
                 };
+                log::info!("SessionPool: session {} of {} created", i + 1, wanted);
                 let mut tensor_pool = Vec::new();
                 for name in &tensor_names {
                     if let Some(t) = interp.get_input(&sess, name) {

@@ -79,6 +79,25 @@ the serialized MNN model, derives `InputMode`/`expected_input_elements`, then
 creates the session pool once. This avoids allocating any Vulkan session during
 input introspection.
 
+## On-device result after removing the probe session
+
+The installed shim loaded the new core (`libsoftisp.so` md5
+`07d9feb8431049169f3211582c3d2a8c`) in three launches (14:39, 15:30:26 and
+15:30:29 UTC). Each launch now gets past input discovery:
+
+- `fused fp32 chain — capping MNN session pool from 4 to 1`
+- `MNN model input type: code=0, bits=32 mode=RawInt ndim=4 dims=[1, 1, 1940, 1296] expected_elems=2514240`
+- `MNN model inputs: 47 total (1 frame + 46 extras)`
+
+The log still ends there, before `MNN engine loaded ... 1 sessions`, and the
+process is gone. Therefore the throwaway probe session was the first allocation
+problem but **not the final one**: the remaining failure is the first real
+`createSession` in `SessionPool::new`. No tombstone or logcat crash record is
+available from Termux. `SessionPool::new` now logs before and after each
+`create_session`, plus MNN's `last_error` on a clean null, so the next launch
+will distinguish a clean failure from a process death inside MNN Vulkan session
+creation.
+
 `shim-debug.sh verify` also mismatched because it derived expected MD5s from
 `cam-rust/lib/arm64-v8a`, which `build-apk.sh` refreshes with unretuned MNN
 copies. The pushed files in `/sdcard/download` were correct; the verifier now

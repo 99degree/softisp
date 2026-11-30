@@ -2110,6 +2110,10 @@ impl IspEngine for MnnEngine {
                 extra_names.len()
             );
             debug!("MNN model input names: {}", extra_names.join(", "));
+            info!(
+                "MNN creating session pool: requested={}, used={}, fp16={}, backend={:?}",
+                requested_pool_size, pool_size, self.fp16_storage, self.backend
+            );
 
             let pool = SessionPool::new(
                 interp,
