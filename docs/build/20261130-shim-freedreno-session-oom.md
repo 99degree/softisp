@@ -194,9 +194,20 @@ the probe in the default multi-test process, not by Freedreno.
 Caveat: the host test binary links `libMNN_Vulkan.so` from `aarch64-v8a`, which
 carries `NEEDED libvulkan.so` and therefore resolves the already-loaded system
 Adreno loader at startup. `SOFTISP_VULKAN_DRIVER` and a test-local
-`libvulkan.so -> libsoftisp_vulkan.so` symlink cannot override that. The
-isolated test consequently exercises the same MNN scheduling path but not the
-app's Freedreno-backed loader instance. No current unit test reproduces the
-exact app death; reproducing it needs a test binary linked against the
-`arm64-v8a` `libMNN_Vulkan.so` (the one with `DT_NEEDED libsoftisp_vulkan.so`)
-or a camera-session fixture in the app crate.
+`libvulkan.so -> libsoftisp_vulkan.so` symlink cannot override that; `LD_PRELOAD`
+crashes the Termux `cargo` process before the test starts.
+
+To exercise the app's loader chain, copy the `aarch64-v8a` `libMNN_Vulkan.so`
+into a staged directory and rewrite its `NEEDED libvulkan.so` entry to
+`libsoftisp_vulkan.so` with `patchelf --replace-needed`, then put that directory
+first on `LD_LIBRARY_PATH` alongside symlinks to the `arm64-v8a` runtime libs.
+The isolated fused-session child still passes with this patched chain and emits
+the same `createSession returned` line, and no Adreno driver logs appear in
+`logcat`. So even the app-equivalent Freedreno loader does not reproduce the
+death without camera-side state.
+
+No current unit test reproduces the exact app death. The missing ingredient is
+app-side: a live `CameraSession` / image-reader AHB set, the second engine, or
+accumulated Vulkan mappings. An AHB-based fixture cannot be added to this test
+target directly because the existing `AHardwareBuffer_*` externs in
+`test_ahb_rebind_glue.rs` already fail to link in the Termux host environment.
