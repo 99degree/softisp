@@ -118,9 +118,8 @@ impl Model {
         let cast1_out1 = raw_frame.float().cast(burn::tensor::DType::F32);
         let div1_out1 =
             cast1_out1.div((isp_unpack32_blc_max_val).unsqueeze_dims(&[0isize, 1isize, 2isize]));
-        let sub1_out1 = div1_out1.sub(isp_unpack32_blc_blc_vals);
         let conv2d1_out1 = burn::tensor::module::conv2d(
-            sub1_out1,
+            div1_out1,
             isp_unpack32_blc_cfa_w,
             Some(isp_unpack32_blc_cfa_b),
             burn::tensor::ops::ConvOptions::new_with_padding(
@@ -130,8 +129,9 @@ impl Model {
                 1,
             ),
         );
+        let sub1_out1 = conv2d1_out1.sub(isp_unpack32_blc_blc_vals);
         let conv2d2_out1 = burn::tensor::module::conv2d(
-            conv2d1_out1.clone(),
+            sub1_out1.clone(),
             demosaicccmblock_w,
             Some(demosaicccmblock_b),
             burn::tensor::ops::ConvOptions::new_with_padding(
@@ -167,16 +167,16 @@ impl Model {
         );
         let mul3_out1 = conv2d3_out1.mul(saturation_scale);
         let averagepool2d1_out1 =
-            crate::pipeline_support::dynamic_avg_pool(&conv2d1_out1.clone(), 6, 8);
+            crate::pipeline_support::dynamic_avg_pool(&sub1_out1.clone(), 6, 8);
         let reducemean1_out1 = {
-            conv2d1_out1
+            sub1_out1
                 .clone()
                 .mean_dim(2usize)
                 .mean_dim(3usize)
                 .squeeze_dims::<2usize>(&[2, 3])
         };
         let conv2d4_out1 = burn::tensor::module::conv2d(
-            conv2d1_out1.clone(),
+            sub1_out1.clone(),
             tone_stats_block_luma_w,
             Some(tone_stats_block_luma_b),
             burn::tensor::ops::ConvOptions::new_with_padding(
@@ -253,7 +253,7 @@ impl Model {
             )
         };
         let conv2d5_out1 = burn::tensor::module::conv2d(
-            conv2d1_out1.clone(),
+            sub1_out1.clone(),
             coarse_histogram_block_luma_w,
             Some(coarse_histogram_block_luma_b),
             burn::tensor::ops::ConvOptions::new_with_padding(
@@ -485,13 +485,13 @@ impl Model {
             .into(),
             0,
         );
-        let mul18_out1 = conv2d1_out1.clone().mul(conv2d1_out1.clone());
-        let reducemean3_out1 = { conv2d1_out1.clone().mean_dim(2usize).mean_dim(3usize) };
+        let mul18_out1 = sub1_out1.clone().mul(sub1_out1.clone());
+        let reducemean3_out1 = { sub1_out1.clone().mean_dim(2usize).mean_dim(3usize) };
         let reducemean4_out1 = { mul18_out1.mean_dim(2usize).mean_dim(3usize) };
         let mul19_out1 = reducemean3_out1.clone().mul(reducemean3_out1.clone());
         let sub2_out1 = reducemean4_out1.sub(mul19_out1);
-        let reducemin2_out1 = { conv2d1_out1.clone().min_dim(2usize).min_dim(3usize) };
-        let reducemax2_out1 = { conv2d1_out1.max_dim(2usize).max_dim(3usize) };
+        let reducemin2_out1 = { sub1_out1.clone().min_dim(2usize).min_dim(3usize) };
+        let reducemax2_out1 = { sub1_out1.max_dim(2usize).max_dim(3usize) };
         let sub3_out1 = reducemax2_out1.clone().sub(reducemin2_out1.clone());
         let add2_out1 = reducemax2_out1.clone().add_scalar(calibration_block_eps);
         let div2_out1 = sub3_out1.div(add2_out1);

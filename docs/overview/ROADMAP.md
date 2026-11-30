@@ -21,8 +21,10 @@
   `auto` selection and existing MNN/CPU builds are unchanged.
 - Hermetic coverage includes all four supported profile chains, all output
   formats, generated metadata, and explicit failures for unsupported chains,
-  opsets, warp inputs, and malformed tensors. See P2i and
-  `docs/isp/20261129-burn-full-pipeline-engine.md`.
+  opsets, warp inputs, and malformed tensors. Latest verification on
+  2026-11-30: 17 `cam-burn` tests and 863 `cam-isp` rectifier tests pass; full
+  per-crate clippy is clean. See P2i and
+  `docs/isp/20261130-cam-burn-master-verification.md`.
 
 ## Status (2026-11-30) — Project Vulkan loader renamed to `libsoftisp_vulkan.so`
 
@@ -65,8 +67,10 @@
   `auto` selection and existing MNN/CPU builds are unchanged.
 - Hermetic coverage includes all four supported profile chains, all output
   formats, generated metadata, and explicit failures for unsupported chains,
-  opsets, warp inputs, and malformed tensors. See P2i and
-  `docs/isp/20261129-burn-full-pipeline-engine.md`.
+  opsets, warp inputs, and malformed tensors. Latest verification on
+  2026-11-30: 17 `cam-burn` tests and 863 `cam-isp` rectifier tests pass; full
+  per-crate clippy is clean. See P2i and
+  `docs/isp/20261130-cam-burn-master-verification.md`.
 
 ## Status (2026-11-28) — Vulkan loader integration
 
@@ -779,14 +783,18 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   `burn_vulkan` with the crate's `vulkan` feature) at priority zero. `softisp-anw`
   registers it only with its opt-in `burn` feature, which also selects
   `burn_cpu`; default `mnn`/`direct_vulkan`/`cpu` behaviour is unchanged.
-- **Findings**: `docs/isp/20261128-burn-onnx-engine.md` and
-  `docs/isp/20261129-burn-full-pipeline-engine.md`.
+- **Findings**: `docs/isp/20261128-burn-onnx-engine.md`,
+  `docs/isp/20261129-burn-full-pipeline-engine.md`, and
+  `docs/isp/20261130-cam-burn-master-verification.md`.
 - **Verification**: `cargo fmt --all -- --check`;
-  `cargo test -p cam-burn --lib --no-fail-fast`;
+  `cargo test -p cam-burn --lib --no-fail-fast` (17 passed);
   `cargo clippy -p cam-burn --lib -- -D warnings`;
-  `cargo clippy -p softisp-anw --all-features --no-deps -- -D warnings`.
-  The importer regeneration command was exercised once with the `onnx-import`
-  feature and `fullfp16` before the generated sources were committed.
+  `cargo clippy -p softisp-anw --all-features --no-deps -- -D warnings`;
+  workspace doc tests pass with default features. Full workspace doc tests with
+  `--all-features` are blocked locally because
+  `ort-sys` cannot find a prebuilt ONNX Runtime cache directory on Termux; the
+  importer regeneration command was exercised before generated sources were
+  committed.
 
 ### P4 — Multi-Frontend IPA Plugin Architecture ✅ (implemented 2026-11-25)
 

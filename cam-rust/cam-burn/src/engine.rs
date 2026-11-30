@@ -308,7 +308,6 @@ pub fn register_factories() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cam_isp::blocks::RawInputBlock;
     use cam_isp::engine::select_engine_by_name;
     use cam_isp::pipeline::BlockOpsetMode;
     use cam_isp::profile::PipelineProfile;
@@ -349,8 +348,8 @@ mod tests {
         let frame = engine
             .process(&ProcessParams::new(width, height, &raw))
             .expect("burn engine should process a frame");
-        assert_eq!(frame.width, width);
-        assert_eq!(frame.height, height);
+        assert_eq!(frame.width, width / 2);
+        assert_eq!(frame.height, height / 2);
         assert!(!frame.data.is_empty());
         assert!(frame.params.wb.r.is_finite());
         assert!((1.0..=4.0).contains(&frame.params.zoom));

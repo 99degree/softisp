@@ -172,14 +172,29 @@ impl NormalizeBlcUnpackCfa {
                 &[&format!("{}/norm", ns)],
                 &[],
             ),
-            // 3. Sub BLC offsets
+            // 3. Conv for CFA unpack (2x2 kernel, stride 2)
+            Proto::node(
+                "Conv",
+                &[
+                    &format!("{}/norm", ns),
+                    &format!("{}/cfa_w", ns),
+                    &format!("{}/cfa_b", ns),
+                ],
+                &[&format!("{}/cfa", ns)],
+                &[
+                    Proto::attribute_ints("kernel_shape", &[2, 2]),
+                    Proto::attribute_ints("strides", &[2, 2]),
+                    Proto::attribute_ints("pads", &[0, 0, 0, 0]),
+                ],
+            ),
+            // 4. Sub per-colour BLC offsets from the unpacked planes
             Proto::node(
                 "Sub",
-                &[&format!("{}/norm", ns), &format!("{}/blc_vals", ns)],
+                &[&format!("{}/cfa", ns), &format!("{}/blc_vals", ns)],
                 &[&format!("{}/blc", ns)],
                 &[],
             ),
-            // 4. Clip to [0, 1]
+            // 5. Clip to [0, 1]
             Proto::node(
                 "Clip",
                 &[
@@ -187,23 +202,8 @@ impl NormalizeBlcUnpackCfa {
                     &format!("{}/zero", ns),
                     &format!("{}/one", ns),
                 ],
-                &[&format!("{}/clipped", ns)],
-                &[],
-            ),
-            // 5. Conv for CFA unpack (2x2 kernel, stride 2)
-            Proto::node(
-                "Conv",
-                &[
-                    &format!("{}/clipped", ns),
-                    &format!("{}/cfa_w", ns),
-                    &format!("{}/cfa_b", ns),
-                ],
                 &[&self.frame_tensor],
-                &[
-                    Proto::attribute_ints("kernel_shape", &[2, 2]),
-                    Proto::attribute_ints("strides", &[2, 2]),
-                    Proto::attribute_ints("pads", &[0, 0, 0, 0]),
-                ],
+                &[],
             ),
         ]
     }
@@ -480,6 +480,10 @@ impl IspBlock for NormalizeBlcUnpackCfa {
 
     fn opset_mode(&self) -> BlockOpsetMode {
         self.forced_mode.unwrap_or(BlockOpsetMode::Custom)
+    }
+
+    fn set_opset_mode(&mut self, mode: BlockOpsetMode) {
+        self.forced_mode = Some(mode);
     }
 }
 

@@ -142,8 +142,8 @@ fn patch_dynamic_pools(name: &str, source: &str) -> String {
             "        let averagepool2d4_out1 =\n            crate::pipeline_support::dynamic_avg_pool(&clip2_out1.clone(), 6, 8);",
         ),
         "pipeline_fused" => (
-            "        let averagepool2d1_out1 = self.averagepool2d1.forward(conv2d1_out1.clone());",
-            "        let averagepool2d1_out1 =\n            crate::pipeline_support::dynamic_avg_pool(&conv2d1_out1.clone(), 6, 8);",
+            "        let averagepool2d1_out1 = self.averagepool2d1.forward(sub1_out1.clone());",
+            "        let averagepool2d1_out1 =\n            crate::pipeline_support::dynamic_avg_pool(&sub1_out1.clone(), 6, 8);",
         ),
         _ => return source.to_string(),
     };

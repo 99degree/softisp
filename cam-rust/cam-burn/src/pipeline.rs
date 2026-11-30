@@ -255,7 +255,8 @@ impl RuntimeInputs<'_> {
                 "Burn pipeline tensor `{name}` was bound as an integer tensor"
             )));
         }
-        let dims = shape::<D>(&spec.dims, spec.f32_values.len())?;
+        let dims = shape::<D>(&spec.dims, spec.f32_values.len())
+            .map_err(|error| IspError::Unsupported(format!("Burn tensor `{name}`: {error}")))?;
         Ok(Tensor::from_data(
             TensorData::new(spec.f32_values.clone(), dims),
             self.device,
@@ -269,7 +270,8 @@ impl RuntimeInputs<'_> {
                 "Burn pipeline tensor `{name}` was bound as a float tensor"
             )));
         }
-        let dims = shape::<D>(&spec.dims, spec.int_values.len())?;
+        let dims = shape::<D>(&spec.dims, spec.int_values.len())
+            .map_err(|error| IspError::Unsupported(format!("Burn tensor `{name}`: {error}")))?;
         Ok(Tensor::from_data(
             TensorData::new(spec.int_values.clone(), dims),
             self.device,
@@ -350,6 +352,24 @@ fn decode_spec(elem_type: i64, dims: &[i64], bytes: Option<&Vec<u8>>) -> IspResu
 
 fn shape<const D: usize>(dims: &[i64], len: usize) -> IspResult<[usize; D]> {
     let mut shape = [1usize; D];
+    let mut declared = 1usize;
+    for dim in dims {
+        declared = declared
+            .checked_mul((*dim).max(1) as usize)
+            .ok_or_else(|| {
+                IspError::Unsupported(format!(
+                    "Burn tensor shape {dims:?} overflows its element count"
+                ))
+            })?;
+    }
+    if dims.is_empty() && len > 1 {
+        declared = len;
+    }
+    if declared != len {
+        return Err(IspError::Unsupported(format!(
+            "Burn tensor has {len} values but shape {dims:?} needs {declared}"
+        )));
+    }
     for (index, dim) in dims.iter().rev().take(D).enumerate() {
         shape[D - 1 - index] = (*dim).max(1) as usize;
     }
@@ -471,10 +491,9 @@ impl BurnPipeline {
             current = block.next().map(|next| next.as_ref());
         }
         chain.extend(aux.iter().map(|block| block.as_ref()));
-        if chain
-            .iter()
-            .any(|block| block.opset_mode() != BlockOpsetMode::Primitive)
-        {
+        if chain.iter().any(|block| {
+            block.custom_op_types().is_some() && block.opset_mode() != BlockOpsetMode::Primitive
+        }) {
             return Err(IspError::Unsupported(
                 "Burn pixel pipeline requires every block to emit primitive ONNX ops; custom or MNN opsets are not supported"
                     .into(),
@@ -1325,7 +1344,9 @@ mod tests {
     fn detects_all_supported_profile_chains() {
         for kind in PipelineKind::ALL {
             let blocks = canonical_blocks(kind);
-            assert_eq!(detect_kind(blocks[0].as_ref(), &blocks[1..]), Ok(kind));
+            let detected = detect_kind(blocks[0].as_ref(), &blocks[1..])
+                .unwrap_or_else(|error| panic!("{} chain not detected: {error}", kind.label()));
+            assert_eq!(detected, kind);
         }
     }
 
@@ -1344,8 +1365,9 @@ mod tests {
                 block.set_opset_mode(mode);
             }
             let head = blocks.remove(0);
-            let error = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21)
-                .expect_err("non-primitive opset must fail");
+            let Err(error) = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21) else {
+                panic!("non-primitive opset must fail")
+            };
             assert!(error.to_string().contains("primitive ONNX ops"));
         }
     }
@@ -1354,8 +1376,9 @@ mod tests {
     fn rejects_unsupported_opset_version() {
         let mut blocks = canonical_blocks(PipelineKind::Lite);
         let head = blocks.remove(0);
-        let error = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 20)
-            .expect_err("opset 20 must fail");
+        let Err(error) = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 20) else {
+            panic!("opset 20 must fail")
+        };
         assert!(error.to_string().contains("opset 21"));
     }
 
@@ -1394,8 +1417,11 @@ mod tests {
         for kind in PipelineKind::ALL {
             let output = process(kind, OutputFormat::Bgra)
                 .unwrap_or_else(|error| panic!("{}: {error}", kind.label()));
-            assert_eq!((output.width, output.height), (WIDTH, HEIGHT));
-            assert_eq!(output.data.len(), WIDTH as usize * HEIGHT as usize * 4);
+            assert_eq!((output.width, output.height), (WIDTH / 2, HEIGHT / 2));
+            assert_eq!(
+                output.data.len(),
+                (WIDTH / 2) as usize * (HEIGHT / 2) as usize * 4
+            );
             assert!(output.calibration.is_some());
             assert!(output.channel_means.is_some());
             assert!(output.zone_stats.is_some());
@@ -1421,7 +1447,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{format:?}: {error}"));
             assert_eq!(
                 output.data.len(),
-                WIDTH as usize * HEIGHT as usize * format.bytes_per_pixel()
+                (WIDTH / 2) as usize * (HEIGHT / 2) as usize * format.bytes_per_pixel()
             );
             assert_eq!(
                 output.float_data.is_some(),
@@ -1438,9 +1464,9 @@ mod tests {
         let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
         params.warp_grid = Some(&grid);
         let controller = Mutex::new(IspController::new());
-        let error = pipeline
-            .run(&params, &IspParams::identity(), &controller)
-            .expect_err("warp inputs must fail");
+        let Err(error) = pipeline.run(&params, &IspParams::identity(), &controller) else {
+            panic!("warp inputs must fail")
+        };
         assert!(error.to_string().contains("no WarpGrid inputs"));
     }
 

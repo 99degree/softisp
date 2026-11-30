@@ -977,7 +977,7 @@ impl IspBlock for CoarseHistogramBlock {
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         let ns = self.tensor_ns();
         let mut inputs = vec![
-            (format!("{}/luma_w", ns).to_string(), 1, vec![1, 3, 1, 1]),
+            (format!("{}/luma_w", ns).to_string(), 1, vec![1, 4, 1, 1]),
             (format!("{}/luma_b", ns).to_string(), 1, vec![1]),
         ];
         for i in 0..=self.num_bins {
@@ -992,7 +992,7 @@ impl IspBlock for CoarseHistogramBlock {
         let mut defaults = vec![
             (
                 format!("{}/luma_w", ns).to_string(),
-                [0.299f32, 0.587f32, 0.114f32]
+                [0.25f32, 0.25f32, 0.25f32, 0.25f32]
                     .iter()
                     .flat_map(|v| v.to_ne_bytes())
                     .collect::<Vec<u8>>(),
@@ -1014,7 +1014,7 @@ impl IspBlock for CoarseHistogramBlock {
         }
         defaults.push((
             format!("{}/axis", ns).to_string(),
-            [1i64]
+            [1i32]
                 .iter()
                 .flat_map(|v| v.to_ne_bytes())
                 .collect::<Vec<u8>>(),

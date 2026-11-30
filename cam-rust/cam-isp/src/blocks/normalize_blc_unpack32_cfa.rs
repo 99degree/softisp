@@ -141,24 +141,24 @@ impl NormalizeBlcUnpack32Cfa {
                 &[],
             ),
             Proto::node(
-                "Sub",
-                &[&format!("{}/norm", ns), &format!("{}/blc_vals", ns)],
-                &[&format!("{}/blc", ns)],
-                &[],
-            ),
-            Proto::node(
                 "Conv",
                 &[
-                    &format!("{}/blc", ns),
+                    &format!("{}/norm", ns),
                     &format!("{}/cfa_w", ns),
                     &format!("{}/cfa_b", ns),
                 ],
-                &[&self.frame_tensor],
+                &[&format!("{}/cfa", ns)],
                 &[
                     Proto::attribute_ints("kernel_shape", &[2, 1]),
                     Proto::attribute_ints("strides", &[2, 1]),
                     Proto::attribute_ints("pads", &[0, 0, 0, 0]),
                 ],
+            ),
+            Proto::node(
+                "Sub",
+                &[&format!("{}/cfa", ns), &format!("{}/blc_vals", ns)],
+                &[&self.frame_tensor],
+                &[],
             ),
         ]
     }
@@ -334,6 +334,10 @@ impl IspBlock for NormalizeBlcUnpack32Cfa {
 
     fn custom_opsets(&self) -> Vec<(String, i64)> {
         vec![("isp".to_string(), 1)]
+    }
+
+    fn set_opset_mode(&mut self, mode: BlockOpsetMode) {
+        self.forced_mode = Some(mode);
     }
 
     fn nodes(&self) -> Vec<Vec<u8>> {
