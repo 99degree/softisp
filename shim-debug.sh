@@ -44,7 +44,7 @@ Commands:
   logs           Dump logcat + app log into .tmp/shim-debug and print a tail
   verify         Compare logged MD5s with local md5sum of core, libc++, and
                  all uploaded .so files
-  cycle          core -> reload -> wait -> verify
+  cycle          core -> reload -> wait -> log flush -> logs -> verify
   help           Show this message
 
 Examples:
@@ -198,6 +198,8 @@ do_cycle() {
     do_core
     do_reload
     sleep "$WAIT_SECS"
+    do_control log
+    sleep 2
     do_logs >/dev/null
     do_verify
 }

@@ -177,13 +177,18 @@ The Termux `am` wrapper (`com.termux.termuxam.Am`, UID 10037) prints
 `Starting: Intent { ... }` but does not actually get the activity started on this
 device — there is no matching `ActivityTaskManager: START` record and no process.
 Since the app never starts, neither the shim nor the core executes, so no log file
-is created. The stale-file confusion was compounded by the old log files having
-been removed during the reinstall cycle.
+is created. Separately, `auto-debug.sh launch()` starts with `rm -f "$LOG"`, so
+that loop deliberately removes the previous log; when the following launch fails
+to create a process the upload directory is left with no `softisp-app.log` at all.
 
-The shim's own lines are intentionally buffered in memory and mirrored only to
-logcat; they are written to the file only when the control intent
-`softisp_cmd=log` is delivered. Core `log::` records are written continuously by
-`crashlog::install_logger()` once the core starts.
+The control-intent channel itself is fine. `softisp_cmd=log` is the on-demand
+file sink for the shim's in-memory ring: once `ShimActivity` is alive,
+`am start -a com.softisp.camera.action.CONTROL -n <component> --es softisp_cmd log`
+flushes the loader/MD5 lines into `/sdcard/download/softisp-app.log`. The core's
+`output AHB=on/off verbose=on/off` switch line and all other `log::` records are
+written continuously by `crashlog::install_logger()` once the core starts. Both
+`shim-debug.sh cycle` and `auto-debug.sh launch` now send the `log` intent
+automatically before MD5 comparison.
 
 ### Verification after a user-side launch
 

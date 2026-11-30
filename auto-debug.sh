@@ -50,6 +50,14 @@ launch() {
     rm -f "$LOG"
     am start -n "$COMPONENT" >/dev/null
     sleep "$WAIT_SECS"
+    send_control log
+    for _ in $(seq 1 10); do
+        capture_log
+        if grep -q "md5 libsoftisp.so" "$OUT/app.log" 2>/dev/null; then
+            break
+        fi
+        sleep 1
+    done
     logcat -d > "$OUT/logcat.txt" 2>/dev/null || true
     capture_log
 }
