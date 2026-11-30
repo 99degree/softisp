@@ -134,10 +134,45 @@ directory contains Android `.so` files. Per `AGENTS.md` GPU-only tests must not
 run in the default hermetic path, so the test is marked `#[ignore]` and remains
 available explicitly with `--ignored`.
 
-The diagnostic debug core staged for the next launch is
-`b7503d4e9004f299416716f876614c24`. After that launch, grab both
-`/sdcard/download/softisp-app.log` and `/sdcard/download/mnn-create-diag.log`;
-the side file should show whether the death happens in `createRuntime`, in the
-runtime-backed `createSession`, or after both return. Confirm the app log
-contains the pool-cap line, then `MNN engine loaded ... 1 sessions`, followed by
-increasing `[stats] frames processed`.
+The split-runtime launch (core md5 `b7503d4e9004f299416716f876614c24`, two
+launches at 17:17 UTC) narrows it further:
+
+- `Interpreter::createRuntime({config})` returns successfully: one Vulkan
+  backend (`type=7`) plus a CPU fallback runtime
+- `net->createSession(config, runtime)` is entered and emits the custom
+  `[MNN-ISP-SESSION]` inventory: `tensorNumber=0`, `oplists=168`, and five
+  fused ops (`isp.unpack32_blc_normal_cfa`, `isp.demosaic_ccm`, `isp.tone`,
+  `isp.ee`, `isp.display_uint32_bgra`)
+- no `createSession returned` line follows, so Vulkan device/runtime creation
+  is not the failure; the death is in scheduling/preparing the fused graph
+
+To avoid requiring a full APK relaunch for every experiment, there is now an
+ignored integration test at
+`cam-rust/cam-isp/tests/test_fused_vulkan_session.rs`. It builds the same FUSED
+graph the app uses (2592×1940, bayer pattern 2, `rotate_mode=3`, PackedRgb,
+opset 21), converts it in-process, checks flatbuffer input discovery, then runs
+the Vulkan session creation in a child process. The child process contains any
+native death so `cargo test` reports a normal failure with the appended
+`mnn-create-diag.log` lines instead of taking down the test harness.
+
+Run the non-Vulkan part:
+
+```bash
+cargo test -p cam-isp --test test_fused_vulkan_session --features mnn \
+  fused_model_inputs_are_discovered_without_a_session -- --nocapture
+```
+
+Run the isolated Vulkan session check (requires staged Freedreno libs):
+
+```bash
+LD_LIBRARY_PATH="$PWD/cam-rust/lib/arm64-v8a" \
+  cargo test -p cam-isp --test test_fused_vulkan_session --features mnn \
+  -- --ignored --nocapture --test-threads=1 fused_fp32_vulkan_session_creation
+```
+
+Result: the child now reaches the same `oplists=168` inventory as the app and
+still prints `createSession returned ...`, so the fused model itself is not the
+trigger. The isolated process peaks around 12 GB VmSize / 77 MB VmRSS, versus
+17.8 GB / 160+ MB in the app. The remaining difference is app-side state —
+camera/AHB buffers, the second engine, or accumulated Vulkan mappings — not
+the graph or converter.
