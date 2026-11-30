@@ -2027,74 +2027,37 @@ impl IspEngine for MnnEngine {
                 crate::error::IspError::Mnn(format!("load fail ({} bytes)", mnn_result.0.len()))
             })?;
 
-            // Use first session to probe model input type (before building pool)
-            let probe_sess = interp
-                .create_session(self.backend.to_sys(), 4, self.fp16_storage)
-                .ok_or_else(|| {
-                    let last_err = unsafe { crate::mnn_sys::mnn_last_error() };
-                    let last_err_str = if last_err.is_null() {
-                        String::new()
-                    } else {
-                        unsafe { std::ffi::CStr::from_ptr(last_err) }
-                            .to_string_lossy()
-                            .into_owned()
-                    };
-                    error!(
-                        "probe session create fail (Vulkan backend unavailable). last_error={last_err_str}"
-                    );
-                    crate::error::IspError::Mnn(format!(
-                        "probe session create fail (Vulkan backend unavailable): {last_err_str}"
-                    ))
-                })?;
-            // Resolve the frame input by NAME: getSessionInput(nullptr) returns
-            // the alphabetically-first input, which is a runtime-fed weight
-            // tensor in multi-input models (e.g. CCMBLOCK/CCM_MATRIX <
-            // RawInputPackedBlock/frame), and reading ITS dims would misclassify
-            // the input convention.
-            let frame_t = interp
-                .get_input(&probe_sess, self.frame_input_name.as_deref().unwrap_or(""))
-                .or_else(|| interp.get_first_input(&probe_sess));
-            let (input_code, input_bits, input_ndim, input_dims) = match &frame_t {
-                Some(t) => {
-                    let code = t.data_type();
-                    let dims = t.shape();
-                    let ndim = dims.len();
+            // Read declared inputs from the MNN flatbuffer (no Vulkan session).
+            let mnn_inputs =
+                crate::mnn_sys::MnnInterpreterSafe::model_inputs_from_buffer_bytes(&mnn_result.0)
+                    .map_err(|e| crate::error::IspError::Mnn(format!("read model inputs: {}", e)))?;
+
+            let preferred_frame = self.frame_input_name.clone();
+            let frame_info = if let Some(ref name) = preferred_frame {
+                mnn_inputs
+                    .iter()
+                    .find(|i| {
+                        let s = std::ffi::CStr::from_bytes_until_nul(&i.name)
+                            .unwrap_or_default()
+                            .to_string_lossy();
+                        s == name.as_str()
+                    })
+                    .or_else(|| mnn_inputs.first())
+            } else {
+                mnn_inputs.first()
+            };
+            let (input_code, input_bits, input_ndim, input_dims) = match frame_info {
+                Some(info) => {
+                    let ndim = info.ndim.max(0) as usize;
                     let mut dims4 = [0i32; 4];
-                    for (i, d) in dims.iter().take(4).enumerate() {
-                        dims4[i] = *d;
-                    }
-                    // data_type() returns 4=float32/5=int32/6=uint32; map back
-                    // to halide codes (0=int/1=uint/2=float) so
-                    // model_input_type stays compatible with the FFI buffer
-                    // type codes used by mnn_run_with_output.
-                    //
-                    // The bit width has to come from the tensor: `data_type()`
-                    // reports the *code* only, so an INT16 graph input would
-                    // otherwise be recorded as 32-bit and fed a buffer twice
-                    // the size MNN expects.
-                    let halide_code = match code {
-                        4 => 2, // halide_type_float
-                        5 => 0, // halide_type_int
-                        6 => 1, // halide_type_uint
-                        _ => code,
-                    };
-                    let bits = match t.data_bits() {
-                        8 | 16 | 32 | 64 => t.data_bits(),
-                        _ => 32,
-                    };
-                    (halide_code, bits, ndim, dims4)
+                    let copy_len = ndim.min(4);
+                    dims4[..copy_len].copy_from_slice(&info.dims[..copy_len]);
+                    (info.type_code, info.type_bits, ndim, dims4)
                 }
                 None => (0, 0, 0, [0; 4]),
             };
-            // Record the type whenever the tensor existed. The guard used to be
-            // `input_code != 0`, which is wrong for exactly the case it matters
-            // most: `halide_type_int` *is* code 0, so every INT32 model input was
-            // recorded as "unknown" and `InputMode::RawInt` then fell back to
-            // `(0, 16)` — a 16-bit buffer handed to a 32-bit input:
-            //
-            //     input type mismatch: model code=0 bits=32, buffer code=0 bits=16
-            //
-            // `input_ndim` is the real "we found a tensor" signal.
+            // Record the type whenever the tensor existed. `input_ndim` is the
+            // real "we found a tensor" signal (INT32 is halide code 0).
             self.model_input_type = if input_ndim > 0 {
                 Some((input_code, input_bits))
             } else {
@@ -2107,18 +2070,11 @@ impl IspEngine for MnnEngine {
             } else {
                 None
             };
-            // Infer the input convention from the converted model: channels==2
-            // means the engine must split u16 pairs into even/odd lanes
-            // ([1,2,H,W/2]); the element type (INT32 stays INT32, INT16-declared
-            // inputs are upcast by the converter to FLOAT32) selects i32 vs f32
-            // lanes. Raw 1-channel models are fed directly.
             let split = input_ndim == 4 && input_dims[1] == 2;
             let mode = if split {
                 if is_float {
                     InputMode::SplitFloat
                 } else if input_bits == 16 {
-                    // The converter kept the declared INT16, so the lanes stay
-                    // 16-bit: same values, half the scratch.
                     InputMode::SplitInt16
                 } else {
                     InputMode::SplitInt32
@@ -2134,14 +2090,19 @@ impl IspEngine for MnnEngine {
                 input_code, input_bits, mode, input_ndim, input_dims, expected_elems
             );
 
-            // ── Enumerate ALL model inputs to build the extra-inputs list ──
-            // The model may declare frame + many runtime-fed weight inputs.
-            let all_input_names: Vec<String> = (0..interp.get_input_count(&probe_sess))
-                .filter_map(|i| interp.get_input_name(&probe_sess, i))
-                .collect();
-            let extra_names: Vec<String> = all_input_names
-                .into_iter()
-                .filter(|n| Some(n.as_str()) != self.frame_input_name.as_deref())
+            let extra_names: Vec<String> = mnn_inputs
+                .iter()
+                .filter_map(|i| {
+                    let s = std::ffi::CStr::from_bytes_until_nul(&i.name)
+                        .ok()?
+                        .to_string_lossy()
+                        .into_owned();
+                    if Some(s.as_str()) != preferred_frame.as_deref() {
+                        Some(s)
+                    } else {
+                        None
+                    }
+                })
                 .collect();
             info!(
                 "MNN model inputs: {} total (1 frame + {} extras)",
@@ -2149,18 +2110,7 @@ impl IspEngine for MnnEngine {
                 extra_names.len()
             );
             debug!("MNN model input names: {}", extra_names.join(", "));
-            // Don't need probe session any more — pool will create its own.
-            drop(probe_sess);
 
-            // Build session pool (N sessions for parallel inference)
-            // Backend was already validated by probe session above.
-            //
-            // Session count is a *memory* budget, not a preference. Each
-            // session allocates its own Vulkan buffers for the whole graph, so
-            // at 5 Mpx the default four need several hundred MB. `SessionPool`
-            // halves the count on failure rather than taking the process down
-            // (on device the log simply stopped at "MNN model inputs: N total"
-            // with no panic line at all).
             let pool = SessionPool::new(
                 interp,
                 self.backend.to_sys(),

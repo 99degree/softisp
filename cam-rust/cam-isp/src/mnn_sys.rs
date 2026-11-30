@@ -27,6 +27,20 @@ pub enum MnnBackendType {
     Vulkan = 7,
 }
 
+// ── Model Input Info ────────────────────────────────────────────────────
+pub const MNN_MODEL_INPUT_NAME_LEN: usize = 128;
+pub const MNN_MODEL_INPUT_MAX_DIMS: usize = 8;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MnnModelInputInfo {
+    pub name: [u8; MNN_MODEL_INPUT_NAME_LEN],
+    pub ndim: c_int,
+    pub dims: [c_int; MNN_MODEL_INPUT_MAX_DIMS],
+    pub type_code: c_int,
+    pub type_bits: c_int,
+}
+
 // ── Model Info enum ──────────────────────────────────────────────────────
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +70,12 @@ pub struct MnnTensor(std::ptr::NonNull<c_void>);
 extern "C" {
     pub fn mnn_interpreter_create_from_file(path: *const c_char) -> *mut c_void;
     pub fn mnn_interpreter_create_from_buffer(buffer: *const c_void, size: usize) -> *mut c_void;
+    pub fn mnn_model_inputs_from_buffer(
+        buffer: *const c_void,
+        size: usize,
+        out: *mut MnnModelInputInfo,
+        max_inputs: c_int,
+    ) -> c_int;
     pub fn mnn_interpreter_destroy(interpreter: *mut c_void);
     pub fn mnn_session_create(
         interpreter: *mut c_void,
@@ -354,6 +374,30 @@ impl MnnInterpreterSafe {
         } else {
             Some(Self { inner: ptr })
         }
+    }
+
+    /// Read declared inputs from the serialized MNN flatbuffer (no session/Vulkan).
+    pub fn model_inputs_from_buffer_bytes(buffer: &[u8]) -> Result<Vec<MnnModelInputInfo>, String> {
+        const MAX: usize = 64;
+        let mut out = [MnnModelInputInfo {
+            name: [0u8; MNN_MODEL_INPUT_NAME_LEN],
+            ndim: 0,
+            dims: [0i32; MNN_MODEL_INPUT_MAX_DIMS],
+            type_code: 0,
+            type_bits: 0,
+        }; MAX];
+        let n = unsafe {
+            mnn_model_inputs_from_buffer(
+                buffer.as_ptr() as *const c_void,
+                buffer.len(),
+                out.as_mut_ptr(),
+                MAX as c_int,
+            )
+        };
+        if n < 0 {
+            return Err("invalid MNN model buffer".to_string());
+        }
+        Ok(out[..(n as usize).min(MAX)].to_vec())
     }
 
     /// Create an Interpreter from a model file descriptor (e.g. an O_TMPFILE

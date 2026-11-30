@@ -78,6 +78,34 @@ MnnInterpreter mnn_interpreter_create_from_file(const char* path);
  */
 MnnInterpreter mnn_interpreter_create_from_buffer(const void* buffer, size_t size);
 
+#define MNN_MODEL_INPUT_NAME_LEN 128
+#define MNN_MODEL_INPUT_MAX_DIMS 8
+
+/**
+ * Declared graph input, read from the MNN flatbuffer without creating a session.
+ *
+ * `type_code` uses MNN's halide convention: 0=int, 1=uint, 2=float.
+ */
+typedef struct {
+    uint8_t name[MNN_MODEL_INPUT_NAME_LEN];
+    int32_t ndim;
+    int32_t dims[MNN_MODEL_INPUT_MAX_DIMS];
+    int32_t type_code;
+    int32_t type_bits;
+} MnnModelInputInfo;
+
+/**
+ * Read all `OpType_Input` declarations from a serialized MNN model.
+ *
+ * This avoids a throwaway session just to inspect the first input tensor. On a
+ * full-resolution fp32 Vulkan graph that probe allocates the entire pipeline
+ * once before the real session pool is built.
+ *
+ * @return Input count on success, -1 when the buffer is not a valid MNN model.
+ */
+int mnn_model_inputs_from_buffer(const void* buffer, size_t size,
+                                 MnnModelInputInfo* out, int max_inputs);
+
 /**
  * Destroy an Interpreter.
  */

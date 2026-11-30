@@ -12,6 +12,7 @@
 #include <MNN/Interpreter.hpp>
 #include <MNN/Tensor.hpp>
 #include <MNN/HalideRuntime.h>
+#include "MNN_generated.h"
 // Private upstream header emits -Wunused-parameter notes under cc-rs -Wall.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -181,6 +182,119 @@ static void ensure_vulkan_loaded() {
 }
 
 // ── Interpreter ──────────────────────────────────────────────────────────
+
+static int mnn_halide_code_from_dtype(MNN::DataType dt) {
+    switch (dt) {
+        case MNN::DataType_DT_FLOAT:
+        case MNN::DataType_DT_HALF:
+        case MNN::DataType_DT_BFLOAT16:
+            return 2; // halide_type_float
+        case MNN::DataType_DT_INT8:
+        case MNN::DataType_DT_INT16:
+        case MNN::DataType_DT_INT32:
+        case MNN::DataType_DT_INT64:
+        case MNN::DataType_DT_BOOL:
+        case MNN::DataType_DT_QINT8:
+        case MNN::DataType_DT_QINT16:
+        case MNN::DataType_DT_QINT32:
+            return 0; // halide_type_int
+        case MNN::DataType_DT_UINT8:
+        case MNN::DataType_DT_UINT16:
+        case MNN::DataType_DT_QUINT8:
+        case MNN::DataType_DT_QUINT16:
+            return 1; // halide_type_uint
+        default:
+            return 0;
+    }
+}
+
+static int mnn_bits_from_dtype(MNN::DataType dt) {
+    switch (dt) {
+        case MNN::DataType_DT_INT8:
+        case MNN::DataType_DT_UINT8:
+        case MNN::DataType_DT_QINT8:
+        case MNN::DataType_DT_QUINT8:
+        case MNN::DataType_DT_BOOL:
+            return 8;
+        case MNN::DataType_DT_INT16:
+        case MNN::DataType_DT_UINT16:
+        case MNN::DataType_DT_QINT16:
+        case MNN::DataType_DT_QUINT16:
+        case MNN::DataType_DT_HALF:
+        case MNN::DataType_DT_BFLOAT16:
+            return 16;
+        case MNN::DataType_DT_INT32:
+        case MNN::DataType_DT_QINT32:
+        case MNN::DataType_DT_FLOAT:
+            return 32;
+        case MNN::DataType_DT_INT64:
+        case MNN::DataType_DT_DOUBLE:
+            return 64;
+        default:
+            return 32;
+    }
+}
+
+extern "C" int mnn_model_inputs_from_buffer(const void* buffer, size_t size,
+                                             MnnModelInputInfo* out, int max_inputs) {
+    if (!buffer || size < 8 || !out || max_inputs <= 0) {
+        return -1;
+    }
+    flatbuffers::Verifier verifier(static_cast<const uint8_t*>(buffer), size);
+    if (!MNN::VerifyNetBuffer(verifier)) {
+        return -1;
+    }
+    const MNN::Net* net = MNN::GetNet(buffer);
+    if (!net) {
+        return -1;
+    }
+    const auto* ops = net->oplists();
+    const auto* tnames = net->tensorName();
+    if (!ops || !tnames) {
+        return -1;
+    }
+    int found = 0;
+    for (flatbuffers::uoffset_t i = 0; i < ops->size(); ++i) {
+        const MNN::Op* op = ops->Get(i);
+        if (!op || op->type() != MNN::OpType_Input) {
+            continue;
+        }
+        if (found >= max_inputs) {
+            break;
+        }
+        const MNN::Input* input = op->main_as_Input();
+        if (!input) {
+            continue;
+        }
+        MnnModelInputInfo info{};
+        info.ndim = 0;
+        info.type_code = mnn_halide_code_from_dtype(input->dtype());
+        info.type_bits = mnn_bits_from_dtype(input->dtype());
+        for (int d = 0; d < MNN_MODEL_INPUT_MAX_DIMS; ++d) {
+            info.dims[d] = 0;
+        }
+        if (op->outputIndexes() && op->outputIndexes()->size() > 0) {
+            int32_t tid = op->outputIndexes()->Get(0);
+            if (tnames && tid >= 0 && tid < (int32_t)tnames->size()) {
+                const flatbuffers::String* s = tnames->Get(tid);
+                if (s) {
+                    size_t n = std::min<size_t>(s->size(), MNN_MODEL_INPUT_NAME_LEN - 1);
+                    memcpy(info.name, s->c_str(), n);
+                    info.name[n] = '\0';
+                }
+            }
+        }
+        if (input->dims()) {
+            int nd = (int)std::min<size_t>(input->dims()->size(), MNN_MODEL_INPUT_MAX_DIMS);
+            info.ndim = nd;
+            for (int d = 0; d < nd; ++d) {
+                info.dims[d] = input->dims()->Get(d);
+            }
+        }
+        out[found++] = info;
+    }
+    return found;
+}
 
 MnnInterpreter mnn_interpreter_create_from_file(const char* path) {
     if (!path) return nullptr;

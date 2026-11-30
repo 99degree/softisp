@@ -54,16 +54,30 @@ nine libraries into `/sdcard/download`. The shim APK itself is unchanged
 (`559e4545f7adac402a77d3e6b93dfadb`), so relaunching the installed APK is
 enough.
 
-## Result of the 20:44 relaunch
+## Result of the 20:44 and 21:55 relaunches
 
 The new core ran and logged
-`fused fp32 chain — capping MNN session pool from 4 to 1` at 396 ms, confirming
-the fix is present on device. The Freedreno dependency chain again loaded
-cleanly. However the log still stopped before `MNN model input type` and
-`MNN engine loaded`, with no frame stats. Therefore one fp32 session at
-1940×2592 is still too large (or its Vulkan session creation fails); the pool
-cap is necessary but not sufficient. The next real fix must either make the
-fused shaders fp16-safe or run a lower-resolution/non-fused profile.
+`fused fp32 chain — capping MNN session pool from 4 to 1` at 396 ms (356 ms on
+the 21:55 relaunch), confirming the fix is present on device. The Freedreno
+dependency chain again loaded cleanly. However the log still stopped before
+`MNN model input type` and `MNN engine loaded`, with no frame stats.
+
+That stop point is significant: `MNN model input type` is logged only after
+`MnnInterpreterSafe::create_session` returns. The pool cap was computed before
+that probe session and passed only to `SessionPool::new` afterwards, so it never
+affected the failing allocation. The first Vulkan session was created only to
+discover the frame tensor, then dropped; with `Session_Memory_Cache` that
+redundant graph could still consume memory before the real session existed.
+
+## Fix applied (this change)
+
+Removed the probe session. Added `mnn_model_inputs_from_buffer` (C++ using
+MNN's flatbuffer headers from `schema/current`) exposed via `mnn_sys`, and
+`MnnInterpreterSafe::model_inputs_from_buffer_bytes` in Rust. `MnnEngine::build`
+now parses `OpType_Input` entries (name, ndim, dims, dtype/bits) directly from
+the serialized MNN model, derives `InputMode`/`expected_input_elements`, then
+creates the session pool once. This avoids allocating any Vulkan session during
+input introspection.
 
 `shim-debug.sh verify` also mismatched because it derived expected MD5s from
 `cam-rust/lib/arm64-v8a`, which `build-apk.sh` refreshes with unretuned MNN
