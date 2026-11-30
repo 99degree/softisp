@@ -38,6 +38,8 @@ fn fused_graph() -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
     profile.output_format = OutputFormat::PackedRgb;
     // Camera2 reports 270 degrees on the device that reproduces the death.
     profile.rotate_mode = 3;
+    // The app halves the RGB tail after CCM; keep the graph byte-identical.
+    profile.post_ccm_downscale = (1296, 970);
 
     let mut blocks = profile.build_blocks(2592, 1940, 2);
     assert!(!blocks.is_empty(), "FUSED profile produced no blocks");
@@ -74,6 +76,26 @@ fn build_fused_engine() -> Result<(), String> {
         .build(head, tail, None, 21)
         .map_err(|e| format!("engine build: {e}"))?;
     Ok(())
+}
+
+/// Hold host pages before session creation to approximate the camera process's
+/// resident set. Set `SOFTISP_FUSED_SESSION_PRESSURE_MB` on the parent test.
+fn hold_pressure_mb() {
+    let mb = std::env::var("SOFTISP_FUSED_SESSION_PRESSURE_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if mb == 0 {
+        return;
+    }
+    let mut keep = Vec::with_capacity(mb);
+    for i in 0..mb {
+        let mut page = vec![0u8; 1024 * 1024];
+        page[0] = (i & 0xff) as u8;
+        keep.push(page);
+    }
+    println!("holding {mb} MB before fused session creation");
+    std::mem::forget(keep);
 }
 
 fn diag_snapshot() -> String {
@@ -168,6 +190,7 @@ fn fused_fp32_vulkan_session_child() {
         return;
     }
 
+    hold_pressure_mb();
     cam_isp::init();
     build_fused_engine().expect("build FUSED engine on Vulkan");
     println!("fused Vulkan session created successfully");

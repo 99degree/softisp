@@ -173,6 +173,30 @@ LD_LIBRARY_PATH="$PWD/cam-rust/lib/arm64-v8a" \
 Result: the child now reaches the same `oplists=168` inventory as the app and
 still prints `createSession returned ...`, so the fused model itself is not the
 trigger. The isolated process peaks around 12 GB VmSize / 77 MB VmRSS, versus
-17.8 GB / 160+ MB in the app. The remaining difference is app-side state —
-camera/AHB buffers, the second engine, or accumulated Vulkan mappings — not
-the graph or converter.
+17.8 GB / 160+ MB in the app. Holding 1 GB of touched host pages in the child
+(`SOFTISP_FUSED_SESSION_PRESSURE_MB=1000`) also passes, so plain host RSS is not
+the trigger either. The remaining difference is app-side state — camera/AHB
+buffers, the second engine, or accumulated Vulkan mappings — not the graph or
+converter.
+
+An explicit Vulkan-probe run with the staged libs now passes:
+
+```bash
+LD_LIBRARY_PATH="$PWD/cam-rust/lib/arm64-v8a:$PWD/cam-rust/lib/aarch64-v8a" \
+  cargo test -p cam-isp --lib --features mnn \
+  gpu_probe::tests::test_probe_is_cached_and_stable -- --ignored --nocapture
+```
+
+It logs `[softisp-vulkan] HAL ready via HMI: libvulkan_freedreno.so id=vulkan`,
+so the loader path itself is healthy. The earlier SIGSEGV was caused by running
+the probe in the default multi-test process, not by Freedreno.
+
+Caveat: the host test binary links `libMNN_Vulkan.so` from `aarch64-v8a`, which
+carries `NEEDED libvulkan.so` and therefore resolves the already-loaded system
+Adreno loader at startup. `SOFTISP_VULKAN_DRIVER` and a test-local
+`libvulkan.so -> libsoftisp_vulkan.so` symlink cannot override that. The
+isolated test consequently exercises the same MNN scheduling path but not the
+app's Freedreno-backed loader instance. No current unit test reproduces the
+exact app death; reproducing it needs a test binary linked against the
+`arm64-v8a` `libMNN_Vulkan.so` (the one with `DT_NEEDED libsoftisp_vulkan.so`)
+or a camera-session fixture in the app crate.
