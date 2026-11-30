@@ -1,6 +1,8 @@
 # SoftISP Vulkan loader
 
-SoftISP packages its own `libvulkan.so` for the compute-only Vulkan path. The
+SoftISP packages its own Vulkan loader as `libsoftisp_vulkan.so` for the
+compute-only Vulkan path — the platform loader's name `libvulkan.so` is never
+shipped, so the bundled file cannot shadow `/system/lib64/libvulkan.so`. The
 loader is a generated full entry-point passthrough; it selects one of two
 backends at load time:
 
@@ -29,11 +31,13 @@ Do not hand-edit the generated file; change the generator and regenerate.
 ## Packaging
 
 `anw/build.rs` compiles the generated source with NDK `clang++` into
-`cam-rust/lib/aarch64-v8a/libvulkan.so` and copies it to
-`cam-rust/lib/arm64-v8a/`. The shared object's SONAME is `libvulkan.so`, so the
-core's `DT_NEEDED` resolves to the staged project loader. Both directories are
-sources for cargo-apk2's `runtime_libs`, so the APK and shim-test staging both
-receive the loader.
+`cam-rust/lib/aarch64-v8a/libsoftisp_vulkan.so` and copies it to
+`cam-rust/lib/arm64-v8a/`. The shared object's SONAME is `libsoftisp_vulkan.so`,
+and every local `DT_NEEDED` entry is retuned to that name (the direct-Vulkan
+link in `cam-isp/build.rs` links `-lsoftisp_vulkan` directly; the MNN libs are
+patchelf'd by `scripts/build_mnn_libs.sh`), so the core's `DT_NEEDED` resolves
+to the staged project loader. Both directories are sources for cargo-apk2's
+`runtime_libs`, so the APK and shim-test staging both receive the loader.
 
 When the build host has `/vendor/lib64/hw/vulkan.adreno.so`, the build script
 also stages it as `libsoftisp_vulkan_adreno.so` in both runtime-lib directories.
@@ -41,14 +45,14 @@ An app-private copy is required because the app's namespace cannot `dlopen` the
 vendor path directly. The staged HAL is not committed to git; it is copied at
 build time.
 
-`build-apk.sh` verifies that the APK's `libvulkan.so` hash matches the build
-output and, on Adreno build hosts, that the staged HAL hash matches too.
+`build-apk.sh` verifies that the APK's `libsoftisp_vulkan.so` hash matches the
+build output and, on Adreno build hosts, that the staged HAL hash matches too.
 `push-test-libs.sh` pushes the project loader; `shim-debug.sh verify` hashes it
 along with the core, `libc++_shared.so`, and all MNN runtime libraries.
-`softisp-shim` preloads `libvulkan.so` before the core so hot-reload tests use
-the project loader instead of Android's system loader. This requires a one-time
-rebuild and user-side install of `target/debug/apk/softisp-test.apk` after
-changing that dependency list.
+`softisp-shim` preloads `libsoftisp_vulkan.so` before the core so hot-reload
+tests use the project loader instead of Android's system loader. This requires
+a one-time rebuild and user-side install of `target/debug/apk/softisp-test.apk`
+after changing that dependency list.
 
 ## Selection and overrides
 

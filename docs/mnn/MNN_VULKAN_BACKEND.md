@@ -13,9 +13,15 @@ $ bench_mnn_gpu .mnn_bench_16958.mnn 5 50 2
 
 1. **MNN_SEP_BUILD plugin loading**: MNN compiles backends as separate `.so` files. Each backend self-registers via a static initializer (`gResistor → MNNInsertExtraRuntimeCreator()`), but this only fires when the `.so` is `dlopen`'d. `libMNN.so` does NOT auto-load plugins. Fix: `ensure_vulkan_loaded()` calls `dlopen("libMNN_Vulkan.so")` in `mnn_session_create()`.
 
-2. **`libvulkan.so` (ICD loader)**: MNN's `vulkan_wrapper.cpp` does `dlopen("libvulkan.so")` for driver function pointers. On Android the system driver is at `/system/lib64/libvulkan.so` but Termux doesn't search there. Fix: copied it to `cam-rust/lib/aarch64-v8a/`.
+2. **Vulkan loader binding**: `libMNN_Vulkan.so` links the Vulkan loader
+   directly via `DT_NEEDED` — MNN's `vulkan_wrapper.cpp` `dlopen("libvulkan.so")`
+   path is not compiled into these builds. Fix: `scripts/build_mnn_libs.sh`
+   retunes the NEEDED entry to the project loader `libsoftisp_vulkan.so`
+   (built by `anw/build.rs`), so the platform loader's name `libvulkan.so` is
+   never shipped.
 
-Both are required — loading `libMNN_Vulkan.so` without `libvulkan.so` still fails silently.
+Both are required — loading `libMNN_Vulkan.so` without
+`libsoftisp_vulkan.so` still fails silently.
 
 ## Runtime libs in `cam-rust/lib/aarch64-v8a/`
 
@@ -23,5 +29,5 @@ Both are required — loading `libMNN_Vulkan.so` without `libvulkan.so` still fa
 |---------|--------|---------|
 | `libMNN.so` | `~/MNN/build` | MNN core |
 | `libMNN_Vulkan.so` | `~/MNN/build` | Vulkan backend plugin |
-| `libvulkan.so` | `/system/lib64/` | Android Vulkan ICD loader |
+| `libsoftisp_vulkan.so` | built by `anw/build.rs` | project Vulkan loader (`DT_NEEDED` target; forwards to the Adreno HAL or the system loader) |
 | `libMNNConvertDeps.so` | `~/MNN/build` | ONNX→MNN converter deps |

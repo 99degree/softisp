@@ -217,10 +217,10 @@ The correct order is:
 `scripts/build_mnn_libs.sh` runs `build_vulkan_android.sh` inside `~/MNN`,
 copies every `libMNN*.so` plus `libMNNConvertDeps.so` into
 `cam-rust/lib/aarch64-v8a/` (and `lib/arm64-v8a/`), and rewrites the
-`libvulkan.so.1` NEEDED entry to `libvulkan.so` so the device's system ICD
-loader resolves it. The APK then bundles those `.so` files under
+`libvulkan.so.1` NEEDED entry to `libsoftisp_vulkan.so` so MNN binds to the
+project Vulkan loader. The APK then bundles those `.so` files under
 `lib/arm64-v8a/` via `runtime_libs = "../cam-rust/lib"` in
-`android-app/Cargo.toml`.
+`anw/Cargo.toml`.
 
 If you rebuild MNN and forget to rerun `build_mnn_libs.sh`, the APK ships
 stale libraries and you will chase MNN-side bugs that are already fixed

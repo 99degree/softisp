@@ -2,6 +2,30 @@
 
 > Last updated: 2026-11-29. See [`AGENTS.md`](../AGENTS.md) §14 for the canonical pointer.
 
+## Status (2026-11-30) — Project Vulkan loader renamed to `libsoftisp_vulkan.so`
+
+- **Why**: a bundled file named `libvulkan.so` shadows
+  `/system/lib64/libvulkan.so` for the whole process namespace, mixing the
+  project loader with the platform one. Every local binding now uses
+  `libsoftisp_vulkan.so`:
+  - `anw/build.rs` builds/sonames the loader as `libsoftisp_vulkan.so` and
+    removes any stale `libvulkan.so` from the runtime-lib dirs;
+  - `cam-isp/build.rs` links `direct_vulkan` builds with `-lsoftisp_vulkan`
+    (the NDK `libvulkan.so` stub is only used for non-Android targets);
+  - `scripts/build_mnn_libs.sh` retunes MNN's `DT_NEEDED` to
+    `libsoftisp_vulkan.so`; `build-test-libs.sh` re-applies the retune after
+    every build; `push-test-libs.sh` fails if any staged lib still NEEDs the
+    platform name and drops the stale staged copy;
+  - the shim's `RUNTIME_DEPENDENCIES` preloads `libsoftisp_vulkan.so`
+    (one reinstall of `softisp-test.apk` required);
+  - runtime dlopen sites (`gpu_probe`, `cam-hal-android` display) prefer the
+    project loader and keep the platform names as fallback.
+- Verified: core `DT_NEEDED` = `libsoftisp_vulkan.so` + `libMNN*` (no
+  platform loader), loader SONAME matches, MNN libs retuned,
+  `push-test-libs.sh` guard passes, shim 8/8 tests, `cargo fmt --check` and
+  `clippy -D warnings` clean for `cam-isp` (`direct_vulkan`),
+  `cam-hal-android`, `softisp-anw` (`--all-features`), `softisp-shim`.
+
 ## Status (2026-11-29) — Burn inference engine crate
 
 - **Burn engine crate landed**: `cam-rust/cam-burn` is a workspace crate that
@@ -23,7 +47,9 @@
 
 - **Project Vulkan loader landed**: `anw/build.rs` builds
   `vulkan_loader/softisp_vulkan_loader.cpp` into
-  `libvulkan.so`, stages the installed Adreno hwvulkan HAL as
+  `libsoftisp_vulkan.so` (renamed from `libvulkan.so` on 2026-11-30 so the
+  bundled file never shadows the platform loader), stages the installed
+  Adreno hwvulkan HAL as
   `libsoftisp_vulkan_adreno.so` when available, and both APK and shim-test
   packaging verify the hashes. On Adreno the loader uses hwvulkan directly; on
   every other platform it forwards to the Android system loader, keeping the

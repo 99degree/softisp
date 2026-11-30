@@ -8,7 +8,7 @@
 | Rust MNN engine (`mnnengine.rs`) | ✅ Compiles | Behind `mnn` feature flag |
 | MNN runtime libs (`libMNN.so`) | ✅ Present | `cam-rust/lib/aarch64-v8a/libMNN.so` |
 | MNN Vulkan backend (`libMNN_Vulkan.so`) | ✅ Present | `cam-rust/lib/aarch64-v8a/libMNN_Vulkan.so` |
-| Vulkan ICD loader (`libvulkan.so`) | ✅ Present | `cam-rust/lib/aarch64-v8a/libvulkan.so` |
+| Vulkan loader (`libsoftisp_vulkan.so`) | ✅ Present | `cam-rust/lib/aarch64-v8a/libsoftisp_vulkan.so` |
 | MNN convert (`libMNNConvertDeps.so`) | ✅ Present | `cam-rust/lib/aarch64-v8a/libMNNConvertDeps.so` |
 | Unit tests with `mnn` feature | ⚠️ Link-dependent | Needs `LD_LIBRARY_PATH` pointing to libs |
 | `libmnn_convert_api.a` | ✅ Present | Static convert API built via `build.rs` |

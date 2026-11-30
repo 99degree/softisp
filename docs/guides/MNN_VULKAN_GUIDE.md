@@ -108,13 +108,13 @@ build_vulkan/
 
 ### 3. Library Loading Order
 
-The Vulkan backend is loaded at **runtime** — `libMNN.so` dlopen's `libMNN_Vulkan.so` when you request `MNN_FORWARD_VULKAN`. The Vulkan loader (`libvulkan.so`) is then dlopen'd by `libMNN_Vulkan.so`.
+The Vulkan backend is loaded at **runtime** — `libMNN.so` dlopen's `libMNN_Vulkan.so` when you request `MNN_FORWARD_VULKAN`. `libMNN_Vulkan.so` then binds the Vulkan loader through its `DT_NEEDED` entry, which `scripts/build_mnn_libs.sh` retunes to the project loader `libsoftisp_vulkan.so` (the platform name `libvulkan.so` is never shipped).
 
 ```
-Your App → libMNN.so → dlopen → libMNN_Vulkan.so → dlopen → libvulkan.so
-                                                                  ↓
-                                                            vulkan.adreno.so
-                                                           (driver, loaded by libvulkan)
+Your App → libMNN.so → dlopen → libMNN_Vulkan.so → DT_NEEDED → libsoftisp_vulkan.so
+                                                                       ↓
+                                                              vulkan.adreno.so
+                                                    (driver, loaded by the project loader)
 ```
 
 **LD_LIBRARY_PATH must include** all MNN libraries:

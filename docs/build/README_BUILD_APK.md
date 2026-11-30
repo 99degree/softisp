@@ -9,7 +9,7 @@ This document describes how to cross-compile the `softisp-anw` crate (source in 
 - **Android NDK**: r29 (29.0.14206865) at `$HOME/android-sdk/ndk/29.0.14206865`
 - **Android SDK**: build-tools 34.0.0 at `$HOME/android-sdk/build-tools/34.0.0-termux`
 - **Java**: **Java 11** (`/usr/lib/jvm/java-11-openjdk`) — **NOT Java 21**. cargo-apk2's R8 (D8) rejects class files with major version 65 (Java 21).
-- **MNN libraries**: prebuilt in `cam-rust/lib/aarch64-v8a/` (libMNN.so, libMNN_Vulkan.so, libMNNConvertDeps.so, libvulkan.so, libc++_shared.so)
+- **MNN libraries**: prebuilt in `cam-rust/lib/aarch64-v8a/` (libMNN.so, libMNN_Vulkan.so, libMNNConvertDeps.so, libsoftisp_vulkan.so, libc++_shared.so)
 
 ### MNN is a subproject — build its libs first
 
@@ -35,10 +35,10 @@ ls -l cam-rust/lib/aarch64-v8a/libMNN.so \
 
 `scripts/build_mnn_libs.sh` runs `build_vulkan_android.sh` inside `~/MNN`, then
 copies every `libMNN*.so` plus `libMNNConvertDeps.so` into
-`cam-rust/lib/aarch64-v8a/`. It also rewrites `libvulkan.so.1` → `libvulkan.so`
-in `libMNN_Vulkan.so` / `libMNNConvertDeps.so` so the device's system ICD
-loader resolves the Vulkan entry point (the APK deliberately does not ship its
-own `libvulkan.so`).
+`cam-rust/lib/aarch64-v8a/`. It also rewrites `libvulkan.so.1` →
+`libsoftisp_vulkan.so` in `libMNN_Vulkan.so` / `libMNNConvertDeps.so` so MNN
+binds to the project Vulkan loader (the platform loader's name `libvulkan.so`
+is deliberately never shipped).
 
 If you rebuild MNN and forget this step, the APK ships stale libraries and
 you will chase MNN-side bugs that are already fixed upstream.
@@ -113,7 +113,7 @@ The APK bundles these native libraries (from `cam-rust/lib/aarch64-v8a/`) into `
 - `libMNN_Vulkan.so` — Vulkan backend plugin (dlopen-ed by MNN at runtime)
 - `libMNN_Express.so` — Express module (required by converter)
 - `libMNNConvertDeps.so` — ONNX→MNN converter deps
-- `libvulkan.so` — Android Vulkan ICD loader (Termux doesn't search `/system/lib64/`)
+- `libsoftisp_vulkan.so` — project Vulkan loader (built by `anw/build.rs`; the platform name `libvulkan.so` is never shipped)
 - `libc++_shared.so` — C++ runtime
 
 These are copied by cargo-apk2 via `runtime_libs = "../cam-rust/lib"` in `anw/Cargo.toml`. `libsoftisp.so` is not part of `runtime_libs`: cargo-apk2 builds and packages the `softisp-anw` cdylib directly from `target/`.

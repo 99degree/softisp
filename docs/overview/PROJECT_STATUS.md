@@ -7,7 +7,7 @@ SoftISP is a complete camera ISP pipeline in Rust with Vulkan GPU acceleration v
 ### Verified (from `cargo test --lib -p cam-isp`)
 - **813 lib tests pass**, 0 failed, 2 ignored
 - **0 warnings** on `cargo clippy --workspace` (per-crate loop)
-- MNN runtime libs present: `cam-rust/lib/aarch64-v8a/libMNN.so`, `libMNN_Vulkan.so`, `libvulkan.so`, `libMNNConvertDeps.so`
+- MNN runtime libs present: `cam-rust/lib/aarch64-v8a/libMNN.so`, `libMNN_Vulkan.so`, `libsoftisp_vulkan.so`, `libMNNConvertDeps.so`
 
 ### Backend Availability
 

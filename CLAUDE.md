@@ -11,7 +11,7 @@ Pipeline stages are `IspBlock`s composable into ONNX, fused into GPU `isp.*` ops
 
 ## MNN repo relationship
 - MNN source is a separate local checkout, optionally linked at `third_party/MNN`; build scripts fall back to `MNN_DIR` or `$HOME/MNN`.
-- SoftISP only consumes prebuilt MNN libs: `cam-rust/lib/aarch64-v8a/libMNN.so`, `libMNN_Vulkan.so`, `libvulkan.so`, `libMNNConvertDeps.so`.
+- SoftISP only consumes prebuilt MNN libs: `cam-rust/lib/aarch64-v8a/libMNN.so`, `libMNN_Vulkan.so`, `libMNNConvertDeps.so`, plus the project Vulkan loader `libsoftisp_vulkan.so` (built by `anw/build.rs`; the platform loader's name `libvulkan.so` is never shipped).
 - MNN C++ FFI wrapper lives in `cam-rust/cam-isp/mnn_sys/` (`mnn_wrapper.cpp/h`), compiled against `libMNN.so`/`libMNN_Vulkan.so`.
 
 ## Where to find more info (docs/)

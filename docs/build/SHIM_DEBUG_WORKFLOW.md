@@ -327,44 +327,36 @@ the engine fails with:
 FATAL [engine] engine.build failed: MNN error: probe session create fail (Vulkan backend unavailable)
 ```
 
-This can be caused by any of: `libMNN_Vulkan.so` not being found, `libvulkan.so`
-not resolving, or the Vulkan driver failing to initialize. The shim workflow
-makes this easy to iterate on because you can swap the Vulkan `.so` files
-without repacking the APK.
+This can be caused by any of: `libMNN_Vulkan.so` not being found,
+`libsoftisp_vulkan.so` not resolving, or the Vulkan driver failing to
+initialize. The shim workflow makes this easy to iterate on because you can
+swap the Vulkan `.so` files without repacking the APK.
 
 ### 9.1 What to check in the log
 
 Look for these `INFO`/`WARN` lines from `cam_isp::mnnengine`:
 
 ```
-libs visible in $ORIGIN: libMNN.so, libMNNConvertDeps.so, libMNN_Express.so, libMNN_Vulkan.so, libsoftisp.so, libsoftisp_cpp_shared.so, libvulkan.so
+libs visible in $ORIGIN: libMNN.so, libMNNConvertDeps.so, libMNN_Express.so, libMNN_Vulkan.so, libsoftisp.so, libsoftisp_cpp_shared.so, libsoftisp_vulkan.so
 MNN build backend=mnn_vulkan
 MNN engine loaded (22768 bytes, backend=Vulkan, 4 sessions, 36 extra inputs)
 ```
 
-If `libs visible in $ORIGIN` does **not** list `libvulkan.so`, the Vulkan ICD
-loader is missing from `/sdcard/download/`. Copy it from Termux
-(developer-managed, not system-provided):
+If `libs visible in $ORIGIN` does **not** list `libsoftisp_vulkan.so`, the
+project Vulkan loader is missing from `/sdcard/download/`. It is built from
+`vulkan_loader/softisp_vulkan_loader.cpp` by `anw/build.rs` and pushed by
+`push-test-libs.sh` (developer-built, not system-provided):
 
 ```bash
-# From Termux — patchelf SONAME to libvulkan.so so MNN's NEEDED entry resolves.
-# Termux ships libvulkan.so with SONAME libvulkan.so.1 which does not match.
-push-test-libs.sh   # copies + patchelf's SONAME to libvulkan.so
+./build-test-libs.sh --core-only   # builds/refreshes the loader
+./push-test-libs.sh                # pushes libsoftisp_vulkan.so (+ retunes MNN NEEDED)
 ```
 
-or manually:
-
-```bash
-tmp="$(mktemp /data/data/com.termux/files/usr/tmp/libvulkan.XXXXXX.so)"
-cp -f /data/data/com.termux/files/usr/lib/libvulkan.so "$tmp"
-patchelf --set-soname libvulkan.so "$tmp"
-cp -f "$tmp" /sdcard/download/libvulkan.so
-rm -f "$tmp"
-```
-
-Do **not** use `/system/lib64/libvulkan.so` directly: its SONAME is `libvulkan.so`
-and it works, but it is system-provided and not under developer control.
-Termux's copy lets you rebuild the loader independently.
+Do **not** stage `/system/lib64/libvulkan.so` (or a copy of it) under any
+name: the platform loader is not under developer control, and a bundled file
+with the platform name would shadow it for the whole process. MNN's
+`DT_NEEDED` is retuned to `libsoftisp_vulkan.so` by
+`scripts/build_mnn_libs.sh`, so nothing resolves the platform name any more.
 
 If `MNN engine loaded` never appears but `MNN build backend=mnn_vulkan` does,
 the probe session creation failed. Check logcat for `softisp-shim` or
@@ -410,9 +402,10 @@ the `patchelf` step), then `./shim-debug.sh push`.
 If all libraries load but `probe session create fail` persists, the device's
 Vulkan driver may not support the features MNN needs. Try:
 
-1. Confirm `libvulkan.so` in `/sdcard/download/` has SONAME `libvulkan.so`
-   (not `libvulkan.so.1`). Use Termux's copy patched by `push-test-libs.sh`,
-   not a raw Termux or system copy.
+1. Confirm `libsoftisp_vulkan.so` in `/sdcard/download/` has SONAME
+   `libsoftisp_vulkan.so` (built by `anw/build.rs`, pushed by
+   `push-test-libs.sh`) and that no staged lib still NEEDs `libvulkan.so` —
+   `push-test-libs.sh` fails the push if one does.
 2. Check `logcat -d` for Vulkan driver errors (may require `READ_LOGS` grant).
 3. Test with a minimal MNN Vulkan model via the `test_warp_vulkan` example
    on host to isolate driver vs. graph issues.
