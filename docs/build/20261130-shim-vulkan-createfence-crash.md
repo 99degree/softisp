@@ -139,3 +139,67 @@ fresh shim/tombstone lines reach logcat. The installed APK is still the expected
 shim-only APK (`f618de72ab4b4d7d9e5f37d3c191803f`), so this is a launch/environment
 issue rather than an APK mismatch. A fresh user-side launch is needed before the
 frame-increment check can be considered complete.
+
+## Follow-up: shim APK not logging to file
+
+### Symptom
+
+After the loader-chain rebuild, `/sdcard/download/softisp-app.log` and
+`softisp-app.log.1` are absent entirely. Launch/control intents do not create
+them, and `logcat` shows no fresh `softisp-shim` or `RustStdoutStderr` lines.
+
+### Evidence
+
+- The installed package is the expected shim-only APK
+  (`f618de72ab4b4d7d9e5f37d3c191803f`, `lib/arm64-v8a/libsoftisp_shim.so` only),
+  but its install path changed at 18:00:46 after a user-side reinstall. The staged
+  runtime libraries in `/sdcard/download` were refreshed at 18:01, including
+  `vulkan.system.so`, so the upload directory itself is writable and populated.
+- `ps -A` shows no `com.softisp.camera` process after repeated `am start`
+  attempts, including `--user 0`, `FLAG_ACTIVITY_NEW_TASK`,
+  `FLAG_ACTIVITY_BROUGHT_TO_FRONT`, `--include-stopped-packages`, and the
+  explicit `android.intent.action.MAIN` + `LAUNCHER` category.
+- `logcat -c` followed by `am start` produces no `softisp-shim`,
+  `RustStdoutStderr`, `NativeActivity`, tombstone, or `ActivityTaskManager: START`
+  line for `com.softisp.camera`. The same Termux `am start` also fails to launch
+  `com.android.settings/.Settings`, so this is not specific to the shim app.
+- `cmd package list packages -U` shows `com.softisp.camera uid:10285`, and the
+  package is not disabled. The component name is valid: a deliberately bogus
+  activity returns `Error type 3`, while `ShimActivity` does not.
+- `anw/src/app.rs::android_main` calls `crashlog::install()` before any ISP work,
+  and `crashlog::resolve_log_path()` creates the file on first append. Therefore a
+  missing file means the core entry point never ran, not that the logger failed
+  to flush.
+
+### Root cause
+
+The Termux `am` wrapper (`com.termux.termuxam.Am`, UID 10037) prints
+`Starting: Intent { ... }` but does not actually get the activity started on this
+device — there is no matching `ActivityTaskManager: START` record and no process.
+Since the app never starts, neither the shim nor the core executes, so no log file
+is created. The stale-file confusion was compounded by the old log files having
+been removed during the reinstall cycle.
+
+The shim's own lines are intentionally buffered in memory and mirrored only to
+logcat; they are written to the file only when the control intent
+`softisp_cmd=log` is delivered. Core `log::` records are written continuously by
+`crashlog::install_logger()` once the core starts.
+
+### Verification after a user-side launch
+
+Launch the app from the Android launcher (or another method that really creates
+the process), then:
+
+```bash
+ps -A | grep com.softisp.camera
+stat -c '%y %s' /sdcard/download/softisp-app.log
+./shim-debug.sh log
+./shim-debug.sh logs
+./shim-debug.sh verify
+```
+
+`./shim-debug.sh log` is required before `verify` because the shim MD5 lines
+originate in the shim's in-memory ring, not in the core's file logger. After that,
+`verify` should report all libraries including `vulkan.system.so`, and `logs`
+should show no `unresolved vkCreateFence` and increasing `[stats] frames
+processed`.
