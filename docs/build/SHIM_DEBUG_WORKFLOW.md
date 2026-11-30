@@ -144,10 +144,13 @@ if needed.
    INFO [shim] forwarding android_main to /sdcard/download/libsoftisp.so
    ```
 
-The app log is held in an in-memory ring (10 MiB cap, ring behaviour on overflow)
-and mirrored to logcat. It is **not** written to `/sdcard/download/softisp-app.log`
-on every line — instead the control intent `softisp_cmd=log` flushes the ring to
-the file on demand. This avoids file wear and permission churn on every line.
+Shim lines are mirrored to logcat, appended continuously to
+`/sdcard/download/softisp-app.log`, and retained in an in-memory ring
+(10 MiB cap, oldest dropped on overflow). The continuous file sink means a crash
+before the control watcher is armed still leaves a diagnostic file. The
+control intent `softisp_cmd=log` replays the ring on demand;
+`softisp_cmd=log_off` disables the file sink and `softisp_cmd=log_on` enables it
+again. Logcat mirroring is always on.
 
 Expected in logcat (tag `softisp-shim`) and on `log` flush:
 
@@ -208,7 +211,8 @@ WAIT_SECS=12 ./shim-debug.sh cycle
 intents, then launches again. The clean intent removes any `.so` files left in
 app-private storage by older shim builds; the new shim opens every library
 directly from `/sdcard/download`, so a fresh push is what gets loaded. `cycle`
-does `deploy`, waits `WAIT_SECS`, dumps logs, and runs the MD5 verification.
+does `deploy`, waits `WAIT_SECS`, sends `log` to flush the ring, dumps logs, and
+runs the MD5 verification.
 
 If you changed MNN libraries themselves, rebuild and retune them first with
 `./build-test-libs.sh` (or `./shim-debug.sh libs`), then push with
@@ -250,11 +254,14 @@ once from Settings before the new control path is live.
 | `launch` | `am start -n com.softisp.camera/com.softisp.camera.ShimActivity` |
 | `ping` | Logs a control-intent confirmation; use to check delivery |
 | `cancel` | Calls the core's `softisp_anw_cancel_pipeline` after in-flight work |
+| `log` | Replays the in-memory ring into the log file |
+| `log_on` | Enables continuous shim logging to the file (default) |
+| `log_off` | Disables continuous shim logging; logcat and `log` still work |
 | `clean` | Deletes legacy `.so` files from the app-private cache |
 | `stop` | Cleans legacy staged libs, then asks the app to `finish()` and exit |
 | `logs` | Dumps logcat and app log to `.tmp/shim-debug/`, prints a tail |
 | `verify` | MD5 comparison between local build outputs and the app log |
-| `cycle` | `core` → `reload` → wait → `logs` → `verify` |
+| `cycle` | `core` → `reload` → wait → `log` → `logs` → `verify` |
 
 `WAIT_SECS` controls how long `launch`/`cycle` wait before reading logs
 (default 12).
@@ -269,6 +276,14 @@ am start -a com.softisp.camera.action.CONTROL \
 am start -a com.softisp.camera.action.CONTROL \
   -n com.softisp.camera/com.softisp.camera.ShimActivity \
   --es softisp_cmd cancel
+
+am start -a com.softisp.camera.action.CONTROL \
+  -n com.softisp.camera/com.softisp.camera.ShimActivity \
+  --es softisp_cmd log_on
+
+am start -a com.softisp.camera.action.CONTROL \
+  -n com.softisp.camera/com.softisp.camera.ShimActivity \
+  --es softisp_cmd log_off
 
 am start -a com.softisp.camera.action.CONTROL \
   -n com.softisp.camera/com.softisp.camera.ShimActivity \

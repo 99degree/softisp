@@ -15,11 +15,12 @@
 //! names `softisp` and reaches `android_main` in `libsoftisp.so` directly,
 //! with no alternate entry and no descriptor juggling in between.
 //!
-//! Log records are held in an in-memory buffer (10 MiB cap, ring behaviour via
-//! truncation on overflow) and mirrored to logcat. They are only flushed to the
-//! on-device file `/sdcard/download/softisp-app.log` when the control intent
-//! carries `softisp_cmd=log`. This avoids file wear and permission churn on
-//! every line while still giving the user a file when they need one.
+//! Log records are mirrored to logcat, appended to the on-device file
+//! `/sdcard/download/softisp-app.log`, and kept in an in-memory ring (10 MiB
+//! cap) so a later `softisp_cmd=log` can rewrite them if the file is lost.
+//! Continuous file output means a crash before the control watcher is armed
+//! still leaves a diagnostic file. `softisp_cmd=log_off` / `log_on` disable and
+//! re-enable the file sink through the same intent channel.
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::{self, File, OpenOptions};
@@ -28,6 +29,7 @@ use std::os::fd::AsRawFd;
 #[cfg(target_os = "android")]
 use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -249,24 +251,35 @@ fn init_logcat() {
     );
 }
 
-/// In-memory log ring: holds up to [`LOG_MEM_CAP_BYTES`] of formatted lines.
-/// On overflow the oldest entries are dropped. Flushed to disk only on the
-/// `softisp_cmd=log` control intent.
-#[derive(Debug, Default)]
+/// Log sink for the shim: logcat plus a continuously appended file, with an
+/// in-memory ring retained so `softisp_cmd=log` can replay it on demand.
+#[derive(Debug)]
 struct ShimLog {
     /// Ring of formatted lines, newest at the back.
     buffer: Mutex<VecDeque<String>>,
     /// Total bytes currently held in the ring.
     bytes: Mutex<usize>,
+    /// Resolved on-device log file.
+    path: PathBuf,
+    /// Whether new lines are appended to `path`.
+    file_enabled: AtomicBool,
+    /// Stops repeated open failures from flooding logcat.
+    file_failed: AtomicBool,
 }
 
 impl ShimLog {
-    fn new() -> Self {
-        Self::default()
+    fn new(path: PathBuf) -> Self {
+        Self {
+            buffer: Mutex::new(VecDeque::new()),
+            bytes: Mutex::new(0),
+            path,
+            file_enabled: AtomicBool::new(cfg!(target_os = "android")),
+            file_failed: AtomicBool::new(false),
+        }
     }
 
     /// Append a formatted line to the ring, dropping the oldest entries while
-    /// the cap would be exceeded.
+    /// the cap would be exceeded, then mirror it to logcat and the file.
     fn line(&self, level: &str, tag: &str, message: &str) {
         let line = format!("{level} [{tag}] {message}\n");
         let len = line.len();
@@ -285,11 +298,47 @@ impl ShimLog {
         drop(guard);
         drop(bytes);
 
-        // Also mirror to logcat.
         match level {
             "FATAL" | "ERROR" => error!("[{tag}] {message}"),
             "WARN" => warn!("[{tag}] {message}"),
             _ => info!("[{tag}] {message}"),
+        }
+        self.append_file(&line);
+    }
+
+    fn append_file(&self, line: &str) {
+        if !self.file_enabled.load(Ordering::Relaxed) || self.file_failed.load(Ordering::Relaxed) {
+            return;
+        }
+        match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(line.as_bytes()) {
+                    self.file_failed.store(true, Ordering::Relaxed);
+                    error!("[shim] cannot append to {}: {err}", self.path.display());
+                }
+            }
+            Err(err) => {
+                self.file_failed.store(true, Ordering::Relaxed);
+                error!(
+                    "[shim] cannot open {} for append: {err}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    fn set_file_logging(&self, enabled: bool) {
+        if !enabled {
+            self.line("INFO", "shim", "control intent: file logging off");
+        }
+        self.file_enabled.store(enabled, Ordering::Relaxed);
+        self.file_failed.store(false, Ordering::Relaxed);
+        if enabled {
+            self.line("INFO", "shim", "control intent: file logging on");
         }
     }
 
@@ -306,6 +355,36 @@ impl ShimLog {
         Ok(total)
     }
 
+    /// Replay the whole ring into the resolved log file.
+    fn flush(&self) {
+        match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            Ok(mut file) => match self.drain_into(&mut file) {
+                Ok(n) => self.line(
+                    "INFO",
+                    "shim",
+                    &format!(
+                        "flushed {n} bytes of in-memory log to {}",
+                        self.path.display()
+                    ),
+                ),
+                Err(err) => self.line(
+                    "ERROR",
+                    "shim",
+                    &format!("cannot flush log to {}: {err}", self.path.display()),
+                ),
+            },
+            Err(err) => self.line(
+                "ERROR",
+                "shim",
+                &format!("cannot open {} for log flush: {err}", self.path.display()),
+            ),
+        }
+    }
+
     /// Drop every buffered line without writing it anywhere. Used before a
     /// reload so the next `log` flush only contains the fresh session.
     fn clear(&self) {
@@ -313,6 +392,12 @@ impl ShimLog {
         guard.clear();
         let mut bytes = self.bytes.lock().unwrap();
         *bytes = 0;
+    }
+}
+
+impl Default for ShimLog {
+    fn default() -> Self {
+        Self::new(PathBuf::from(PRIMARY_LOG))
     }
 }
 
@@ -739,8 +824,8 @@ fn intent_reader(app: &AndroidApp, log: &ShimLog) -> Option<Box<IntentReader>> {
 fn spawn_control_watcher(
     app: AndroidApp,
     read_command: Box<IntentReader>,
-    log: ShimLog,
-    core_handle: *mut c_void,
+    log: Arc<ShimLog>,
+    core_handle: Arc<AtomicUsize>,
     legacy_dir: Option<PathBuf>,
 ) {
     log.line(
@@ -748,7 +833,6 @@ fn spawn_control_watcher(
         "shim",
         "control watcher armed (intent action ready)",
     );
-    let core_handle = core_handle as usize;
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let raw_activity = app.activity_as_ptr() as jobject;
     let activity: Option<Global<JObject<'static>>> = vm
@@ -773,24 +857,29 @@ fn spawn_control_watcher(
             "ping" => log.line("INFO", "shim", "control intent: ping"),
             "cancel" => {
                 log.line("INFO", "shim", "control intent: cancel pipeline");
-                unsafe { dlerror() };
-                let symbol = unsafe {
-                    dlsym(
-                        core_handle as *mut c_void,
-                        c"softisp_anw_cancel_pipeline".as_ptr(),
-                    )
-                };
-                if symbol.is_null() {
-                    log.line(
-                        "WARN",
-                        "shim",
-                        &format!("softisp_anw_cancel_pipeline not found: {}", dlerror_text()),
-                    );
+                let handle = core_handle.load(Ordering::Relaxed);
+                if handle == 0 {
+                    log.line("WARN", "shim", "core not loaded yet; cancel ignored");
                 } else {
-                    let cancel: unsafe extern "C" fn() =
-                        unsafe { std::mem::transmute::<*mut c_void, _>(symbol) };
-                    unsafe { cancel() };
-                    log.line("INFO", "shim", "pipeline cancellation requested");
+                    unsafe { dlerror() };
+                    let symbol = unsafe {
+                        dlsym(
+                            handle as *mut c_void,
+                            c"softisp_anw_cancel_pipeline".as_ptr(),
+                        )
+                    };
+                    if symbol.is_null() {
+                        log.line(
+                            "WARN",
+                            "shim",
+                            &format!("softisp_anw_cancel_pipeline not found: {}", dlerror_text()),
+                        );
+                    } else {
+                        let cancel: unsafe extern "C" fn() =
+                            unsafe { std::mem::transmute::<*mut c_void, _>(symbol) };
+                        unsafe { cancel() };
+                        log.line("INFO", "shim", "pipeline cancellation requested");
+                    }
                 }
             }
             "log" => {
@@ -799,36 +888,10 @@ fn spawn_control_watcher(
                     "shim",
                     "control intent: flush in-memory log to file",
                 );
-                let path = resolve_public_path(&app, "softisp-app.log");
-                match OpenOptions::new().create(true).append(true).open(&path) {
-                    Ok(mut file) => match log.drain_into(&mut file) {
-                        Ok(n) => {
-                            log.line(
-                                "INFO",
-                                "shim",
-                                &format!(
-                                    "flushed {n} bytes of in-memory log to {}",
-                                    path.display()
-                                ),
-                            );
-                        }
-                        Err(err) => {
-                            log.line(
-                                "ERROR",
-                                "shim",
-                                &format!("cannot flush log to {}: {err}", path.display()),
-                            );
-                        }
-                    },
-                    Err(err) => {
-                        log.line(
-                            "ERROR",
-                            "shim",
-                            &format!("cannot open {} for log flush: {err}", path.display()),
-                        );
-                    }
-                }
+                log.flush();
             }
+            "log_on" | "logon" | "debug_on" => log.set_file_logging(true),
+            "log_off" | "logoff" | "debug_off" => log.set_file_logging(false),
             "stop" | "kill" | "quit" | "exit" => {
                 log.line(
                     "INFO",
@@ -889,7 +952,8 @@ fn android_main(app: AndroidApp) {
 #[unsafe(no_mangle)]
 pub fn android_rust_shim(app: AndroidApp) {
     init_logcat();
-    let log = Arc::new(ShimLog::new());
+    let log_path = resolve_public_path(&app, "softisp-app.log");
+    let log = Arc::new(ShimLog::new(log_path));
     log.line("INFO", "shim", "launcher started");
 
     let native_dir = self_library_dir();
@@ -899,6 +963,20 @@ pub fn android_rust_shim(app: AndroidApp) {
         "shim",
         &format!("core search roots: {}", format_roots(&roots)),
     );
+
+    let core_handle_slot = Arc::new(AtomicUsize::new(0));
+    #[cfg(target_os = "android")]
+    if let Some(read_command) = intent_reader(&app, &log) {
+        spawn_control_watcher(
+            app.clone(),
+            read_command,
+            Arc::clone(&log),
+            Arc::clone(&core_handle_slot),
+            app.internal_data_path(),
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = core_handle_slot;
 
     if native_dir.is_none() {
         log.line(
@@ -960,28 +1038,13 @@ pub fn android_rust_shim(app: AndroidApp) {
         return;
     };
     let core_handle = core.handle;
+    core_handle_slot.store(core_handle as usize, Ordering::Relaxed);
     let Some(entry) = android_main_from_handle(core_handle, &source, &log) else {
         return;
     };
     loaded.push(core);
 
-    #[cfg(target_os = "android")]
-    {
-        let read_command = intent_reader(&app, &log).expect("intent reader must be available");
-        let legacy_dir = app.internal_data_path();
-        spawn_control_watcher(
-            app.clone(),
-            read_command,
-            Arc::try_unwrap(log).expect("log Arc must have single owner"),
-            core_handle,
-            legacy_dir,
-        );
-    }
-    #[cfg(not(target_os = "android"))]
-    let _ = core_handle;
-
     std::env::set_var("SOFTISP_SHIM_CHAINED", "1");
-    let log = Arc::new(ShimLog::default());
     log.line(
         "INFO",
         "shim",
@@ -1095,5 +1158,18 @@ mod tests {
         assert!(bytes <= LOG_MEM_CAP_BYTES, "ring exceeded cap: {bytes}");
         // The ring must not be empty.
         assert!(!log.buffer.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_logging_intent_toggles_sink() {
+        use std::sync::atomic::Ordering;
+
+        let log = ShimLog::default();
+        log.file_enabled.store(false, Ordering::Relaxed);
+        assert!(!log.file_enabled.load(Ordering::Relaxed));
+        log.set_file_logging(true);
+        assert!(log.file_enabled.load(Ordering::Relaxed));
+        log.set_file_logging(false);
+        assert!(!log.file_enabled.load(Ordering::Relaxed));
     }
 }

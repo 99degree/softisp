@@ -181,14 +181,17 @@ is created. Separately, `auto-debug.sh launch()` starts with `rm -f "$LOG"`, so
 that loop deliberately removes the previous log; when the following launch fails
 to create a process the upload directory is left with no `softisp-app.log` at all.
 
-The control-intent channel itself is fine. `softisp_cmd=log` is the on-demand
-file sink for the shim's in-memory ring: once `ShimActivity` is alive,
-`am start -a com.softisp.camera.action.CONTROL -n <component> --es softisp_cmd log`
-flushes the loader/MD5 lines into `/sdcard/download/softisp-app.log`. The core's
+The control-intent channel itself is fine, but the shim no longer depends on a
+later intent to make a file exist. Its log sink is continuous: the first
+`[shim] launcher started` line is appended to `/sdcard/download/softisp-app.log`
+as soon as `android_main` runs, before any library is loaded or any crash can
+happen. The same intent channel also controls that sink: `softisp_cmd=log_on`
+and `softisp_cmd=log_off` enable and disable file output, while
+`softisp_cmd=log` replays the in-memory ring. The core's
 `output AHB=on/off verbose=on/off` switch line and all other `log::` records are
 written continuously by `crashlog::install_logger()` once the core starts. Both
-`shim-debug.sh cycle` and `auto-debug.sh launch` now send the `log` intent
-automatically before MD5 comparison.
+`shim-debug.sh cycle` and `auto-debug.sh launch` still send the `log` intent
+before MD5 comparison so the ring is fully replayed.
 
 ### Verification after a user-side launch
 
@@ -203,8 +206,7 @@ stat -c '%y %s' /sdcard/download/softisp-app.log
 ./shim-debug.sh verify
 ```
 
-`./shim-debug.sh log` is required before `verify` because the shim MD5 lines
-originate in the shim's in-memory ring, not in the core's file logger. After that,
-`verify` should report all libraries including `vulkan.system.so`, and `logs`
-should show no `unresolved vkCreateFence` and increasing `[stats] frames
-processed`.
+`./shim-debug.sh log` is optional now but still useful: it replays any ring lines
+that were dropped from the file by an explicit `log_off`. `verify` should report
+all libraries including `vulkan.system.so`, and `logs` should show no
+`unresolved vkCreateFence` and increasing `[stats] frames processed`.

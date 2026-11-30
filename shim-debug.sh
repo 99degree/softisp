@@ -39,6 +39,8 @@ Commands:
   ping           Send the control intent's ping command
   cancel         Ask the running pipeline to cancel after in-flight work
   log            Flush the app's in-memory log ring to /sdcard/download/softisp-app.log
+  log_on         Enable continuous shim logging to the log file (default)
+  log_off        Disable continuous shim logging; logcat and `log` still work
   clean          Ask the app to delete legacy .so files from its private cache
   stop           Ask the app to finish itself (no shell force-stop needed)
   logs           Dump logcat + app log into .tmp/shim-debug and print a tail
@@ -92,7 +94,7 @@ do_launch() {
 do_control() {
     local cmd="$1"
     case "$cmd" in
-        ping|cancel|clean|log|stop|kill|quit|exit) ;;
+        ping|cancel|clean|log|log_on|log_off|debug_on|debug_off|stop|kill|quit|exit) ;;
         *) echo "ERROR: unknown control command '$cmd'" >&2; usage >&2; exit 2 ;;
     esac
     am start -a "$ACTION" -n "$COMPONENT" --es "$EXTRA" "$cmd" >/dev/null
