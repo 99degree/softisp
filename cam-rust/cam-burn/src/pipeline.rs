@@ -1,0 +1,1453 @@
+//! Composed Burn pipeline execution for primitive ISP graphs.
+//!
+//! The generated models in `src/generated` are imported from the same ONNX
+//! protobuf that `MnnEngine` consumes. Normal builds load the committed Rust
+//! plus BurnPack weights; `onnx-import` only regenerates them.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use burn::prelude::{Device, Int, Tensor};
+use burn::tensor::TensorData;
+use cam_isp::bayer_planes::{gains_by_plane, planes_to_rgb};
+use cam_isp::blocks::VignettingBlock;
+use cam_isp::controller::IspController;
+use cam_isp::engine::{OutputFormat, ProcessParams};
+use cam_isp::error::{IspError, IspResult};
+use cam_isp::isp_params::{IspParams, ToneParams as IspToneParams};
+use cam_isp::pipeline::{BlockOpsetMode, ExternalBuffer, IspBlock};
+use cam_isp::profile::PipelineProfile;
+use cam_isp::tensor_names::{
+    ccm_matrix_aliases, BAYER_PATTERN_ALIASES, BAYER_WB_GAINS_ALIASES, BLC_VALS_ALIASES,
+    CLIP_ONE_ALIASES, CLIP_ZERO_ALIASES, DEMOSAIC_CCM_B_ALIASES, DEMOSAIC_CCM_W_ALIASES,
+    ISP_WHITE_LEVEL_ALIASES, TONE_BRIGHTNESS_ALIASES, TONE_CONTRAST_ALIASES, TONE_EXPOSURE_ALIASES,
+    TONE_INV_GAMMA_ALIASES,
+};
+
+// burn-onnx emits one positional argument per ONNX input. The generated code is
+// machine-written, so its arity is outside the project's normal style rules.
+#[allow(clippy::too_many_arguments)]
+#[path = "generated/pipeline_fused.rs"]
+mod pipeline_fused;
+#[allow(clippy::too_many_arguments)]
+#[path = "generated/pipeline_heavy.rs"]
+mod pipeline_heavy;
+#[allow(clippy::too_many_arguments)]
+#[path = "generated/pipeline_lite.rs"]
+mod pipeline_lite;
+#[allow(clippy::too_many_arguments)]
+#[path = "generated/pipeline_med.rs"]
+mod pipeline_med;
+#[path = "generated/pipeline_meta.rs"]
+mod pipeline_meta;
+
+const DEMO_RGGB: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0];
+const DEMO_GRBG: [f32; 12] = [0.0, 1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0];
+const DEMO_GBRG: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0];
+const DEMO_BGGR: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0];
+
+#[cfg(test)]
+const ALL_OUTPUT_FORMATS: [OutputFormat; 11] = [
+    OutputFormat::FloatRgb,
+    OutputFormat::FloatBgra,
+    OutputFormat::Float16Rgb,
+    OutputFormat::Float16Bgra,
+    OutputFormat::PackedRgb,
+    OutputFormat::Bgra,
+    OutputFormat::Rgba,
+    OutputFormat::Argb,
+    OutputFormat::Abgr,
+    OutputFormat::Rgb,
+    OutputFormat::Bgr,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipelineKind {
+    Lite,
+    Med,
+    Heavy,
+    Fused,
+}
+
+impl PipelineKind {
+    const ALL: [Self; 4] = [Self::Lite, Self::Med, Self::Heavy, Self::Fused];
+
+    fn profile(self) -> PipelineProfile {
+        match self {
+            Self::Lite => PipelineProfile::LITE,
+            Self::Med => PipelineProfile::MED,
+            Self::Heavy => PipelineProfile::HEAVY,
+            Self::Fused => PipelineProfile::FUSED,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lite => "LITE",
+            Self::Med => "MED",
+            Self::Heavy => "HEAVY",
+            Self::Fused => "FUSED",
+        }
+    }
+
+    fn inputs(self) -> &'static [&'static str] {
+        match self {
+            Self::Lite => pipeline_meta::PIPELINE_LITE_INPUTS,
+            Self::Med => pipeline_meta::PIPELINE_MED_INPUTS,
+            Self::Heavy => pipeline_meta::PIPELINE_HEAVY_INPUTS,
+            Self::Fused => pipeline_meta::PIPELINE_FUSED_INPUTS,
+        }
+    }
+
+    fn frame_input(self) -> &'static str {
+        if self == Self::Fused {
+            "raw_frame"
+        } else {
+            "raw_input_packed_block_frame"
+        }
+    }
+
+    #[cfg(test)]
+    fn outputs(self) -> &'static [&'static str] {
+        match self {
+            Self::Lite => pipeline_meta::PIPELINE_LITE_OUTPUTS,
+            Self::Med => pipeline_meta::PIPELINE_MED_OUTPUTS,
+            Self::Heavy => pipeline_meta::PIPELINE_HEAVY_OUTPUTS,
+            Self::Fused => pipeline_meta::PIPELINE_FUSED_OUTPUTS,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TensorSpec {
+    dims: Vec<i64>,
+    f32_values: Vec<f32>,
+    int_values: Vec<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct Inputs {
+    canonical_by_key: HashMap<String, String>,
+    specs: HashMap<String, TensorSpec>,
+}
+
+impl Inputs {
+    fn from_blocks(blocks: &[Box<dyn IspBlock>], kind: PipelineKind) -> IspResult<Self> {
+        let input_names = kind.inputs();
+        let mut canonical_by_key = HashMap::new();
+        for name in input_names {
+            canonical_by_key.insert(tensor_key(name), (*name).to_string());
+        }
+
+        let mut declared = HashMap::new();
+        let mut defaults = HashMap::new();
+        for block in blocks {
+            for (name, elem_type, dims) in block.extra_inputs() {
+                declared.insert(tensor_key(&name), (elem_type, dims));
+            }
+            for (name, bytes) in block.extra_input_defaults() {
+                defaults.insert(tensor_key(&name), bytes);
+            }
+        }
+
+        let mut specs = HashMap::new();
+        for name in input_names {
+            if *name == kind.frame_input() {
+                continue;
+            }
+            let key = tensor_key(name);
+            let (elem_type, dims) = declared.remove(&key).ok_or_else(|| {
+                IspError::Unsupported(format!(
+                    "Burn {} graph input `{name}` is not declared by the primitive block chain",
+                    kind.label()
+                ))
+            })?;
+            specs.insert(
+                (*name).to_string(),
+                decode_spec(elem_type, &dims, defaults.get(&key))?,
+            );
+        }
+
+        Ok(Self {
+            canonical_by_key,
+            specs,
+        })
+    }
+
+    fn spec(&self, name: &str) -> IspResult<&TensorSpec> {
+        let canonical = self
+            .canonical_by_key
+            .get(&tensor_key(name))
+            .ok_or_else(|| {
+                IspError::Unsupported(format!(
+                    "Burn pipeline tensor `{name}` is not part of the generated graph"
+                ))
+            })?;
+        self.specs.get(canonical).ok_or_else(|| {
+            IspError::Unsupported(format!(
+                "Burn pipeline tensor `{name}` has no runtime value"
+            ))
+        })
+    }
+
+    fn has(&self, name: &str) -> bool {
+        let key = tensor_key(name);
+        self.canonical_by_key
+            .get(&key)
+            .is_some_and(|canonical| self.specs.contains_key(canonical))
+    }
+
+    fn set_f32(&mut self, name: &str, values: &[f32]) {
+        self.set_values(name, values.to_vec(), Vec::new(), None);
+    }
+
+    fn set_f32_shaped(&mut self, name: &str, values: &[f32], dims: &[i64]) {
+        self.set_values(name, values.to_vec(), Vec::new(), Some(dims.to_vec()));
+    }
+
+    fn set_values(
+        &mut self,
+        name: &str,
+        f32_values: Vec<f32>,
+        int_values: Vec<i64>,
+        dims: Option<Vec<i64>>,
+    ) {
+        let Some(canonical) = self.canonical_by_key.get(&tensor_key(name)).cloned() else {
+            return;
+        };
+        let Some(spec) = self.specs.get_mut(&canonical) else {
+            return;
+        };
+        spec.f32_values = f32_values;
+        spec.int_values = int_values;
+        if let Some(dims) = dims {
+            spec.dims = dims;
+        }
+    }
+
+    fn scalar(&self, name: &str) -> IspResult<f32> {
+        let spec = self.spec(name)?;
+        if !spec.int_values.is_empty() {
+            return Err(IspError::Unsupported(format!(
+                "Burn pipeline scalar `{name}` was bound as an integer tensor"
+            )));
+        }
+        spec.f32_values.first().copied().ok_or_else(|| {
+            IspError::Unsupported(format!("Burn pipeline scalar `{name}` has no value"))
+        })
+    }
+}
+
+struct RuntimeInputs<'a> {
+    inputs: &'a Inputs,
+    device: &'a Device,
+}
+
+impl RuntimeInputs<'_> {
+    fn scalar(&self, name: &str) -> IspResult<f32> {
+        self.inputs.scalar(name)
+    }
+
+    fn f32<const D: usize>(&self, name: &str) -> IspResult<Tensor<D>> {
+        let spec = self.inputs.spec(name)?;
+        if !spec.int_values.is_empty() {
+            return Err(IspError::Unsupported(format!(
+                "Burn pipeline tensor `{name}` was bound as an integer tensor"
+            )));
+        }
+        let dims = shape::<D>(&spec.dims, spec.f32_values.len())?;
+        Ok(Tensor::from_data(
+            TensorData::new(spec.f32_values.clone(), dims),
+            self.device,
+        ))
+    }
+
+    fn i32<const D: usize>(&self, name: &str) -> IspResult<Tensor<D, Int>> {
+        let spec = self.inputs.spec(name)?;
+        if !spec.f32_values.is_empty() {
+            return Err(IspError::Unsupported(format!(
+                "Burn pipeline tensor `{name}` was bound as a float tensor"
+            )));
+        }
+        let dims = shape::<D>(&spec.dims, spec.int_values.len())?;
+        Ok(Tensor::from_data(
+            TensorData::new(spec.int_values.clone(), dims),
+            self.device,
+        ))
+    }
+}
+
+fn tensor_key(name: &str) -> String {
+    name.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(|character| character.to_lowercase())
+        .collect()
+}
+
+fn decode_spec(elem_type: i64, dims: &[i64], bytes: Option<&Vec<u8>>) -> IspResult<TensorSpec> {
+    let count = dims.iter().map(|dim| (*dim).max(1)).product::<i64>().max(1) as usize;
+    let mut spec = TensorSpec {
+        dims: dims.to_vec(),
+        f32_values: Vec::new(),
+        int_values: Vec::new(),
+    };
+    let empty = bytes.is_none_or(|bytes| bytes.is_empty());
+    match elem_type {
+        1 => {
+            if empty {
+                spec.f32_values = vec![0.0; count];
+            } else {
+                let bytes = bytes.expect("non-empty");
+                if !bytes.len().is_multiple_of(4) {
+                    return Err(IspError::Unsupported(format!(
+                        "Burn tensor default has {} bytes, not a multiple of f32",
+                        bytes.len()
+                    )));
+                }
+                spec.f32_values = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| f32::from_le_bytes(*chunk))
+                    .collect();
+            }
+        }
+        6 | 7 => {
+            let width = if elem_type == 6 { 4 } else { 8 };
+            if empty {
+                spec.int_values = vec![0; count];
+            } else {
+                let bytes = bytes.expect("non-empty");
+                if !bytes.len().is_multiple_of(width) {
+                    return Err(IspError::Unsupported(format!(
+                        "Burn tensor default has {} bytes, not a multiple of {width}",
+                        bytes.len()
+                    )));
+                }
+                spec.int_values = bytes
+                    .chunks_exact(width)
+                    .map(|chunk| {
+                        if width == 4 {
+                            i64::from(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                        } else {
+                            i64::from_le_bytes([
+                                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5],
+                                chunk[6], chunk[7],
+                            ])
+                        }
+                    })
+                    .collect();
+            }
+        }
+        other => {
+            return Err(IspError::Unsupported(format!(
+                "Burn pipeline does not support ONNX element type {other} in extra inputs"
+            )));
+        }
+    }
+    Ok(spec)
+}
+
+fn shape<const D: usize>(dims: &[i64], len: usize) -> IspResult<[usize; D]> {
+    let mut shape = [1usize; D];
+    for (index, dim) in dims.iter().rev().take(D).enumerate() {
+        shape[D - 1 - index] = (*dim).max(1) as usize;
+    }
+    if dims.is_empty() && len > 1 {
+        shape[D - 1] = len;
+    }
+    let elements = shape.iter().product::<usize>();
+    if elements != len {
+        return Err(IspError::Unsupported(format!(
+            "Burn tensor has {len} values but shape {shape:?} needs {elements}"
+        )));
+    }
+    Ok(shape)
+}
+
+fn chain_ids(head: &dyn IspBlock, aux: &[Box<dyn IspBlock>]) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut current = Some(head);
+    while let Some(block) = current {
+        ids.push(block.id().to_string());
+        current = block.next().map(|next| next.as_ref());
+    }
+    ids.extend(aux.iter().map(|block| block.id().to_string()));
+    ids
+}
+
+fn canonical_blocks(kind: PipelineKind) -> Vec<Box<dyn IspBlock>> {
+    let profile = kind.profile();
+    let mut blocks = profile.build_blocks(64, 64, 0);
+    blocks.extend(profile.build_aux_blocks(64, 64));
+    for block in &mut blocks {
+        block.set_opset_mode(BlockOpsetMode::Primitive);
+    }
+    blocks
+}
+
+fn detect_kind(head: &dyn IspBlock, aux: &[Box<dyn IspBlock>]) -> IspResult<PipelineKind> {
+    let actual = chain_ids(head, aux);
+    for kind in PipelineKind::ALL {
+        let blocks = canonical_blocks(kind);
+        let expected = chain_ids(blocks[0].as_ref(), &blocks[1..]);
+        if expected == actual {
+            return Ok(kind);
+        }
+    }
+    Err(IspError::Unsupported(format!(
+        "Burn engine only supports the LITE, MED, HEAVY and FUSED primitive profile chains; got [{}]",
+        actual.join(", ")
+    )))
+}
+
+enum PipelineModel {
+    Lite(pipeline_lite::Model),
+    Med(pipeline_med::Model),
+    Heavy(pipeline_heavy::Model),
+    Fused(pipeline_fused::Model),
+}
+
+pub(crate) struct BurnPipeline {
+    device: Device,
+    inputs: Inputs,
+    model: PipelineModel,
+}
+
+struct RuntimeContext {
+    bayer_pattern: i32,
+    sensor_max: f32,
+    blc_values: Option<[f32; 4]>,
+    width: u32,
+    height: u32,
+    isp_tone: IspToneParams,
+    isp_saturation: f32,
+    isp_sharpen: f32,
+    bayer: [f32; 4],
+    ccm: [f32; 9],
+    exposure: f32,
+    lsc_strength: f32,
+    ldci_strength: f32,
+}
+
+pub(crate) struct PipelineOutput {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+    pub float_data: Option<Vec<f32>>,
+    pub external: Option<ExternalBuffer>,
+    pub calibration: Option<[f32; 24]>,
+    pub channel_means: Option<[f32; 3]>,
+    pub tone_stats: Option<[f32; 6]>,
+    pub histogram: Option<[f32; 16]>,
+    pub zone_stats: Option<Vec<f32>>,
+}
+
+struct OutputTensors {
+    calibration: Tensor<2>,
+    zone: Tensor<4>,
+    channel: Tensor<2>,
+    tone: Option<Tensor<1>>,
+    histogram: Option<Tensor<1>>,
+}
+
+impl BurnPipeline {
+    pub(crate) fn new(
+        head: &dyn IspBlock,
+        aux: &[Box<dyn IspBlock>],
+        device: Device,
+        opset_version: i64,
+    ) -> IspResult<Self> {
+        if opset_version != 21 {
+            return Err(IspError::Unsupported(format!(
+                "Burn pipeline models are generated for opset 21, got {opset_version}"
+            )));
+        }
+        let kind = detect_kind(head, aux)?;
+        let mut chain: Vec<&dyn IspBlock> = Vec::new();
+        let mut current = Some(head);
+        while let Some(block) = current {
+            chain.push(block);
+            current = block.next().map(|next| next.as_ref());
+        }
+        chain.extend(aux.iter().map(|block| block.as_ref()));
+        if chain
+            .iter()
+            .any(|block| block.opset_mode() != BlockOpsetMode::Primitive)
+        {
+            return Err(IspError::Unsupported(
+                "Burn pixel pipeline requires every block to emit primitive ONNX ops; custom or MNN opsets are not supported"
+                    .into(),
+            ));
+        }
+        let blocks = canonical_blocks(kind);
+        let inputs = Inputs::from_blocks(&blocks, kind)?;
+        let model = match kind {
+            PipelineKind::Lite => PipelineModel::Lite(pipeline_lite::Model::from_embedded(&device)),
+            PipelineKind::Med => PipelineModel::Med(pipeline_med::Model::from_embedded(&device)),
+            PipelineKind::Heavy => {
+                PipelineModel::Heavy(pipeline_heavy::Model::from_embedded(&device))
+            }
+            PipelineKind::Fused => {
+                PipelineModel::Fused(pipeline_fused::Model::from_embedded(&device))
+            }
+        };
+        Ok(Self {
+            device,
+            inputs,
+            model,
+        })
+    }
+
+    pub(crate) fn run(
+        &self,
+        params: &ProcessParams<'_>,
+        isp_params: &IspParams,
+        controller: &Mutex<IspController>,
+    ) -> IspResult<PipelineOutput> {
+        if params.input_ahb.is_some() && params.input_buffer.is_none() {
+            return Err(IspError::Unsupported(
+                "Burn engine cannot read an AHardwareBuffer input without a mapped input_buffer"
+                    .into(),
+            ));
+        }
+        if params.output_ahb.is_some() && params.output_buffer.is_none() {
+            return Err(IspError::Unsupported(
+                "Burn engine cannot write an AHardwareBuffer output without a mapped output_buffer"
+                    .into(),
+            ));
+        }
+        if params.warp_grid.is_some() || params.warp_shading.is_some() {
+            return Err(IspError::Unsupported(
+                "Burn primitive pipeline graph has no WarpGrid inputs; use the GDC warp block with MNN"
+                    .into(),
+            ));
+        }
+
+        let context = self.context(params, isp_params, controller)?;
+        let mut inputs = self.inputs.clone();
+        apply_runtime_inputs(&mut inputs, &context);
+
+        let frame = self.frame_tensor(params)?;
+        let runtime = RuntimeInputs {
+            inputs: &inputs,
+            device: &self.device,
+        };
+        let (tensors, rgb) = match &self.model {
+            PipelineModel::Lite(model) => {
+                let (calibration, rgb, zone, channel) = model.forward(
+                    frame,
+                    runtime.f32::<1>("normalize_block_max_val")?,
+                    runtime.f32::<4>("cfa_block_packed_w")?,
+                    runtime.f32::<1>("cfa_block_packed_b")?,
+                    runtime.f32::<4>("blc_block_blc_vals")?,
+                    runtime.scalar("blc_block_zero")?,
+                    runtime.scalar("blc_block_one")?,
+                    runtime.f32::<4>("demosaic_block_w")?,
+                    runtime.f32::<1>("demosaic_block_b")?,
+                    runtime.f32::<4>("ccmblock_ccm_matrix")?,
+                    runtime.f32::<1>("ccmblock_ccm_bias")?,
+                    runtime.scalar("ccm_block_ccm_zero")?,
+                    runtime.scalar("ccm_block_ccm_one")?,
+                    runtime.f32::<1>("tone_block_contrast")?,
+                    runtime.f32::<1>("tone_block_brightness")?,
+                    runtime.f32::<1>("tone_block_exposure")?,
+                    runtime.scalar("tone_block_zero")?,
+                    runtime.scalar("tone_block_one")?,
+                    runtime.f32::<1>("tone_block_inv_gamma")?,
+                    runtime.scalar("calibration_block_eps")?,
+                );
+                (
+                    OutputTensors {
+                        calibration,
+                        zone,
+                        channel,
+                        tone: None,
+                        histogram: None,
+                    },
+                    rgb,
+                )
+            }
+            PipelineModel::Med(model) => {
+                let (calibration, rgb, zone, channel, tone_stats) = model.forward(
+                    frame,
+                    runtime.f32::<1>("normalize_block_max_val")?,
+                    runtime.f32::<4>("cfa_block_packed_w")?,
+                    runtime.f32::<1>("cfa_block_packed_b")?,
+                    runtime.f32::<4>("blc_block_dpc_blc_vals")?,
+                    runtime.scalar("blc_block_dpc_zero")?,
+                    runtime.scalar("blc_block_dpc_one")?,
+                    runtime.f32::<4>("blc_block_blc_vals")?,
+                    runtime.scalar("blc_block_zero")?,
+                    runtime.scalar("blc_block_one")?,
+                    runtime.f32::<4>("demosaic_block_w")?,
+                    runtime.f32::<1>("demosaic_block_b")?,
+                    runtime.f32::<4>("ccmblock_ccm_matrix")?,
+                    runtime.f32::<1>("ccmblock_ccm_bias")?,
+                    runtime.scalar("ccm_block_ccm_zero")?,
+                    runtime.scalar("ccm_block_ccm_one")?,
+                    runtime.f32::<1>("tone_block_contrast")?,
+                    runtime.f32::<1>("tone_block_brightness")?,
+                    runtime.f32::<1>("tone_block_exposure")?,
+                    runtime.scalar("tone_block_zero")?,
+                    runtime.scalar("tone_block_one")?,
+                    runtime.f32::<1>("tone_block_inv_gamma")?,
+                    runtime.f32::<4>("ee_block_kernel_ee")?,
+                    runtime.f32::<1>("ee_block_bias_ee")?,
+                    runtime.f32::<4>("saturation_scale")?,
+                    runtime.f32::<4>("tone_stats_block_luma_w")?,
+                    runtime.f32::<1>("tone_stats_block_luma_b")?,
+                    runtime.scalar("tone_stats_block_clip_thresh")?,
+                    runtime.scalar("tone_stats_block_shadow_thresh")?,
+                    runtime.scalar("calibration_block_eps")?,
+                );
+                (
+                    OutputTensors {
+                        calibration,
+                        zone,
+                        channel,
+                        tone: Some(tone_stats),
+                        histogram: None,
+                    },
+                    rgb,
+                )
+            }
+            PipelineModel::Heavy(model) => {
+                let (calibration, rgb, zone, channel, tone_stats, histogram) = model.forward(
+                    frame,
+                    runtime.f32::<1>("normalize_block_max_val")?,
+                    runtime.f32::<4>("cfa_block_packed_w")?,
+                    runtime.f32::<1>("cfa_block_packed_b")?,
+                    runtime.f32::<4>("blc_block_dpc_blc_vals")?,
+                    runtime.scalar("blc_block_dpc_zero")?,
+                    runtime.scalar("blc_block_dpc_one")?,
+                    runtime.f32::<4>("blc_block_blc_vals")?,
+                    runtime.scalar("blc_block_zero")?,
+                    runtime.scalar("blc_block_one")?,
+                    runtime.f32::<4>("vignetting_lsc_gain_map")?,
+                    runtime.f32::<4>("demosaic_block_w")?,
+                    runtime.f32::<1>("demosaic_block_b")?,
+                    runtime.f32::<4>("ccmblock_ccm_matrix")?,
+                    runtime.f32::<1>("ccmblock_ccm_bias")?,
+                    runtime.scalar("ccm_block_ccm_zero")?,
+                    runtime.scalar("ccm_block_ccm_one")?,
+                    runtime.f32::<1>("tone_block_contrast")?,
+                    runtime.f32::<1>("tone_block_brightness")?,
+                    runtime.f32::<1>("tone_block_exposure")?,
+                    runtime.scalar("tone_block_zero")?,
+                    runtime.scalar("tone_block_one")?,
+                    runtime.f32::<1>("tone_block_inv_gamma")?,
+                    runtime.f32::<4>("fcs_block_gain")?,
+                    runtime.f32::<4>("fcs_block_bias")?,
+                    runtime.f32::<1>("ldci_block_strength")?,
+                    runtime.f32::<4>("ee_block_kernel_ee")?,
+                    runtime.f32::<1>("ee_block_bias_ee")?,
+                    runtime.f32::<4>("vignetting_gain_map")?,
+                    runtime.f32::<1>("sharpen_strength")?,
+                    runtime.f32::<4>("tone_stats_block_luma_w")?,
+                    runtime.f32::<1>("tone_stats_block_luma_b")?,
+                    runtime.scalar("tone_stats_block_clip_thresh")?,
+                    runtime.scalar("tone_stats_block_shadow_thresh")?,
+                    runtime.f32::<4>("coarse_histogram_block_luma_w")?,
+                    runtime.f32::<1>("coarse_histogram_block_luma_b")?,
+                    runtime.scalar("coarse_histogram_block_e1")?,
+                    runtime.scalar("coarse_histogram_block_e2")?,
+                    runtime.scalar("coarse_histogram_block_e3")?,
+                    runtime.scalar("coarse_histogram_block_e4")?,
+                    runtime.scalar("coarse_histogram_block_e5")?,
+                    runtime.scalar("coarse_histogram_block_e6")?,
+                    runtime.scalar("coarse_histogram_block_e7")?,
+                    runtime.scalar("coarse_histogram_block_e8")?,
+                    runtime.scalar("coarse_histogram_block_e9")?,
+                    runtime.scalar("coarse_histogram_block_e10")?,
+                    runtime.scalar("coarse_histogram_block_e11")?,
+                    runtime.scalar("coarse_histogram_block_e12")?,
+                    runtime.scalar("coarse_histogram_block_e13")?,
+                    runtime.scalar("coarse_histogram_block_e14")?,
+                    runtime.scalar("coarse_histogram_block_e15")?,
+                    runtime.i32::<1>("coarse_histogram_block_axis")?,
+                    runtime.scalar("calibration_block_eps")?,
+                );
+                (
+                    OutputTensors {
+                        calibration,
+                        zone,
+                        channel,
+                        tone: Some(tone_stats),
+                        histogram: Some(histogram),
+                    },
+                    rgb,
+                )
+            }
+            PipelineModel::Fused(model) => {
+                let (calibration, rgb, zone, channel, tone_stats, histogram) = model.forward(
+                    frame,
+                    runtime.f32::<4>("isp_unpack32_blc_blc_vals")?,
+                    runtime.f32::<1>("isp_unpack32_blc_max_val")?,
+                    runtime.f32::<4>("isp_unpack32_blc_cfa_w")?,
+                    runtime.f32::<1>("isp_unpack32_blc_cfa_b")?,
+                    runtime.f32::<4>("demosaicccmblock_w")?,
+                    runtime.f32::<1>("demosaicccmblock_b")?,
+                    runtime.scalar("demosaic_ccm_block_zero")?,
+                    runtime.scalar("demosaic_ccm_block_one")?,
+                    runtime.f32::<1>("tone_block_contrast")?,
+                    runtime.f32::<1>("tone_block_brightness")?,
+                    runtime.f32::<1>("tone_block_exposure")?,
+                    runtime.scalar("tone_block_zero")?,
+                    runtime.scalar("tone_block_one")?,
+                    runtime.f32::<1>("tone_block_inv_gamma")?,
+                    runtime.f32::<4>("ee_block_kernel_ee")?,
+                    runtime.f32::<1>("ee_block_bias_ee")?,
+                    runtime.f32::<4>("saturation_scale")?,
+                    runtime.f32::<4>("tone_stats_block_luma_w")?,
+                    runtime.f32::<1>("tone_stats_block_luma_b")?,
+                    runtime.scalar("tone_stats_block_clip_thresh")?,
+                    runtime.scalar("tone_stats_block_shadow_thresh")?,
+                    runtime.f32::<4>("coarse_histogram_block_luma_w")?,
+                    runtime.f32::<1>("coarse_histogram_block_luma_b")?,
+                    runtime.scalar("coarse_histogram_block_e1")?,
+                    runtime.scalar("coarse_histogram_block_e2")?,
+                    runtime.scalar("coarse_histogram_block_e3")?,
+                    runtime.scalar("coarse_histogram_block_e4")?,
+                    runtime.scalar("coarse_histogram_block_e5")?,
+                    runtime.scalar("coarse_histogram_block_e6")?,
+                    runtime.scalar("coarse_histogram_block_e7")?,
+                    runtime.scalar("coarse_histogram_block_e8")?,
+                    runtime.scalar("coarse_histogram_block_e9")?,
+                    runtime.scalar("coarse_histogram_block_e10")?,
+                    runtime.scalar("coarse_histogram_block_e11")?,
+                    runtime.scalar("coarse_histogram_block_e12")?,
+                    runtime.scalar("coarse_histogram_block_e13")?,
+                    runtime.scalar("coarse_histogram_block_e14")?,
+                    runtime.scalar("coarse_histogram_block_e15")?,
+                    runtime.i32::<1>("coarse_histogram_block_axis")?,
+                    runtime.scalar("calibration_block_eps")?,
+                );
+                (
+                    OutputTensors {
+                        calibration,
+                        zone,
+                        channel,
+                        tone: Some(tone_stats),
+                        histogram: Some(histogram),
+                    },
+                    rgb,
+                )
+            }
+        };
+
+        self.decode(tensors, rgb, params)
+    }
+
+    fn context(
+        &self,
+        params: &ProcessParams<'_>,
+        isp_params: &IspParams,
+        controller: &Mutex<IspController>,
+    ) -> IspResult<RuntimeContext> {
+        let (ctrl_ccm, ctrl_awb, exposure, lsc_strength) = {
+            let state = controller.lock().map_err(|_| {
+                IspError::Config("Burn controller mutex poisoned while feeding tensors".into())
+            })?;
+            (
+                state.get_ccm(),
+                state.get_awb_gains(),
+                state.get_effective_exposure_gain(),
+                state.get_lsc_strength(),
+            )
+        };
+        let awb = params.awb_gains.unwrap_or(ctrl_awb);
+        let bayer = params
+            .bayer_gains
+            .unwrap_or_else(|| gains_by_plane(&awb, params.bayer_pattern));
+        Ok(RuntimeContext {
+            bayer_pattern: params.bayer_pattern,
+            sensor_max: params.sensor_max,
+            blc_values: params.blc_values,
+            width: params.width,
+            height: params.height,
+            isp_tone: isp_params.tone.clone(),
+            isp_saturation: isp_params.saturation.factor,
+            isp_sharpen: isp_params.sharpen.amount,
+            bayer,
+            ccm: params.ccm_matrix.unwrap_or(ctrl_ccm),
+            exposure,
+            lsc_strength,
+            ldci_strength: isp_params.sharpen.radius.max(0.1),
+        })
+    }
+
+    fn frame_tensor(&self, params: &ProcessParams<'_>) -> IspResult<Tensor<4, Int>> {
+        if params.width == 0 || params.height == 0 || !params.width.is_multiple_of(2) {
+            return Err(IspError::Unsupported(format!(
+                "Burn pipeline needs even, non-zero frame dimensions; got {}x{}",
+                params.width, params.height
+            )));
+        }
+        let stride = params.stride_width.max(params.width);
+        let row_bytes = stride as usize * 2;
+        let needed = row_bytes * params.height as usize;
+        let bytes = if let Some((ptr, len)) = params.input_buffer {
+            if ptr.is_null() || len < needed {
+                return Err(IspError::Unsupported(format!(
+                    "Burn input_buffer is {len} bytes (needs {needed})"
+                )));
+            }
+            unsafe { std::slice::from_raw_parts(ptr, needed) }
+        } else {
+            if params.buf.len() < needed {
+                return Err(IspError::Unsupported(format!(
+                    "Burn frame buffer is {} bytes (needs {needed})",
+                    params.buf.len()
+                )));
+            }
+            &params.buf[..needed]
+        };
+
+        let width = params.width as usize;
+        let height = params.height as usize;
+        let half_width = width / 2;
+        let mut even = Vec::with_capacity(height * half_width);
+        let mut odd = Vec::with_capacity(height * half_width);
+        for row in bytes.chunks_exact(row_bytes).take(height) {
+            for (x, pixel) in row[..width * 2].as_chunks::<2>().0.iter().enumerate() {
+                let value = i32::from(u16::from_le_bytes(*pixel));
+                if x % 2 == 0 {
+                    even.push(value);
+                } else {
+                    odd.push(value);
+                }
+            }
+        }
+        even.extend(odd);
+        Ok(Tensor::from_data(
+            TensorData::new(even, [1, 2, height, half_width]),
+            &self.device,
+        ))
+    }
+
+    fn decode(
+        &self,
+        tensors: OutputTensors,
+        rgb: Tensor<4>,
+        params: &ProcessParams<'_>,
+    ) -> IspResult<PipelineOutput> {
+        let calibration_values = tensor_f32(tensors.calibration, 24)?;
+        let mut calibration = [0.0f32; 24];
+        let n = calibration_values.len().min(24);
+        calibration[..n].copy_from_slice(&calibration_values[..n]);
+
+        let (channel_dims, channel_values) = tensor_values(tensors.channel)?;
+        let channel_means = match channel_values.len() {
+            3 => Some([channel_values[0], channel_values[1], channel_values[2]]),
+            4 => Some(planes_to_rgb(
+                &[
+                    channel_values[0],
+                    channel_values[1],
+                    channel_values[2],
+                    channel_values[3],
+                ],
+                params.bayer_pattern,
+            )),
+            other => {
+                return Err(IspError::Unsupported(format!(
+                    "Burn channel-means output has {other} values (expected 3 or 4); dims {channel_dims:?}"
+                )));
+            }
+        };
+
+        let (zone_dims, zone_values) = tensor_values(tensors.zone)?;
+        if zone_dims.len() != 4 || zone_dims[1] < 3 {
+            return Err(IspError::Unsupported(format!(
+                "Burn zone-stats output has unexpected shape {zone_dims:?}"
+            )));
+        }
+        let rows = zone_dims[2];
+        let cols = zone_dims[3];
+        let zones = rows * cols;
+        if zone_values.len() < zones * 3 {
+            return Err(IspError::Unsupported(format!(
+                "Burn zone-stats output has {} values, needs {}",
+                zone_values.len(),
+                zones * 3
+            )));
+        }
+        let mut zone_stats = Vec::with_capacity(zones * 3);
+        for zone in 0..zones {
+            zone_stats.push(zone_values[zone * 3]);
+            zone_stats.push(zone_values[zone * 3 + 1]);
+            zone_stats.push(zone_values[zone * 3 + 2]);
+        }
+
+        let tone_stats = match tensors.tone {
+            Some(tensor) => {
+                let values = tensor_f32(tensor, 6)?;
+                let mut stats = [0.0f32; 6];
+                let n = values.len().min(6);
+                stats[..n].copy_from_slice(&values[..n]);
+                Some(stats)
+            }
+            None => None,
+        };
+        let histogram = match tensors.histogram {
+            Some(tensor) => {
+                let values = tensor_f32(tensor, 16)?;
+                let mut bins = [0.0f32; 16];
+                let n = values.len().min(16);
+                bins[..n].copy_from_slice(&values[..n]);
+                Some(bins)
+            }
+            None => None,
+        };
+
+        let (data, float_data, width, height) = decode_rgb(rgb, params.output_format)?;
+        let external = match params.output_buffer {
+            Some((ptr, len)) => {
+                if ptr.is_null() || len < data.len() {
+                    return Err(IspError::Unsupported(format!(
+                        "Burn output_buffer is {len} bytes (needs {})",
+                        data.len()
+                    )));
+                }
+                if !data.is_empty() {
+                    // SAFETY: the caller owns and keeps `output_buffer` alive
+                    // for the returned frame's lifetime (same contract as MNN).
+                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+                }
+                Some(ExternalBuffer {
+                    ptr,
+                    len: data.len(),
+                })
+            }
+            None => None,
+        };
+
+        Ok(PipelineOutput {
+            width: width as u32,
+            height: height as u32,
+            data,
+            float_data,
+            external,
+            calibration: Some(calibration),
+            channel_means,
+            tone_stats,
+            histogram,
+            zone_stats: Some(zone_stats),
+        })
+    }
+}
+
+fn tensor_values<const D: usize>(tensor: Tensor<D>) -> IspResult<(Vec<usize>, Vec<f32>)> {
+    let dims = tensor.dims().to_vec();
+    let data = tensor.into_data();
+    let values = data
+        .as_slice::<f32>()
+        .map_err(|error| IspError::Unsupported(format!("Burn stats tensor is not f32: {error}")))?;
+    Ok((dims, values.to_vec()))
+}
+
+fn tensor_f32<const D: usize>(tensor: Tensor<D>, max: usize) -> IspResult<Vec<f32>> {
+    let (_, values) = tensor_values(tensor)?;
+    Ok(values.into_iter().take(max).collect())
+}
+
+type DecodedRgb = (Vec<u8>, Option<Vec<f32>>, usize, usize);
+
+fn decode_rgb(tensor: Tensor<4>, format: OutputFormat) -> IspResult<DecodedRgb> {
+    let dims = tensor.dims().to_vec();
+    let data = tensor.into_data();
+    let values = data.as_slice::<f32>().map_err(|error| {
+        IspError::Unsupported(format!("Burn RGB pipeline output is not f32: {error}"))
+    })?;
+    if dims.len() != 4 || dims[0] != 1 || dims[1] != 3 {
+        return Err(IspError::Unsupported(format!(
+            "Burn RGB pipeline output has unexpected shape {dims:?}; expected [1,3,H,W]"
+        )));
+    }
+    let height = dims[2];
+    let width = dims[3];
+    let plane = height * width;
+    if values.len() < plane * 3 {
+        return Err(IspError::Unsupported(format!(
+            "Burn RGB output has {} values, needs {}",
+            values.len(),
+            plane * 3
+        )));
+    }
+    let r = &values[..plane];
+    let g = &values[plane..plane * 2];
+    let b = &values[plane * 2..plane * 3];
+    let mut bytes = Vec::new();
+    let mut floats = None;
+
+    match format {
+        OutputFormat::FloatRgb => {
+            bytes.reserve(values.len() * 4);
+            for value in values {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            floats = Some(values.to_vec());
+        }
+        OutputFormat::FloatBgra => {
+            let mut planar = Vec::with_capacity(plane * 4);
+            planar.extend(b.iter().map(|value| value * 255.0));
+            planar.extend(g.iter().map(|value| value * 255.0));
+            planar.extend(r.iter().map(|value| value * 255.0));
+            planar.extend(std::iter::repeat_n(255.0, plane));
+            bytes.reserve(planar.len() * 4);
+            for value in &planar {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            floats = Some(planar);
+        }
+        OutputFormat::Float16Rgb => {
+            let planar: Vec<f32> = values.iter().map(|value| value * 255.0).collect();
+            bytes.reserve(planar.len() * 2);
+            for value in &planar {
+                bytes.extend_from_slice(&f32_to_f16(*value).to_le_bytes());
+            }
+            floats = Some(planar);
+        }
+        OutputFormat::Float16Bgra => {
+            let mut planar = Vec::with_capacity(plane * 4);
+            planar.extend(b.iter().map(|value| value * 255.0));
+            planar.extend(g.iter().map(|value| value * 255.0));
+            planar.extend(r.iter().map(|value| value * 255.0));
+            planar.extend(std::iter::repeat_n(255.0, plane));
+            bytes.reserve(planar.len() * 2);
+            for value in &planar {
+                bytes.extend_from_slice(&f32_to_f16(*value).to_le_bytes());
+            }
+            floats = Some(planar);
+        }
+        OutputFormat::PackedRgb => {
+            bytes.reserve((width / 2) * height * 4);
+            for row in 0..height {
+                for x in (0..width).step_by(2) {
+                    let even = row * width + x;
+                    let odd = if x + 1 < width { even + 1 } else { even };
+                    let red = (r[even] * 255.0).clamp(0.0, 255.0) as u32;
+                    let green = (g[even] * 255.0).clamp(0.0, 255.0) as u32;
+                    let blue = (b[odd] * 255.0).clamp(0.0, 255.0) as u32;
+                    let word = red * 65_536 + green * 256 + blue;
+                    bytes.extend_from_slice(&(word as i32).to_le_bytes());
+                }
+            }
+        }
+        OutputFormat::Bgra
+        | OutputFormat::Rgba
+        | OutputFormat::Argb
+        | OutputFormat::Abgr
+        | OutputFormat::Rgb
+        | OutputFormat::Bgr => {
+            let channels = format.channel_count();
+            bytes.reserve(plane * channels);
+            for index in 0..plane {
+                let red = (r[index] * 255.0).clamp(0.0, 255.0) as u8;
+                let green = (g[index] * 255.0).clamp(0.0, 255.0) as u8;
+                let blue = (b[index] * 255.0).clamp(0.0, 255.0) as u8;
+                match format {
+                    OutputFormat::Bgra => bytes.extend_from_slice(&[blue, green, red, 255]),
+                    OutputFormat::Rgba => bytes.extend_from_slice(&[red, green, blue, 255]),
+                    OutputFormat::Argb => bytes.extend_from_slice(&[255, red, green, blue]),
+                    OutputFormat::Abgr => bytes.extend_from_slice(&[255, blue, green, red]),
+                    OutputFormat::Rgb => bytes.extend_from_slice(&[red, green, blue]),
+                    OutputFormat::Bgr => bytes.extend_from_slice(&[blue, green, red]),
+                    _ => unreachable!("float formats handled above"),
+                }
+            }
+        }
+    }
+    Ok((bytes, floats, width, height))
+}
+
+fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = bits & 0x7f_ffff;
+    if exponent <= 0 {
+        if exponent < -10 {
+            return sign;
+        }
+        let shifted = (mantissa | 0x80_0000) >> (14 - exponent);
+        let rounded = ((shifted + 1) >> 1) << 1;
+        return sign | (rounded as u16 >> 1);
+    }
+    if exponent >= 31 {
+        return sign | 0x7c00;
+    }
+    let mut rounded = (mantissa + 0x1000) >> 13;
+    let mut adjusted = exponent;
+    if rounded == 0x800 {
+        rounded = 0;
+        adjusted += 1;
+        if adjusted >= 31 {
+            return sign | 0x7c00;
+        }
+    }
+    sign | (((adjusted as u16) << 10) | rounded as u16)
+}
+
+fn apply_runtime_inputs(inputs: &mut Inputs, context: &RuntimeContext) {
+    let pattern = context.bayer_pattern.clamp(0, 3) as usize;
+    let demo: &[f32; 12] = match pattern {
+        1 => &DEMO_GRBG,
+        2 => &DEMO_GBRG,
+        3 => &DEMO_BGGR,
+        _ => &DEMO_RGGB,
+    };
+    let wb_folded = !inputs.has("BAYERWBBLOCK/BAYER_GAINS");
+    let fused_ccm = inputs.has("DEMOSAICCCMBLOCK/W");
+    let primitive_demosaic = inputs.has("DemosaicBlock/w");
+    let tone_stage = inputs.has("ToneBlock/contrast");
+    let tone = &context.isp_tone;
+
+    for name in BAYER_WB_GAINS_ALIASES {
+        inputs.set_f32(name, &context.bayer);
+    }
+    if fused_ccm {
+        let mut fused = [0.0f32; 12];
+        for i in 0..3 {
+            for j in 0..4 {
+                let mut value = 0.0f32;
+                for k in 0..3 {
+                    value += context.ccm[i * 3 + k] * demo[k * 4 + j];
+                }
+                if wb_folded {
+                    value *= context.bayer[j];
+                }
+                fused[i * 4 + j] = if tone_stage {
+                    value
+                } else {
+                    value * tone.contrast
+                };
+            }
+        }
+        for name in DEMOSAIC_CCM_W_ALIASES {
+            inputs.set_f32(name, &fused);
+        }
+        let bias = if tone_stage {
+            [0.0f32; 3]
+        } else {
+            [tone.brightness; 3]
+        };
+        for name in DEMOSAIC_CCM_B_ALIASES {
+            inputs.set_f32(name, &bias);
+        }
+    }
+
+    let mut demo_wb = *demo;
+    if wb_folded && !fused_ccm {
+        for k in 0..3 {
+            for j in 0..4 {
+                demo_wb[k * 4 + j] *= context.bayer[j];
+            }
+        }
+    }
+    inputs.set_f32("DemosaicBlock/w", &demo_wb);
+    inputs.set_f32("DemosaicBlock/b", &[0.0f32; 3]);
+
+    let mut ccm_matrix = context.ccm;
+    if wb_folded && !fused_ccm && !primitive_demosaic {
+        for i in 0..3 {
+            for k in 0..3 {
+                let mut weighted = 0.0f32;
+                let mut total = 0.0f32;
+                for j in 0..4 {
+                    let weight = demo[k * 4 + j];
+                    weighted += weight * context.bayer[j];
+                    total += weight;
+                }
+                if total > 0.0 {
+                    ccm_matrix[i * 3 + k] *= weighted / total;
+                }
+            }
+        }
+    }
+    for name in ccm_matrix_aliases("ccm") {
+        inputs.set_f32(&name, &ccm_matrix);
+    }
+
+    let ee_kernel: [f32; 27] = [
+        0.0, -0.5, 0.0, -0.5, 3.0, -0.5, 0.0, -0.5, 0.0, //
+        0.0, -0.5, 0.0, -0.5, 3.0, -0.5, 0.0, -0.5, 0.0, //
+        0.0, -0.5, 0.0, -0.5, 3.0, -0.5, 0.0, -0.5, 0.0,
+    ];
+    inputs.set_f32("EeBlock/kernel_ee", &ee_kernel);
+    inputs.set_f32("EeBlock/bias_ee", &[0.0f32; 3]);
+
+    for namespace in [
+        "isp_unpack_blc",
+        "isp_unpack16_blc",
+        "isp_unpack32_blc",
+        "BlcBlock",
+        "BlcBlock_dpc",
+    ] {
+        inputs.set_f32(&format!("{namespace}/bayer_pattern"), &[pattern as f32]);
+        inputs.set_f32(
+            &format!("{namespace}/max_val"),
+            &[context.sensor_max.max(1.0)],
+        );
+    }
+    for name in BAYER_PATTERN_ALIASES {
+        inputs.set_f32(name, &[pattern as f32]);
+    }
+    for name in ISP_WHITE_LEVEL_ALIASES {
+        inputs.set_f32(name, &[context.sensor_max.max(1.0)]);
+    }
+    inputs.set_f32("NormalizeBlock/max_val", &[context.sensor_max.max(1.0)]);
+    if let Some(blc) = context.blc_values {
+        for name in BLC_VALS_ALIASES {
+            inputs.set_f32(name, &blc);
+        }
+    }
+
+    let inv_gamma = if tone.gamma > 0.0 {
+        1.0 / tone.gamma
+    } else {
+        1.0
+    };
+    for name in TONE_INV_GAMMA_ALIASES {
+        inputs.set_f32(name, &[inv_gamma]);
+    }
+    for name in TONE_CONTRAST_ALIASES {
+        inputs.set_f32(name, &[tone.contrast]);
+    }
+    for name in TONE_BRIGHTNESS_ALIASES {
+        inputs.set_f32(name, &[tone.brightness]);
+    }
+    for name in TONE_EXPOSURE_ALIASES {
+        inputs.set_f32(name, &[context.exposure.max(0.05)]);
+    }
+    for name in CLIP_ZERO_ALIASES {
+        inputs.set_f32(name, &[0.0]);
+    }
+    for name in CLIP_ONE_ALIASES {
+        inputs.set_f32(name, &[1.0]);
+    }
+    for namespace in [
+        "BayerWbBlock",
+        "CcmBlock_ccm",
+        "SaturationBlock",
+        "BlcBlock_dpc",
+    ] {
+        inputs.set_f32(&format!("{namespace}/zero"), &[0.0]);
+        inputs.set_f32(&format!("{namespace}/one"), &[1.0]);
+    }
+
+    let sat = context.isp_saturation.clamp(0.0, 2.0);
+    inputs.set_f32("saturation/scale", &[sat; 3]);
+    inputs.set_f32("Sharpen/strength", &[context.isp_sharpen]);
+    inputs.set_f32("LdciBlock/strength", &[context.ldci_strength]);
+    inputs.set_f32(
+        "FcsBlock/gain",
+        &[context.ccm[0], context.ccm[4], context.ccm[8]],
+    );
+    inputs.set_f32("FcsBlock/bias", &[tone.brightness; 3]);
+
+    for (name, channels, scale) in [
+        ("vignetting_lsc/gain_map", 4i64, 2i64),
+        ("vignetting/gain_map", 3i64, 2i64),
+    ] {
+        if !inputs.has(name) {
+            continue;
+        }
+        let gain_height = (context.height() / scale).max(1);
+        let gain_width = (context.width() / scale).max(1);
+        let gain = if context.lsc_strength <= 0.001 {
+            vec![1.0f32; gain_height as usize * gain_width as usize * channels as usize]
+        } else {
+            VignettingBlock::gain_map_channels(
+                gain_height as u32,
+                gain_width as u32,
+                context.lsc_strength,
+                2.0,
+                channels as u32,
+            )
+        };
+        inputs.set_f32_shaped(name, &gain, &[1, channels, gain_height, gain_width]);
+    }
+}
+
+impl RuntimeContext {
+    fn height(&self) -> i64 {
+        self.height as i64
+    }
+
+    fn width(&self) -> i64 {
+        self.width as i64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_isp::blocks::RawInputBlock;
+
+    const WIDTH: u32 = 8;
+    const HEIGHT: u32 = 8;
+
+    fn ndarray() -> Device {
+        #[allow(deprecated)]
+        Device::ndarray()
+    }
+
+    fn raw_frame() -> Vec<u8> {
+        let mut raw = Vec::new();
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let value: u16 = 2000 + (x * 37 + y * 11) as u16;
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        raw
+    }
+
+    fn build_pipeline(kind: PipelineKind) -> BurnPipeline {
+        let mut blocks = canonical_blocks(kind);
+        let head = blocks.remove(0);
+        BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21)
+            .unwrap_or_else(|error| panic!("{} pipeline: {error}", kind.label()))
+    }
+
+    fn process(kind: PipelineKind, format: OutputFormat) -> IspResult<PipelineOutput> {
+        let pipeline = build_pipeline(kind);
+        let raw = raw_frame();
+        let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+        params.sensor_max = 4095.0;
+        params.output_format = format;
+        let controller = Mutex::new(IspController::new());
+        pipeline.run(&params, &IspParams::identity(), &controller)
+    }
+
+    #[test]
+    fn detects_all_supported_profile_chains() {
+        for kind in PipelineKind::ALL {
+            let blocks = canonical_blocks(kind);
+            assert_eq!(detect_kind(blocks[0].as_ref(), &blocks[1..]), Ok(kind));
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_chains_explicitly() {
+        let head = RawInputBlock::new();
+        let error = detect_kind(&head, &[]).expect_err("unsupported chain must fail");
+        assert!(error.to_string().contains("only supports"));
+    }
+
+    #[test]
+    fn rejects_custom_and_mnn_opsets_explicitly() {
+        for mode in [BlockOpsetMode::Custom, BlockOpsetMode::MnnIspMin] {
+            let mut blocks = canonical_blocks(PipelineKind::Lite);
+            for block in &mut blocks {
+                block.set_opset_mode(mode);
+            }
+            let head = blocks.remove(0);
+            let error = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21)
+                .expect_err("non-primitive opset must fail");
+            assert!(error.to_string().contains("primitive ONNX ops"));
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_opset_version() {
+        let mut blocks = canonical_blocks(PipelineKind::Lite);
+        let head = blocks.remove(0);
+        let error = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 20)
+            .expect_err("opset 20 must fail");
+        assert!(error.to_string().contains("opset 21"));
+    }
+
+    #[test]
+    fn generated_metadata_matches_forward_contract() {
+        for (kind, outputs) in [
+            (PipelineKind::Lite, 4),
+            (PipelineKind::Med, 5),
+            (PipelineKind::Heavy, 6),
+            (PipelineKind::Fused, 6),
+        ] {
+            assert_eq!(kind.outputs().len(), outputs);
+            assert!(kind.inputs().contains(&kind.frame_input()));
+        }
+    }
+
+    #[test]
+    fn decodes_every_output_format() {
+        let device = ndarray();
+        let values = vec![0.25f32; 3 * 4 * 4];
+        let tensor = Tensor::from_data(TensorData::new(values, [1, 3, 4, 4]), &device);
+        for format in ALL_OUTPUT_FORMATS {
+            let (bytes, floats, width, height) = decode_rgb(tensor.clone(), format)
+                .unwrap_or_else(|error| panic!("{format:?}: {error}"));
+            assert_eq!((width, height), (4, 4));
+            assert_eq!(bytes.len(), 4 * 4 * format.bytes_per_pixel());
+            assert_eq!(
+                floats.is_some(),
+                format.is_raw_output() && format != OutputFormat::PackedRgb
+            );
+        }
+    }
+
+    #[test]
+    fn processes_every_supported_profile() {
+        for kind in PipelineKind::ALL {
+            let output = process(kind, OutputFormat::Bgra)
+                .unwrap_or_else(|error| panic!("{}: {error}", kind.label()));
+            assert_eq!((output.width, output.height), (WIDTH, HEIGHT));
+            assert_eq!(output.data.len(), WIDTH as usize * HEIGHT as usize * 4);
+            assert!(output.calibration.is_some());
+            assert!(output.channel_means.is_some());
+            assert!(output.zone_stats.is_some());
+            assert_eq!(output.tone_stats.is_some(), kind != PipelineKind::Lite);
+            assert_eq!(
+                output.histogram.is_some(),
+                matches!(kind, PipelineKind::Heavy | PipelineKind::Fused)
+            );
+        }
+    }
+
+    #[test]
+    fn processes_every_output_format() {
+        let raw = raw_frame();
+        for format in ALL_OUTPUT_FORMATS {
+            let pipeline = build_pipeline(PipelineKind::Lite);
+            let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+            params.sensor_max = 4095.0;
+            params.output_format = format;
+            let controller = Mutex::new(IspController::new());
+            let output = pipeline
+                .run(&params, &IspParams::identity(), &controller)
+                .unwrap_or_else(|error| panic!("{format:?}: {error}"));
+            assert_eq!(
+                output.data.len(),
+                WIDTH as usize * HEIGHT as usize * format.bytes_per_pixel()
+            );
+            assert_eq!(
+                output.float_data.is_some(),
+                format.is_raw_output() && format != OutputFormat::PackedRgb
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_warp_runtime_inputs() {
+        let pipeline = build_pipeline(PipelineKind::Lite);
+        let raw = raw_frame();
+        let grid = [0.0f32; 2];
+        let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+        params.warp_grid = Some(&grid);
+        let controller = Mutex::new(IspController::new());
+        let error = pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect_err("warp inputs must fail");
+        assert!(error.to_string().contains("no WarpGrid inputs"));
+    }
+
+    #[test]
+    fn rejects_malformed_tensor_bindings() {
+        assert!(decode_spec(11, &[1], None).is_err());
+        assert!(shape::<2>(&[2, 2, 2], 4).is_err());
+        assert!(shape::<4>(&[1, 3, 2, 2], 16).is_err());
+    }
+}

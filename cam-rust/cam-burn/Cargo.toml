@@ -18,8 +18,9 @@ burn-store = "0.22.1"
 
 [build-dependencies]
 burn-onnx = { version = "0.22.0", optional = true }
+cam-isp = { path = "../cam-isp", optional = true }
 
 [features]
 default = []
-onnx-import = ["dep:burn-onnx"]
+onnx-import = ["dep:burn-onnx", "dep:cam-isp"]
 vulkan = ["burn/vulkan"]

@@ -119,11 +119,17 @@ impl NormalizeBlcUnpack16Cfa {
 
     fn emit_primitive_nodes(&self) -> Vec<Vec<u8>> {
         let ns = self.tensor_ns();
-        // Primitive fallback: Div by sensor_max, Sub BLC, CFA conv.
+        // Primitive fallback: Cast to float, Div by sensor_max, Sub BLC, CFA conv.
         vec![
             Proto::node(
+                "Cast",
+                &[&self.input_source],
+                &[&format!("{}/cast", ns)],
+                &[Proto::attribute_int("to", 1)],
+            ),
+            Proto::node(
                 "Div",
-                &[&self.input_source, &format!("{}/max_val", ns)],
+                &[&format!("{}/cast", ns), &format!("{}/max_val", ns)],
                 &[&format!("{}/norm", ns)],
                 &[],
             ),
@@ -260,14 +266,20 @@ impl IspBlock for NormalizeBlcUnpack16Cfa {
         // Without this, `extra_input_defaults` warns "no tensor in the session",
         // the shader reads unbound memory, and the quad comes back un-normalised
         // (BLC and sensor_max never applied).
-        vec![
+        let mut inputs = vec![
             (format!("{}/blc_vals", ns), 1, vec![1, 4, 1, 1]),
             (format!("{}/max_val", ns), 1, vec![1]),
             (format!("{}/bayer_pattern", ns), 1, vec![1]),
-        ]
+        ];
+        if self.opset_mode() == BlockOpsetMode::Primitive {
+            inputs.push((format!("{}/cfa_w", ns), 1, vec![4, 1, 2, 2]));
+            inputs.push((format!("{}/cfa_b", ns), 1, vec![4]));
+        }
+        inputs
     }
 
     fn extra_input_defaults(&self) -> Vec<(String, Vec<u8>)> {
+        let ns = self.tensor_ns();
         let blc_data: Vec<u8> = self
             .blc_offsets
             .iter()
@@ -275,12 +287,30 @@ impl IspBlock for NormalizeBlcUnpack16Cfa {
             .collect();
         let max_data: Vec<u8> = self.sensor_max.to_le_bytes().to_vec();
         let pattern_data: Vec<u8> = self.bayer_pattern.to_le_bytes().to_vec();
-
-        vec![
-            (format!("{}/blc_vals", self.tensor_ns()), blc_data),
-            (format!("{}/max_val", self.tensor_ns()), max_data),
-            (format!("{}/bayer_pattern", self.tensor_ns()), pattern_data),
-        ]
+        let mut defaults = vec![
+            (format!("{ns}/blc_vals"), blc_data),
+            (format!("{ns}/max_val"), max_data),
+            (format!("{ns}/bayer_pattern"), pattern_data),
+        ];
+        if self.opset_mode() == BlockOpsetMode::Primitive {
+            defaults.push((
+                format!("{ns}/cfa_w"),
+                [
+                    1.0f32, 0.0, 0.0, 0.0, // TL
+                    0.0, 1.0, 0.0, 0.0, // TR
+                    0.0, 0.0, 1.0, 0.0, // BL
+                    0.0, 0.0, 0.0, 1.0, // BR
+                ]
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect(),
+            ));
+            defaults.push((
+                format!("{ns}/cfa_b"),
+                [0.0f32; 4].iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            ));
+        }
+        defaults
     }
 
     fn opset_mode(&self) -> BlockOpsetMode {
