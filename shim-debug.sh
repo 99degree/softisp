@@ -38,6 +38,7 @@ Commands:
   launch         Launch ShimActivity with am start
   ping           Send the control intent's ping command
   cancel         Ask the running pipeline to cancel after in-flight work
+  log            Flush the app's in-memory log ring to /sdcard/download/softisp-app.log
   clean          Ask the app to delete legacy .so files from its private cache
   stop           Ask the app to finish itself (no shell force-stop needed)
   logs           Dump logcat + app log into .tmp/shim-debug and print a tail
@@ -216,6 +217,7 @@ case "$1" in
     launch) do_launch ;;
     ping)   do_control ping ;;
     cancel) do_control cancel ;;
+    log)    do_control log ;;
     clean)  do_control clean ;;
     stop)   do_control stop ;;
     logs)   do_logs ;;
