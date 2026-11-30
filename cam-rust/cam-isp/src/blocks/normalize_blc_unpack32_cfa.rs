@@ -3,10 +3,14 @@
 //! One dispatch replaces `RawInput16Block → UnpackCfaBlock → NormalizeBlock → BlcBlock`
 //! (four blocks) with a single GPU pass. A RAW16 sensor plane is W*H contiguous
 //! u16 samples, which on a little-endian host is exactly W/2 int32 words per row,
-//! so the graph input is `[1,1,H,W/2]` INT32 and the sensor buffer is handed over
-//! verbatim — no host-side split, no widening pass. The shader splits each word
-//! into its two int16 lanes, converts to float, divides by sensor_max, subtracts
-//! BLC, and extracts the Bayer CFA quad — all in one GPU pass.
+//! so the custom-op graph input is `[1,1,H,W/2]` INT32 and the sensor buffer is
+//! handed over verbatim — no host-side split, no widening pass. The shader splits
+//! each word into its two int16 lanes, converts to float, divides by sensor_max,
+//! subtracts BLC, and extracts the Bayer CFA quad — all in one GPU pass.
+//!
+//! The primitive ONNX fallback has no shader to split the packed word, so the
+//! host feeds the two lanes as `[1,2,H,W/2]` INT32 and a 2x1 CFA Conv extracts
+//! the quad. Both forms produce `[1,4,H/2,W/2]` float planes.
 //!
 //! Bindings match the shader in `~/MNN/source/backend/vulkan/buffer/execution/isp_spv/`
 //! and VulkanFuse's universal `isp.*` descriptor map (frame in@3, frame out@4,
@@ -121,11 +125,18 @@ impl NormalizeBlcUnpack32Cfa {
 
     fn emit_primitive_nodes(&self) -> Vec<Vec<u8>> {
         let ns = self.tensor_ns();
-        // Primitive fallback: Div by sensor_max, Sub BLC, CFA conv.
+        // The host splits each packed INT32 word into low/high u16 lanes, so the
+        // primitive CFA Conv is the same 2x1 quad extract as `CfaBlockPacked`.
         vec![
             Proto::node(
+                "Cast",
+                &[&self.input_source],
+                &[&format!("{}/cast", ns)],
+                &[Proto::attribute_int("to", 1)],
+            ),
+            Proto::node(
                 "Div",
-                &[&self.input_source, &format!("{}/max_val", ns)],
+                &[&format!("{}/cast", ns), &format!("{}/max_val", ns)],
                 &[&format!("{}/norm", ns)],
                 &[],
             ),
@@ -144,8 +155,8 @@ impl NormalizeBlcUnpack32Cfa {
                 ],
                 &[&self.frame_tensor],
                 &[
-                    Proto::attribute_ints("kernel_shape", &[2, 2]),
-                    Proto::attribute_ints("strides", &[2, 2]),
+                    Proto::attribute_ints("kernel_shape", &[2, 1]),
+                    Proto::attribute_ints("strides", &[2, 1]),
                     Proto::attribute_ints("pads", &[0, 0, 0, 0]),
                 ],
             ),
@@ -211,31 +222,22 @@ impl IspBlock for NormalizeBlcUnpack32Cfa {
     }
 
     fn input_value_info(&self) -> Option<Vec<u8>> {
-        // `[1,1,H,W/2]` INT32. A RAW16 sensor plane is W*H contiguous u16
-        // samples, which on a little-endian host is exactly W/2 int32 words per
-        // row, so the sensor buffer is the graph input verbatim: no split, no
-        // widen, no per-frame CPU pass. The shader splits each word into its two
-        // int16 lanes and converts to float on the GPU.
-        let dims = match (self.concrete_h, self.concrete_w) {
-            (Some(h), Some(w)) => vec![
-                Proto::tensor_dim_value(1),
-                Proto::tensor_dim_value(1),
-                Proto::tensor_dim_value(h),
-                Proto::tensor_dim_value(w / 2),
-            ],
-            (None, Some(w)) => vec![
-                Proto::tensor_dim_value(1),
-                Proto::tensor_dim_value(1),
-                Proto::tensor_dim_param("H"),
-                Proto::tensor_dim_value(w / 2),
-            ],
-            _ => vec![
-                Proto::tensor_dim_value(1),
-                Proto::tensor_dim_value(1),
-                Proto::tensor_dim_param("H"),
-                Proto::tensor_dim_param("W/2"),
-            ],
+        let channels: i64 = if self.opset_mode() == BlockOpsetMode::Primitive {
+            2
+        } else {
+            1
         };
+        let (height, width) = match (self.concrete_h, self.concrete_w) {
+            (Some(h), Some(w)) => (Proto::tensor_dim_value(h), Proto::tensor_dim_value(w / 2)),
+            (None, Some(w)) => (Proto::tensor_dim_param("H"), Proto::tensor_dim_value(w / 2)),
+            _ => (Proto::tensor_dim_param("H"), Proto::tensor_dim_param("W/2")),
+        };
+        let dims = vec![
+            Proto::tensor_dim_value(1),
+            Proto::tensor_dim_value(channels),
+            height,
+            width,
+        ];
         // elem_type 6 = onnx.TensorProto_DataType_INT32. This field is the ONNX
         // TensorProto enum the converter reads, not MNN's `data_type()` code.
         Some(Proto::value_info(&self.input_source, &dims, 6))
@@ -269,14 +271,20 @@ impl IspBlock for NormalizeBlcUnpack32Cfa {
         // Without this, `extra_input_defaults` warns "no tensor in the session",
         // the shader reads unbound memory, and the quad comes back un-normalised
         // (BLC and sensor_max never applied).
-        vec![
+        let mut inputs = vec![
             (format!("{}/blc_vals", ns), 1, vec![1, 4, 1, 1]),
             (format!("{}/max_val", ns), 1, vec![1]),
             (format!("{}/bayer_pattern", ns), 1, vec![1]),
-        ]
+        ];
+        if self.opset_mode() == BlockOpsetMode::Primitive {
+            inputs.push((format!("{}/cfa_w", ns), 1, vec![4, 2, 2, 1]));
+            inputs.push((format!("{}/cfa_b", ns), 1, vec![4]));
+        }
+        inputs
     }
 
     fn extra_input_defaults(&self) -> Vec<(String, Vec<u8>)> {
+        let ns = self.tensor_ns();
         let blc_data: Vec<u8> = self
             .blc_offsets
             .iter()
@@ -284,12 +292,30 @@ impl IspBlock for NormalizeBlcUnpack32Cfa {
             .collect();
         let max_data: Vec<u8> = self.sensor_max.to_le_bytes().to_vec();
         let pattern_data: Vec<u8> = self.bayer_pattern.to_le_bytes().to_vec();
-
-        vec![
-            (format!("{}/blc_vals", self.tensor_ns()), blc_data),
-            (format!("{}/max_val", self.tensor_ns()), max_data),
-            (format!("{}/bayer_pattern", self.tensor_ns()), pattern_data),
-        ]
+        let mut defaults = vec![
+            (format!("{ns}/blc_vals"), blc_data),
+            (format!("{ns}/max_val"), max_data),
+            (format!("{ns}/bayer_pattern"), pattern_data),
+        ];
+        if self.opset_mode() == BlockOpsetMode::Primitive {
+            defaults.push((
+                format!("{ns}/cfa_w"),
+                [
+                    1.0f32, 0.0, 0.0, 0.0, // oc0: even @ (0,0)
+                    0.0, 0.0, 1.0, 0.0, // oc1: odd  @ (0,0)
+                    0.0, 1.0, 0.0, 0.0, // oc2: even @ (1,0)
+                    0.0, 0.0, 0.0, 1.0, // oc3: odd  @ (1,0)
+                ]
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect(),
+            ));
+            defaults.push((
+                format!("{ns}/cfa_b"),
+                [0.0f32; 4].iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            ));
+        }
+        defaults
     }
 
     fn opset_mode(&self) -> BlockOpsetMode {
@@ -383,5 +409,21 @@ mod tests {
         assert!(names.iter().any(|n| n.ends_with("/blc_vals")));
         assert!(names.iter().any(|n| n.ends_with("/max_val")));
         assert!(names.iter().any(|n| n.ends_with("/bayer_pattern")));
+    }
+
+    #[test]
+    fn test_unpack32_primitive_splits_packed_words() {
+        let mut b = NormalizeBlcUnpack32Cfa::new().with_concrete_dims(64, 64);
+        b.set_opset_mode(BlockOpsetMode::Primitive);
+        let info = b.input_value_info().unwrap();
+        assert!(info
+            .windows(8)
+            .any(|w| w == [0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x02]));
+        let extras = b.extra_inputs();
+        let cfa_w = extras
+            .iter()
+            .find(|(name, _, _)| name.ends_with("/cfa_w"))
+            .expect("primitive CFA weights");
+        assert_eq!(cfa_w.2, vec![4, 2, 2, 1]);
     }
 }

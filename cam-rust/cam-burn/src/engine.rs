@@ -5,14 +5,15 @@ use std::time::Instant;
 
 use burn::prelude::Device;
 use cam_isp::controller::IspController;
-use cam_isp::cpu::CpuEngine;
 use cam_isp::engine::{register_engine, EngineFactory, IspEngine, ProcessParams};
 use cam_isp::error::{IspError, IspResult};
-use cam_isp::pipeline::{IspBlock, IspFrame};
+use cam_isp::pipeline::{FramePhaseTimings, IspAuxOutput, IspBlock, IspFrame};
+use cam_types::FrameFormat;
 
 use crate::error::BurnEngineError;
 use crate::features::RectifierFeatures;
 use crate::model::{IspRectifier, RectifierConfig, RectifierOutput};
+use crate::pipeline::BurnPipeline;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BurnBackend {
@@ -44,7 +45,7 @@ impl BurnBackend {
 
 pub struct BurnEngine {
     backend: BurnBackend,
-    cpu: CpuEngine,
+    pipeline: Option<BurnPipeline>,
     controller: Mutex<IspController>,
     model: Option<IspRectifier>,
     loaded: bool,
@@ -54,7 +55,7 @@ impl BurnEngine {
     pub fn new(backend: BurnBackend) -> Self {
         Self {
             backend,
-            cpu: CpuEngine::new(),
+            pipeline: None,
             controller: Mutex::new(IspController::new()),
             model: None,
             loaded: false,
@@ -84,6 +85,11 @@ impl BurnEngine {
         predicted: &RectifierOutput,
         isp_params: &'a cam_isp::isp_params::IspParams,
     ) -> ProcessParams<'a> {
+        let process_tone = predicted.to_process_tone_params(&params.tone_params);
+        let mut tuned_isp = predicted.to_isp_params(isp_params);
+        tuned_isp.tone = predicted.to_isp_tone_params(&isp_params.tone);
+        tuned_isp.saturation.factor = process_tone.saturation;
+        tuned_isp.sharpen.amount = process_tone.sharpness;
         ProcessParams {
             width: params.width,
             height: params.height,
@@ -93,7 +99,7 @@ impl BurnEngine {
             target_width: params.target_width,
             target_height: params.target_height,
             ccm_matrix: Some(predicted.ccm),
-            tone_params: predicted.to_process_tone_params(&params.tone_params),
+            tone_params: process_tone,
             bayer_gains: Some([
                 predicted.wb[0],
                 predicted.wb[1],
@@ -114,7 +120,7 @@ impl BurnEngine {
             output_ahb: params.output_ahb,
             output_format: params.output_format,
             timestamp_ns: params.timestamp_ns,
-            isp_params: Some(isp_params.clone()),
+            isp_params: Some(tuned_isp),
         }
     }
 
@@ -154,11 +160,59 @@ impl BurnEngine {
             .clone()
             .unwrap_or_else(cam_isp::isp_params::IspParams::identity);
         let tuned = self.tuned_params(params, &predicted, &base_params);
-        let mut frame = self.cpu.process(&tuned)?;
-        frame.params = predicted.to_isp_params(&base_params);
-        let elapsed = started.elapsed().as_nanos() as u64;
-        frame.inference_duration_ns = elapsed;
-        frame.total_duration_ns = elapsed;
+        let pipeline = self
+            .pipeline
+            .as_ref()
+            .ok_or_else(|| IspError::Config("Burn pixel pipeline is not built".into()))?;
+        let run_started = Instant::now();
+        let output = pipeline.run(
+            &tuned,
+            tuned
+                .isp_params
+                .as_ref()
+                .ok_or_else(|| IspError::Config("Burn ISP params are missing".into()))?,
+            &self.controller,
+        )?;
+        let inference_ns = run_started.elapsed().as_nanos() as u64;
+        let prep_ns = (run_started - started).as_nanos() as u64;
+        let total_ns = started.elapsed().as_nanos() as u64;
+
+        let tone_stats = output.tone_stats.map(|stats| {
+            let [mean, min, max, ..] = stats;
+            [mean, min, max]
+        });
+        let mut frame = IspFrame::new_external(output.width, output.height, FrameFormat::Rgba8888);
+        frame.data = if output.external.is_some() {
+            Vec::new()
+        } else {
+            output.data
+        };
+        frame.float_data = output.float_data;
+        frame.external_data = output.external;
+        frame.aux = Some(IspAuxOutput {
+            channel_means: output.channel_means,
+            tone_stats,
+            wb_gains: Some(predicted.wb),
+            histogram: output.histogram.map(|histogram| histogram.to_vec()),
+            zone_stats: output.zone_stats,
+            ae_gain: None,
+            calibration_stats: output.calibration,
+            stats_measured: true,
+            timing: Some(FramePhaseTimings {
+                setup_ns: prep_ns,
+                inference_ns,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        frame.params = tuned
+            .isp_params
+            .clone()
+            .unwrap_or_else(cam_isp::isp_params::IspParams::identity);
+        frame.timestamp_ns = params.timestamp_ns;
+        frame.prep_duration_ns = prep_ns;
+        frame.inference_duration_ns = inference_ns;
+        frame.total_duration_ns = total_ns;
         self.update_controller(&frame)?;
         Ok(frame)
     }
@@ -192,11 +246,21 @@ impl IspEngine for BurnEngine {
         warp_block: Option<Box<dyn IspBlock>>,
         opset_version: i64,
     ) -> IspResult<()> {
-        self.cpu
-            .build(pipeline_head, aux_blocks, warp_block, opset_version)?;
+        if warp_block.is_some() {
+            return Err(IspError::Unsupported(
+                "Burn pixel pipeline does not support a GDC warp block".into(),
+            ));
+        }
+        let pipeline = BurnPipeline::new(
+            pipeline_head.as_ref(),
+            &aux_blocks,
+            self.backend.device(),
+            opset_version,
+        )?;
         let config = RectifierConfig {
             device: self.backend.device(),
         };
+        self.pipeline = Some(pipeline);
         self.model = Some(IspRectifier::new(config));
         self.loaded = true;
         Ok(())
@@ -246,12 +310,23 @@ mod tests {
     use super::*;
     use cam_isp::blocks::RawInputBlock;
     use cam_isp::engine::select_engine_by_name;
+    use cam_isp::pipeline::BlockOpsetMode;
+    use cam_isp::profile::PipelineProfile;
+
+    fn primitive_chain(profile: PipelineProfile) -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
+        let mut blocks = profile.build_blocks(64, 64, 0);
+        blocks.extend(profile.build_aux_blocks(64, 64));
+        for block in &mut blocks {
+            block.set_opset_mode(BlockOpsetMode::Primitive);
+        }
+        let head = blocks.remove(0);
+        (head, blocks)
+    }
 
     fn build_engine() -> BurnEngine {
         let mut engine = BurnEngine::new(BurnBackend::Cpu);
-        engine
-            .build(Box::new(RawInputBlock::new()), vec![], None, 21)
-            .unwrap();
+        let (head, tail) = primitive_chain(PipelineProfile::LITE);
+        engine.build(head, tail, None, 21).unwrap();
         engine
     }
 
