@@ -91,12 +91,21 @@ The installed shim loaded the new core (`libsoftisp.so` md5
 
 The log still ends there, before `MNN engine loaded ... 1 sessions`, and the
 process is gone. Therefore the throwaway probe session was the first allocation
-problem but **not the final one**: the remaining failure is the first real
-`createSession` in `SessionPool::new`. No tombstone or logcat crash record is
-available from Termux. `SessionPool::new` now logs before and after each
-`create_session`, plus MNN's `last_error` on a clean null, so the next launch
-will distinguish a clean failure from a process death inside MNN Vulkan session
-creation.
+problem but **not the final one**.
+
+The instrumented launch (15:56/15:57 UTC, core md5
+`9d01d3572fe6c393cd71e8a7b6c33891`) confirms the exact failure point:
+
+- `MNN creating session pool: requested=4, used=1, fp16=false, backend=Vulkan`
+- `SessionPool: creating session 1 of 1 (backend=Vulkan, fp16=false)`
+- no `SessionPool: session 1 of 1 created`, no `... failed to allocate: <last_error>`
+
+So `mnn_session_create` does not return a clean nullptr; the process dies inside
+the MNN Vulkan `createSession` call. No tombstone or logcat crash record is
+available from Termux. A debug-only sink in `mnn_wrapper.cpp` now writes
+`/sdcard/download/mnn-create-diag.log`, recording the Vulkan runtime-creator
+pointer around plugin load, process memory immediately before `createSession`,
+and the exact `createSession` return value. It compiles out of release builds.
 
 `shim-debug.sh verify` also mismatched because it derived expected MD5s from
 `cam-rust/lib/arm64-v8a`, which `build-apk.sh` refreshes with unretuned MNN
@@ -112,8 +121,10 @@ directory contains Android `.so` files. Per `AGENTS.md` GPU-only tests must not
 run in the default hermetic path, so the test is marked `#[ignore]` and remains
 available explicitly with `--ignored`.
 
-On the next user-side launch, confirm the log contains the pool-cap line, then
-`MNN engine loaded ... 1 sessions`, followed by increasing `[stats] frames
-processed`. The previous log still carries the old core MD5, so
-`shim-debug.sh verify` will only pass after a fresh launch records the new
-`6c0d49e97a2b23fae3a0135aab1624cf` MD5.
+The diagnostic debug core staged for the next launch is
+`3091df455f56713f6e6c197862dee8b2`. After that launch, grab both
+`/sdcard/download/softisp-app.log` and `/sdcard/download/mnn-create-diag.log`;
+the side file should show whether the death happens before, inside, or after
+`net->createSession(config)`. Confirm the app log contains the pool-cap line,
+then `MNN engine loaded ... 1 sessions`, followed by increasing `[stats] frames
+processed`.

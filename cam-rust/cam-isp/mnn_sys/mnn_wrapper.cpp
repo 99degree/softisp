@@ -108,6 +108,42 @@ static void set_last_error(const char* fmt, ...) {
     g_last_error = buf;
 }
 
+#ifndef NDEBUG
+// The shim logger captures Rust log records, not C stderr/logcat. Keep the
+// createSession stages in a debug-only side file so a native death inside MNN
+// still leaves a trail. Release builds compile this out.
+static void diag_log(const char* fmt, ...) {
+    FILE* f = fopen("/sdcard/download/mnn-create-diag.log", "a");
+    if (!f) return;
+    fprintf(f, "[pid=%d] ", (int)getpid());
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(f, fmt, args);
+    va_end(args);
+    fputc('\n', f);
+    fclose(f);
+}
+#define DIAG_LOG(...) diag_log(__VA_ARGS__)
+
+static void diag_mem(const char* tag) {
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "VmPeak:", 7) == 0 || strncmp(line, "VmSize:", 7) == 0 ||
+            strncmp(line, "VmRSS:", 6) == 0) {
+            line[strcspn(line, "\r\n")] = '\0';
+            DIAG_LOG("[%s] %s", tag, line);
+        }
+    }
+    fclose(f);
+}
+#define DIAG_MEM(tag) diag_mem(tag)
+#else
+#define DIAG_LOG(...) ((void)0)
+#define DIAG_MEM(tag) ((void)0)
+#endif
+
 /// Returns the message from the most recent `mnn_run_with_output` failure,
 /// or an empty string when the last run succeeded.
 extern "C" const char* mnn_last_error(void) {
@@ -140,14 +176,20 @@ static std::string own_lib_dir() {
 static std::once_flag g_vulkan_load_flag;
 static void ensure_vulkan_loaded() {
     std::call_once(g_vulkan_load_flag, []() {
+        DIAG_LOG("ensure_vulkan_loaded: enter creator=%p",
+                 static_cast<const void*>(MNN::MNNGetExtraRuntimeCreator(MNN_FORWARD_VULKAN)));
         MNN_PRINT("[mnn_wrapper] probing Vulkan backend availability\n");
         // 1. Bare name — works if LD_LIBRARY_PATH or rpath is set
         void* h = dlopen("libMNN_Vulkan.so", RTLD_NOW | RTLD_LOCAL);
         if (h) {
+            DIAG_LOG("ensure_vulkan_loaded: bare dlopen OK h=%p creator=%p", h,
+                     static_cast<const void*>(MNN::MNNGetExtraRuntimeCreator(MNN_FORWARD_VULKAN)));
             MNN_PRINT("[mnn_wrapper] libMNN_Vulkan.so loaded OK (bare name)\n");
             return;
         }
-        MNN_PRINT("[mnn_wrapper] dlopen(libMNN_Vulkan.so) failed: %s\n", dlerror());
+        const char* err = dlerror();
+        DIAG_LOG("ensure_vulkan_loaded: bare dlopen failed: %s", err);
+        MNN_PRINT("[mnn_wrapper] dlopen(libMNN_Vulkan.so) failed: %s\n", err);
 
         // 2. Alongside our own shared library (bundled with the APK)
         std::string dir = own_lib_dir();
@@ -156,10 +198,14 @@ static void ensure_vulkan_loaded() {
             MNN_PRINT("[mnn_wrapper] trying bundled path: %s\n", path.c_str());
             h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (h) {
+                DIAG_LOG("ensure_vulkan_loaded: bundled dlopen OK h=%p creator=%p", h,
+                         static_cast<const void*>(MNN::MNNGetExtraRuntimeCreator(MNN_FORWARD_VULKAN)));
                 MNN_PRINT("[mnn_wrapper] libMNN_Vulkan.so loaded OK from %s\n", path.c_str());
                 return;
             }
-            MNN_PRINT("[mnn_wrapper] dlopen(%s) failed: %s\n", path.c_str(), dlerror());
+            const char* err2 = dlerror();
+            DIAG_LOG("ensure_vulkan_loaded: bundled dlopen failed: %s", err2);
+            MNN_PRINT("[mnn_wrapper] dlopen(%s) failed: %s\n", path.c_str(), err2);
         }
 
         // 3. System fallback paths
@@ -172,11 +218,17 @@ static void ensure_vulkan_loaded() {
             MNN_PRINT("[mnn_wrapper] trying system path: %s\n", system_paths[i]);
             h = dlopen(system_paths[i], RTLD_NOW | RTLD_LOCAL);
             if (h) {
+                DIAG_LOG("ensure_vulkan_loaded: system dlopen OK h=%p path=%s creator=%p", h,
+                         system_paths[i],
+                         static_cast<const void*>(MNN::MNNGetExtraRuntimeCreator(MNN_FORWARD_VULKAN)));
                 MNN_PRINT("[mnn_wrapper] libMNN_Vulkan.so loaded OK from %s\n", system_paths[i]);
                 return;
             }
+            DIAG_LOG("ensure_vulkan_loaded: system dlopen failed: %s", dlerror());
         }
 
+        DIAG_LOG("ensure_vulkan_loaded: all attempts failed creator=%p",
+                 static_cast<const void*>(MNN::MNNGetExtraRuntimeCreator(MNN_FORWARD_VULKAN)));
         MNN_PRINT("[mnn_wrapper] ALL attempts to load libMNN_Vulkan.so failed\n");
     });
 }
@@ -321,9 +373,17 @@ MnnSession mnn_session_create(MnnInterpreter interpreter, MnnBackendType backend
     auto* net = reinterpret_cast<MNN::Interpreter*>(interpreter);
     if (!net) return nullptr;
 
+    DIAG_LOG("mnn_session_create: enter net=%p backend=%d threads=%d precision=%d",
+             static_cast<void*>(net), (int)backend, num_threads, precision);
+    DIAG_MEM("session_create:enter");
+
     // Ensure Vulkan backend plugin is loaded (MNN_SEP_BUILD requires dlopen)
     if (backend == MNN_BACKEND_VULKAN) {
+        DIAG_LOG("mnn_session_create: before ensure_vulkan_loaded creator=%p",
+                 static_cast<const void*>(MNN::MNNGetExtraRuntimeCreator(MNN_FORWARD_VULKAN)));
         ensure_vulkan_loaded();
+        DIAG_LOG("mnn_session_create: after ensure_vulkan_loaded creator=%p",
+                 static_cast<const void*>(MNN::MNNGetExtraRuntimeCreator(MNN_FORWARD_VULKAN)));
     }
 
     MNN::ScheduleConfig config;
@@ -373,7 +433,13 @@ MnnSession mnn_session_create(MnnInterpreter interpreter, MnnBackendType backend
     // so watch peak memory if sessions are ever pooled by the dozen.
     net->setSessionMode(MNN::Interpreter::Session_Memory_Cache);
 
+    DIAG_LOG("mnn_session_create: calling createSession type=%d precision=%d threads=%d mode=%d",
+             (int)config.type, (int)backendConfig.precision, num_threads,
+             (int)MNN::Interpreter::Session_Memory_Cache);
+    DIAG_MEM("session_create:before_createSession");
     auto* session = net->createSession(config);
+    DIAG_LOG("mnn_session_create: createSession returned %p", static_cast<void*>(session));
+    DIAG_MEM("session_create:after_createSession");
     if (!session) {
         set_last_error(
             "createSession failed: backend=%d (%s), num_threads=%d, fp16=%d",
