@@ -1,5 +1,5 @@
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
@@ -129,21 +129,73 @@ fn build_vulkan_loader() {
         });
     }
 
-    if stage_system_vulkan(&lib_dirs) {
-        for dir in &lib_dirs {
-            let loader = dir.join("libsoftisp_vulkan.so");
-            let status = Command::new("patchelf")
-                .arg("--add-needed")
-                .arg("vulkan.system.so")
-                .arg(&loader)
-                .status()
-                .unwrap_or_else(|e| panic!("patchelf {} failed: {e}", loader.display()));
-            assert!(
-                status.success(),
-                "cannot add vulkan.system.so dependency to {}",
-                loader.display()
-            );
+    let freedreno_sources = [
+        PathBuf::from("/sdcard/download/libvulkan_freedreno.so"),
+        PathBuf::from("/data/data/com.termux/files/usr/lib/libvulkan_freedreno.so"),
+    ];
+    let freedreno_source = freedreno_sources
+        .iter()
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "libvulkan_freedreno.so not found in {}",
+                freedreno_sources
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+    let freedreno_output = lib_dirs[0].join("libvulkan_freedreno.so");
+    std::fs::copy(freedreno_source, &freedreno_output).unwrap_or_else(|e| {
+        panic!(
+            "cannot stage {} to {}: {e}",
+            freedreno_source.display(),
+            freedreno_output.display()
+        )
+    });
+    let status = Command::new("patchelf")
+        .arg("--set-soname")
+        .arg("libvulkan_freedreno.so")
+        .arg(&freedreno_output)
+        .status()
+        .unwrap_or_else(|e| panic!("patchelf SONAME {} failed: {e}", freedreno_output.display()));
+    assert!(
+        status.success(),
+        "cannot set SONAME on {}",
+        freedreno_output.display()
+    );
+    for dir in lib_dirs.iter().skip(1) {
+        let target = dir.join("libvulkan_freedreno.so");
+        std::fs::copy(&freedreno_output, &target).unwrap_or_else(|e| {
+            panic!(
+                "cannot copy {} to {}: {e}",
+                freedreno_output.display(),
+                target.display()
+            )
+        });
+    }
+
+    for dir in &lib_dirs {
+        for stale_name in ["vulkan.system.so", "libsoftisp_vulkan_adreno.so"] {
+            let stale = dir.join(stale_name);
+            if stale.exists() {
+                std::fs::remove_file(&stale)
+                    .unwrap_or_else(|e| panic!("cannot remove stale {}: {e}", stale.display()));
+            }
         }
+        let loader = dir.join("libsoftisp_vulkan.so");
+        let status = Command::new("patchelf")
+            .arg("--add-needed")
+            .arg("libvulkan_freedreno.so")
+            .arg(&loader)
+            .status()
+            .unwrap_or_else(|e| panic!("patchelf {} failed: {e}", loader.display()));
+        assert!(
+            status.success(),
+            "cannot add libvulkan_freedreno.so dependency to {}",
+            loader.display()
+        );
     }
     eprintln!("[softisp-anw] build: packaged {}", output.display());
 }
@@ -187,60 +239,4 @@ fn find_clangpp() -> Option<PathBuf> {
         bin.join("aarch64-linux-android-clang++"),
     ];
     candidates.into_iter().find(|path| path.exists())
-}
-
-/// Stage the device hwvulkan HAL under the SONAME the project loader links.
-///
-/// `vulkan.system.so` is deliberately not the platform loader name: it is a
-/// private dependency of `libsoftisp_vulkan.so`, so bionic resolves it from the
-/// app's own namespace before the loader's constructor runs. The shim memfds
-/// the same file under this name to reproduce the chain in hot-load mode.
-fn stage_system_vulkan(lib_dirs: &[PathBuf]) -> bool {
-    let installed = Path::new("/vendor/lib64/hw/vulkan.adreno.so");
-    if !installed.exists() {
-        for dir in lib_dirs {
-            let _ = std::fs::remove_file(dir.join("libsoftisp_vulkan_adreno.so"));
-            let _ = std::fs::remove_file(dir.join("vulkan.system.so"));
-        }
-        eprintln!("[softisp-anw] build: no installed Adreno HAL to stage");
-        return false;
-    }
-    let system = lib_dirs[0].join("vulkan.system.so");
-    std::fs::copy(installed, &system).unwrap_or_else(|e| {
-        panic!(
-            "cannot stage {} to {}: {e}",
-            installed.display(),
-            system.display()
-        )
-    });
-    let status = Command::new("patchelf")
-        .arg("--set-soname")
-        .arg("vulkan.system.so")
-        .arg(&system)
-        .status()
-        .unwrap_or_else(|e| panic!("patchelf SONAME {} failed: {e}", system.display()));
-    assert!(status.success(), "cannot retune {}", system.display());
-
-    for dir in lib_dirs.iter().skip(1) {
-        let target = dir.join("vulkan.system.so");
-        std::fs::copy(&system, &target).unwrap_or_else(|e| {
-            panic!(
-                "cannot stage {} to {}: {e}",
-                system.display(),
-                target.display()
-            )
-        });
-    }
-    for dir in lib_dirs {
-        let target = dir.join("libsoftisp_vulkan_adreno.so");
-        std::fs::copy(&system, &target).unwrap_or_else(|e| {
-            panic!(
-                "cannot stage {} to {}: {e}",
-                system.display(),
-                target.display()
-            )
-        });
-    }
-    eprintln!("[softisp-anw] build: staged vulkan.system.so hwvulkan HAL into APK runtime libs");
-    true
 }

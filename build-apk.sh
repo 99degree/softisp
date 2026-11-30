@@ -135,39 +135,37 @@ if command -v unzip >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; the
     fi
     echo "  verified: $APK_LOADER sha256 $loader_sha"
 
-    if [ -f /vendor/lib64/hw/vulkan.adreno.so ]; then
-        APK_SYSTEM_VULKAN="lib/arm64-v8a/vulkan.system.so"
-        LOCAL_SYSTEM_VULKAN="cam-rust/lib/arm64-v8a/vulkan.system.so"
-        if ! unzip -Z1 "$APK" | grep -Fxq "$APK_SYSTEM_VULKAN"; then
-            echo "ERROR: $APK is missing $APK_SYSTEM_VULKAN" >&2
-            exit 1
-        fi
-        if [ ! -f "$LOCAL_SYSTEM_VULKAN" ]; then
-            echo "ERROR: expected staged Adreno HAL $LOCAL_SYSTEM_VULKAN is missing" >&2
-            exit 1
-        fi
-        system_sha=$(unzip -p "$APK" "$APK_SYSTEM_VULKAN" | sha256sum | awk '{print $1}')
-        local_system_sha=$(sha256sum "$LOCAL_SYSTEM_VULKAN" | awk '{print $1}')
-        if [ "$local_system_sha" != "$system_sha" ]; then
-            echo "ERROR: $APK_SYSTEM_VULKAN hash mismatch (target $local_system_sha, APK $system_sha)" >&2
-            exit 1
-        fi
-        tmp_apk_system=$(mktemp /data/data/com.termux/files/usr/tmp/opencode/vulkan-system.XXXXXX.so)
-        unzip -p "$APK" "$APK_SYSTEM_VULKAN" > "$tmp_apk_system"
-        if ! readelf -d "$tmp_apk_system" | grep -Fq 'Library soname: [vulkan.system.so]'; then
-            rm -f "$tmp_apk_system"
-            echo "ERROR: $APK_SYSTEM_VULKAN must have SONAME vulkan.system.so" >&2
-            exit 1
-        fi
-        rm -f "$tmp_apk_system"
-        tmp_apk_loader=$(mktemp /data/data/com.termux/files/usr/tmp/opencode/softisp-vulkan.XXXXXX.so)
-        unzip -p "$APK" "$APK_LOADER" > "$tmp_apk_loader"
-        if ! readelf -d "$tmp_apk_loader" | grep -Fq 'Shared library: [vulkan.system.so]'; then
-            rm -f "$tmp_apk_loader"
-            echo "ERROR: $APK_LOADER must depend on vulkan.system.so" >&2
-            exit 1
-        fi
-        rm -f "$tmp_apk_loader"
-        echo "  verified: $APK_SYSTEM_VULKAN sha256 $system_sha (SONAME + loader dependency)"
+    APK_FREEDRENO="lib/arm64-v8a/libvulkan_freedreno.so"
+    LOCAL_FREEDRENO="cam-rust/lib/arm64-v8a/libvulkan_freedreno.so"
+    if ! unzip -Z1 "$APK" | grep -Fxq "$APK_FREEDRENO"; then
+        echo "ERROR: $APK is missing $APK_FREEDRENO" >&2
+        exit 1
     fi
+    if [ ! -f "$LOCAL_FREEDRENO" ]; then
+        echo "ERROR: expected staged Freedreno HAL $LOCAL_FREEDRENO is missing" >&2
+        exit 1
+    fi
+    freedreno_sha=$(unzip -p "$APK" "$APK_FREEDRENO" | sha256sum | awk '{print $1}')
+    local_freedreno_sha=$(sha256sum "$LOCAL_FREEDRENO" | awk '{print $1}')
+    if [ "$local_freedreno_sha" != "$freedreno_sha" ]; then
+        echo "ERROR: $APK_FREEDRENO hash mismatch (target $local_freedreno_sha, APK $freedreno_sha)" >&2
+        exit 1
+    fi
+    tmp_apk_freedreno=$(mktemp /data/data/com.termux/files/usr/tmp/opencode/freedreno.XXXXXX.so)
+    unzip -p "$APK" "$APK_FREEDRENO" > "$tmp_apk_freedreno"
+    if ! readelf -d "$tmp_apk_freedreno" | grep -Fq 'Library soname: [libvulkan_freedreno.so]'; then
+        rm -f "$tmp_apk_freedreno"
+        echo "ERROR: $APK_FREEDRENO must have SONAME libvulkan_freedreno.so" >&2
+        exit 1
+    fi
+    rm -f "$tmp_apk_freedreno"
+    tmp_apk_loader=$(mktemp /data/data/com.termux/files/usr/tmp/opencode/softisp-vulkan.XXXXXX.so)
+    unzip -p "$APK" "$APK_LOADER" > "$tmp_apk_loader"
+    if ! readelf -d "$tmp_apk_loader" | grep -Fq 'Shared library: [libvulkan_freedreno.so]'; then
+        rm -f "$tmp_apk_loader"
+        echo "ERROR: $APK_LOADER must depend on libvulkan_freedreno.so" >&2
+        exit 1
+    fi
+    rm -f "$tmp_apk_loader"
+    echo "  verified: $APK_FREEDRENO sha256 $freedreno_sha (SONAME + loader dependency)"
 fi

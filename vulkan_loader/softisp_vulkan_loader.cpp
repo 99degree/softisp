@@ -66,7 +66,7 @@ static void init_backend() {
     const char* override = getenv("SOFTISP_VULKAN_DRIVER");
     const char* path = (override != nullptr && override[0] != '\0')
                            ? override
-                           : "vulkan.system.so";
+                           : "libvulkan_freedreno.so";
     g_hal_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (g_hal_handle == nullptr && (override == nullptr || override[0] == '\0')) {
         path = "libsoftisp_vulkan_adreno.so";
@@ -82,24 +82,30 @@ static void init_backend() {
         return;
     }
 
-    auto* module = reinterpret_cast<uint64_t*>(dlsym(g_hal_handle, "HMI"));
-    if (module == nullptr) {
-        fprintf(stderr, "[softisp-vulkan] %s has no HMI\n", path);
-        init_fallback_loader();
+    g_hal_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        dlsym(g_hal_handle, "vkGetInstanceProcAddr"));
+    if (g_hal_gipa == nullptr) {
+        auto* module = reinterpret_cast<uint64_t*>(dlsym(g_hal_handle, "HMI"));
+        if (module == nullptr) {
+            fprintf(stderr, "[softisp-vulkan] %s exports neither vkGetInstanceProcAddr nor HMI\n", path);
+            init_fallback_loader();
+            return;
+        }
+        auto* methods = reinterpret_cast<uint64_t*>(module[4]);
+        auto open_fn = reinterpret_cast<int (*)(uint64_t*, const char*, uint64_t**)>(methods[0]);
+        uint64_t* device = nullptr;
+        const char* device_id = getenv("SOFTISP_HWVULKAN_DEVICE_ID");
+        if (device_id == nullptr || device_id[0] == '\0') device_id = "vulkan";
+        if (open_fn(module, device_id, &device) != 0 || device == nullptr) {
+            fprintf(stderr, "[softisp-vulkan] HAL open failed for id=%s\n", device_id);
+            init_fallback_loader();
+            return;
+        }
+        g_hal_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(device[17]);
+        fprintf(stderr, "[softisp-vulkan] HAL ready via HMI: %s id=%s\n", path, device_id);
         return;
     }
-    auto* methods = reinterpret_cast<uint64_t*>(module[4]);
-    auto open_fn = reinterpret_cast<int (*)(uint64_t*, const char*, uint64_t**)>(methods[0]);
-    uint64_t* device = nullptr;
-    const char* device_id = getenv("SOFTISP_HWVULKAN_DEVICE_ID");
-    if (device_id == nullptr || device_id[0] == '\0') device_id = "vulkan";
-    if (open_fn(module, device_id, &device) != 0 || device == nullptr) {
-        fprintf(stderr, "[softisp-vulkan] HAL open failed for id=%s\n", device_id);
-        init_fallback_loader();
-        return;
-    }
-    g_hal_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(device[17]);
-    fprintf(stderr, "[softisp-vulkan] HAL ready: %s id=%s\n", path, device_id);
+    fprintf(stderr, "[softisp-vulkan] HAL ready: %s\n", path);
 }
 
 __attribute__((constructor)) static void init_early() { init_backend(); }
@@ -108,10 +114,19 @@ static PFN_vkGetInstanceProcAddr backend_gipa() {
     return g_hal_gipa != nullptr ? g_hal_gipa : g_fallback_gipa;
 }
 
-static PFN_vkVoidFunction resolve(VkInstance instance, const char* name) {
+static bool is_global_vulkan_name(const char* name) {
+    return std::strcmp(name, "vkCreateInstance") == 0 ||
+           std::strcmp(name, "vkEnumerateInstanceExtensionProperties") == 0 ||
+           std::strcmp(name, "vkEnumerateInstanceLayerProperties") == 0 ||
+           std::strcmp(name, "vkEnumerateInstanceVersion") == 0 ||
+           std::strcmp(name, "vkGetInstanceProcAddr") == 0;
+}
+
+static PFN_vkVoidFunction resolve(VkInstance, const char* name) {
     auto backend = backend_gipa();
     if (backend == nullptr) return nullptr;
-    auto fn = backend(instance != VK_NULL_HANDLE ? instance : g_instance, name);
+    if (g_instance == VK_NULL_HANDLE && !is_global_vulkan_name(name)) return nullptr;
+    auto fn = backend(g_instance, name);
     if (!fn) fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
     return fn;
 }
@@ -3880,6 +3895,7 @@ static const NameEntry g_entries[] = {
 
 extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* name) {
     if (name == nullptr) return nullptr;
+    if (instance == VK_NULL_HANDLE && !is_global_vulkan_name(name)) return nullptr;
     if (instance != VK_NULL_HANDLE) g_instance = instance;
     for (const NameEntry* e = g_entries; e->name != nullptr; ++e) {
         if (std::strcmp(e->name, name) == 0) return e->fn;

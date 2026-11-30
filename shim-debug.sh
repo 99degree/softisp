@@ -31,7 +31,7 @@ Commands:
   build          Build the shim-only softisp-test.apk
   libs [--core-only]
                  Build MNN + core runtime libs (strip + patchelf, no APK)
-  push           Push core + MNN libs + project Vulkan loader + staged HAL + libc++
+  push           Push core + MNN libs + project Vulkan loader + Freedreno HAL + libc++
   core           Rebuild only the core, then push (fast ISP iteration)
   reload         Ask the app to clean legacy staged libs, stop, then relaunch
   deploy         core + reload
@@ -136,7 +136,7 @@ expected_sums() {
     declare -A seen=()
     libcpp="$TERMUX_LIBCPP"
     [ -f "$libcpp" ] || libcpp="$MNN_DIR/libc++_shared.so"
-    for file in "$CORE" "$MNN_DIR"/lib*.so "$MNN_DIR/vulkan.system.so" "$libcpp"; do
+    for file in "$CORE" "$MNN_DIR"/lib*.so "$libcpp"; do
         [ -f "$file" ] || continue
         name="$(basename "$file")"
         [ -z "${seen[$name]:-}" ] || continue

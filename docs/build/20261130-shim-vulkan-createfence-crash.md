@@ -51,22 +51,24 @@ in `/sdcard/download/softisp-app.log.1`.
 
 Two independent defects combine in the hot-load path.
 
-### 1. The staged hwvulkan HAL was not in the loader's dependency chain
+### 1. The vendor hwvulkan HAL cannot be copied into the app namespace
 
-The loader's constructor tried `dlopen("libsoftisp_vulkan_adreno.so")` and then
-fell back to `/vendor/lib64/hw/vulkan.adreno.so`. Logcat showed:
+`anw/build.rs` staged `/vendor/lib64/hw/vulkan.adreno.so` as
+`vulkan.system.so` and gave `libsoftisp_vulkan.so` a `DT_NEEDED` entry for it.
+That HAL has vendor-only dependencies that are not visible to the app namespace:
 
 ```text
-I AdrenoVK-0: Driver Path : /vendor/lib64/hw/vulkan.adreno.so
+dlopen failed: library "libadreno_utils.so" not found: needed by
+/memfd:softisp_vulkan.system.so (deleted) in namespace clns-9
 ```
 
-so the copy pushed to `/sdcard/download` was not the driver actually used.
-`libsoftisp_vulkan.so` had no `DT_NEEDED` entry for the staged HAL, and the shim
-did not memfd-load it before creating the loader/MNN session.
-
-An earlier experiment that only guarded `vkGetInstanceProcAddr()` in the loader
-was reverted: the patched loader still crashed, confirming that the GIPA contract
-alone was not the root cause.
+The installed HAL at its absolute vendor path can be loaded, but a copied file
+cannot. The fix stages the user-provided Turnip Freedreno HAL
+`/sdcard/download/libvulkan_freedreno.so` instead: it has only
+`libm/libz/libdl/libc` dependencies and exports the same `HMI` entry the project
+loader expects. An earlier experiment that only guarded
+`vkGetInstanceProcAddr()` in the loader was reverted: the patched loader still
+crashed, confirming that the GIPA contract alone was not the whole root cause.
 
 ### 2. Generated wrappers resolved with the wrong Vulkan handle
 
@@ -84,31 +86,40 @@ that cached null pointer.
 
 ## Fix
 
-### Private `vulkan.system.so` dependency chain
+### Turnip Freedreno hwvulkan HAL
 
-- `anw/build.rs` stages the device HAL under the private SONAME
-  `vulkan.system.so` and adds `DT_NEEDED vulkan.system.so` to
-  `libsoftisp_vulkan.so`. It is deliberately not the platform loader name
-  `libvulkan.so`.
-- `android-shim-app/src/lib.rs` loads `vulkan.system.so` from the upload
+- `anw/build.rs` stages `/sdcard/download/libvulkan_freedreno.so` (falling back
+  to the Termux Mesa package) into both runtime lib directories, verifies its
+  SONAME, and adds `DT_NEEDED libvulkan_freedreno.so` to
+  `libsoftisp_vulkan.so`. The platform loader name `libvulkan.so` is never
+  bundled.
+- `scripts/gen_vulkan_loader.py` tries `libvulkan_freedreno.so` first and opens
+  it via the existing `HMI` path; `/vendor/lib64/hw/vulkan.adreno.so` remains a
+  last-resort fallback.
+- `android-shim-app/src/lib.rs` loads `libvulkan_freedreno.so` from the upload
   directory into an anonymous memfd before `libsoftisp_vulkan.so`, so bionic
   satisfies the loader's dependency from the staged file.
 - `push-test-libs.sh` pushes and verifies the SONAME; `shim-debug.sh verify`
   includes the file in its MD5 set; `build-apk.sh` verifies the bundled copy,
   SONAME, and loader dependency for the normal APK.
 
-### Wrapper resolution by call handle
+### GIPA contract and wrapper resolution
 
-`scripts/gen_vulkan_loader.py` now generates:
+`scripts/gen_vulkan_loader.py` now rejects non-global query names when the
+instance is null:
 
 ```cpp
-auto fn = backend(instance != VK_NULL_HANDLE ? instance : g_instance, name);
+if (instance == VK_NULL_HANDLE && !is_global_vulkan_name(name)) return nullptr;
 ```
 
-The instance argument passed by the wrapper (a `VkInstance` or `VkDevice`
-handle) is used for the backend query, so device functions resolve even when
-MNN's initial GIPA probe used a null instance. Regenerate
-`vulkan_loader/softisp_vulkan_loader.cpp`; do not hand-edit generated output.
+That stops MNN from caching a `vkCreateFence` wrapper during its initial invalid
+probe. Generated wrappers resolve through the stored instance:
+
+```cpp
+auto fn = backend(g_instance, name);
+```
+
+Regenerate `vulkan_loader/softisp_vulkan_loader.cpp`; do not hand-edit generated output.
 
 ## Verification plan
 
@@ -116,9 +127,9 @@ MNN's initial GIPA probe used a null instance. Regenerate
    `python3 scripts/gen_vulkan_loader.py && ./shim-debug.sh core`.
 2. Confirm the chain:
    - `readelf -d cam-rust/lib/arm64-v8a/libsoftisp_vulkan.so` shows
-     `NEEDED vulkan.system.so`;
-   - `readelf -d cam-rust/lib/arm64-v8a/vulkan.system.so` shows
-     `SONAME vulkan.system.so`.
+     `NEEDED libvulkan_freedreno.so`;
+   - `readelf -d cam-rust/lib/arm64-v8a/libvulkan_freedreno.so` shows
+     `SONAME libvulkan_freedreno.so`.
 3. Push and relaunch: `./push-test-libs.sh && ./shim-debug.sh launch`.
 4. Capture `./shim-debug.sh logs` and confirm:
    - `./shim-debug.sh verify` reports MD5 PASS with 10 libraries;
@@ -131,14 +142,13 @@ MNN's initial GIPA probe used a null instance. Regenerate
 
 ## Current status
 
-The build and push steps pass. The loader and staged HAL have the expected
-`DT_NEEDED`/`SONAME` values, and the new MD5 verification includes
-`vulkan.system.so`. On-device verification is blocked because, after the rebuild,
-`am start` reports success but no `com.softisp.camera` process appears and no
-fresh shim/tombstone lines reach logcat. The installed APK is still the expected
-shim-only APK (`f618de72ab4b4d7d9e5f37d3c191803f`), so this is a launch/environment
-issue rather than an APK mismatch. A fresh user-side launch is needed before the
-frame-increment check can be considered complete.
+The build and push steps pass. `libsoftisp_vulkan.so` now has
+`NEEDED libvulkan_freedreno.so`, and the staged Freedreno HAL has the matching
+SONAME and only system-library dependencies. The stale `vulkan.system.so` alias
+is removed from `/sdcard/download`. On-device verification needs the rebuilt
+shim APK to be installed, because its runtime dependency list now loads
+`libvulkan_freedreno.so` before the project loader. Termux `am start` still
+cannot create the process; a user-side launcher start is required.
 
 ## Follow-up: shim APK not logging to file
 
@@ -208,5 +218,6 @@ stat -c '%y %s' /sdcard/download/softisp-app.log
 
 `./shim-debug.sh log` is optional now but still useful: it replays any ring lines
 that were dropped from the file by an explicit `log_off`. `verify` should report
-all libraries including `vulkan.system.so`, and `logs` should show no
-`unresolved vkCreateFence` and increasing `[stats] frames processed`.
+all libraries including `libvulkan_freedreno.so`, and `logs` should show
+`HAL ready via HMI: libvulkan_freedreno.so id=vulkan`, no
+`unresolved vkCreateFence`, and increasing `[stats] frames processed`.

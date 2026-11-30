@@ -47,7 +47,7 @@ const CORE_NAMES: &[&str] = &["libsoftisp.so", "libsoftisp_core.so", "libsoftisp
 const RUNTIME_DEPENDENCIES: &[&str] = &[
     "libc++_shared.so",
     "libsoftisp_cpp_shared.so",
-    "vulkan.system.so",
+    "libvulkan_freedreno.so",
     "libsoftisp_vulkan.so",
     "libMNN.so",
     "libMNN_Express.so",
@@ -1113,7 +1113,7 @@ mod tests {
             .any(|name| CORE_NAMES.contains(name)));
         let system_vulkan = RUNTIME_DEPENDENCIES
             .iter()
-            .position(|name| *name == "vulkan.system.so")
+            .position(|name| *name == "libvulkan_freedreno.so")
             .unwrap();
         let vulkan = RUNTIME_DEPENDENCIES
             .iter()
