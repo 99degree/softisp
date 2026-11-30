@@ -133,6 +133,10 @@ do_logs() {
 
 expected_sums() {
     local file name libcpp
+    if [ -f "$OUT/pushed-libs.txt" ]; then
+        cat "$OUT/pushed-libs.txt"
+        return
+    fi
     declare -A seen=()
     libcpp="$TERMUX_LIBCPP"
     [ -f "$libcpp" ] || libcpp="$MNN_DIR/libc++_shared.so"

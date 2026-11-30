@@ -54,6 +54,22 @@ nine libraries into `/sdcard/download`. The shim APK itself is unchanged
 (`559e4545f7adac402a77d3e6b93dfadb`), so relaunching the installed APK is
 enough.
 
+## Result of the 20:44 relaunch
+
+The new core ran and logged
+`fused fp32 chain — capping MNN session pool from 4 to 1` at 396 ms, confirming
+the fix is present on device. The Freedreno dependency chain again loaded
+cleanly. However the log still stopped before `MNN model input type` and
+`MNN engine loaded`, with no frame stats. Therefore one fp32 session at
+1940×2592 is still too large (or its Vulkan session creation fails); the pool
+cap is necessary but not sufficient. The next real fix must either make the
+fused shaders fp16-safe or run a lower-resolution/non-fused profile.
+
+`shim-debug.sh verify` also mismatched because it derived expected MD5s from
+`cam-rust/lib/arm64-v8a`, which `build-apk.sh` refreshes with unretuned MNN
+copies. The pushed files in `/sdcard/download` were correct; the verifier now
+uses a manifest written by `push-test-libs.sh`.
+
 ## Verification notes
 
 `cargo test -p cam-isp --lib --features rectifier` crashed in

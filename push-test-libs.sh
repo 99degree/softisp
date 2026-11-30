@@ -161,4 +161,23 @@ sync
 
 echo "  pushed core: $CORE -> $DEST/libsoftisp.so"
 echo "  pushed $count runtime libs from $MNN_DIR -> $DEST/"
+
+# Record the exact uploaded set so shim-debug.sh verify does not derive expected
+# hashes from cam-rust/lib, which build-apk.sh may refresh with unretuned copies.
+mkdir -p .tmp/shim-debug
+{
+    for so in "$CORE" "$PROJECT_VULKAN" "$FREEDRENO_VULKAN" "$LIBCPP_SOURCE"; do
+        name="$(basename "$so")"
+        printf '%s %s\n' "$name" "$(md5sum "$so" | cut -d' ' -f1)"
+    done
+    for so in "$MNN_DIR"/lib*.so; do
+        [ -f "$so" ] || continue
+        name="$(basename "$so")"
+        case "$name" in
+            libc++_shared.so|libsoftisp_vulkan.so|libvulkan_freedreno.so) continue ;;
+        esac
+        printf '%s %s\n' "$name" "$(md5sum "$so" | cut -d' ' -f1)"
+    done
+} | sort -u > .tmp/shim-debug/pushed-libs.txt
+echo "  wrote .tmp/shim-debug/pushed-libs.txt ($(wc -l < .tmp/shim-debug/pushed-libs.txt) libraries)"
 echo "  now reload the installed app with: ./shim-debug.sh reload"
