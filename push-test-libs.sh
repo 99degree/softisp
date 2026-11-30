@@ -123,6 +123,10 @@ if [ -f "$DEST/vulkan.system.so" ]; then
     rm -f "$DEST/vulkan.system.so"
     echo "  removed stale $DEST/vulkan.system.so (legacy vendor HAL alias)"
 fi
+if [ -f "$DEST/libsoftisp_vulkan_adreno.so" ]; then
+    rm -f "$DEST/libsoftisp_vulkan_adreno.so"
+    echo "  removed stale $DEST/libsoftisp_vulkan_adreno.so (legacy vendor HAL copy)"
+fi
 
 # ── Push plain libc++_shared.so from the selected developer source ──
 if readelf -d "$LIBCPP_SOURCE" | grep -Fq 'Library soname: [libc++_shared.so]'; then
