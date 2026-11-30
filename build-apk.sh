@@ -118,13 +118,17 @@ if command -v unzip >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; the
     rm -f "$tmp_apk_lib"
     echo "  verified: $APK_LIB sha256 $apk_sha"
 
-    APK_LOADER="lib/arm64-v8a/libvulkan.so"
+    APK_LOADER="lib/arm64-v8a/libsoftisp_vulkan.so"
     if ! unzip -Z1 "$APK" | grep -Fxq "$APK_LOADER"; then
         echo "ERROR: $APK is missing $APK_LOADER" >&2
         exit 1
     fi
+    if unzip -Z1 "$APK" | grep -Fxq "lib/arm64-v8a/libvulkan.so"; then
+        echo "ERROR: $APK must not bundle the platform loader name libvulkan.so" >&2
+        exit 1
+    fi
     loader_sha=$(unzip -p "$APK" "$APK_LOADER" | sha256sum | awk '{print $1}')
-    local_loader_sha=$(sha256sum "cam-rust/lib/arm64-v8a/libvulkan.so" | awk '{print $1}')
+    local_loader_sha=$(sha256sum "cam-rust/lib/arm64-v8a/libsoftisp_vulkan.so" | awk '{print $1}')
     if [ "$local_loader_sha" != "$loader_sha" ]; then
         echo "ERROR: $APK_LOADER hash mismatch (target $local_loader_sha, APK $loader_sha)" >&2
         exit 1

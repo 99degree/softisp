@@ -18,7 +18,7 @@
 //!
 //! `ASurfaceControl` / `ASurfaceTransaction` are **not** in `ndk-sys` 0.6, so we
 //! dlsym them from `libnativewindow.so` at runtime (same pattern as
-//! `vulkan_display.rs` dlsyms `libvulkan.so`).
+//! `vulkan_display.rs` dlsyms the Vulkan loader).
 
 use std::ffi::CString;
 use std::os::raw::c_void;

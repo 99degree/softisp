@@ -15,8 +15,9 @@
 #
 # Device system libs (plain libc++_shared.so) are NOT bundled in the APK by
 # design. The shim stages these from /sdcard/download:
-#   - libvulkan.so: the project's Adreno/generic loader, built by anw/build.rs
-#     into cam-rust/lib/arm64-v8a/ (MNN's NEEDED entry resolves to this file)
+#   - libsoftisp_vulkan.so: the project's Adreno/generic loader, built by
+#     anw/build.rs into cam-rust/lib/arm64-v8a/ (MNN's NEEDED entry resolves
+#     to this file; the platform loader's name libvulkan.so is never staged)
 #   - libc++_shared.so: copied unchanged from Termux; the shim preloads it
 #     before libsoftisp_cpp_shared.so and the MNN libs
 #   - libsoftisp_cpp_shared.so: built by scripts/build_mnn_libs.sh from Termux
@@ -51,6 +52,19 @@ if ! readelf -d "$MNN_DIR/libMNNConvertDeps.so" | grep -Fq 'Library runpath: [$O
     exit 1
 fi
 
+# Nothing staged may DT_NEED the platform loader name: on-device that entry
+# resolves to /system/lib64/libvulkan.so, bypassing the project loader.
+# (Enforced for the core too, so a direct_vulkan build linking the NDK stub
+# cannot slip through unnoticed.)
+for so in "$CORE" "$MNN_DIR"/lib*.so; do
+    [ -f "$so" ] || continue
+    if readelf -d "$so" 2>/dev/null | grep -q 'NEEDED.*\[libvulkan\.so'; then
+        echo "ERROR: $so NEEDs the platform libvulkan.so" >&2
+        echo "       rebuild with: ./build-test-libs.sh (retune_mnn_libs retunes NEEDED)" >&2
+        exit 1
+    fi
+done
+
 # The shim preloads this SONAME before MNN and the core. MNN's own build only
 # stages the renamed libsoftisp_cpp_shared.so, so fall back to the MNN-dir copy
 # when a Termux libc++ is not installed.
@@ -70,13 +84,20 @@ fi
 cp -f "$CORE" "$DEST/libsoftisp.so"
 
 # ── Push the project Vulkan loader ──
-PROJECT_VULKAN="$MNN_DIR/libvulkan.so"
+PROJECT_VULKAN="$MNN_DIR/libsoftisp_vulkan.so"
 if [ ! -f "$PROJECT_VULKAN" ]; then
     echo "ERROR: missing $PROJECT_VULKAN; rebuild with ./build-test-libs.sh" >&2
     exit 1
 fi
-cp -f "$PROJECT_VULKAN" "$DEST/libvulkan.so"
-echo "  pushed libvulkan.so (project loader) -> $DEST/libvulkan.so"
+cp -f "$PROJECT_VULKAN" "$DEST/libsoftisp_vulkan.so"
+echo "  pushed libsoftisp_vulkan.so (project loader) -> $DEST/libsoftisp_vulkan.so"
+
+# A staged copy under the platform loader's name would shadow
+# /system/lib64/libvulkan.so; nothing loads it any more, so drop it.
+if [ -f "$DEST/libvulkan.so" ]; then
+    rm -f "$DEST/libvulkan.so"
+    echo "  removed stale $DEST/libvulkan.so (legacy loader name)"
+fi
 
 # ── Push plain libc++_shared.so from the selected developer source ──
 if readelf -d "$LIBCPP_SOURCE" | grep -Fq 'Library soname: [libc++_shared.so]'; then
@@ -100,6 +121,7 @@ count=0
 for so in "$MNN_DIR"/lib*.so; do
     [ -f "$so" ] || continue
     if [ "$(basename "$so")" = "libc++_shared.so" ] \
+        || [ "$(basename "$so")" = "libsoftisp_vulkan.so" ] \
         || [ "$(basename "$so")" = "libvulkan.so" ]; then
         continue
     fi

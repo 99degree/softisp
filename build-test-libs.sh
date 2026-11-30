@@ -65,6 +65,23 @@ retune_mnn_libs() {
         [ -f "$so" ] || continue
         patchelf --set-rpath '$ORIGIN' "$so"
     done
+    # Any DT_NEEDED on the platform loader name (fresh MNN builds carry
+    # libvulkan.so.1, older retunes libvulkan.so) must point at the project
+    # loader, otherwise the device resolves it to /system/lib64/libvulkan.so
+    # and the bundled loader is bypassed. Idempotent: nothing to do once the
+    # entry reads libsoftisp_vulkan.so.
+    for so in "$MNN_DIR"/libMNN*.so; do
+        [ -f "$so" ] || continue
+        if readelf -d "$so" | grep -q 'NEEDED.*\[libvulkan\.so'; then
+            if readelf -d "$so" | grep -q '\[libvulkan\.so\.1\]'; then
+                patchelf --replace-needed libvulkan.so.1 libsoftisp_vulkan.so "$so"
+            fi
+            if readelf -d "$so" | grep -q '\[libvulkan\.so\]'; then
+                patchelf --replace-needed libvulkan.so libsoftisp_vulkan.so "$so"
+            fi
+            echo "  patchelf: $so NEEDED libvulkan.so* -> libsoftisp_vulkan.so"
+        fi
+    done
     if [ -f "$MNN_DIR/libMNNConvertDeps.so" ] \
         && ! readelf -d "$MNN_DIR/libMNNConvertDeps.so" | grep -Fq 'Library runpath: [$ORIGIN]'; then
         echo "ERROR: $MNN_DIR/libMNNConvertDeps.so is missing the \$ORIGIN RUNPATH" >&2
@@ -75,7 +92,6 @@ retune_mnn_libs() {
 if [ "$MNN_BUILD" -eq 1 ]; then
     ./scripts/build_mnn_libs.sh arm64-v8a
     strip_mnn_libs
-    retune_mnn_libs
 else
     echo "  keeping current MNN libs (--core-only)"
 fi
@@ -88,12 +104,17 @@ fi
 cargo apk2 -- build -p softisp-anw "${EXTRA_FEATURES[@]}"
 sync
 
+# cam-isp's build script may have refreshed MNN libs from the MNN build tree
+# during the cargo build above (copy_if_newer), so retune AFTER it: $ORIGIN
+# RUNPATH plus the libsoftisp_vulkan.so NEEDED retune.
+retune_mnn_libs
+
 if [ ! -f "$CORE_LIB" ]; then
     echo "ERROR: expected core cdylib $CORE_LIB was not produced" >&2
     exit 1
 fi
-if [ ! -f "$MNN_DIR/libvulkan.so" ]; then
-    echo "ERROR: expected Vulkan loader $MNN_DIR/libvulkan.so was not produced" >&2
+if [ ! -f "$MNN_DIR/libsoftisp_vulkan.so" ]; then
+    echo "ERROR: expected Vulkan loader $MNN_DIR/libsoftisp_vulkan.so was not produced" >&2
     exit 1
 fi
 

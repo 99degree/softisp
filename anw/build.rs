@@ -16,8 +16,10 @@ fn main() {
     println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib/aarch64-v8a");
     // Termux / source-tree development build.
     println!("cargo:rustc-link-arg=-Wl,-rpath,/data/data/com.termux/files/home/softisp/cam-rust/lib/aarch64-v8a");
-    // Android platform fallbacks: system/vendor for liblog/libandroid/
-    // libvulkan, and the bionic APEX for libc/libdl/libm on newer releases.
+    // Android platform fallbacks: system/vendor for liblog/libandroid and
+    // the bionic APEX for libc/libdl/libm on newer releases. (The Vulkan
+    // loader is not resolved from here — the project loader
+    // libsoftisp_vulkan.so is bundled.)
     println!("cargo:rustc-link-arg=-Wl,-rpath,/system/lib64");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/vendor/lib64");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/apex/com.android.runtime/lib64/bionic");
@@ -39,7 +41,8 @@ fn main() {
     println!("cargo:rustc-link-arg=-Wl,-rpath,/data/data/com.termux/files/home/softisp/cam-rust/lib/aarch64-v8a");
     // Also the alternate arm64-v8a name that build-apk.sh copies to.
     println!("cargo:rustc-link-arg=-Wl,-rpath,/data/data/com.termux/files/home/softisp/cam-rust/lib/arm64-v8a");
-    // Device system libraries (libvulkan.so lives here on Android)
+    // Device system libraries (/system/lib64/libvulkan.so lives here, but the
+    // project loader libsoftisp_vulkan.so is bundled and must win).
     println!("cargo:rustc-link-arg=-Wl,-rpath,/system/lib64");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/apex/com.android.runtime/lib64/bionic");
     // The prebuilt MNN shared objects reference versioned platform symbols
@@ -82,14 +85,27 @@ fn build_vulkan_loader() {
         }
     }
 
-    let output = lib_dirs[0].join("libvulkan.so");
-    let compiler = find_clangpp().expect("NDK clang++ is required to build libvulkan.so");
+    // The loader must NOT be named or stamped `libvulkan.so`: a bundled file
+    // with the platform loader's name would shadow /system/lib64/libvulkan.so
+    // for the whole process namespace. Ship it as `libsoftisp_vulkan.so` and
+    // retune every local DT_NEEDED entry to match (see cam-isp/build.rs and
+    // scripts/build_mnn_libs.sh).
+    for dir in &lib_dirs {
+        let stale = dir.join("libvulkan.so");
+        if stale.exists() {
+            std::fs::remove_file(&stale)
+                .unwrap_or_else(|e| panic!("cannot remove stale {}: {e}", stale.display()));
+        }
+    }
+
+    let output = lib_dirs[0].join("libsoftisp_vulkan.so");
+    let compiler = find_clangpp().expect("NDK clang++ is required to build libsoftisp_vulkan.so");
     let status = Command::new(&compiler)
         .arg("-shared")
         .arg("-fPIC")
         .arg("-std=c++17")
         .arg("-O2")
-        .arg("-Wl,-soname,libvulkan.so")
+        .arg("-Wl,-soname,libsoftisp_vulkan.so")
         .arg("-o")
         .arg(&output)
         .arg(&source)
@@ -103,7 +119,7 @@ fn build_vulkan_loader() {
     );
 
     for dir in lib_dirs.iter().skip(1) {
-        let target = dir.join("libvulkan.so");
+        let target = dir.join("libsoftisp_vulkan.so");
         std::fs::copy(&output, &target).unwrap_or_else(|e| {
             panic!(
                 "cannot copy {} to {}: {e}",

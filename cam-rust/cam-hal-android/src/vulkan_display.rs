@@ -2,16 +2,17 @@
 //!
 //! MNN's Vulkan backend is **compute-only** — it never calls
 //! `vkQueuePresentKHR`, so it cannot present to a screen. This module fills
-//! that gap: it dlsyms the Android Vulkan loader (`libvulkan.so`) and sets up
-//! an `ANativeWindow*` → `VkSurfaceKHR` → swapchain pipeline so the
-//! ISP-processed RGBA output can be drawn directly to the display.
+//! that gap: it dlsyms the Vulkan loader (`libsoftisp_vulkan.so`, with the
+//! platform `libvulkan.so` as fallback) and sets up an `ANativeWindow*` →
+//! `VkSurfaceKHR` → swapchain pipeline so the ISP-processed RGBA output can
+//! be drawn directly to the display.
 //!
 //! Design notes:
 //! - No `ash`/bindgen dependency: we declare the handful of Vulkan structs we
-//!   need and resolve entry points from `libvulkan.so` at runtime (same dlsym
+//!   need and resolve entry points from the loader at runtime (same dlsym
 //!   style as `adapter.rs` / `gralloc.rs`).
 //! - `vkCreateAndroidSurfaceKHR` is an instance-extension function: it is
-//!   NOT a direct symbol in `libvulkan.so`. It must be obtained via
+//!   NOT a direct symbol in the loader. It must be obtained via
 //!   `vkGetInstanceProcAddr` *after* the Vulkan instance is created.
 //! - Images are uploaded via a `HOST_VISIBLE` staging buffer →
 //!   `DEVICE_LOCAL` swapchain blit. This is the simplest correct path and
@@ -115,7 +116,7 @@ pub struct VkInstanceCreateInfo {
     pub ppEnabledExtensionNames: *const *const c_char,
 }
 
-// ── Loader entry points (dlsym from libvulkan.so) ──────────────────────────
+// ── Loader entry points (dlsym from the Vulkan loader) ─────────────────────
 
 /// Loader provides only two direct symbols; everything else is obtained
 /// via `vkGetInstanceProcAddr` after instance creation.
@@ -142,19 +143,27 @@ unsafe impl Send for VkLoader {}
 unsafe impl Sync for VkLoader {}
 
 impl VkLoader {
-    /// Load the Vulkan loader from `libvulkan.so`.
+    /// Load the Vulkan loader, preferring the bundled project loader
+    /// (`libsoftisp_vulkan.so`) and falling back to the platform loader
+    /// (`libvulkan.so`) for plain dev builds.
     ///
     /// Only `vkCreateInstance` and `vkGetInstanceProcAddr` are direct
     /// symbols. All other functions (including `vkCreateAndroidSurfaceKHR`)
     /// are resolved via `vkGetInstanceProcAddr` after the instance is created.
     ///
     /// # Safety
-    /// Must be called on Android where `libvulkan.so` is present.
+    /// Must be called on Android where one of the loaders is present.
     pub unsafe fn open() -> Result<Self, String> {
-        let name = std::ffi::CString::new("libvulkan.so").unwrap();
-        let handle = libc::dlopen(name.as_ptr(), libc::RTLD_NOW);
+        let mut handle = std::ptr::null_mut();
+        for name in ["libsoftisp_vulkan.so", "libvulkan.so"] {
+            let c_name = std::ffi::CString::new(name).unwrap();
+            handle = libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW);
+            if !handle.is_null() {
+                break;
+            }
+        }
         if handle.is_null() {
-            return Err("dlopen libvulkan.so failed".to_string());
+            return Err("dlopen libsoftisp_vulkan.so/libvulkan.so failed".to_string());
         }
         let sym = |s: &str| -> *const c_void {
             let c = std::ffi::CString::new(s).unwrap();

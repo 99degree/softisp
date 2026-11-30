@@ -8,8 +8,9 @@
 #
 # After a successful build every libMNN*.so produced under build_isp/ is
 # installed into cam-rust/lib/<abi>/ and patchelf'd (libvulkan.so.1 ->
-# libvulkan.so). The same arm64 build is installed under BOTH directory
-# names the Rust side uses:
+# libsoftisp_vulkan.so — the project loader, so MNN never DT_NEEDs the
+# platform loader's name). The same arm64 build is installed under BOTH
+# directory names the Rust side uses:
 #
 #   arm64-v8a    — cargo-apk2's runtime_libs/<android_abi>: bundled into the APK
 #   aarch64-v8a  — cam-isp build.rs abi_dir(): rustc -L search path + rpath
@@ -97,16 +98,17 @@ build_and_copy() {
             copied=$((copied + 1))
         done
 
-        # libMNN_Vulkan.so / libMNNConvertDeps.so link against libvulkan.so.1, but
-        # on-device Android ships libvulkan.so (soname libvulkan.so). Do not ship
-        # our own copy; instead retune each NEEDED entry to libvulkan.so so the
-        # device's system ICD loader resolves it (cargo-apk2 bundles runtime_libs
-        # but we deliberately exclude libvulkan.so from the APK).
+        # libMNN_Vulkan.so / libMNNConvertDeps.so link against libvulkan.so.1.
+        # Resolving that on-device would hit /system/lib64/libvulkan.so — the
+        # platform loader, bypassing our project loader (Adreno-HAL hand-off)
+        # and mixing the two. Retune each NEEDED entry to libsoftisp_vulkan.so
+        # so MNN binds to the bundled loader (which runtime_libs ships in the
+        # APK; the platform loader name is deliberately never shipped).
         if command -v patchelf >/dev/null 2>&1; then
             for target in "$dest/libMNN_Vulkan.so" "$dest/libMNNConvertDeps.so"; do
                 if [ -f "$target" ]; then
-                    patchelf --replace-needed libvulkan.so.1 libvulkan.so "$target"
-                    echo "  patchelf: $target libvulkan.so.1 -> libvulkan.so"
+                    patchelf --replace-needed libvulkan.so.1 libsoftisp_vulkan.so "$target"
+                    echo "  patchelf: $target libvulkan.so.1 -> libsoftisp_vulkan.so"
                 fi
             done
 
