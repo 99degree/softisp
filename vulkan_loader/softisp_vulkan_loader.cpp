@@ -66,8 +66,12 @@ static void init_backend() {
     const char* override = getenv("SOFTISP_VULKAN_DRIVER");
     const char* path = (override != nullptr && override[0] != '\0')
                            ? override
-                           : "libsoftisp_vulkan_adreno.so";
+                           : "vulkan.system.so";
     g_hal_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (g_hal_handle == nullptr && (override == nullptr || override[0] == '\0')) {
+        path = "libsoftisp_vulkan_adreno.so";
+        g_hal_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    }
     if (g_hal_handle == nullptr && (override == nullptr || override[0] == '\0')) {
         path = "/vendor/lib64/hw/vulkan.adreno.so";
         g_hal_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -104,10 +108,10 @@ static PFN_vkGetInstanceProcAddr backend_gipa() {
     return g_hal_gipa != nullptr ? g_hal_gipa : g_fallback_gipa;
 }
 
-static PFN_vkVoidFunction resolve(VkInstance, const char* name) {
+static PFN_vkVoidFunction resolve(VkInstance instance, const char* name) {
     auto backend = backend_gipa();
     if (backend == nullptr) return nullptr;
-    auto fn = backend(g_instance, name);
+    auto fn = backend(instance != VK_NULL_HANDLE ? instance : g_instance, name);
     if (!fn) fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
     return fn;
 }
@@ -3876,6 +3880,7 @@ static const NameEntry g_entries[] = {
 
 extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* name) {
     if (name == nullptr) return nullptr;
+    if (instance != VK_NULL_HANDLE) g_instance = instance;
     for (const NameEntry* e = g_entries; e->name != nullptr; ++e) {
         if (std::strcmp(e->name, name) == 0) return e->fn;
     }

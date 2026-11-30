@@ -129,7 +129,22 @@ fn build_vulkan_loader() {
         });
     }
 
-    stage_adreno_hal(&lib_dirs);
+    if stage_system_vulkan(&lib_dirs) {
+        for dir in &lib_dirs {
+            let loader = dir.join("libsoftisp_vulkan.so");
+            let status = Command::new("patchelf")
+                .arg("--add-needed")
+                .arg("vulkan.system.so")
+                .arg(&loader)
+                .status()
+                .unwrap_or_else(|e| panic!("patchelf {} failed: {e}", loader.display()));
+            assert!(
+                status.success(),
+                "cannot add vulkan.system.so dependency to {}",
+                loader.display()
+            );
+        }
+    }
     eprintln!("[softisp-anw] build: packaged {}", output.display());
 }
 
@@ -174,24 +189,58 @@ fn find_clangpp() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.exists())
 }
 
-fn stage_adreno_hal(lib_dirs: &[PathBuf]) {
+/// Stage the device hwvulkan HAL under the SONAME the project loader links.
+///
+/// `vulkan.system.so` is deliberately not the platform loader name: it is a
+/// private dependency of `libsoftisp_vulkan.so`, so bionic resolves it from the
+/// app's own namespace before the loader's constructor runs. The shim memfds
+/// the same file under this name to reproduce the chain in hot-load mode.
+fn stage_system_vulkan(lib_dirs: &[PathBuf]) -> bool {
     let installed = Path::new("/vendor/lib64/hw/vulkan.adreno.so");
     if !installed.exists() {
         for dir in lib_dirs {
             let _ = std::fs::remove_file(dir.join("libsoftisp_vulkan_adreno.so"));
+            let _ = std::fs::remove_file(dir.join("vulkan.system.so"));
         }
         eprintln!("[softisp-anw] build: no installed Adreno HAL to stage");
-        return;
+        return false;
     }
-    for dir in lib_dirs {
-        let target = dir.join("libsoftisp_vulkan_adreno.so");
-        std::fs::copy(installed, &target).unwrap_or_else(|e| {
+    let system = lib_dirs[0].join("vulkan.system.so");
+    std::fs::copy(installed, &system).unwrap_or_else(|e| {
+        panic!(
+            "cannot stage {} to {}: {e}",
+            installed.display(),
+            system.display()
+        )
+    });
+    let status = Command::new("patchelf")
+        .arg("--set-soname")
+        .arg("vulkan.system.so")
+        .arg(&system)
+        .status()
+        .unwrap_or_else(|e| panic!("patchelf SONAME {} failed: {e}", system.display()));
+    assert!(status.success(), "cannot retune {}", system.display());
+
+    for dir in lib_dirs.iter().skip(1) {
+        let target = dir.join("vulkan.system.so");
+        std::fs::copy(&system, &target).unwrap_or_else(|e| {
             panic!(
                 "cannot stage {} to {}: {e}",
-                installed.display(),
+                system.display(),
                 target.display()
             )
         });
     }
-    eprintln!("[softisp-anw] build: staged Adreno HAL into APK runtime libs");
+    for dir in lib_dirs {
+        let target = dir.join("libsoftisp_vulkan_adreno.so");
+        std::fs::copy(&system, &target).unwrap_or_else(|e| {
+            panic!(
+                "cannot stage {} to {}: {e}",
+                system.display(),
+                target.display()
+            )
+        });
+    }
+    eprintln!("[softisp-anw] build: staged vulkan.system.so hwvulkan HAL into APK runtime libs");
+    true
 }

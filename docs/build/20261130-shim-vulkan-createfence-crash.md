@@ -1,0 +1,141 @@
+# Shim APK `vkCreateFence` crash and Vulkan HAL chain fix (2026-11-30)
+
+## Symptom
+
+After rebuilding/pushing the core and MNN runtime libs and relaunching the
+installed `softisp-test.apk`, the app dies about 300 ms into startup, before any
+frame is processed. The app log ends at:
+
+```text
+INFO [cam_isp::mnnengine] 271ms ONNX ... 25608 bytes for MNN conversion
+WARN [cam_isp::mnnengine] 271ms chain contains fused isp.* ops — forcing fp32 tensor storage
+INFO [cam_isp::mnnengine] 271ms preserve_input_type: false, optimize_level: 1
+```
+
+The tombstone reports a null-pointer call in thread `android_main`:
+
+```text
+signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0
+#00 pc 0000000000000000  <unknown>
+#01 pc 0000000000248e10  /memfd:softisp_libMNN_Vulkan.so (deleted)
+#04 pc 00000000000818ec  /memfd:softisp_libMNN.so (deleted)
+#09 pc 00000000004c3fec  /memfd:softisp_libsoftisp.so (deleted)
+```
+
+`addr2line` resolves frame #09 to `mnn_session_create` at
+`cam-rust/cam-isp/mnn_sys/mnn_wrapper.cpp:262`, called from
+`MnnInterpreterSafe::create_session` and `softisp::app::Preview::new`.
+
+Immediately before the SIGSEGV, logcat contains:
+
+```text
+E vulkan  : invalid vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateFence") call
+I RustStdoutStderr: [softisp-vulkan] unresolved vkCreateFence
+```
+
+## Reproduction
+
+```bash
+./shim-debug.sh core
+./shim-debug.sh launch
+sleep 18
+./shim-debug.sh logs
+./shim-debug.sh verify
+```
+
+The shim MD5 verification passes for the staged files, but the crash is not a
+stale-binary problem: the same core/MNN hashes previously processed 150 frames
+in `/sdcard/download/softisp-app.log.1`.
+
+## Diagnosis
+
+Two independent defects combine in the hot-load path.
+
+### 1. The staged hwvulkan HAL was not in the loader's dependency chain
+
+The loader's constructor tried `dlopen("libsoftisp_vulkan_adreno.so")` and then
+fell back to `/vendor/lib64/hw/vulkan.adreno.so`. Logcat showed:
+
+```text
+I AdrenoVK-0: Driver Path : /vendor/lib64/hw/vulkan.adreno.so
+```
+
+so the copy pushed to `/sdcard/download` was not the driver actually used.
+`libsoftisp_vulkan.so` had no `DT_NEEDED` entry for the staged HAL, and the shim
+did not memfd-load it before creating the loader/MNN session.
+
+An earlier experiment that only guarded `vkGetInstanceProcAddr()` in the loader
+was reverted: the patched loader still crashed, confirming that the GIPA contract
+alone was not the root cause.
+
+### 2. Generated wrappers resolved with the wrong Vulkan handle
+
+Each generated wrapper caches a function pointer from `resolve()`:
+
+```cpp
+static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateFence"));
+```
+
+`resolve()` ignored that handle and queried the backend with the loader's global
+`g_instance`. MNN probes `vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateFence")`,
+receives the non-null wrapper, then invokes it. When `g_instance` is still null,
+the backend rejects the non-global command, returns null, and the wrapper calls
+that cached null pointer.
+
+## Fix
+
+### Private `vulkan.system.so` dependency chain
+
+- `anw/build.rs` stages the device HAL under the private SONAME
+  `vulkan.system.so` and adds `DT_NEEDED vulkan.system.so` to
+  `libsoftisp_vulkan.so`. It is deliberately not the platform loader name
+  `libvulkan.so`.
+- `android-shim-app/src/lib.rs` loads `vulkan.system.so` from the upload
+  directory into an anonymous memfd before `libsoftisp_vulkan.so`, so bionic
+  satisfies the loader's dependency from the staged file.
+- `push-test-libs.sh` pushes and verifies the SONAME; `shim-debug.sh verify`
+  includes the file in its MD5 set; `build-apk.sh` verifies the bundled copy,
+  SONAME, and loader dependency for the normal APK.
+
+### Wrapper resolution by call handle
+
+`scripts/gen_vulkan_loader.py` now generates:
+
+```cpp
+auto fn = backend(instance != VK_NULL_HANDLE ? instance : g_instance, name);
+```
+
+The instance argument passed by the wrapper (a `VkInstance` or `VkDevice`
+handle) is used for the backend query, so device functions resolve even when
+MNN's initial GIPA probe used a null instance. Regenerate
+`vulkan_loader/softisp_vulkan_loader.cpp`; do not hand-edit generated output.
+
+## Verification plan
+
+1. Regenerate the loader and rebuild:
+   `python3 scripts/gen_vulkan_loader.py && ./shim-debug.sh core`.
+2. Confirm the chain:
+   - `readelf -d cam-rust/lib/arm64-v8a/libsoftisp_vulkan.so` shows
+     `NEEDED vulkan.system.so`;
+   - `readelf -d cam-rust/lib/arm64-v8a/vulkan.system.so` shows
+     `SONAME vulkan.system.so`.
+3. Push and relaunch: `./push-test-libs.sh && ./shim-debug.sh launch`.
+4. Capture `./shim-debug.sh logs` and confirm:
+   - `./shim-debug.sh verify` reports MD5 PASS with 10 libraries;
+   - no `unresolved vkCreateFence` / `invalid vkGetInstanceProcAddr` lines;
+   - `stats` frames start incrementing.
+5. Host gates:
+   `python3 -m py_compile scripts/gen_vulkan_loader.py`,
+   `cargo fmt --all -- --check`, and
+   `cargo clippy -p softisp-anw --all-features --no-deps -- -D warnings`.
+
+## Current status
+
+The build and push steps pass. The loader and staged HAL have the expected
+`DT_NEEDED`/`SONAME` values, and the new MD5 verification includes
+`vulkan.system.so`. On-device verification is blocked because, after the rebuild,
+`am start` reports success but no `com.softisp.camera` process appears and no
+fresh shim/tombstone lines reach logcat. The installed APK is still the expected
+shim-only APK (`f618de72ab4b4d7d9e5f37d3c191803f`), so this is a launch/environment
+issue rather than an APK mismatch. A fresh user-side launch is needed before the
+frame-increment check can be considered complete.

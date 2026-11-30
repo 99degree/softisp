@@ -18,6 +18,8 @@
 #   - libsoftisp_vulkan.so: the project's Adreno/generic loader, built by
 #     anw/build.rs into cam-rust/lib/arm64-v8a/ (MNN's NEEDED entry resolves
 #     to this file; the platform loader's name libvulkan.so is never staged)
+#   - vulkan.system.so: the staged Adreno hwvulkan HAL with a private SONAME;
+#     libsoftisp_vulkan.so links to it before the loader constructor runs
 #   - libc++_shared.so: copied unchanged from Termux; the shim preloads it
 #     before libsoftisp_cpp_shared.so and the MNN libs
 #   - libsoftisp_cpp_shared.so: built by scripts/build_mnn_libs.sh from Termux
@@ -56,7 +58,7 @@ fi
 # resolves to /system/lib64/libvulkan.so, bypassing the project loader.
 # (Enforced for the core too, so a direct_vulkan build linking the NDK stub
 # cannot slip through unnoticed.)
-for so in "$CORE" "$MNN_DIR"/lib*.so; do
+for so in "$CORE" "$MNN_DIR"/lib*.so "$MNN_DIR/vulkan.system.so"; do
     [ -f "$so" ] || continue
     if readelf -d "$so" 2>/dev/null | grep -q 'NEEDED.*\[libvulkan\.so'; then
         echo "ERROR: $so NEEDs the platform libvulkan.so" >&2
@@ -89,8 +91,27 @@ if [ ! -f "$PROJECT_VULKAN" ]; then
     echo "ERROR: missing $PROJECT_VULKAN; rebuild with ./build-test-libs.sh" >&2
     exit 1
 fi
+if ! readelf -d "$PROJECT_VULKAN" | grep -Fq 'Shared library: [vulkan.system.so]'; then
+    echo "ERROR: $PROJECT_VULKAN does not depend on vulkan.system.so" >&2
+    echo "       rebuild with ./build-test-libs.sh so anw/build.rs links the staged HAL" >&2
+    exit 1
+fi
 cp -f "$PROJECT_VULKAN" "$DEST/libsoftisp_vulkan.so"
 echo "  pushed libsoftisp_vulkan.so (project loader) -> $DEST/libsoftisp_vulkan.so"
+
+# ── Push the hwvulkan HAL under the loader's DT_NEEDED name ──
+SYSTEM_VULKAN="$MNN_DIR/vulkan.system.so"
+if [ ! -f "$SYSTEM_VULKAN" ]; then
+    echo "ERROR: missing $SYSTEM_VULKAN; rebuild with ./build-test-libs.sh" >&2
+    exit 1
+fi
+if ! readelf -d "$SYSTEM_VULKAN" | grep -Fq 'Library soname: [vulkan.system.so]'; then
+    echo "ERROR: $SYSTEM_VULKAN has the wrong SONAME" >&2
+    echo "       rebuild with ./build-test-libs.sh so anw/build.rs retunes it" >&2
+    exit 1
+fi
+cp -f "$SYSTEM_VULKAN" "$DEST/vulkan.system.so"
+echo "  pushed vulkan.system.so (hwvulkan HAL) -> $DEST/vulkan.system.so"
 
 # A staged copy under the platform loader's name would shadow
 # /system/lib64/libvulkan.so; nothing loads it any more, so drop it.
