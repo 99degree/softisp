@@ -1,12 +1,19 @@
 //! APK launcher shim.
 //!
 //! Android starts this cdylib's `android_main` through the stock
-//! `android.app.NativeActivity`. It locates the real application cdylib built
-//! by `anw/` (`libsoftisp.so`) in the uploaded runtime directory, copies it and
-//! its MNN/C++ dependencies into anonymous memfds, loads them with
-//! `android_dlopen_ext`, and forwards the live `AndroidApp` to the core's
-//! `android_main`. No library is copied into app-private storage, so the
-//! uploaded files are the only runtime source.
+//! `android.app.NativeActivity`. `android_main` exists only because
+//! `android-activity`'s native-activity glue declares it `extern "Rust"` and
+//! links against it; it is a one-line trampoline into [`android_rust_shim`],
+//! which owns every part of the hot-load path: locating the real application
+//! cdylib built by `anw/` (`libsoftisp.so`) in the uploaded runtime directory,
+//! copying it and its MNN/C++ dependencies into anonymous memfds, loading them
+//! with `android_dlopen_ext`, and forwarding the live `AndroidApp` to the
+//! core's `android_main`. No library is copied into app-private storage, so
+//! the uploaded files are the only runtime source.
+//!
+//! The memfd staging is deliberately shim-only. The production APK's manifest
+//! names `softisp` and reaches `android_main` in `libsoftisp.so` directly,
+//! with no alternate entry and no descriptor juggling in between.
 //!
 //! Log records are held in an in-memory buffer (10 MiB cap, ring behaviour via
 //! truncation on overflow) and mirrored to logcat. They are only flushed to the
@@ -858,8 +865,28 @@ fn spawn_control_watcher(
     });
 }
 
+/// Framework entry point.
+///
+/// `android-activity`'s native-activity glue declares
+/// `extern "Rust" fn android_main(app: AndroidApp)` and links against it, so
+/// this symbol must exist in the cdylib. It deliberately does no work: the
+/// launcher lives in [`android_rust_shim`], and keeping the two apart means
+/// the glue-mandated name never grows hot-load behaviour of its own.
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
+    android_rust_shim(app);
+}
+
+/// Alternative entry that owns the dirty work of the hot-load path.
+///
+/// Searches the upload roots, fingerprints the staged libraries, memfds the
+/// MNN/C++ dependencies and the core, arms the intent control watcher, then
+/// forwards the live `AndroidApp` to the core's `android_main`.
+///
+/// Only the shim cdylib has this entry: `libsoftisp.so` is started straight
+/// from its own manifest and never loads another library through a descriptor.
+#[unsafe(no_mangle)]
+pub fn android_rust_shim(app: AndroidApp) {
     init_logcat();
     let log = Arc::new(ShimLog::new());
     log.line("INFO", "shim", "launcher started");

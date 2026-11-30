@@ -17,7 +17,13 @@ For the day-to-day commands, MD5 verification, and troubleshooting, use
 - `anw/` still owns the camera/ISP application code and still produces
   `libsoftisp.so`. It is not packaged in the test APK.
 - `android.app.lib_name` is `softisp_shim`. The stock `NativeActivity` launches
-  the shim's `android_main`.
+  the shim's `android_main`, which is a one-line trampoline into
+  `android_rust_shim` — the alternative entry that owns the hot-load work.
+  `android_main` keeps that exact name because `android-activity`'s
+  native-activity glue declares it `extern "Rust"` and links against it, so it
+  must exist in every cdylib that uses the crate. The core has no
+  `android_rust_shim`: `libsoftisp.so` is started straight from its own
+  manifest and reaches its `android_main` with no memfd staging in between.
 - The test APK contains exactly one native library: `libsoftisp_shim.so`. No
   MNN libraries and no application core are bundled.
 - The shim:

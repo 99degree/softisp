@@ -68,6 +68,21 @@ Because it is a `NativeActivity` with a launcher intent, open it from the app
 drawer ("SoftISP Camera"). There is no `am start` return value to inspect — the
 process simply starts `android_main` in `anw/src/app.rs` inside `libsoftisp.so`.
 
+There are two entry paths but only one window/activity loop:
+
+- **Production APK** (`softisp-camera.apk`): `android-app/AndroidManifest.xml`
+  names `android.app.lib_name=softisp`, so NativeActivity loads the bundled
+  `libsoftisp.so` and calls its `android_main` directly. Every MNN/C++ library
+  is packaged in `lib/arm64-v8a/`; nothing is loaded from `/sdcard/download`
+  and no alternate entry exists on this path.
+- **Shim APK** (`softisp-test.apk`): the manifest names `softisp_shim`, so
+  NativeActivity loads `libsoftisp_shim.so`. Its `android_main` is a glue-only
+  trampoline into `android_rust_shim`, which owns the dirty dev work — finding
+  the uploaded `.so` files, memfd-ing them, `android_dlopen_ext`, and the
+  control watcher — then forwards the live `AndroidApp` to the very same core
+  `android_main`. The surface/lifecycle loop still lives in the core; the shim
+  adds loading only, never a second event loop.
+
 `am start` is optional (you can try it from the device shell, but prefer the
 launcher); it returns immediately with no output on success. The real signal is
 whether the preview surface appears.

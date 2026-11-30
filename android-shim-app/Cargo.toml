@@ -5,9 +5,10 @@ edition = "2021"
 description = "NativeActivity launcher that forwards android_main to a hot-swappable softisp core cdylib"
 license = "MIT OR Apache-2.0"
 
-# The APK entrypoint is deliberately tiny: it has no ISP/MNN dependencies. It
-# only locates the real `libsoftisp.so`, stages it into app-private storage (the
-# public Download mount is noexec), and calls its `android_main`.
+# The APK entrypoint is deliberately tiny: it has no ISP/MNN dependencies. Its
+# `android_main` only trampolines into `android_rust_shim`, which locates the
+# real `libsoftisp.so`, memfds it and its dependencies (the public Download
+# mount is noexec), and calls the core's `android_main`.
 [dependencies]
 android-activity = { workspace = true }
 libc = "0.2"
