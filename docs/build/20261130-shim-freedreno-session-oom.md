@@ -151,9 +151,13 @@ ignored integration test at
 `cam-rust/cam-isp/tests/test_fused_vulkan_session.rs`. It builds the same FUSED
 graph the app uses (2592×1940, bayer pattern 2, `rotate_mode=3`, PackedRgb,
 opset 21), converts it in-process, checks flatbuffer input discovery, then runs
-the Vulkan session creation in a child process. The child process contains any
-native death so `cargo test` reports a normal failure with the appended
-`mnn-create-diag.log` lines instead of taking down the test harness.
+the Vulkan session **and a full frame** in a child process. The frame follows
+the existing dummy-AHB pattern from `test_mnn_engine.rs`: a null `AhbBinding`
+is fed as `ProcessParams::input_ahb`, import fails safely, the engine falls
+back to host upload, and `prepare` → `run_prepared` → `finish` must still
+produce pixels. The child process contains any native death so `cargo test`
+reports a normal failure with the appended `mnn-create-diag.log` lines instead
+of taking down the test harness.
 
 Run the non-Vulkan part:
 
@@ -162,22 +166,22 @@ cargo test -p cam-isp --test test_fused_vulkan_session --features mnn \
   fused_model_inputs_are_discovered_without_a_session -- --nocapture
 ```
 
-Run the isolated Vulkan session check (requires staged Freedreno libs):
+Run the isolated Vulkan pipeline check (requires staged Freedreno libs):
 
 ```bash
-LD_LIBRARY_PATH="$PWD/cam-rust/lib/arm64-v8a" \
+LD_LIBRARY_PATH="$PWD/cam-rust/lib/arm64-v8a:$PWD/cam-rust/lib/aarch64-v8a" \
   cargo test -p cam-isp --test test_fused_vulkan_session --features mnn \
-  -- --ignored --nocapture --test-threads=1 fused_fp32_vulkan_session_creation
+  -- --ignored --nocapture --test-threads=1 fused_fp32_vulkan_pipeline
 ```
 
-Result: the child now reaches the same `oplists=168` inventory as the app and
-still prints `createSession returned ...`, so the fused model itself is not the
-trigger. The isolated process peaks around 12 GB VmSize / 77 MB VmRSS, versus
-17.8 GB / 160+ MB in the app. Holding 1 GB of touched host pages in the child
-(`SOFTISP_FUSED_SESSION_PRESSURE_MB=1000`) also passes, so plain host RSS is not
-the trigger either. The remaining difference is app-side state — camera/AHB
-buffers, the second engine, or accumulated Vulkan mappings — not the graph or
-converter.
+Result: the child reaches the same `oplists=168` inventory as the app, prints
+`createSession returned ...`, and processes a full dummy-AHB frame to a
+non-empty output. The isolated process peaks around 12 GB VmSize / 77 MB VmRSS,
+versus 17.8 GB / 160+ MB in the app. Holding 1 GB of touched host pages in the
+child (`SOFTISP_FUSED_SESSION_PRESSURE_MB=1000`) also passes, so plain host RSS
+is not the trigger either. The remaining difference is app-side state — camera/
+AHB buffers, the second engine, or accumulated Vulkan mappings — not the graph
+or converter.
 
 An explicit Vulkan-probe run with the staged libs now passes:
 
@@ -201,13 +205,15 @@ To exercise the app's loader chain, copy the `aarch64-v8a` `libMNN_Vulkan.so`
 into a staged directory and rewrite its `NEEDED libvulkan.so` entry to
 `libsoftisp_vulkan.so` with `patchelf --replace-needed`, then put that directory
 first on `LD_LIBRARY_PATH` alongside symlinks to the `arm64-v8a` runtime libs.
-The isolated fused-session child still passes with this patched chain and emits
-the same `createSession returned` line, and no Adreno driver logs appear in
-`logcat`. So even the app-equivalent Freedreno loader does not reproduce the
-death without camera-side state.
+The FUSED pipeline child still passes with this patched chain: it emits
+`createSession returned`, accepts the dummy AHB, and produces a non-empty frame;
+no Adreno driver logs appear in `logcat`. So even the app-equivalent Freedreno
+loader does not reproduce the death without camera-side state.
 
 No current unit test reproduces the exact app death. The missing ingredient is
 app-side: a live `CameraSession` / image-reader AHB set, the second engine, or
-accumulated Vulkan mappings. An AHB-based fixture cannot be added to this test
+accumulated Vulkan mappings. A real-AHB fixture cannot be added to this test
 target directly because the existing `AHardwareBuffer_*` externs in
-`test_ahb_rebind_glue.rs` already fail to link in the Termux host environment.
+`test_ahb_rebind_glue.rs` already fail to link in the Termux host environment;
+the dummy-AHB fallback path is therefore the strongest available pipeline
+coverage.

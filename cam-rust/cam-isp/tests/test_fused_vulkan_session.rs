@@ -1,36 +1,38 @@
 #![cfg(feature = "mnn")]
-//! Focused isolation test for the FUSED/fp32 Vulkan session path.
+//! Focused pipeline test for the FUSED/fp32 Vulkan path.
 //!
 //! The app builds this exact graph before `SessionPool::new`. This test keeps
 //! graph construction and input discovery in the parent process, then runs the
-//! Vulkan session creation in a child so a native death inside MNN is reported
-//! as a test failure instead of killing the test harness. A passing child shows
-//! the model itself can allocate a session in a clean process; a failure with
-//! the diag tail stopped after `calling createSession with runtime` means the
-//! death is still inside MNN's runtime-backed `createSession`.
+//! Vulkan session plus a full dummy-AHB frame in a child so a native death
+//! inside MNN is reported as a test failure instead of killing the harness. A
+//! passing child shows the model can allocate a session and process a frame;
+//! a failure with the diag tail stopped after `calling createSession with
+//! runtime` means the death is still inside MNN's runtime-backed
+//! `createSession`.
 //!
 //! Run the non-Vulkan part:
 //!   cargo test -p cam-isp --test test_fused_vulkan_session --features mnn \
 //!     fused_model_inputs_are_discovered_without_a_session -- --nocapture
 //!
-//! Run the Vulkan reproducer:
+//! Run the Vulkan pipeline test:
 //!   LD_LIBRARY_PATH=$PWD/cam-rust/lib/arm64-v8a \
 //!     cargo test -p cam-isp --test test_fused_vulkan_session --features mnn \
-//!     -- --ignored --nocapture --test-threads=1 fused_fp32_vulkan_session_creation
+//!     -- --ignored --nocapture --test-threads=1 fused_fp32_vulkan_pipeline
 
-use std::ffi::CStr;
+use std::ffi::{c_void, CStr};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
 
-use cam_isp::engine::{IspEngine, OutputFormat};
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::mnn_converter::convert_onnx_buffer;
 use cam_isp::mnn_sys::MnnInterpreterSafe;
 use cam_isp::mnnengine::{chain_has_fused_op, MnnBackend, MnnEngine};
 use cam_isp::pipeline::{GraphComposer, IspBlock};
 use cam_isp::profile::PipelineProfile;
+use cam_types::{AhbBinding, AhbFenceTokens};
 
 const CHILD_ENV: &str = "SOFTISP_FUSED_SESSION_CHILD";
-const CHILD_TEST: &str = "fused_fp32_vulkan_session_child";
+const CHILD_TEST: &str = "fused_fp32_vulkan_pipeline_child";
 const DIAG_PATH: &str = "/sdcard/download/mnn-create-diag.log";
 
 fn fused_graph() -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
@@ -68,13 +70,77 @@ fn fused_mnn_bytes() -> Result<Vec<u8>, String> {
     convert_onnx_buffer(&onnx)
 }
 
-fn build_fused_engine() -> Result<(), String> {
+fn build_fused_engine() -> Result<MnnEngine, String> {
     let (head, tail) = fused_graph();
     let mut engine = MnnEngine::with_pool_size(MnnBackend::Vulkan, 4);
     engine.set_fp16_storage(true);
     engine
         .build(head, tail, None, 21)
         .map_err(|e| format!("engine build: {e}"))?;
+    Ok(engine)
+}
+
+/// Feed a dummy AHB binding through the full FUSED engine path. The null
+/// pointer is intentionally not dereferenced: import must fail safely and the
+/// engine must fall back to host upload while still producing pixels.
+fn run_dummy_ahb_frame(engine: &MnnEngine) -> Result<(), String> {
+    let w = 2592u32;
+    let h = 1940u32;
+    let mut buf = vec![0u8; (w as usize) * (h as usize) * 2];
+    for (i, chunk) in buf.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let value = (i & 0xff) as u8;
+        chunk[0] = value;
+        chunk[1] = 0;
+    }
+
+    let dummy_ahb = AhbBinding::new(
+        std::ptr::null_mut::<c_void>(),
+        buf.len(),
+        AhbFenceTokens::new(-1, -1, 1),
+    );
+    let mut params = ProcessParams::new(w, h, &buf);
+    params.sensor_max = 1023.0;
+    params.target_width = w;
+    params.target_height = h;
+    params.bayer_pattern = 2;
+    params.blc_values = Some([64.0; 4]);
+    params.output_format = OutputFormat::PackedRgb;
+    params.input_ahb = Some(dummy_ahb);
+
+    let prepared = engine
+        .prepare(&params)
+        .map_err(|e| format!("prepare: {e}"))?;
+    assert_eq!(
+        prepared.prepare_params().input_generation,
+        1,
+        "dummy AHB generation was not carried into prepared params"
+    );
+
+    let (frame, pending) = engine
+        .run_prepared(prepared, &params)
+        .map_err(|e| format!("run_prepared: {e}"))?;
+    assert!(
+        !frame.data.is_empty(),
+        "FUSED pipeline produced no pixels with dummy AHB input"
+    );
+    let finished = engine.finish(pending);
+    assert!(finished.total_duration_ns > 0);
+
+    let mut plain_params = ProcessParams::new(w, h, &buf);
+    plain_params.sensor_max = 1023.0;
+    plain_params.target_width = w;
+    plain_params.target_height = h;
+    plain_params.bayer_pattern = 2;
+    plain_params.blc_values = Some([64.0; 4]);
+    plain_params.output_format = OutputFormat::PackedRgb;
+    engine
+        .process(&plain_params)
+        .map_err(|e| format!("plain frame after dummy AHB: {e}"))?;
+
+    println!(
+        "FUSED pipeline accepted dummy AHB: {} output bytes",
+        frame.data.len()
+    );
     Ok(())
 }
 
@@ -153,8 +219,8 @@ fn fused_model_inputs_are_discovered_without_a_session() {
 }
 
 #[test]
-#[ignore = "requires staged Freedreno libs; runs isolated session creation in a child process"]
-fn fused_fp32_vulkan_session_creation() {
+#[ignore = "requires staged Freedreno libs; runs the FUSED pipeline with dummy AHB in a child process"]
+fn fused_fp32_vulkan_pipeline() {
     let before = diag_snapshot();
     let exe = std::env::current_exe().expect("current test executable");
 
@@ -169,14 +235,14 @@ fn fused_fp32_vulkan_session_creation() {
         .expect("spawn fused session child");
 
     let diag = appended_diag(&before);
-    println!("child fused session test: {}", exit_detail(status));
+    println!("child fused pipeline test: {}", exit_detail(status));
     if !diag.is_empty() {
         println!("--- appended mnn-create-diag.log tail ---\n{diag}");
     }
 
     assert!(
         status.success(),
-        "FUSED fp32 Vulkan session creation failed ({}). \
+        "FUSED fp32 Vulkan pipeline failed ({}). \
          If the diag tail stops after `calling createSession with runtime`, \
          the death is still inside MNN's runtime-backed createSession.",
         exit_detail(status)
@@ -184,14 +250,15 @@ fn fused_fp32_vulkan_session_creation() {
 }
 
 #[test]
-#[ignore = "spawned only by fused_fp32_vulkan_session_creation"]
-fn fused_fp32_vulkan_session_child() {
+#[ignore = "spawned only by fused_fp32_vulkan_pipeline"]
+fn fused_fp32_vulkan_pipeline_child() {
     if std::env::var(CHILD_ENV).as_deref() != Ok("1") {
         return;
     }
 
     hold_pressure_mb();
     cam_isp::init();
-    build_fused_engine().expect("build FUSED engine on Vulkan");
-    println!("fused Vulkan session created successfully");
+    let engine = build_fused_engine().expect("build FUSED engine on Vulkan");
+    run_dummy_ahb_frame(&engine).expect("FUSED pipeline with dummy AHB input");
+    println!("fused Vulkan pipeline accepted dummy AHB input");
 }
