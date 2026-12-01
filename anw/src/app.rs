@@ -146,6 +146,23 @@ fn gcd(a: u32, b: u32) -> u32 {
     }
 }
 
+/// AHB-presented frames are handed to SurfaceFlinger by buffer handle; the
+/// presenter never needs a CPU view of their pixels.
+fn cpu_bytes_for_presentation(ahb_presented: bool, host: &[u8]) -> &[u8] {
+    if ahb_presented {
+        &[]
+    } else {
+        host
+    }
+}
+
+/// SurfaceFlinger keeps the last buffer after `ASurfaceTransaction_apply`.
+/// Replaying the same transaction on every idle event-loop turn floods its
+/// queue and eventually blocks the presenter.
+fn repaint_allowed(ahb_display: bool) -> bool {
+    !ahb_display
+}
+
 /// Resource snapshot around engine construction. The fused Vulkan death
 /// happens inside MNN's `createSession` with no tombstone, so the only way to
 /// tell which construction step exhausts the process is a paired before/after
@@ -679,8 +696,11 @@ impl Preview {
         // the camera reader until it reports ERROR_CAMERA_DEVICE. The stats
         // scan from that window was black anyway, so skip it entirely.
         let (bytes, ahb_view) = match done.ahb.as_ref() {
-            Some(view) => (&[] as &[u8], Some(view.clone())),
-            None => (done.data.as_slice(), None),
+            Some(view) => (cpu_bytes_for_presentation(true, &[]), Some(view.clone())),
+            None => (
+                cpu_bytes_for_presentation(false, done.data.as_slice()),
+                None,
+            ),
         };
 
         let present_t0 = Instant::now();
@@ -792,7 +812,7 @@ impl Preview {
         // SurfaceFlinger keeps the last AHB after `setBuffer`; replaying the
         // same transaction on every event-loop turn floods its queue and can
         // block the presenter for seconds, which starves the camera reader.
-        if self.ahb_display.is_some() {
+        if !repaint_allowed(self.ahb_display.is_some()) {
             return;
         }
         let Some((data, w, h, kind, ahb)) = self.last_frame.as_ref() else {
@@ -1152,6 +1172,23 @@ fn storage_note(sdk: i32, fallback: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ahb_presentation_never_reads_pixels_on_the_cpu() {
+        // Opening a CPU read window waits for the GPU fence and used to stall
+        // the presenter long enough to kill the camera session.
+        let host = [1u8, 2, 3, 4];
+        assert!(cpu_bytes_for_presentation(true, &host).is_empty());
+        assert_eq!(cpu_bytes_for_presentation(false, &host), &host);
+    }
+
+    #[test]
+    fn idle_repaint_is_disabled_for_ahb_display() {
+        // SurfaceFlinger retains the last buffer; replaying the transaction
+        // only floods its queue. Host-blit presentation still needs repaints.
+        assert!(!repaint_allowed(true));
+        assert!(repaint_allowed(false));
+    }
 
     #[test]
     fn post_ccm_downscale_uses_an_exact_integer_factor() {

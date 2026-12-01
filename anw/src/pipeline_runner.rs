@@ -871,6 +871,69 @@ mod tests {
     }
 
     #[test]
+    fn reorder_queue_stays_bounded_for_in_order_frames() {
+        // The camera error was preceded by a multi-second presenter stall.
+        // Verify the reorder queue itself cannot be the accumulating backlog:
+        // in-order frames are consumed immediately and leave at most one
+        // out-of-order successor buffered.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let config = PipelineConfig {
+            sensor_max: 1023.0,
+            black_level: [64.0; 4],
+            bayer_pattern: 2,
+        };
+        let show_raw = Arc::new(AtomicBool::new(false));
+        let make_engine = || -> Box<dyn IspEngine> {
+            Box::new(TrackedEngine {
+                drops: Arc::clone(&drops),
+                controller: Mutex::new(IspController::new()),
+                output: None,
+            })
+        };
+        let mut runner = PipelineRunner::new(
+            None,
+            [make_engine(), make_engine()],
+            config,
+            Arc::clone(&show_raw),
+        );
+        let make_done = |seq| Done {
+            seq,
+            worker: (seq % 2) as usize,
+            raw: RawStats {
+                min: 0,
+                max: 1023,
+                mean: 128.0,
+            },
+            t_capture_ns: 0,
+            t_stage_ns: 0,
+            t_mnn_prepare_ns: 0,
+            t_mnn_inference_ns: 0,
+            t_mnn_output_ns: 0,
+            error: None,
+            data: Vec::new(),
+            ahb: None,
+            width: 4,
+            height: 4,
+            kind: FrameKind::Bgra,
+        };
+
+        runner.pending.insert(0, make_done(0));
+        runner.pending.insert(1, make_done(1));
+        assert_eq!(runner.pending_len(), 2);
+        for seq in 0..100 {
+            runner.pending.insert(seq + 2, make_done(seq + 2));
+            let presented = runner.poll().expect("in-order frame");
+            assert_eq!(presented.seq, seq);
+            assert!(
+                runner.pending_len() <= 2,
+                "reorder queue grew to {}",
+                runner.pending_len()
+            );
+        }
+        runner.cancel();
+    }
+
+    #[test]
     fn pipeline_handle_registry_tracks_cancellation() {
         assert!(!crate::pipeline_cancel_requested());
         assert_eq!(crate::softisp_anw_pipeline_cancelled(), 0);
