@@ -673,24 +673,13 @@ impl Preview {
         // SurfaceFlinger consumes the AHB handle, not a CPU blit. Opening a
         // mapping on every frame made the previous slot's release wait on that
         // window; only the periodic stats line actually needs pixels on the CPU.
-        let log_stats = self.frames == 0 || (self.frames + 1).is_multiple_of(STATS_INTERVAL_FRAMES);
+        // With the AHB presentation path the CPU never needs the pixels.
+        // Opening a read window waits for the GPU fence; on this device that
+        // occasionally takes >600 ms, which stalls the presenter and starves
+        // the camera reader until it reports ERROR_CAMERA_DEVICE. The stats
+        // scan from that window was black anyway, so skip it entirely.
         let (bytes, ahb_view) = match done.ahb.as_ref() {
-            Some(view) => {
-                let bytes = if self.ahb_display.is_some() && !log_stats {
-                    &[] as &[u8]
-                } else {
-                    // The GPU fence has retired: re-open the mapping so the
-                    // stats scan sees the pixels the shader just wrote.
-                    match view.begin_cpu_read() {
-                        Ok(()) => view.bytes(),
-                        Err(e) => {
-                            write_line("ERROR", "display", &format!("AHB read window failed: {e}"));
-                            &[] as &[u8]
-                        }
-                    }
-                };
-                (bytes, Some(view.clone()))
-            }
+            Some(view) => (&[] as &[u8], Some(view.clone())),
             None => (done.data.as_slice(), None),
         };
 

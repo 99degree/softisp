@@ -185,16 +185,6 @@ impl AhbView {
         self.ahb
     }
 
-    /// Open a CPU read window after MNN's fence wait so GPU writes into the
-    /// AHB are visible to the presenter. No lock is taken on the GPU path.
-    pub(crate) fn begin_cpu_read(&self) -> Result<(), String> {
-        relock_cpu_window(
-            self.ahb as *mut sys::AHardwareBuffer,
-            &self.map,
-            sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0,
-        )
-    }
-
     pub(crate) fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
     }
