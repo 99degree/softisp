@@ -313,6 +313,35 @@ every wrapper passes into `resolve()` when `g_instance` is still null, logs
 `vulkan_loader/softisp_vulkan_loader.cpp` was regenerated from
 `scripts/gen_vulkan_loader.py`, not hand edited.
 
+## Current state: session creation fixed, runtime failover
+
+With the retained instance the app now gets much further: both sessions call
+`createSession returned`, `MNN engine loaded (29020 bytes, backend=Vulkan, 1
+sessions, 46 extra inputs)` appears, and 130 frames are processed. The new
+failure is a runtime stall: every frame logs
+`input AHB rebind failed: rc=-6 ... AHB import failed for 'raw_frame'`, so the
+session falls back to host upload. Because the pointer is never accepted,
+`run_prepared()` retries the release/re-acquire cycle on every frame, the
+camera reader's buffers are held longer, and `media_ndk_capture` plus
+`input_stage` grow from ~500 ms to ~79 s while `mnn_inference` stays ~100 ms.
+No tombstone or native signal appears; this is resource starvation, not the
+old SIGSEGV.
+
+Fail-safe changes:
+- `MnnEngine` caches a failed AHB import in `ahb_import_available`. After the
+  first `rc=-6` (or an undersized AHB) it stops rebinding entirely and keeps a
+  stable host-upload path, with one diagnostic warning instead of one per
+  frame. `-7` (tensor left without device memory) remains fatal as before.
+- The fused dummy-AHB child test now runs a second frame with another unusable
+  AHB to prove the failover keeps producing pixels.
+- `anw/src/app.rs` logs `build resources [frame N]` every 100 frames and only
+  logs the window pointer/geometry when it actually changes, so memory growth
+  and frame-level errors are visible in the diagnostic file.
+
+The camera AHB itself still needs a real import fix (the gralloc buffer's usage
+does not satisfy MNN's Vulkan `VkBuffer` import on this device); the fail-over
+is deliberately the safe, bounded path until that is addressed.
+
 That first loader fix was insufficient: the next launch logged
 `adopted instance via vkCreateFence` followed by
 `unresolved vkCreateFence`, and crashed at the same `vkCreateFence` call.

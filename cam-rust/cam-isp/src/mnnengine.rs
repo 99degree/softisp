@@ -282,6 +282,12 @@ pub struct MnnEngine {
     /// rebuilding the session. Atomic rather than a plain bool because the camera
     /// thread owns the engine and a control thread flips this.
     stats_enabled: AtomicBool,
+    /// Whether the Vulkan backend can import a camera AHB into the input
+    /// tensor. If the first rebind fails, every later attempt would release
+    /// and re-acquire the same tensor only to fail again; the camera stalls
+    /// while its buffers are held and the process grows. Fail over once to
+    /// stable host upload instead.
+    ahb_import_available: AtomicBool,
     /// Expected input tensor element count from model (for validation).
     expected_input_elements: Option<u32>,
     /// ISP controller for AWB/AE/CCM/tone parameter estimation.
@@ -371,6 +377,7 @@ impl MnnEngine {
             stats_interval: 1,
             stats_countdown: AtomicU32::new(0),
             stats_enabled: AtomicBool::new(true),
+            ahb_import_available: AtomicBool::new(true),
             expected_input_elements: None,
             controller: Arc::new(Mutex::new(IspController::new())),
             pool_size,
@@ -2559,7 +2566,9 @@ impl MnnEngine {
             .as_ref()
             .map_or(std::ptr::null(), |c| c.as_ptr());
         let frame_input_ptr = p.input_ahb.map_or(null_mut(), |binding| binding.ptr);
-        if frame_input_ptr != meta.input_ahb_ptr {
+        if !self.ahb_import_available.load(Ordering::Relaxed) {
+            meta.input_ahb_ptr = null_mut();
+        } else if frame_input_ptr != meta.input_ahb_ptr {
             if frame_name_ptr.is_null() {
                 warn!("input AHB rebind skipped: frame input name is unknown");
             } else {
@@ -2581,6 +2590,7 @@ impl MnnEngine {
                                 "camera AHB {}B cannot back a {}B Vulkan tensor; using host upload",
                                 actual, needed
                             );
+                            self.ahb_import_available.store(false, Ordering::Relaxed);
                             false
                         } else {
                             true
@@ -2604,7 +2614,12 @@ impl MnnEngine {
                                 "input AHB rebind left tensor without device memory: {detail}"
                             )));
                         }
-                        warn!("input AHB rebind failed: rc={rc}; {detail}; using host upload");
+                        warn!(
+                            "input AHB rebind failed: rc={rc}; {detail}; \
+                             disabling AHB import for this engine, using host upload"
+                        );
+                        meta.input_ahb_ptr = null_mut();
+                        self.ahb_import_available.store(false, Ordering::Relaxed);
                     }
                 }
             }

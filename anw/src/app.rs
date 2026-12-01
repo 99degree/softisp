@@ -774,6 +774,9 @@ impl Preview {
                     }
                 })
                 .unwrap_or_default();
+            if self.frames.is_multiple_of(100) {
+                log_build_resources(&format!("frame {}", self.frames));
+            }
             write_line(
                 "INFO",
                 "stats",
@@ -953,6 +956,10 @@ fn android_main(app: AndroidApp) {
     }
 
     let mut exit = false;
+    // The event loop revisits the window on every iteration; logging an
+    // unchanged pointer/geometry each time fills the diagnostic file with
+    // noise and hides the frame-level diagnostics.
+    let mut last_window_signature = String::new();
     let mut window: Option<NativeWindow> = None;
     // Built once the window reports a size, since the block chain is sized
     // from the preview's output width.
@@ -1030,16 +1037,20 @@ fn android_main(app: AndroidApp) {
         };
         // Diagnostic proxy: report that we got an ANativeWindow from the
         // activity glue and what geometry it claims.
-        write_line(
-            "WARN",
-            "window",
-            &format!(
-                "InitWindow callback reached: NativeWindow ptr={:p}",
-                win.ptr().as_ptr()
-            ),
-        );
         let (w, h) = (win.width() as u32, win.height() as u32);
-        write_line("WARN", "window", &format!("window geometry {w}x{h}"));
+        let signature = format!("{:p}|{w}x{h}", win.ptr().as_ptr());
+        if signature != last_window_signature {
+            last_window_signature = signature;
+            write_line(
+                "WARN",
+                "window",
+                &format!(
+                    "InitWindow callback reached: NativeWindow ptr={:p}",
+                    win.ptr().as_ptr()
+                ),
+            );
+            write_line("WARN", "window", &format!("window geometry {w}x{h}"));
+        }
         // A freshly created surface reports 0×0 until the activity is laid
         // out. Sizing a block chain to zero pixels divides by zero inside the
         // profile builder, so wait for a real geometry instead.
