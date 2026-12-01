@@ -339,6 +339,26 @@ mod tests {
     }
 
     #[test]
+    fn test_single_buffer_engine_pool_is_reused() {
+        // Each MnnEngine owns one worker with one frame in flight. The fused
+        // profile therefore creates a one-buffer pool so a 5 Mpx fp32 frame
+        // costs ~77 MB per engine instead of ~230 MB. Reproduce the full
+        // acquire/release sequence for many frames and assert the pool never
+        // grows or rotates away from slot 0.
+        let mut pool = OutputBufferPool::new(1, 1);
+        let capacity = 1_000_000;
+        for frame in 0..1000 {
+            let (id, buf) = pool.acquire(capacity);
+            assert_eq!(id, 0, "frame {frame} used a second output buffer");
+            assert_eq!(buf.len(), capacity, "frame {frame} reallocated");
+            buf[frame % capacity] = frame as f32;
+            pool.release(id);
+        }
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.buffer_capacity(), capacity);
+    }
+
+    #[test]
     fn test_output_buffer_pool_grows_to_geometry() {
         // Constructed with a placeholder capacity (the engine builds the pool
         // before it knows any frame size); the first acquire at a real geometry

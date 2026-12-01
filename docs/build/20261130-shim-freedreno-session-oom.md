@@ -360,6 +360,27 @@ frame, the three-slot image reader leaves the producer no headroom, so
 that jitter. The black preview is a separate output/presentation issue: raw
 capture stats are non-zero while the stats scan reads an empty AHB window.
 
+## Hermetic coverage for the runtime fixes
+
+The camera error and surface stall themselves need real hardware, but the
+parts this project controls are now covered by unit tests:
+
+- `cam-rust/cam-isp/src/mnn_buffer/mod.rs`:
+  `test_single_buffer_engine_pool_is_reused` runs 1000 acquire/release frames
+  against a one-buffer pool and asserts no second buffer or reallocation ever
+  appears.
+- `cam-rust/cam-isp/tests/test_fused_vulkan_session.rs`: the fused dummy-AHB
+  child now runs 31 consecutive unusable-AHB frames and asserts every one
+  produces pixels, covering the one-shot AHB import failover.
+- `anw/src/camera.rs`: `reader_has_headroom_for_host_staging` pins
+  `MAX_IMAGES >= 6`.
+
+`cargo test -p softisp-anw --lib` needs
+`RUSTFLAGS="-L native=/system/lib64"` on Termux because the Termux
+`libandroid.so` stub lacks the MediaNDK symbols. With that flag: 52 passed,
+1 ignored. `cargo test -p cam-isp --lib --features rectifier` reports 862
+passed, and the ignored fused Vulkan pipeline test passes with 2/0.
+
 That first loader fix was insufficient: the next launch logged
 `adopted instance via vkCreateFence` followed by
 `unresolved vkCreateFence`, and crashed at the same `vkCreateFence` call.

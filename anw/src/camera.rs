@@ -1266,6 +1266,17 @@ mod tests {
     }
 
     #[test]
+    fn reader_has_headroom_for_host_staging() {
+        // The fused fp32 path stages ~190 ms per frame on devices where the
+        // camera AHB cannot be imported. Fewer slots starve the producer and
+        // surface as ERROR_CAMERA_DEVICE after a few minutes.
+        assert!(
+            super::MAX_IMAGES >= 6,
+            "image reader must keep enough slots for a stalled consumer"
+        );
+    }
+
+    #[test]
     fn falls_back_to_active_array_when_unadvertised() {
         // No configuration list: trust the active array, scaled to the budget.
         let got = capture_size_candidates(4000, 3000, &[]);

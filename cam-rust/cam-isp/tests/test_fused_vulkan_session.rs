@@ -158,29 +158,36 @@ fn run_dummy_ahb_frame(engine: &MnnEngine) -> Result<(), String> {
     let finished = engine.finish(pending);
     assert!(finished.total_duration_ns > 0);
 
-    // A second unusable AHB must not trigger another release/acquire cycle:
-    // the engine fails over once to host upload and keeps processing.
-    let mut second = ProcessParams::new(w, h, &buf);
-    second.sensor_max = 1023.0;
-    second.target_width = w;
-    second.target_height = h;
-    second.bayer_pattern = 2;
-    second.blc_values = Some([64.0; 4]);
-    second.output_format = OutputFormat::PackedRgb;
-    second.input_ahb = Some(AhbBinding::new(
-        std::ptr::null_mut::<c_void>(),
-        buf.len(),
-        AhbFenceTokens::new(-1, -1, 2),
-    ));
-    let second_prepared = engine
-        .prepare(&second)
-        .map_err(|e| format!("prepare second AHB frame: {e}"))?;
-    assert_eq!(second_prepared.prepare_params().input_generation, 2);
-    let (second_frame, second_pending) = engine
-        .run_prepared(second_prepared, &second)
-        .map_err(|e| format!("run second AHB frame: {e}"))?;
-    assert!(!second_frame.data.is_empty());
-    let _ = engine.finish(second_pending);
+    // Later unusable AHBs must not trigger another release/acquire cycle:
+    // the engine fails over once to host upload and keeps processing. A long
+    // series also approximates the camera frame churn that used to stall the
+    // app after a few hundred frames.
+    for generation in 2..=32 {
+        let mut next = ProcessParams::new(w, h, &buf);
+        next.sensor_max = 1023.0;
+        next.target_width = w;
+        next.target_height = h;
+        next.bayer_pattern = 2;
+        next.blc_values = Some([64.0; 4]);
+        next.output_format = OutputFormat::PackedRgb;
+        next.input_ahb = Some(AhbBinding::new(
+            std::ptr::null_mut::<c_void>(),
+            buf.len(),
+            AhbFenceTokens::new(-1, -1, generation),
+        ));
+        let next_prepared = engine
+            .prepare(&next)
+            .map_err(|e| format!("prepare AHB frame {generation}: {e}"))?;
+        assert_eq!(next_prepared.prepare_params().input_generation, generation);
+        let (next_frame, next_pending) = engine
+            .run_prepared(next_prepared, &next)
+            .map_err(|e| format!("run AHB frame {generation}: {e}"))?;
+        assert!(
+            !next_frame.data.is_empty(),
+            "frame {generation} lost pixels"
+        );
+        let _ = engine.finish(next_pending);
+    }
 
     let mut plain_params = ProcessParams::new(w, h, &buf);
     plain_params.sensor_max = 1023.0;
