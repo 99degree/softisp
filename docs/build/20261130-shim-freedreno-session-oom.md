@@ -312,3 +312,13 @@ every wrapper passes into `resolve()` when `g_instance` is still null, logs
 `[softisp-vulkan] adopted instance via <name>`, and uses it for GIPA lookups.
 `vulkan_loader/softisp_vulkan_loader.cpp` was regenerated from
 `scripts/gen_vulkan_loader.py`, not hand edited.
+
+That first loader fix was insufficient: the next launch logged
+`adopted instance via vkCreateFence` followed by
+`unresolved vkCreateFence`, and crashed at the same `vkCreateFence` call.
+The handle wrappers pass to `resolve()` is a `VkDevice`, which Freedreno's
+GIPA will not accept for a non-global entrypoint. The retained-instances fix
+goes further: `vkDestroyInstance` no longer clears `g_instance` (MNN destroys
+probe instances before session creation), and `resolve()` retries GIPA with a
+null instance when the retained one does not resolve the name. Both changes
+came from the generator and were regenerated.

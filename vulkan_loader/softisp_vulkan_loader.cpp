@@ -136,6 +136,9 @@ static PFN_vkVoidFunction resolve(VkInstance instance, const char* name) {
     }
     if (g_instance == VK_NULL_HANDLE && !is_global_vulkan_name(name)) return nullptr;
     auto fn = backend(g_instance, name);
+    // A probe instance may already have been destroyed; most drivers still
+    // return command trampolines from GIPA called with a null instance.
+    if (!fn) fn = backend(VK_NULL_HANDLE, name);
     if (!fn) fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
     return fn;
 }
@@ -1928,7 +1931,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance              
     using Fn = void (VKAPI_CALL *)(VkInstance                                  instance, const VkAllocationCallbacks*                pAllocator);
     static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkDestroyInstance"));
     fn(instance, pAllocator);
-    g_instance = VK_NULL_HANDLE;
+    // Keep the last handle: MNN destroys probe instances before the session
+    // creation, and GIPA lookups still need an instance.
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyMicromapEXT(VkDevice                                    device, VkMicromapEXT                               micromap, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkMicromapEXT                               micromap, const VkAllocationCallbacks*                pAllocator);

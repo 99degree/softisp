@@ -184,6 +184,9 @@ static PFN_vkVoidFunction resolve(VkInstance instance, const char* name) {
     }
     if (g_instance == VK_NULL_HANDLE && !is_global_vulkan_name(name)) return nullptr;
     auto fn = backend(g_instance, name);
+    // A probe instance may already have been destroyed; most drivers still
+    // return command trampolines from GIPA called with a null instance.
+    if (!fn) fn = backend(VK_NULL_HANDLE, name);
     if (!fn) fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
     return fn;
 }''')
@@ -219,7 +222,8 @@ for name in sorted(funcs):
         lines.append('    return rc;')
     elif name == 'vkDestroyInstance':
         lines.append(f'    fn({call_args});')
-        lines.append('    g_instance = VK_NULL_HANDLE;')
+        lines.append('    // Keep the last handle: MNN destroys probe instances before the session')
+        lines.append('    // creation, and GIPA lookups still need an instance.')
     else:
         lines.append(f'    return fn({call_args});')
     lines.append('}')
