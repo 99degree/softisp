@@ -789,6 +789,12 @@ impl Preview {
 
     /// Repaint the last good frame when no new result is ready.
     fn repaint_last(&mut self, target: &WindowTarget<'_>) {
+        // SurfaceFlinger keeps the last AHB after `setBuffer`; replaying the
+        // same transaction on every event-loop turn floods its queue and can
+        // block the presenter for seconds, which starves the camera reader.
+        if self.ahb_display.is_some() {
+            return;
+        }
         let Some((data, w, h, kind, ahb)) = self.last_frame.as_ref() else {
             return;
         };
