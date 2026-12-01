@@ -67,9 +67,13 @@ impl CaptureSize {
     }
 }
 
-/// Frames the `AImageReader` queue may hold. Three keeps the producer one
-/// frame ahead without letting a stalled consumer grow the backlog.
-const MAX_IMAGES: i32 = 3;
+/// Frames the `AImageReader` queue may hold. The fused fp32 path falls back
+/// to host upload (about 190 ms of staging per frame) on devices where the
+/// camera AHB cannot be imported into the Vulkan input tensor. Three slots
+/// leave the camera producer no headroom at that rate and it eventually
+/// reports `ERROR_CAMERA_DEVICE`; six absorbs the staging jitter while
+/// still bounding the backlog to ~60 MB of RAW16 buffers.
+const MAX_IMAGES: i32 = 6;
 
 /// Bayer phase, matching the ISP's `bayer_pattern` encoding.
 pub const RGGB: i32 = 0;

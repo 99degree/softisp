@@ -349,8 +349,16 @@ memory is mostly one-time allocation, not a per-frame leak: each engine grows
 its output buffer pool to 20,113,920 f32 (80 MB) × 3 buffers = 240 MB, so two
 engines account for ~480 MB of the 675 MB. Each engine has a single worker with
 at most one frame in flight, so the pool is now created with one buffer,
-cutting ~320 MB. The camera then reported `ERROR_CAMERA_DEVICE` (error 4),
-consistent with the earlier memory pressure rather than a new native crash.
+cutting ~320 MB.
+
+The shim-APK launch after that change showed `bufpool grow: 1 buffers -> ...
+76.7 MB` twice and `build resources [frame 100]: VmRSS=349856 kB` — a ~325 MB
+reduction, with frame time still ~520 ms. The camera nevertheless reported
+`ERROR_CAMERA_DEVICE` (error 4) at ~15 s. With ~190 ms of host staging per
+frame, the three-slot image reader leaves the producer no headroom, so
+`MAX_IMAGES` was raised from 3 to 6 (~30 MB of extra RAW16 buffers) to absorb
+that jitter. The black preview is a separate output/presentation issue: raw
+capture stats are non-zero while the stats scan reads an empty AHB window.
 
 That first loader fix was insufficient: the next launch logged
 `adopted instance via vkCreateFence` followed by
