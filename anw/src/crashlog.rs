@@ -353,6 +353,12 @@ extern "C" fn fatal_signal(signal: c_int, info: *mut libc::siginfo_t, ucontext: 
             if !context.is_null() {
                 write_hex(fd, b"FATAL pc=", (*context).uc_mcontext.pc);
                 write_hex(fd, b"FATAL sp=", (*context).uc_mcontext.sp);
+                // A null `blr` leaves PC=0 while LR still points at the call
+                // site, which is the only usable clue for that failure mode.
+                write_hex(fd, b"FATAL lr=", (*context).uc_mcontext.regs[30]);
+                write_hex(fd, b"FATAL fp=", (*context).uc_mcontext.regs[29]);
+                write_hex(fd, b"FATAL x0=", (*context).uc_mcontext.regs[0]);
+                write_hex(fd, b"FATAL x1=", (*context).uc_mcontext.regs[1]);
             }
             if !info.is_null() {
                 write_hex(fd, b"FATAL fault=", (*info).si_addr() as u64);
