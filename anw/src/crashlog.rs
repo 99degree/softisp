@@ -252,11 +252,75 @@ fn install_signal_handlers() {
         libc::SIGILL,
         libc::SIGFPE,
     ] {
-        unsafe { libc::signal(signal, fatal_signal as *const () as usize) };
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = fatal_signal as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
     }
 }
 
-extern "C" fn fatal_signal(signal: c_int) {
+/// Write `label=<hex>` followed by a newline using only syscalls. No format
+/// machinery is async-signal-safe, so the digits are rendered by hand.
+unsafe fn write_hex(fd: c_int, label: &[u8], value: u64) {
+    let mut line = [0u8; 96];
+    let mut len = 0;
+    for byte in label {
+        line[len] = *byte;
+        len += 1;
+    }
+    line[len] = b'0';
+    len += 1;
+    line[len] = b'x';
+    len += 1;
+    let mut digits = [0u8; 16];
+    let mut count = 0;
+    let mut remaining = value;
+    loop {
+        let nibble = (remaining & 0xf) as u8;
+        digits[count] = if nibble < 10 {
+            b'0' + nibble
+        } else {
+            b'a' + nibble - 10
+        };
+        count += 1;
+        remaining >>= 4;
+        if remaining == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        line[len] = digits[count];
+        len += 1;
+    }
+    line[len] = b'\n';
+    len += 1;
+    let _ = libc::write(fd, line.as_ptr().cast(), len);
+}
+
+/// Copy `/proc/self/maps` into the log. `backtrace_symbols_fd` cannot compute
+/// an offset for the shim's memfd mapping (it prints `(+0x0)`), so the mapping
+/// addresses are needed to turn the fault PC into a library-relative offset.
+unsafe fn write_maps(fd: c_int) {
+    let maps = libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY);
+    if maps < 0 {
+        return;
+    }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = libc::read(maps, buf.as_mut_ptr().cast(), buf.len());
+        if n <= 0 {
+            break;
+        }
+        let _ = libc::write(fd, buf.as_ptr().cast(), n as usize);
+    }
+    libc::close(maps);
+}
+
+extern "C" fn fatal_signal(signal: c_int, info: *mut libc::siginfo_t, ucontext: *mut c_void) {
     let fd = LOG_FD.load(Ordering::Relaxed);
     if fd >= 0 {
         let mut line = [0u8; 64];
@@ -285,6 +349,15 @@ extern "C" fn fatal_signal(signal: c_int) {
         len += 1;
         unsafe {
             let _ = libc::write(fd, line.as_ptr().cast(), len);
+            let context = ucontext.cast::<libc::ucontext_t>();
+            if !context.is_null() {
+                write_hex(fd, b"FATAL pc=", (*context).uc_mcontext.pc);
+                write_hex(fd, b"FATAL sp=", (*context).uc_mcontext.sp);
+            }
+            if !info.is_null() {
+                write_hex(fd, b"FATAL fault=", (*info).si_addr() as u64);
+            }
+            write_maps(fd);
             let mut frames = [std::ptr::null_mut(); 32];
             let count = backtrace(frames.as_mut_ptr(), frames.len() as c_int);
             if count > 0 {

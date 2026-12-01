@@ -242,6 +242,16 @@ set alone still does not reproduce the app death.
 No current unit test reproduces the exact app death; the remaining difference
 is genuinely app-only (camera capture session actively streaming, Android
 window/surface, or the second engine). `anw/src/app.rs` now logs paired
+The first manual relaunch with these diagnostics confirmed the failure is a
+real native `SIGSEGV`: the app log ends with `FATAL native signal 11` immediately
+after `SessionPool: creating session 1 of 1`, and the diag tail again stops
+after the five `[VulkanFuse] ACCEPT` lines. `backtrace_symbols_fd` captured only
+the handler frames (the memfd-loaded core prints `(+0x0)` because the linker
+cannot compute a module offset), so the handler now also records the faulting
+`pc`, `sp` and `si_addr` from `ucontext`/`siginfo` plus a copy of
+`/proc/self/maps`. That turns the address into a library-relative offset for
+`addr2line` on the next launch.
+
 `VmSize`/`VmRSS`/fd snapshots immediately before and after each engine build
 (`build resources [engine A build start|done]` and the equivalent for B), so a
 fresh app launch can show which construction step consumes the memory that the
