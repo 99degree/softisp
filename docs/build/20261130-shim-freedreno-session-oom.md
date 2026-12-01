@@ -287,3 +287,12 @@ For the module owning the fault PC, subtract the mapping start address from
 unstripped library under `target/aarch64-linux-android/debug/` or
 `cam-rust/lib/arm64-v8a/`. Only then choose the fix; no speculative behavior
 change has been made.
+
+Second diagnostic launch result: `FATAL pc=0x0`, `fault=0x0`, with a valid SP.
+That is the signature of a call through a null function pointer, not a bad
+memory operand. The maps dump shows both the memfd Freedreno HAL and the
+platform `/system/lib64/libvulkan.so` mapped, but the generated loader selects
+Freedreno because `ro.hardware.vulkan=adreno`. The handler now also records
+`lr` (x30) and `fp` (x29): on AArch64 a `blr` to a null pointer leaves LR
+pointing at the call site, which resolves the caller even when PC itself is
+zero. One further launch is required to capture that address.
