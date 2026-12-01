@@ -94,6 +94,28 @@ pub(crate) struct PreparedMeta {
     prep_tensors_ns: u64,
 }
 
+/// Where a finished frame's pixels can be read from.
+#[cfg(feature = "mnn")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputHome {
+    /// The GPU wrote the frame into the caller's AHB; host memory is empty.
+    Ahb,
+    /// The caller supplied a host-mapped output buffer, but the AHB binding
+    /// was unusable, so MNN ran the zero-copy path into that buffer.
+    CallerBuffer,
+    /// The engine's own pool buffer holds the frame.
+    PoolBuffer,
+}
+
+#[cfg(feature = "mnn")]
+fn output_home(output_ahb: bool, caller_buffer: bool) -> OutputHome {
+    match (output_ahb, caller_buffer) {
+        (true, _) => OutputHome::Ahb,
+        (false, true) => OutputHome::CallerBuffer,
+        (false, false) => OutputHome::PoolBuffer,
+    }
+}
+
 /// A session reserved before the frame arrives.
 ///
 /// Kept opaque: it owns a pool slot and the resolved runtime tensors, so it
@@ -2958,20 +2980,37 @@ impl MnnEngine {
         let out_elems = n_valid.min(layout.pixels * layout.graph_channels);
         let graph_elem = layout.graph_elem;
         let valid_bytes = out_elems * graph_elem;
-        let data_out = if meta.zero_copy {
-            Vec::new()
-        } else if layout.packed_u32 || layout.is_raw_output || layout.packed_display {
-            let id = meta.buf_id.expect("pool buffer id");
-            let buf = buf_guard.buffer_mut(id);
-            let buf_bytes =
-                unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, valid_bytes) };
-            buf_bytes.to_vec()
-        } else {
-            let id = meta.buf_id.expect("pool buffer id");
-            let buf = buf_guard.buffer_mut(id);
-            let buf_bytes =
-                unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, valid_bytes) };
-            Self::f32_to_u8(buf_bytes)
+        let narrow = !(layout.packed_u32 || layout.is_raw_output || layout.packed_display);
+        let data_out = match output_home(meta.output_ahb, meta.zero_copy) {
+            // MNN wrote the frame straight into the caller's AHB; the pixels
+            // are not in host memory and the presenter reads the handle.
+            OutputHome::Ahb => Vec::new(),
+            // The output went to the caller's host-mapped buffer because the
+            // AHB binding was unusable. Copy it out: returning an empty frame
+            // here is what made the CPU-blit presenter show black.
+            OutputHome::CallerBuffer => {
+                let raw = unsafe { std::slice::from_raw_parts(out_ptr as *const u8, valid_bytes) };
+                if narrow {
+                    Self::f32_to_u8(raw)
+                } else {
+                    raw.to_vec()
+                }
+            }
+            OutputHome::PoolBuffer if narrow => {
+                let id = meta.buf_id.expect("pool buffer id");
+                let buf = buf_guard.buffer_mut(id);
+                let buf_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, valid_bytes)
+                };
+                Self::f32_to_u8(buf_bytes)
+            }
+            OutputHome::PoolBuffer => {
+                let id = meta.buf_id.expect("pool buffer id");
+                let buf = buf_guard.buffer_mut(id);
+                let buf_bytes =
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, valid_bytes) };
+                buf_bytes.to_vec()
+            }
         };
         let t_output_copy = Instant::now();
 
@@ -3003,6 +3042,21 @@ impl MnnEngine {
                     meta.w != p.width || meta.h != p.height,
                     disp_n,
                     disp_max
+                );
+            }
+        } else if meta.output_ahb && valid_bytes > 0 {
+            // The GPU wrote into the AHB, so the only way to tell a black
+            // result from a lost binding is to sample the mapping we handed
+            // MNN. A silent all-zero AHB presents as an all-black screen.
+            let lane = unsafe { std::slice::from_raw_parts(out_ptr as *const u8, valid_bytes) };
+            let step = (lane.len() / 128).max(1) | 1;
+            if lane.iter().step_by(step).all(|&b| b == 0) {
+                warn!(
+                    "black AHB output: bytes={valid_bytes} out_elems={out_elems} graph={ow}x{oh} \
+                     map={:p} generation={} needs_resize={}",
+                    out_ptr,
+                    meta.output_generation,
+                    meta.w != p.width || meta.h != p.height
                 );
             }
         }
@@ -3330,6 +3384,15 @@ mod tests {
     #[test]
     fn test_mnn_backend_priority() {
         assert_eq!(MnnBackend::Vulkan.priority(), 99);
+    }
+
+    #[test]
+    fn output_home_keeps_pixels_where_mnn_wrote_them() {
+        // An unusable AHB binding still leaves the frame in the caller's
+        // buffer; reporting it as AHB-resident is what blacked out the preview.
+        assert_eq!(output_home(true, true), OutputHome::Ahb);
+        assert_eq!(output_home(false, true), OutputHome::CallerBuffer);
+        assert_eq!(output_home(false, false), OutputHome::PoolBuffer);
     }
 
     #[test]

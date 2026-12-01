@@ -156,6 +156,26 @@ fn cpu_bytes_for_presentation(ahb_presented: bool, host: &[u8]) -> &[u8] {
     }
 }
 
+/// Which copy of a finished frame actually holds the pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentSource {
+    /// Pixels are in host memory and must be blitted.
+    Host,
+    /// The GPU wrote the frame into the worker's AHB.
+    Ahb,
+}
+
+/// A non-empty host buffer always wins: it is the only copy the presenter can
+/// prove was written. The AHB is used only when the engine left no host data,
+/// which is exactly the true zero-copy case.
+fn present_source(host_bytes: usize, ahb_present: bool) -> PresentSource {
+    if host_bytes > 0 || !ahb_present {
+        PresentSource::Host
+    } else {
+        PresentSource::Ahb
+    }
+}
+
 /// SurfaceFlinger keeps the last buffer after `ASurfaceTransaction_apply`.
 /// Replaying the same transaction on every idle event-loop turn floods its
 /// queue and eventually blocks the presenter.
@@ -693,39 +713,33 @@ impl Preview {
         // Only the AHB-present path can skip CPU pixels: opening a read window
         // waits for the GPU fence and used to stall the presenter. When Path B
         // is unavailable the CPU blit still needs real pixels after the fence.
-        let (bytes, ahb_view) = match done.ahb.as_ref() {
-            Some(view) if self.ahb_display.is_some() => {
-                (cpu_bytes_for_presentation(true, &[]), Some(view.clone()))
+        let source = present_source(done.data.len(), done.ahb.is_some());
+        let bytes = match (source, done.ahb.as_ref()) {
+            (PresentSource::Ahb, Some(_)) if self.ahb_display.is_some() => {
+                cpu_bytes_for_presentation(true, &[])
             }
-            Some(view) => {
-                let pixels = match view.begin_cpu_read() {
-                    Ok(()) => view.bytes(),
-                    Err(e) => {
-                        write_line("ERROR", "display", &format!("AHB read window failed: {e}"));
-                        &[] as &[u8]
-                    }
-                };
-                (
-                    cpu_bytes_for_presentation(false, pixels),
-                    Some(view.clone()),
-                )
-            }
-            None => (
-                cpu_bytes_for_presentation(false, done.data.as_slice()),
-                None,
-            ),
+            (PresentSource::Ahb, Some(view)) => match view.begin_cpu_read() {
+                Ok(()) => cpu_bytes_for_presentation(false, view.bytes()),
+                Err(e) => {
+                    write_line("ERROR", "display", &format!("AHB read window failed: {e}"));
+                    &[] as &[u8]
+                }
+            },
+            _ => cpu_bytes_for_presentation(false, done.data.as_slice()),
         };
+        let ahb_view = done.ahb.clone();
 
         let present_t0 = Instant::now();
-        let presented = if let Some(display) = self.ahb_display.as_mut() {
+        let presented = match (source, self.ahb_display.as_mut()) {
             // Path B: hand the GPU-written AHB straight to SurfaceFlinger,
             // no CPU blit, no `ANativeWindow_lock`.
-            let ahb_ptr = ahb_view
-                .as_ref()
-                .map_or(std::ptr::null_mut(), |v| v.ahb_ptr());
-            unsafe { display.present_ahb_raw(ahb_ptr, bytes, done.width, done.height) }
-        } else {
-            present_frame(target, bytes, done.width, done.height, done.kind)
+            (PresentSource::Ahb, Some(display)) => {
+                let ahb_ptr = ahb_view
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |v| v.ahb_ptr());
+                unsafe { display.present_ahb_raw(ahb_ptr, bytes, done.width, done.height) }
+            }
+            _ => present_frame(target, bytes, done.width, done.height, done.kind),
         };
         let t_present = present_t0.elapsed();
         if let Some(view) = ahb_view.as_ref() {
@@ -743,7 +757,12 @@ impl Preview {
 
         self.frames += 1;
         crate::camera::mark_frame_presented();
-        self.last_frame = Some((done.data, done.width, done.height, done.kind, ahb_view));
+        let stored_ahb = if source == PresentSource::Ahb {
+            ahb_view
+        } else {
+            None
+        };
+        self.last_frame = Some((done.data, done.width, done.height, done.kind, stored_ahb));
 
         // Per-stage timing diagnostic (all ns → ms). Everything came from the
         // worker via `Done` except `t_present` measured here.
@@ -803,6 +822,31 @@ impl Preview {
                     self.frames,
                     self.runner.pending_len()
                 ));
+            }
+            if content.max == 0 && (self.frames == 1 || self.frames.is_multiple_of(100)) {
+                let (src, data_len, ahb_len) =
+                    self.last_frame
+                        .as_ref()
+                        .map_or(("none", 0, 0), |(data, _, _, _, ahb)| {
+                            (
+                                if ahb.is_some() { "ahb" } else { "host" },
+                                data.len(),
+                                ahb.as_ref().map_or(0, |v| v.bytes().len()),
+                            )
+                        });
+                write_line(
+                    "WARN",
+                    "stats",
+                    &format!(
+                        "presented frame is black: source={src} host={data_len}B ahb={ahb_len}B \
+                         display={}",
+                        if self.ahb_display.is_some() {
+                            "ahb"
+                        } else {
+                            "cpu-blit"
+                        }
+                    ),
+                );
             }
             write_line(
                 "INFO",
@@ -1210,6 +1254,21 @@ mod tests {
         // only floods its queue. Host-blit presentation still needs repaints.
         assert!(!repaint_allowed(true));
         assert!(repaint_allowed(false));
+    }
+
+    #[test]
+    fn host_pixels_are_never_shadowed_by_an_ahb_handle() {
+        // A worker can hold an output slot while the engine still returned the
+        // frame in host memory. Preferring the handle there reads memory MNN
+        // never filled, which is how the preview went black.
+        assert_eq!(present_source(970 * 1296 * 4, true), PresentSource::Host);
+        assert_eq!(present_source(4, false), PresentSource::Host);
+    }
+
+    #[test]
+    fn only_a_true_zero_copy_frame_presents_from_the_ahb() {
+        assert_eq!(present_source(0, true), PresentSource::Ahb);
+        assert_eq!(present_source(0, false), PresentSource::Host);
     }
 
     #[test]

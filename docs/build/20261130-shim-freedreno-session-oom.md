@@ -389,6 +389,34 @@ re-locking the AHB). `cpu_blit_presentation_uses_real_pixels` and
 `ahb_presentation_never_reads_pixels_on_the_cpu` cover both branches; 56
 `softisp-anw` tests pass.
 
+A second black-screen cause turned up in the next launch. `[stats]` still
+reported `rgb mean [0,0,0]` with `present` well under budget while raw
+captures were healthy, which means the presenter read a buffer nothing wrote.
+Two defects combined:
+
+- `pipeline_runner` attached the worker's AHB view to every MNN result, even
+  when the engine had returned the frame in host memory (`zero_copy` false).
+  The presenter then read an AHB that MNN never filled.
+- `mnnengine` returned `data_out = Vec::new()` on the zero-copy path even when
+  the AHB binding was unusable and MNN had written the frame into the caller's
+  host-mapped buffer, so the host copy did not exist either.
+
+The frame now carries an explicit `OutputHome` (`Ahb` / `CallerBuffer` /
+`PoolBuffer`); only `Ahb` leaves `data` empty, `CallerBuffer` copies the
+result out, and the runner claims the AHB handle only for `Ahb`. The presenter
+prefers a non-empty host buffer and uses the AHB only for a true zero-copy
+frame. The worker also drops its AHB slot once output AHB is disabled, so a
+late surface probe cannot leave MNN writing into a mapping nobody presents.
+A black preview now logs its source and both buffer lengths
+(`presented frame is black: source=… host=…B ahb=…B display=…`), and a black
+GPU-written AHB logs `black AHB output` instead of failing silently.
+
+Coverage: `output_home_keeps_pixels_where_mnn_wrote_them` (engine),
+`host_pixels_are_never_shadowed_by_an_ahb_handle` and
+`only_a_true_zero_copy_frame_presents_from_the_ahb` (presenter policy). The
+fused Vulkan child still passes with 2/0, `softisp-anw` has 59 passing tests,
+and `cam-isp --features rectifier` stays at 862.
+
 That first loader fix was insufficient: the next launch logged
 `adopted instance via vkCreateFence` followed by
 `unresolved vkCreateFence`, and crashed at the same `vkCreateFence` call.

@@ -272,6 +272,13 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
     let mut input_ahb_slot: Option<AhbInputSlot> = None;
 
     while !stop.load(Ordering::Acquire) {
+        // The surface probe can run after the workers start. Once AHB output
+        // is ruled out, drop the slot: keeping it would leave MNN writing into
+        // a mapping nobody presents and force the CPU-blit fallback to wait on
+        // its GPU fence.
+        if !ahb_output::output_ahb_enabled() && ahb_slot.take().is_some() {
+            prepared = None;
+        }
         // One AHB per worker, allocated once the geometry is known and reused
         // for the session lifetime. Rebinding would leave MNN's imported
         // VkBuffer pointing at the old buffer, so a size change drops and
@@ -584,6 +591,10 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                         .and_then(|a| a.timing)
                         .map(|t| t.output_meta_ns.saturating_add(t.output_copy_ns))
                         .unwrap_or(0);
+                    // `external_data` is set only when the GPU wrote the frame
+                    // into this worker's AHB. Claiming the handle otherwise
+                    // makes the presenter read memory MNN never filled.
+                    let pixels_in_ahb = out.external_data.is_some();
                     let done = Done {
                         seq: s,
                         worker,
@@ -595,7 +606,10 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                         t_mnn_output_ns: out_ns,
                         error: None,
                         data: out.data,
-                        ahb: ahb_slot.as_ref().map(|s| s.view()),
+                        ahb: ahb_slot
+                            .as_ref()
+                            .filter(|_| pixels_in_ahb)
+                            .map(|s| s.view()),
                         width: out.width,
                         height: out.height,
                         kind,
