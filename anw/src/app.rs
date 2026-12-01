@@ -690,13 +690,26 @@ impl Preview {
         // SurfaceFlinger consumes the AHB handle, not a CPU blit. Opening a
         // mapping on every frame made the previous slot's release wait on that
         // window; only the periodic stats line actually needs pixels on the CPU.
-        // With the AHB presentation path the CPU never needs the pixels.
-        // Opening a read window waits for the GPU fence; on this device that
-        // occasionally takes >600 ms, which stalls the presenter and starves
-        // the camera reader until it reports ERROR_CAMERA_DEVICE. The stats
-        // scan from that window was black anyway, so skip it entirely.
+        // Only the AHB-present path can skip CPU pixels: opening a read window
+        // waits for the GPU fence and used to stall the presenter. When Path B
+        // is unavailable the CPU blit still needs real pixels after the fence.
         let (bytes, ahb_view) = match done.ahb.as_ref() {
-            Some(view) => (cpu_bytes_for_presentation(true, &[]), Some(view.clone())),
+            Some(view) if self.ahb_display.is_some() => {
+                (cpu_bytes_for_presentation(true, &[]), Some(view.clone()))
+            }
+            Some(view) => {
+                let pixels = match view.begin_cpu_read() {
+                    Ok(()) => view.bytes(),
+                    Err(e) => {
+                        write_line("ERROR", "display", &format!("AHB read window failed: {e}"));
+                        &[] as &[u8]
+                    }
+                };
+                (
+                    cpu_bytes_for_presentation(false, pixels),
+                    Some(view.clone()),
+                )
+            }
             None => (
                 cpu_bytes_for_presentation(false, done.data.as_slice()),
                 None,
@@ -1180,6 +1193,14 @@ mod tests {
         let host = [1u8, 2, 3, 4];
         assert!(cpu_bytes_for_presentation(true, &host).is_empty());
         assert_eq!(cpu_bytes_for_presentation(false, &host), &host);
+    }
+
+    #[test]
+    fn cpu_blit_presentation_uses_real_pixels() {
+        // Path B (`ASurfaceControl_createFromWindow`) is missing on some
+        // devices; the fallback blit must not be handed an empty slice.
+        let pixels = [0x11u8, 0x22, 0x33, 0x44];
+        assert_eq!(cpu_bytes_for_presentation(false, &pixels), &pixels);
     }
 
     #[test]

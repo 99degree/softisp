@@ -381,6 +381,14 @@ parts this project controls are now covered by unit tests:
 1 ignored. `cargo test -p cam-isp --lib --features rectifier` reports 862
 passed, and the ignored fused Vulkan pipeline test passes with 2/0.
 
+The black-screen log revealed a regression: `ASurfaceControl_createFromWindow`
+is missing, so AHB presentation falls back to CPU blit, but the presentation
+policy was handing the blit an empty slice. The policy now distinguishes the
+AHB-present path (no CPU pixels) from the CPU-blit fallback (real pixels after
+re-locking the AHB). `cpu_blit_presentation_uses_real_pixels` and
+`ahb_presentation_never_reads_pixels_on_the_cpu` cover both branches; 56
+`softisp-anw` tests pass.
+
 That first loader fix was insufficient: the next launch logged
 `adopted instance via vkCreateFence` followed by
 `unresolved vkCreateFence`, and crashed at the same `vkCreateFence` call.

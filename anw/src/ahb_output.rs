@@ -179,6 +179,18 @@ impl AhbView {
         unsafe { std::slice::from_raw_parts(ptr, self.len) }
     }
 
+    /// Open a CPU read window when the AHB is presented by CPU blit. The
+    /// mapping is stable, but re-locking after the GPU fence makes the shader's
+    /// writes visible. Only the CPU-blit fallback calls this; the AHB-present
+    /// path must never wait on the fence.
+    pub(crate) fn begin_cpu_read(&self) -> Result<(), String> {
+        relock_cpu_window(
+            self.ahb as *mut sys::AHardwareBuffer,
+            &self.map,
+            sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0,
+        )
+    }
+
     /// Raw `AHardwareBuffer*` backing this view, for `ASurfaceTransaction_setBuffer`
     /// (Path B presentation — no CPU blit).
     pub(crate) fn ahb_ptr(&self) -> *mut std::ffi::c_void {
