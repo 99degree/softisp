@@ -720,6 +720,7 @@ impl Preview {
         }
 
         self.frames += 1;
+        crate::camera::mark_frame_presented();
         self.last_frame = Some((done.data, done.width, done.height, done.kind, ahb_view));
 
         // Per-stage timing diagnostic (all ns → ms). Everything came from the
@@ -775,7 +776,11 @@ impl Preview {
                 })
                 .unwrap_or_default();
             if self.frames.is_multiple_of(100) {
-                log_build_resources(&format!("frame {}", self.frames));
+                log_build_resources(&format!(
+                    "frame {} pending={}",
+                    self.frames,
+                    self.runner.pending_len()
+                ));
             }
             write_line(
                 "INFO",

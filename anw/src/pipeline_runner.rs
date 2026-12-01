@@ -208,6 +208,13 @@ impl PipelineRunner {
     ///
     /// A worker that finishes second is buffered until its predecessor
     /// arrives, so the surface never shows frame N+1 before N.
+    /// Frames currently held in the reorder queue. A growing count means the
+    /// presenter cannot keep up with the workers and the camera reader will
+    /// eventually starve.
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
     pub(crate) fn poll(&mut self) -> Option<Done> {
         while let Ok(done) = self.rx.try_recv() {
             self.pending.insert(done.seq, done);

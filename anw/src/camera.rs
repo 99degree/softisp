@@ -9,7 +9,7 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ndk_sys as sys;
 
@@ -19,6 +19,15 @@ use ndk_sys as sys;
 /// touch `CameraSession`; they only raise this flag. `ERROR_CAMERA_DEVICE`
 /// (4) is fatal — the device must be closed and reopened or capture stays dead.
 static FATAL_CAMERA_ERROR: AtomicBool = AtomicBool::new(false);
+
+/// Wall-clock time of the last presented frame. The fatal camera callback runs
+/// on a binder thread; recording the presentation age distinguishes a producer
+/// failure from a presenter that stopped draining the reader.
+static LAST_FRAME_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn mark_frame_presented() {
+    LAST_FRAME_MS.store(crate::crashlog::now_millis(), Ordering::Relaxed);
+}
 
 /// Consume a pending fatal camera callback.
 pub fn take_fatal_camera_error() -> bool {
@@ -1171,10 +1180,12 @@ unsafe extern "C" fn on_device_error(
     _device: *mut sys::ACameraDevice,
     error: i32,
 ) {
+    let last = LAST_FRAME_MS.load(Ordering::Relaxed);
     log::error!(
-        "ACameraDevice: error {} ({})",
+        "ACameraDevice: error {} ({}), last frame presented {} ms ago",
         error,
-        camera_error_name(error)
+        camera_error_name(error),
+        crate::crashlog::now_millis().saturating_sub(last)
     );
     FATAL_CAMERA_ERROR.store(true, Ordering::Release);
 }
