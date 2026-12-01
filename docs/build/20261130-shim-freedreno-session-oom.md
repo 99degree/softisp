@@ -241,26 +241,49 @@ set alone still does not reproduce the app death.
 
 No current unit test reproduces the exact app death; the remaining difference
 is genuinely app-only (camera capture session actively streaming, Android
-window/surface, or the second engine). `anw/src/app.rs` now logs paired
+window/surface, or the second engine).
+
+## First on-device diagnostic launch
+
 The first manual relaunch with these diagnostics confirmed the failure is a
 real native `SIGSEGV`: the app log ends with `FATAL native signal 11` immediately
 after `SessionPool: creating session 1 of 1`, and the diag tail again stops
 after the five `[VulkanFuse] ACCEPT` lines. `backtrace_symbols_fd` captured only
 the handler frames (the memfd-loaded core prints `(+0x0)` because the linker
-cannot compute a module offset), so the handler now also records the faulting
-`pc`, `sp` and `si_addr` from `ucontext`/`siginfo` plus a copy of
-`/proc/self/maps`. That turns the address into a library-relative offset for
-`addr2line` on the next launch.
+cannot compute a module offset). The resource snapshot showed
+`VmSize=17726972 kB VmRSS=152620 kB fds=162` at `engine A build start`, with the
+diag recording `VmRSS=164724 kB` just before `createSession` — no runaway growth.
 
-`VmSize`/`VmRSS`/fd snapshots immediately before and after each engine build
-(`build resources [engine A build start|done]` and the equivalent for B), so a
-fresh app launch can show which construction step consumes the memory that the
-diag log cannot attribute. The real-AHB child now also builds and exercises a
-second engine, matching the app's ping-pong construction; it still passes.
-`anw/src/crashlog.rs` now also installs a handler
-for `SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGILL`/`SIGFPE` that appends
-`FATAL native signal N` plus a symbolised backtrace to the same log and then
-re-raises, so a native death inside MNN is recorded even when no tombstone is
-readable from logcat. Plan: compare those snapshots and the backtrace against
-the `[session_create:*]` entries for the new app PID, then target the specific
-build step rather than guessing a workaround.
+`anw/src/crashlog.rs` now installs handlers for
+`SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGILL`/`SIGFPE` that append the signal, a
+symbolised backtrace, and (new) the faulting `pc`, `sp`, `si_addr` plus a copy
+of `/proc/self/maps` to the same log, then re-raise so Android still sees the
+crash. The memfd mapping addresses in that dump make it possible to turn the
+fault PC into a library-relative offset for `addr2line`.
+
+`anw/src/app.rs` logs paired `VmSize`/`VmRSS`/fd snapshots before and after
+each engine build (`build resources [engine A build start|done]` and B). The
+real-AHB child now also builds and exercises a second engine, matching the
+app's ping-pong construction; it still passes.
+
+## Ready-to-launch state and post-launch triage
+
+Debug core staged at `/sdcard/download/libsoftisp.so` md5
+`b6cda4c894bb06a93fcae60d9963d4c4`; self-contained APK at
+`target/debug/apk/softisp-camera.apk`. Launch from the launcher (Termux `am
+start` is blocked by Android's background-activity restriction).
+
+After the launch crashes, read:
+
+```bash
+grep -E 'FATAL (native signal|pc=|sp=|fault=)' /sdcard/download/softisp-app.log | tail -8
+grep -E 'softisp_libsoftisp|libMNN_Vulkan|libvulkan_freedreno|libMNN.so' \
+  /sdcard/download/softisp-app.log | tail -20
+tail -40 /sdcard/download/mnn-create-diag.log
+```
+
+For the module owning the fault PC, subtract the mapping start address from
+`FATAL pc=` and resolve with `addr2line -f -C -e` against the matching
+unstripped library under `target/aarch64-linux-android/debug/` or
+`cam-rust/lib/arm64-v8a/`. Only then choose the fix; no speculative behavior
+change has been made.
