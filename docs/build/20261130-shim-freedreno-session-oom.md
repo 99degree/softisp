@@ -295,4 +295,20 @@ platform `/system/lib64/libvulkan.so` mapped, but the generated loader selects
 Freedreno because `ro.hardware.vulkan=adreno`. The handler now also records
 `lr` (x30) and `fp` (x29): on AArch64 a `blr` to a null pointer leaves LR
 pointing at the call site, which resolves the caller even when PC itself is
-zero. One further launch is required to capture that address.
+zero. The next launch supplied it: `lr=0x7ae81ade14`, inside
+`/memfd:softisp_libMNN_Vulkan.so` (`r-xp` base `0x7ae816b000`, file offset
+`0x202000`; the executable LOAD segment has a `0x4000` vaddr/offset delta).
+The virtual address is therefore `0x248e14`, the return site of
+`bl vkCreateFence@plt` in `MNN::VulkanDevice::createFence`
+(`VulkanDevice.cpp:447`). With PC=0 that is a call through a null Vulkan
+function pointer.
+
+The generated loader's `resolve()` returns null for every non-global entry
+while its `g_instance` is null. MNN can reach the loader wrappers without a
+prior `vkCreateInstance` (the platform `/system/lib64/libvulkan.so` is also
+mapped and handles part of the Vulkan traffic), so the first command lookup —
+`vkCreateFence` — went through null. The loader now adopts the live handle
+every wrapper passes into `resolve()` when `g_instance` is still null, logs
+`[softisp-vulkan] adopted instance via <name>`, and uses it for GIPA lookups.
+`vulkan_loader/softisp_vulkan_loader.cpp` was regenerated from
+`scripts/gen_vulkan_loader.py`, not hand edited.

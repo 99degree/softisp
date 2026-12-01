@@ -170,9 +170,18 @@ static bool is_global_vulkan_name(const char* name) {
            std::strcmp(name, "vkGetInstanceProcAddr") == 0;
 }
 
-static PFN_vkVoidFunction resolve(VkInstance, const char* name) {
+static PFN_vkVoidFunction resolve(VkInstance instance, const char* name) {
     auto backend = backend_gipa();
     if (backend == nullptr) return nullptr;
+    // MNN resolves its Vulkan imports through the platform loader first and
+    // can reach our wrappers without ever calling vkCreateInstance. In that
+    // case g_instance is still null and every non-global lookup would return
+    // a null function pointer. Every wrapper passes the live handle it was
+    // called with, so adopt it once and use it for GIPA lookups.
+    if (g_instance == VK_NULL_HANDLE && instance != VK_NULL_HANDLE) {
+        g_instance = instance;
+        fprintf(stderr, "[softisp-vulkan] adopted instance via %s\n", name);
+    }
     if (g_instance == VK_NULL_HANDLE && !is_global_vulkan_name(name)) return nullptr;
     auto fn = backend(g_instance, name);
     if (!fn) fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
