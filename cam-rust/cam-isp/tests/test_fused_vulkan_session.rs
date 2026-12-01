@@ -35,13 +35,45 @@ const CHILD_ENV: &str = "SOFTISP_FUSED_SESSION_CHILD";
 const CHILD_TEST: &str = "fused_fp32_vulkan_pipeline_child";
 const DIAG_PATH: &str = "/sdcard/download/mnn-create-diag.log";
 
+/// Mirror of `anw::app::post_ccm_downscale`. The app only inserts the tail
+/// downscale when the post-demosaic RGB frame exceeds `TAIL_MAX_EDGE`; a
+/// 2592x1940 sensor is 1296x970 RGB and therefore downscales to `(0, 0)`.
+/// Setting a non-zero target here would insert a Resize the app never builds
+/// and make the session test exercise a different graph.
+fn app_post_ccm_downscale(w: u32, h: u32) -> (u32, u32) {
+    const TAIL_MAX_EDGE: u32 = 1920;
+    if w.max(h) <= TAIL_MAX_EDGE {
+        return (0, 0);
+    }
+    let gcd = {
+        let (mut a, mut b) = (w, h);
+        while b != 0 {
+            let t = b;
+            b = a % b;
+            a = t;
+        }
+        a
+    };
+    let mut best = 0;
+    for k in 1..=gcd {
+        if gcd % k == 0 && w.max(h) / k <= TAIL_MAX_EDGE {
+            best = k;
+            break;
+        }
+    }
+    if best <= 1 {
+        return (0, 0);
+    }
+    ((w / best).max(2), (h / best).max(2))
+}
+
 fn fused_graph() -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
     let mut profile = PipelineProfile::FUSED;
     profile.output_format = OutputFormat::PackedRgb;
     // Camera2 reports 270 degrees on the device that reproduces the death.
     profile.rotate_mode = 3;
-    // The app halves the RGB tail after CCM; keep the graph byte-identical.
-    profile.post_ccm_downscale = (1296, 970);
+    // Match the app's tail geometry for this sensor (no downscale at 1296x970).
+    profile.post_ccm_downscale = app_post_ccm_downscale(2592 / 2, 1940 / 2);
 
     let mut blocks = profile.build_blocks(2592, 1940, 2);
     assert!(!blocks.is_empty(), "FUSED profile produced no blocks");

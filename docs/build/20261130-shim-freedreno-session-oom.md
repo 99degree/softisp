@@ -210,10 +210,41 @@ The FUSED pipeline child still passes with this patched chain: it emits
 no Adreno driver logs appear in `logcat`. So even the app-equivalent Freedreno
 loader does not reproduce the death without camera-side state.
 
-No current unit test reproduces the exact app death. The missing ingredient is
-app-side: a live `CameraSession` / image-reader AHB set, the second engine, or
-accumulated Vulkan mappings. A real-AHB fixture cannot be added to this test
-target directly because the existing `AHardwareBuffer_*` externs in
-`test_ahb_rebind_glue.rs` already fail to link in the Termux host environment;
-the dummy-AHB fallback path is therefore the strongest available pipeline
-coverage.
+## Real-AHB pipeline test and next diagnostic step
+
+The Termux `libandroid.so` stub does not export `AHardwareBuffer_*`, which is
+why the earlier AHB fixture could not link. Adding `/system/lib64` to the
+linker search path fixes it without changing the crate:
+
+```bash
+RUSTFLAGS="-L native=/system/lib64" \
+  cargo test -p cam-isp --test test_ahb_rebind_glue --features mnn --no-run
+```
+
+`cam-rust/cam-isp/tests/test_fused_vulkan_real_ahb.rs` uses that pattern. It
+allocates eight real 2592x1940 RAW16 `AHardwareBuffer`s with camera usage
+(`CPU_RW | GPU_SAMPLED_IMAGE`), holds them across the entire FUSED Vulkan
+session creation, binds one as `ProcessParams::input_ahb`, and runs
+`prepare` → `run_prepared` → `finish` plus a healthy follow-up frame. The
+session runs in a child so a native death is a normal test failure.
+
+```bash
+RUSTFLAGS="-L native=/system/lib64" \
+LD_LIBRARY_PATH="$PWD/.tmp/freedreno-test-libs:$PWD/cam-rust/lib/arm64-v8a:$PWD/cam-rust/lib/aarch64-v8a" \
+  cargo test -p cam-isp --test test_fused_vulkan_real_ahb --features mnn \
+  -- --ignored --nocapture --test-threads=1 fused_vulkan_real_ahb_pipeline
+```
+
+Result: 2 passed, 0 failed. `createSession returned ...`, the real AHB is
+accepted, and 5028480 output bytes are produced. So a live reader-sized AHB
+set alone still does not reproduce the app death.
+
+No current unit test reproduces the exact app death; the remaining difference
+is genuinely app-only (camera capture session actively streaming, Android
+window/surface, or the second engine). `anw/src/app.rs` now logs paired
+`VmSize`/`VmRSS`/fd snapshots immediately before and after each engine build
+(`build resources [engine A build start|done]` and the equivalent for B), so a
+fresh app launch can show which construction step consumes the memory that the
+diag log cannot attribute. Plan: compare those snapshots against the
+`[session_create:*]` entries for the new app PID, then target the specific
+build step rather than guessing a workaround.

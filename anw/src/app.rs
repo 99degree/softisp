@@ -146,6 +146,25 @@ fn gcd(a: u32, b: u32) -> u32 {
     }
 }
 
+/// Resource snapshot around engine construction. The fused Vulkan death
+/// happens inside MNN's `createSession` with no tombstone, so the only way to
+/// tell which construction step exhausts the process is a paired before/after
+/// record of virtual size, resident pages and open descriptors.
+fn log_build_resources(stage: &str) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mut vm_size = "?";
+    let mut vm_rss = "?";
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix("VmSize:") {
+            vm_size = value.trim();
+        } else if let Some(value) = line.strip_prefix("VmRSS:") {
+            vm_rss = value.trim();
+        }
+    }
+    let fds = std::fs::read_dir("/proc/self/fd").map_or(0, |dir| dir.count());
+    log::info!("build resources [{stage}]: VmSize={vm_size} VmRSS={vm_rss} fds={fds}");
+}
+
 /// Summary of a BGRA frame's brightness, for the periodic status line.
 #[derive(Default)]
 pub(crate) struct FrameStats {
@@ -476,9 +495,11 @@ impl Preview {
             mnn.set_stats_enabled(true);
         }
 
+        log_build_resources("engine A build start");
         engine
             .build(head_a, blocks, None, 21)
             .map_err(|e| format!("engine.build failed: {e}"))?;
+        log_build_resources("engine A build done");
         let engine_a = engine;
 
         let mut engine_b: Box<dyn IspEngine> = select_engine_by_name(engine_name)
@@ -488,9 +509,11 @@ impl Preview {
             mnn.share_controller(&shared_controller);
             mnn.set_stats_enabled(false);
         }
+        log_build_resources("engine B build start");
         engine_b
             .build(head_b, blocks_b, None, 21)
             .map_err(|e| format!("engine.build failed: {e}"))?;
+        log_build_resources("engine B build done");
 
         // One worker per engine: the two interpreters can enter `runSession`
         // concurrently, so camera capture and staging for frame N+1 overlap
