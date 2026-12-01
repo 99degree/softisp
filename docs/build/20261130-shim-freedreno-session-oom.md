@@ -342,6 +342,16 @@ The camera AHB itself still needs a real import fix (the gralloc buffer's usage
 does not satisfy MNN's Vulkan `VkBuffer` import on this device); the fail-over
 is deliberately the safe, bounded path until that is addressed.
 
+The next launch confirmed the fail-over: only two `disabling AHB import`
+warnings (one per engine), frame times stayed near 520 ms through frame 95,
+and `build resources [frame 100]` showed `VmRSS=675292 kB`, `fds=187`. That
+memory is mostly one-time allocation, not a per-frame leak: each engine grows
+its output buffer pool to 20,113,920 f32 (80 MB) × 3 buffers = 240 MB, so two
+engines account for ~480 MB of the 675 MB. Each engine has a single worker with
+at most one frame in flight, so the pool is now created with one buffer,
+cutting ~320 MB. The camera then reported `ERROR_CAMERA_DEVICE` (error 4),
+consistent with the earlier memory pressure rather than a new native crash.
+
 That first loader fix was insufficient: the next launch logged
 `adopted instance via vkCreateFence` followed by
 `unresolved vkCreateFence`, and crashed at the same `vkCreateFence` call.

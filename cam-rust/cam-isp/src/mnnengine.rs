@@ -384,7 +384,10 @@ impl MnnEngine {
             #[cfg(feature = "mnn")]
             pool: None,
             #[cfg(feature = "mnn")]
-            buf_pool: Mutex::new(crate::mnn_buffer::OutputBufferPool::new(3, 1)),
+            // Each engine owns one worker with at most one frame in flight,
+            // so a single recycled output buffer is sufficient. Three fp32
+            // buffers at a 5 Mpx fused tail cost 240 MB per engine.
+            buf_pool: Mutex::new(crate::mnn_buffer::OutputBufferPool::new(1, 1)),
             watchdog: crate::gpu_watchdog::GpuWatchdog::new(
                 crate::gpu_watchdog::WatchdogConfig::default(),
             ),
