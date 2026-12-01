@@ -243,7 +243,10 @@ fn fused_vulkan_real_ahb_pipeline_child() {
     let release_fence = reader[0].fill();
     println!("holding {} camera RAW16 AHBs", reader.len());
 
+    // The app builds two engines back to back for ping-pong. Keep both alive
+    // while the AHB set is held so the test matches that allocation pattern.
     let engine = build_fused_engine();
+    let engine_b = build_fused_engine();
 
     let len = (W as usize) * (H as usize) * 2;
     let mut buf = vec![0u8; len];
@@ -282,6 +285,9 @@ fn fused_vulkan_real_ahb_pipeline_child() {
     engine
         .process(&plain)
         .expect("healthy frame after real AHB");
+    engine_b
+        .process(&plain)
+        .expect("healthy second-engine frame after real AHB");
 
     println!(
         "FUSED pipeline accepted real AHB: {} output bytes",

@@ -245,7 +245,9 @@ window/surface, or the second engine). `anw/src/app.rs` now logs paired
 `VmSize`/`VmRSS`/fd snapshots immediately before and after each engine build
 (`build resources [engine A build start|done]` and the equivalent for B), so a
 fresh app launch can show which construction step consumes the memory that the
-diag log cannot attribute. `anw/src/crashlog.rs` now also installs a handler
+diag log cannot attribute. The real-AHB child now also builds and exercises a
+second engine, matching the app's ping-pong construction; it still passes.
+`anw/src/crashlog.rs` now also installs a handler
 for `SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGILL`/`SIGFPE` that appends
 `FATAL native signal N` plus a symbolised backtrace to the same log and then
 re-raises, so a native death inside MNN is recorded even when no tombstone is
