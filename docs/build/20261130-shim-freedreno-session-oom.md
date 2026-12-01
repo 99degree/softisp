@@ -245,6 +245,10 @@ window/surface, or the second engine). `anw/src/app.rs` now logs paired
 `VmSize`/`VmRSS`/fd snapshots immediately before and after each engine build
 (`build resources [engine A build start|done]` and the equivalent for B), so a
 fresh app launch can show which construction step consumes the memory that the
-diag log cannot attribute. Plan: compare those snapshots against the
-`[session_create:*]` entries for the new app PID, then target the specific
+diag log cannot attribute. `anw/src/crashlog.rs` now also installs a handler
+for `SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGILL`/`SIGFPE` that appends
+`FATAL native signal N` plus a symbolised backtrace to the same log and then
+re-raises, so a native death inside MNN is recorded even when no tombstone is
+readable from logcat. Plan: compare those snapshots and the backtrace against
+the `[session_create:*]` entries for the new app PID, then target the specific
 build step rather than guessing a workaround.

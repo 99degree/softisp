@@ -41,12 +41,19 @@
 //! collapsed into `… (xN)` after [`FLUSH_REPEAT_COUNT`] occurrences, so a
 //! per-frame error cannot rotate the file away before it is read.
 
+use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::raw::{c_int, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+extern "C" {
+    fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
+    fn backtrace_symbols_fd(buffer: *const *mut c_void, size: c_int, fd: c_int);
+}
 
 /// Primary log file — the path mandated by the app spec.
 pub const LOG_PATH: &str = "/sdcard/download/softisp-app.log";
@@ -70,6 +77,7 @@ static LOG_READY: AtomicBool = AtomicBool::new(false);
 static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 static APP_START_MS: AtomicU64 = AtomicU64::new(0);
+static LOG_FD: AtomicI32 = AtomicI32::new(-1);
 
 /// Last `log::` line written, and how many times in a row it has appeared.
 ///
@@ -218,6 +226,76 @@ pub fn install(fallback_dir: Option<&Path>) {
     }
 
     install_panic_hook();
+    install_signal_handlers();
+}
+
+/// Native death inside MNN produces no Rust panic and, on this device, no
+/// tombstone in the logcat buffers Termux can read. Capture the signal and a
+/// symbolised backtrace into the same file before re-raising, so the failing
+/// frame is recorded even when the process is killed by the kernel.
+fn install_signal_handlers() {
+    let Some(path) = ACTIVE_PATH.get() else {
+        return;
+    };
+    let Ok(name) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return;
+    };
+    let fd = unsafe { libc::open(name.as_ptr(), libc::O_WRONLY | libc::O_APPEND, 0o660) };
+    if fd < 0 {
+        return;
+    }
+    LOG_FD.store(fd, Ordering::Relaxed);
+    for signal in [
+        libc::SIGSEGV,
+        libc::SIGABRT,
+        libc::SIGBUS,
+        libc::SIGILL,
+        libc::SIGFPE,
+    ] {
+        unsafe { libc::signal(signal, fatal_signal as *const () as usize) };
+    }
+}
+
+extern "C" fn fatal_signal(signal: c_int) {
+    let fd = LOG_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let mut line = [0u8; 64];
+        let mut len = 0;
+        for byte in b"\nFATAL native signal " {
+            line[len] = *byte;
+            len += 1;
+        }
+        let mut digits = [0u8; 8];
+        let mut count = 0;
+        let mut value = signal as u32;
+        loop {
+            digits[count] = b'0' + (value % 10) as u8;
+            count += 1;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        while count > 0 {
+            count -= 1;
+            line[len] = digits[count];
+            len += 1;
+        }
+        line[len] = b'\n';
+        len += 1;
+        unsafe {
+            let _ = libc::write(fd, line.as_ptr().cast(), len);
+            let mut frames = [std::ptr::null_mut(); 32];
+            let count = backtrace(frames.as_mut_ptr(), frames.len() as c_int);
+            if count > 0 {
+                backtrace_symbols_fd(frames.as_ptr(), count, fd);
+            }
+        }
+    }
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
 }
 
 fn install_panic_hook() {
