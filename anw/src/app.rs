@@ -1133,6 +1133,7 @@ fn android_main(app: AndroidApp) {
                             log::warn!(
                                 "Path B AHB display unavailable, falling back to CPU blit: {e}"
                             );
+                            crate::ahb_output::force_host_output();
                         }
                         preview.as_mut().unwrap().ahb_display = ahb_display.ok();
 

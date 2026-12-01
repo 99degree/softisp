@@ -108,9 +108,19 @@ fn init_switches() {
     });
 }
 
+/// Once the AHB-present surface path is unavailable, writing results into an
+/// AHB buys nothing and leaves `Done.data` empty, which makes the CPU blit
+/// show black. Workers re-check this every frame, so flipping it after the
+/// window probe takes effect immediately.
+static FORCE_HOST_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn force_host_output() {
+    FORCE_HOST_OUTPUT.store(true, Ordering::SeqCst);
+}
+
 pub(crate) fn output_ahb_enabled() -> bool {
     init_switches();
-    ENABLED.load(Ordering::Relaxed)
+    !FORCE_HOST_OUTPUT.load(Ordering::SeqCst) && ENABLED.load(Ordering::Relaxed)
 }
 
 pub(crate) fn verbose_enabled() -> bool {
@@ -475,6 +485,16 @@ impl Drop for AhbOutputSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_surface_presenter_forces_host_output() {
+        // With no ASurfaceControl the CPU blit is the only presenter. Keeping
+        // output in an AHB leaves `Done.data` empty and the screen black.
+        force_host_output();
+        assert!(!output_ahb_enabled());
+        force_host_output();
+        assert!(!output_ahb_enabled());
+    }
 
     #[test]
     fn display_bytes_fit_capacity() {
