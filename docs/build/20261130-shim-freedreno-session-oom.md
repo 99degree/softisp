@@ -460,3 +460,29 @@ Coverage: `every_missing_ahb_symbol_is_named`,
 `a_complete_device_reports_no_missing_symbols` (symbol collection),
 `a_platform_without_the_ahb_api_disables_output` (API gate). `softisp-anw` is at
 62 passing tests; both default and `--all-features` clippy are clean.
+
+### Black preview: locate the zero before touching the graph
+
+The black-frame report separated buffer loss from shader output: the device
+logs `alpha_max=255 first=[ff000000 …]`, i.e. `isp.display_uint32_bgra` ran and
+packed opaque words, so the RGB planes reaching it were already zero. The host
+fused test returns non-black RGB with the same graph and nearly the same
+params, so the remaining suspects are (a) an empty upload buffer, (b) the fused
+demosaic+CCM coefficients never reaching the session, and (c) a tone parameter
+that zeroes the frame.
+
+Three one-shot probes now answer that on the next launch, without another
+guess-and-rebuild cycle:
+
+- `input probe: mode=… WxH buf=…B samples=… min=… max=… mean=… first=[…]`
+  samples the upload buffer before MNN runs. Healthy camera counts (min 67,
+  max 814) prove the staging copy, the AHB slot and the split lanes are fine.
+- `fused CCM probe: w0=[…] ccm0=[…] wb=[…] bias=[…] tone_stage=… contrast=…
+  brightness=… gamma=… white=… input_scale=…` logs the exact 3x4 matrix the
+  engine folds and writes into `DEMOSAICCCMBLOCK/W`.
+- `fused CCM sink missing: …` fires instead when the converted session has no
+  `DEMOSAICCCMBLOCK/W` tensor, which is the failure that leaves the Conv at its
+  converted (zero) weights.
+
+All three are `AtomicBool`-gated so a 70 ms/frame run pays nothing after the
+first frame.
