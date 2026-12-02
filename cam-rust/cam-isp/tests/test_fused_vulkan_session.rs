@@ -155,6 +155,18 @@ fn run_dummy_ahb_frame(engine: &MnnEngine) -> Result<(), String> {
         !frame.data.is_empty(),
         "FUSED pipeline produced no pixels with dummy AHB input"
     );
+    // A non-zero length is not enough: the RGB channels must carry signal.
+    // Alpha is excluded on purpose — an all-black frame still has opaque
+    // alpha, which is exactly how the device preview hid this defect.
+    let rgb_max = frame
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|px| [px[0], px[1], px[2]])
+        .max()
+        .unwrap_or(0);
+    assert!(rgb_max > 0, "FUSED pipeline produced a black RGB frame");
     let finished = engine.finish(pending);
     assert!(finished.total_duration_ns > 0);
 
