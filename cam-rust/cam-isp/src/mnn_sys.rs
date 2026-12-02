@@ -206,6 +206,18 @@ extern "C" {
         tensor_name: *const c_char,
     ) -> c_int;
 
+    /// Report the frame input tensor's device-memory binding flags.
+    ///
+    /// `MNN_MEMORY_AHARDWAREBUFFER` means the run helpers skip the host upload
+    /// and read the imported buffer instead — the difference between a frame
+    /// the graph sees and one it never receives. Returns the raw
+    /// `buffer().flags`, or a negative code when the tensor is not found.
+    pub fn mnn_input_memory_flags(
+        interpreter: *mut c_void,
+        session: *mut c_void,
+        tensor_name: *const c_char,
+    ) -> c_int;
+
     /// Run inference on an AHB-backed output tensor without `copyToHostTensor`.
     ///
     /// The output AHB must already be bound to the output tensor via

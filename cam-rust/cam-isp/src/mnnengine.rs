@@ -193,6 +193,13 @@ static CCM_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
 /// blaming the display shader for every upstream loss.
 static STAGE_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the frame input's device-memory binding is reported.
+///
+/// The run helpers skip the host upload when the input tensor is
+/// AHardwareBuffer-backed, so this flag decides whether the graph sees the
+/// caller's buffer or an imported one that may never have been filled.
+static INPUT_MEMORY_REPORTED: AtomicBool = AtomicBool::new(false);
+
 /// Read MNN's last C++ error string into an owned value for diagnostics.
 #[cfg(feature = "mnn")]
 fn mnn_last_error_string() -> String {
@@ -1047,6 +1054,17 @@ impl MnnEngine {
 
     // ── helpers ──
 
+    /// Gamma the packed `isp.display_*` shaders expect.
+    ///
+    /// The display stage does not apply a transfer curve any more: `ToneBlock`
+    /// owns gamma and has already encoded the frame, so the shader's
+    /// `pow(v, 1/gamma)` must stay an identity. The tensor still has to be
+    /// written every frame — it is a declared graph input with no initializer,
+    /// and VulkanFuse copies whatever the session allocated into the shader's
+    /// const buffer. An unset value of 0 makes the exponent 1e6 and collapses a
+    /// healthy frame to opaque black words.
+    const DISPLAY_GAMMA: f32 = 1.0;
+
     #[allow(dead_code)]
     fn norm(buf: &[u8], max: f32) -> Vec<f32> {
         let (chunks, _) = buf.as_chunks::<2>();
@@ -1289,7 +1307,8 @@ impl MnnEngine {
                 info!(
                     "fused CCM probe: w0=[{:.4},{:.4},{:.4},{:.4}] ccm0=[{:.4},{:.4},{:.4}] \
                      wb=[{:.3},{:.3},{:.3},{:.3}] bias=[{:.3},{:.3},{:.3}] tone_stage={} \
-                     contrast={:.3} brightness={:.3} gamma={:.3} white={:.1} input_scale={:.1}",
+                     contrast={:.3} brightness={:.3} gamma={:.3} disp_gamma={:.3} white={:.1} \
+                     input_scale={:.1}",
                     fused[0],
                     fused[1],
                     fused[2],
@@ -1308,6 +1327,7 @@ impl MnnEngine {
                     tone.contrast,
                     tone.brightness,
                     tone.gamma,
+                    Self::DISPLAY_GAMMA,
                     white_level,
                     input_scale
                 );
@@ -1559,6 +1579,13 @@ impl MnnEngine {
         write_f32(&mut pending, "AutoContrast/one", 1.0);
         write_f32(&mut pending, "DisplayBlock/scale", 1.0);
         write_f32(&mut pending, "DisplayBlock/gamma_exp", 1.0);
+        // The packed `isp.display_*` shaders read gamma from the const buffer,
+        // which VulkanFuse fills from this tensor and inverts
+        // (`pow(v, 1/gamma)`). It is a declared graph input with no
+        // initializer, so an unwritten value is whatever the session
+        // allocated — zero on the device, where `pow(v, 1e6)` collapses every
+        // pixel to opaque black.
+        write_f32(&mut pending, "DisplayBlock/gamma", Self::DISPLAY_GAMMA);
         write_f32(&mut pending, "DisplayBlock/zero", 0.0);
         write_f32(&mut pending, "DisplayBlock/one", input_scale);
         // ── The whole-pipeline op's own coefficients ──
@@ -2724,6 +2751,26 @@ impl MnnEngine {
             }
         }
         let sess = &slot.sess;
+        if !INPUT_MEMORY_REPORTED.swap(true, Ordering::Relaxed) && !frame_name_ptr.is_null() {
+            let flags = unsafe {
+                crate::mnn_sys::mnn_input_memory_flags(
+                    interp.as_ptr(),
+                    sess.as_ptr(),
+                    frame_name_ptr,
+                )
+            };
+            // MNN_MEMORY_AHARDWAREBUFFER (0x2000) makes both run helpers skip
+            // the host upload; anything else means `p.buf` is uploaded.
+            info!(
+                "input binding: flags=0x{flags:x} ahb_backed={} frame_ahb={:p} bound_ahb={:p} \
+                 ahb_import_available={} host_buf={}B",
+                flags == 0x2000,
+                frame_input_ptr,
+                meta.input_ahb_ptr,
+                self.ahb_import_available.load(Ordering::Relaxed),
+                p.buf.len()
+            );
+        }
         if meta.zero_copy {
             let (ptr, len) = p.output_buffer.ok_or(crate::error::IspError::Config(
                 "prepared zero-copy frame lost its output buffer".into(),
@@ -3070,6 +3117,8 @@ impl MnnEngine {
             let need = meta.layout.pixels.saturating_mul(3).max(1);
             let mut probe = vec![0f32; need];
             for name in [
+                "NormalizeBlcUnpack32Cfa/frame",
+                "DEMOSAICCCMBLOCK/W",
                 "DemosaicCcmBlock/frame",
                 "ToneBlock/frame",
                 "RotateBlock/frame",
@@ -3531,6 +3580,18 @@ mod tests {
         assert_eq!(output_home(true, true), OutputHome::Ahb);
         assert_eq!(output_home(false, true), OutputHome::CallerBuffer);
         assert_eq!(output_home(false, false), OutputHome::PoolBuffer);
+    }
+
+    #[test]
+    fn display_gamma_is_a_neutral_encode() {
+        // The packed display shader computes `pow(v, 1/gamma)`. Tone owns the
+        // transfer curve, so this must be an identity — and it must never be
+        // left at the session's zero, which turns the exponent into 1e6 and
+        // packs opaque black words over a healthy frame.
+        for v in [0.0f32, 0.02, 0.25, 0.5, 0.9, 1.0] {
+            let encoded = v.powf(1.0 / MnnEngine::DISPLAY_GAMMA);
+            assert!((encoded - v).abs() < 1e-6, "display encode is not neutral");
+        }
     }
 
     #[test]

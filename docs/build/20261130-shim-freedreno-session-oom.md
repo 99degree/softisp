@@ -518,3 +518,50 @@ FUSED RGB: min=0 max=255 mean=153.6
 The host run reaches the display with signal, so a device line of
 `min=0 max=0` names the first stage that loses the frame instead of leaving the
 display shader as the suspect.
+
+### The zero is the camera AHB, not the shader chain
+
+The stage probe named the first stage that loses the frame, and it is the very
+first one after the input:
+
+```
+stage probe DemosaicCcmBlock/frame: n=3771360 min=0.0000 max=0.0000 mean=0.0000
+stage probe ToneBlock/frame:        n=3771360 min=0.0000 max=0.0000 mean=0.0000
+stage probe RotateBlock/frame:      n=3771360 min=0.0000 max=0.0000 mean=0.0000
+```
+
+The same graph, same params, same shader library on the host gives
+`0.1867 / 0.5607 / 1.3000` for those three tensors. The upload buffer is
+healthy on the device too (`min=70 max=431 mean=190.2`), so the graph is simply
+not reading it.
+
+It is reading something else. Both run helpers gate the upload on one field:
+
+```cpp
+if (in_tensor->buffer().flags != MNN_MEMORY_AHARDWAREBUFFER) {
+    in_tensor->copyFromHostTensor(host_in);
+}
+```
+
+`pipeline_runner` rebinds the camera's AHardwareBuffer onto the frame input for
+every capture, and `run_prepared` already warns that its acquire fence is not
+waited ("staged inference must not consume it until P2b lands"). The GPU
+therefore reads the imported buffer while the camera/ISP may still be filling
+it, while the CPU copy the reader took — the one the probe and `[capture]`
+stats sample — is complete. That is the whole black preview: a healthy host
+frame that never reaches the graph.
+
+A one-shot line makes the binding visible:
+
+```
+input binding: flags=0x… ahb_backed=… frame_ahb=… bound_ahb=… ahb_import_available=… host_buf=…B
+```
+
+The host fused test reports `flags=0x0 ahb_backed=false` and produces colour;
+that is the upload path the device has to take.
+
+The camera AHB input is now opt-in: `SOFTISP_INPUT_AHB=1` (or
+`/sdcard/download/softisp-input-ahb-on`) re-enables the import, the existing
+`_OFF` switch and file always win, and the default is the host upload that the
+fused test proves. `input_ahb_disabled()` carries the rule and
+`camera_ahb_input_is_opt_in` pins it.

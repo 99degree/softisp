@@ -237,6 +237,22 @@ impl Drop for PipelineRunner {
 
 /// Body of one pinned worker. At most one frame is in flight per worker, so
 /// the result channel is naturally bounded to two entries.
+/// Whether the camera AHB is kept away from the MNN frame input.
+///
+/// The import is opt-in. `run_prepared` warns that an input AHB's acquire fence
+/// is not waited yet, and both run helpers skip the host→device upload whenever
+/// the input tensor is AHardwareBuffer-backed. The GPU then reads the imported
+/// buffer while the camera/ISP may still be writing it, and the fused chain
+/// infers on zeros — a black preview over a perfectly healthy host copy. That
+/// copy is already staged (`RawFrame::data_bytes`), so the upload is the
+/// correct source and costs one 10 MB transfer per frame.
+///
+/// `SOFTISP_INPUT_AHB=1` (or `/sdcard/download/softisp-input-ahb-on`) turns the
+/// import back on for experiments; the `_OFF` switch always wins.
+fn input_ahb_disabled(opt_in: bool, opt_out: bool) -> bool {
+    opt_out || !opt_in
+}
+
 fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) {
     let WorkerShared {
         camera,
@@ -264,8 +280,12 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
     let uses_ahb = mnn.is_some() || direct.is_some();
     #[cfg(not(feature = "direct_vulkan"))]
     let uses_ahb = mnn.is_some();
-    let input_ahb_off = std::env::var_os("SOFTISP_INPUT_AHB_OFF").is_some()
-        || std::path::Path::new("/sdcard/download/softisp-input-ahb-off").exists();
+    let input_ahb_off = input_ahb_disabled(
+        std::env::var_os("SOFTISP_INPUT_AHB").is_some()
+            || std::path::Path::new("/sdcard/download/softisp-input-ahb-on").exists(),
+        std::env::var_os("SOFTISP_INPUT_AHB_OFF").is_some()
+            || std::path::Path::new("/sdcard/download/softisp-input-ahb-off").exists(),
+    );
     let mut geometry: Option<(u32, u32)> = None;
     let mut prepared: Option<PreparedFrame<'_>> = None;
     let mut ahb_slot: Option<AhbOutputSlot> = None;
@@ -696,6 +716,16 @@ mod tests {
     use cam_types::FrameFormat;
     use std::any::Any;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    #[test]
+    fn camera_ahb_input_is_opt_in() {
+        // Default: host upload. The AHB import is only taken when asked for,
+        // and the explicit off switch always wins.
+        assert!(input_ahb_disabled(false, false));
+        assert!(input_ahb_disabled(false, true));
+        assert!(input_ahb_disabled(true, true));
+        assert!(!input_ahb_disabled(true, false));
+    }
 
     struct TrackedEngine {
         drops: Arc<AtomicUsize>,

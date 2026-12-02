@@ -1393,6 +1393,30 @@ extern "C" int mnn_release_ahb_device_memory(
     return 0;
 }
 
+// ── Input binding introspection ───────────────────────────────────────────
+
+// The run helpers (`mnn_run_with_output`, `mnn_run_true_zero_copy`) skip the
+// host→device upload whenever the input tensor carries
+// `MNN_MEMORY_AHARDWAREBUFFER`. That makes the flags the single fact that
+// decides whether the graph sees the caller's pixels or the imported buffer —
+// a distinction no other log line can show, because the caller's copy can be
+// perfectly healthy while the imported one is empty.
+extern "C" int mnn_input_memory_flags(
+    MnnInterpreter interpreter,
+    MnnSession session,
+    const char* tensor_name)
+{
+    if (!interpreter || !session || !tensor_name) return -1;
+    auto* net = reinterpret_cast<MNN::Interpreter*>(interpreter);
+    auto* sess = reinterpret_cast<MNN::Session*>(session);
+    auto* tensor = net->getSessionInput(sess, tensor_name);
+    if (!tensor) {
+        set_last_error("input '%s' not found in session", tensor_name);
+        return -2;
+    }
+    return static_cast<int>(tensor->buffer().flags);
+}
+
 // ── Get model input type ──────────────────────────────────────────────────
 
 extern "C" int mnn_get_model_input_type(MnnInterpreter interpreter, MnnSession session, int* out_code, int* out_bits) {
