@@ -173,6 +173,19 @@ static CHANNEL_MISMATCH_REPORTED: AtomicBool = AtomicBool::new(false);
 /// turns real pixels into a buffer the presenter reads as black.
 static OUTPUT_LAYOUT_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the first frame's upload buffer is sampled.
+///
+/// An all-black preview is either an empty upload or a graph that zeroes real
+/// input. Sampling the source buffer separates the two before any shader runs.
+static INPUT_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Set once the fused demosaic+CCM coefficients are logged.
+///
+/// A fused CCM whose weights never reach the session multiplies the frame by
+/// zero; the tone stage then has nothing to lift and the display packs opaque
+/// black words. The values themselves are the evidence.
+static CCM_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
+
 /// Read MNN's last C++ error string into an owned value for diagnostics.
 #[cfg(feature = "mnn")]
 fn mnn_last_error_string() -> String {
@@ -1265,6 +1278,38 @@ impl MnnEngine {
             for name in tensor_names::DEMOSAIC_CCM_B_ALIASES {
                 write_f32_array(&mut pending, cache, name, &demosaic_bias);
             }
+            if !CCM_PROBE_REPORTED.swap(true, Ordering::Relaxed) {
+                info!(
+                    "fused CCM probe: w0=[{:.4},{:.4},{:.4},{:.4}] ccm0=[{:.4},{:.4},{:.4}] \
+                     wb=[{:.3},{:.3},{:.3},{:.3}] bias=[{:.3},{:.3},{:.3}] tone_stage={} \
+                     contrast={:.3} brightness={:.3} gamma={:.3} white={:.1} input_scale={:.1}",
+                    fused[0],
+                    fused[1],
+                    fused[2],
+                    fused[3],
+                    ccm_base[0],
+                    ccm_base[1],
+                    ccm_base[2],
+                    wb_gains[0],
+                    wb_gains[1],
+                    wb_gains[2],
+                    wb_gains[3],
+                    demosaic_bias[0],
+                    demosaic_bias[1],
+                    demosaic_bias[2],
+                    tone_stage_present,
+                    tone.contrast,
+                    tone.brightness,
+                    tone.gamma,
+                    white_level,
+                    input_scale
+                );
+            }
+        } else if !CCM_PROBE_REPORTED.swap(true, Ordering::Relaxed) {
+            warn!(
+                "fused CCM sink missing: the session exposes no DEMOSAICCCMBLOCK/W, so \
+                 CCM/WB overrides cannot reach the graph (tone_stage={tone_stage_present})"
+            );
         }
 
         // ── Coefficient buffers for the fused isp.* ops ──
@@ -2711,6 +2756,38 @@ impl MnnEngine {
         };
         let max_out = meta.max_out;
         let mode = meta.mode;
+
+        if !INPUT_PROBE_REPORTED.swap(true, Ordering::Relaxed) && p.buf.len() >= 2 {
+            let u16s: &[u16] = unsafe {
+                std::slice::from_raw_parts(p.buf.as_ptr() as *const u16, p.buf.len() / 2)
+            };
+            let step = (u16s.len() / 4096).max(1);
+            let (mut min, mut max, mut sum, mut count) = (u16::MAX, 0u16, 0u64, 0usize);
+            for &v in u16s.iter().step_by(step) {
+                min = min.min(v);
+                max = max.max(v);
+                sum += v as u64;
+                count += 1;
+            }
+            let first = u16s
+                .iter()
+                .take(4)
+                .map(|v| format!("{v:04x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            info!(
+                "input probe: mode={:?} {}x{} buf={}B samples={} min={} max={} mean={:.1} \
+                 first=[{first}]",
+                mode,
+                w,
+                h,
+                p.buf.len(),
+                u16s.len(),
+                min,
+                max,
+                sum as f64 / count.max(1) as f64
+            );
+        }
 
         let split_scratch_i32: Option<std::sync::MutexGuard<'_, Vec<i32>>>;
         let split_scratch_16: Option<std::sync::MutexGuard<'_, Vec<i16>>>;
