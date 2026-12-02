@@ -186,6 +186,13 @@ static INPUT_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
 /// black words. The values themselves are the evidence.
 static CCM_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the intermediate stage tensors are sampled.
+///
+/// Reading `DemosaicCcmBlock/frame`, `ToneBlock/frame` and `RotateBlock/frame`
+/// after the first inference names the stage that first goes to zero instead of
+/// blaming the display shader for every upstream loss.
+static STAGE_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
+
 /// Read MNN's last C++ error string into an owned value for diagnostics.
 #[cfg(feature = "mnn")]
 fn mnn_last_error_string() -> String {
@@ -3058,6 +3065,38 @@ impl MnnEngine {
                 format!("MNN inference failed: n={n} (input={w}x{h}): {detail}")
             };
             return Err(crate::error::IspError::Mnn(reason));
+        }
+        if !STAGE_PROBE_REPORTED.swap(true, Ordering::Relaxed) {
+            let need = meta.layout.pixels.saturating_mul(3).max(1);
+            let mut probe = vec![0f32; need];
+            for name in [
+                "DemosaicCcmBlock/frame",
+                "ToneBlock/frame",
+                "RotateBlock/frame",
+            ] {
+                match interp.read_output_floats(sess, name, &mut probe) {
+                    Some(n) => {
+                        let s = &probe[..n];
+                        let (mut mn, mut mx, mut sum) = (f32::MAX, f32::MIN, 0f64);
+                        let mut bad = 0usize;
+                        for &v in s {
+                            if !v.is_finite() {
+                                bad += 1;
+                                continue;
+                            }
+                            mn = mn.min(v);
+                            mx = mx.max(v);
+                            sum += v as f64;
+                        }
+                        info!(
+                            "stage probe {name}: n={n} min={mn:.4} max={mx:.4} mean={:.4} \
+                             nonfinite={bad}",
+                            sum / n.max(1) as f64
+                        );
+                    }
+                    None => info!("stage probe {name}: not readable"),
+                }
+            }
         }
         debug!(
             "pipeline stage=infer_done path={} ({}x{} -> {} elts) infer={:?}",

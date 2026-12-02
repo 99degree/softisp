@@ -486,3 +486,35 @@ guess-and-rebuild cycle:
 
 All three are `AtomicBool`-gated so a 70 ms/frame run pays nothing after the
 first frame.
+
+The device answered the first two, and both are healthy:
+
+```
+input probe: mode=RawInt 2592x1940 buf=10056960B samples=5028480
+             min=71 max=418 mean=181.8 first=[0056 004a 0059 004a]
+fused CCM probe: w0=[0.0000,0.0000,1.0000,0.0000] ccm0=[1.0000,0.0000,0.0000]
+                 wb=[1.000,1.000,1.000,1.000] bias=[0.000,0.000,0.000]
+                 tone_stage=true contrast=1.200 brightness=0.050 gamma=2.200
+                 white=1023.0 input_scale=1.0
+```
+
+So the upload buffer carries real sensor counts, and the folded CCM row that
+reaches the fused Conv is non-zero. The zero therefore happens *inside* the
+graph, between the unpack head and the display.
+
+A fourth probe samples the intermediate tensors after the first inference —
+`DemosaicCcmBlock/frame`, `ToneBlock/frame`, `RotateBlock/frame` — and reports
+`min`/`max`/`mean`/`nonfinite` for each. `Interpreter::getSessionOutput`
+resolves intermediate session tensors, not just declared outputs, which the
+host fused test confirms:
+
+```
+stage probe DemosaicCcmBlock/frame: n=3771360 min=0.0000 max=0.1867 mean=0.0700 nonfinite=0
+stage probe ToneBlock/frame:        n=3771360 min=0.0000 max=0.5607 mean=0.2960 nonfinite=0
+stage probe RotateBlock/frame:      n=3771360 min=0.0000 max=1.3000 mean=0.4959 nonfinite=0
+FUSED RGB: min=0 max=255 mean=153.6
+```
+
+The host run reaches the display with signal, so a device line of
+`min=0 max=0` names the first stage that loses the frame instead of leaving the
+display shader as the suspect.

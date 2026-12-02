@@ -158,15 +158,24 @@ fn run_dummy_ahb_frame(engine: &MnnEngine) -> Result<(), String> {
     // A non-zero length is not enough: the RGB channels must carry signal.
     // Alpha is excluded on purpose — an all-black frame still has opaque
     // alpha, which is exactly how the device preview hid this defect.
-    let rgb_max = frame
+    let (rgb_max, rgb_min, rgb_mean) = frame
         .data
         .as_chunks::<4>()
         .0
         .iter()
         .flat_map(|px| [px[0], px[1], px[2]])
-        .max()
-        .unwrap_or(0);
+        .fold((0u8, u8::MAX, 0u64), |(mx, mn, sum), v| {
+            (mx.max(v), mn.min(v), sum + v as u64)
+        });
+    let rgb_mean = rgb_mean as f64 / (frame.data.len() / 4 * 3).max(1) as f64;
+    println!("FUSED RGB: min={rgb_min} max={rgb_max} mean={rgb_mean:.1}");
     assert!(rgb_max > 0, "FUSED pipeline produced a black RGB frame");
+    // An all-white frame is `pow(x, 0)`: the display gamma tensor never
+    // reached the shader, so it took the reciprocal of its zero default.
+    assert!(
+        rgb_min < 250 || rgb_mean < 250.0,
+        "FUSED pipeline produced a white RGB frame (min={rgb_min} max={rgb_max} mean={rgb_mean:.1})"
+    );
     let finished = engine.finish(pending);
     assert!(finished.total_duration_ns > 0);
 
@@ -332,6 +341,9 @@ fn fused_fp32_vulkan_pipeline_child() {
     }
 
     hold_pressure_mb();
+    // `cam_isp::init()` installs no logger; the one-shot engine probes are
+    // `info!`, so honour `RUST_LOG` when the caller asks for it.
+    let _ = env_logger::Builder::from_env(env_logger::Env::default()).try_init();
     cam_isp::init();
     let engine = build_fused_engine().expect("build FUSED engine on Vulkan");
     run_dummy_ahb_frame(&engine).expect("FUSED pipeline with dummy AHB input");
