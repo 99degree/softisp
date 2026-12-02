@@ -426,3 +426,37 @@ goes further: `vkDestroyInstance` no longer clears `g_instance` (MNN destroys
 probe instances before session creation), and `resolve()` retries GIPA with a
 null instance when the retained one does not resolve the name. Both changes
 came from the generator and were regenerated.
+
+### AHB API availability must fail loudly
+
+The device run that still showed a black preview also logged, at WARN level,
+
+```
+Path B AHB display unavailable, falling back to CPU blit: missing symbol
+ASurfaceControl_createFromWindow
+```
+
+and the pipeline had already switched AHB output on. That ordering is the
+problem: the engines are built (and AHB output enabled) before the presenter is
+probed, so a device without the Path B API lets MNN write frames into an AHB
+that nothing can present. On the screen that is indistinguishable from a black
+frame, and the only trace was a soft warning.
+
+Now:
+
+- `ahb_display::probe()` runs before `Preview::new`, i.e. before any engine or
+  worker exists. A missing API is logged at ERROR with **every** absent symbol
+  named, and `force_host_output()` is called immediately so output AHB is off
+  from the first frame.
+- `SurfaceControlLoader::open()` resolves all six entry points before failing.
+  Previously it returned on the first miss, so a device that predates
+  `ASurfaceControl` looked like it lacked exactly one symbol.
+- Creating the control can still fail (null window, driver quirk); that is also
+  an ERROR and also forces host output, instead of `warn!` + `.ok()`.
+- `AHardwareBuffer_*` availability (API < 26) is now reported at ERROR with the
+  required API level, not WARN.
+
+Coverage: `every_missing_ahb_symbol_is_named`,
+`a_complete_device_reports_no_missing_symbols` (symbol collection),
+`a_platform_without_the_ahb_api_disables_output` (API gate). `softisp-anw` is at
+62 passing tests; both default and `--all-features` clippy are clean.

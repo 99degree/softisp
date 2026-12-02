@@ -41,6 +41,38 @@ type PfnAsurfaceTransactionApply = extern "C" fn(*mut ASurfaceTransaction);
 pub type ASurfaceControl = c_void;
 pub type ASurfaceTransaction = c_void;
 
+/// Entry points the Path B presenter needs.
+///
+/// Listed once so a device that is missing several of them reports all of
+/// them, instead of dying on whichever `dlsym` happened to run first.
+pub const REQUIRED_SYMBOLS: [&str; 6] = [
+    "ASurfaceControl_createFromWindow",
+    "ASurfaceControl_release",
+    "ASurfaceTransaction_create",
+    "ASurfaceTransaction_release",
+    "ASurfaceTransaction_setBuffer",
+    "ASurfaceTransaction_apply",
+];
+
+/// Names from [`REQUIRED_SYMBOLS`] that `resolve` cannot find.
+fn missing_symbols(resolve: impl Fn(&str) -> *const c_void) -> Vec<&'static str> {
+    REQUIRED_SYMBOLS
+        .into_iter()
+        .filter(|name| resolve(name).is_null())
+        .collect()
+}
+
+/// Message for a device that does not export the Path B API.
+///
+/// Names every absent symbol: one line has to be enough to tell a device that
+/// predates `ASurfaceControl` apart from one that lost a single entry point.
+fn missing_api_message(missing: &[&str]) -> String {
+    format!(
+        "AHB display API missing from libnativewindow.so/libandroid.so: {}",
+        missing.join(", ")
+    )
+}
+
 /// Loader for `libnativewindow.so` surface-control entry points.
 ///
 /// All symbols are resolved via `dlsym` at runtime so the crate links cleanly
@@ -79,45 +111,42 @@ impl SurfaceControlLoader {
             let c = CString::new(s).unwrap();
             libc::dlsym(handle, c.as_ptr())
         };
-        macro_rules! sym {
-            ($name:expr) => {{
-                let raw = sym($name);
-                if raw.is_null() {
-                    libc::dlclose(handle);
-                    return Err(format!("missing symbol {}", $name).to_string());
-                }
-                raw
-            }};
+        let missing = missing_symbols(sym);
+        if !missing.is_empty() {
+            libc::dlclose(handle);
+            return Err(missing_api_message(&missing));
         }
+        // `missing_symbols` just proved every one of these resolves, so the
+        // casts below never see a null pointer.
         Ok(Self {
             create_from_window: unsafe {
-                std::mem::transmute::<*const c_void, PfnAsurfaceControlCreateFromWindow>(sym!(
-                    "ASurfaceControl_createFromWindow"
+                std::mem::transmute::<*const c_void, PfnAsurfaceControlCreateFromWindow>(sym(
+                    "ASurfaceControl_createFromWindow",
                 ))
             },
             release: unsafe {
-                std::mem::transmute::<*const c_void, PfnAsurfaceControlRelease>(sym!(
-                    "ASurfaceControl_release"
+                std::mem::transmute::<*const c_void, PfnAsurfaceControlRelease>(sym(
+                    "ASurfaceControl_release",
                 ))
             },
             txn_create: unsafe {
-                std::mem::transmute::<*const c_void, PfnAsurfaceTransactionCreate>(sym!(
-                    "ASurfaceTransaction_create"
+                std::mem::transmute::<*const c_void, PfnAsurfaceTransactionCreate>(sym(
+                    "ASurfaceTransaction_create",
                 ))
             },
             txn_release: unsafe {
-                std::mem::transmute::<*const c_void, PfnAsurfaceTransactionRelease>(sym!(
-                    "ASurfaceTransaction_release"
+                std::mem::transmute::<*const c_void, PfnAsurfaceTransactionRelease>(sym(
+                    "ASurfaceTransaction_release",
                 ))
             },
             txn_set_buffer: unsafe {
-                std::mem::transmute::<*const c_void, PfnAsurfaceTransactionSetBuffer>(sym!(
-                    "ASurfaceTransaction_setBuffer"
+                std::mem::transmute::<*const c_void, PfnAsurfaceTransactionSetBuffer>(sym(
+                    "ASurfaceTransaction_setBuffer",
                 ))
             },
             txn_apply: unsafe {
-                std::mem::transmute::<*const c_void, PfnAsurfaceTransactionApply>(sym!(
-                    "ASurfaceTransaction_apply"
+                std::mem::transmute::<*const c_void, PfnAsurfaceTransactionApply>(sym(
+                    "ASurfaceTransaction_apply",
                 ))
             },
             handle,
@@ -215,5 +244,51 @@ impl Drop for AhbDisplay {
         if !self.control.is_null() {
             (self.loader.release)(self.control);
         }
+    }
+}
+
+/// Check that this device exports every Path B entry point.
+///
+/// Probed before the pipeline starts: AHB output is only useful when the
+/// presenter can read the AHB. Discovering the API is absent after the engines
+/// are already running leaves MNN writing into a buffer the screen never
+/// shows — indistinguishable from a black frame.
+pub fn probe() -> Result<(), String> {
+    unsafe { SurfaceControlLoader::open().map(|_| ()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn present() -> *const c_void {
+        std::ptr::NonNull::<c_void>::dangling().as_ptr()
+    }
+
+    #[test]
+    fn every_missing_ahb_symbol_is_named() {
+        // Stopping at the first miss hid the rest: a device that predates
+        // `ASurfaceControl` looked like it was missing a single entry point.
+        let absent = [
+            "ASurfaceControl_createFromWindow",
+            "ASurfaceTransaction_apply",
+        ];
+        let missing = missing_symbols(|name| {
+            if absent.contains(&name) {
+                std::ptr::null()
+            } else {
+                present()
+            }
+        });
+        assert_eq!(missing, absent.to_vec());
+        let message = missing_api_message(&missing);
+        for name in absent {
+            assert!(message.contains(name), "message omits {name}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_complete_device_reports_no_missing_symbols() {
+        assert!(missing_symbols(|_| present()).is_empty());
     }
 }

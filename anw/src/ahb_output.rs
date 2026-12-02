@@ -73,6 +73,16 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 static SWITCHES: OnceLock<()> = OnceLock::new();
 
+/// First Android release with `AHardwareBuffer_*` in the NDK.
+#[cfg(target_os = "android")]
+const AHB_MIN_API: i32 = 26;
+
+/// Whether the platform predates the AHB API.
+#[cfg(target_os = "android")]
+fn ahb_api_unavailable(api: i32) -> bool {
+    api < AHB_MIN_API
+}
+
 fn env_disables_output_ahb(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -100,9 +110,12 @@ fn init_switches() {
             // declares minSdk 24, so the default-on path must fail closed
             // instead of resolving a missing symbol at first frame.
             let api = device_api_level();
-            if api < 26 && ENABLED.load(Ordering::Relaxed) {
+            if ahb_api_unavailable(api) && ENABLED.load(Ordering::Relaxed) {
                 ENABLED.store(false, Ordering::Relaxed);
-                log::warn!("AHB output enabled but device API {api} < 26; using host-copy output");
+                log::error!(
+                    "AHB output disabled: the AHardwareBuffer API is absent on device API {api} \
+                     (needs >= {AHB_MIN_API}); output stays in host memory and the CPU blit presents"
+                );
             }
         }
     });
@@ -295,6 +308,7 @@ impl AhbOutputSlot {
     /// A graphics-format slot for the direct Vulkan path. SurfaceFlinger can
     /// take a hardware overlay instead of the slow BLOB software path, and the
     /// GPU still imports the AHB as a linear storage buffer on this device.
+    #[cfg(feature = "direct_vulkan")]
     pub(crate) fn new_graphics(width: u32, height: u32, generation: u64) -> Result<Self, String> {
         Self::allocate(width, height, generation, true)
     }
@@ -515,5 +529,17 @@ mod tests {
                 "{value} should keep AHB on"
             );
         }
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn a_platform_without_the_ahb_api_disables_output() {
+        // The APK declares minSdk 24 but AHardwareBuffer_* starts at 26.
+        // Treating an absent API as available resolves a null symbol at the
+        // first frame; the check has to fail closed.
+        assert!(ahb_api_unavailable(24));
+        assert!(ahb_api_unavailable(25));
+        assert!(!ahb_api_unavailable(26));
+        assert!(!ahb_api_unavailable(36));
     }
 }

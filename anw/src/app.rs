@@ -1032,6 +1032,28 @@ fn android_main(app: AndroidApp) {
         write_line("WARN", "storage", &storage_note(sdk, fallback.as_deref()));
     }
 
+    // Path B needs the `ASurfaceControl_*` entry points. Probe them before the
+    // pipeline exists: switching AHB output on and only then finding that no
+    // presenter can read the AHB leaves MNN writing into a buffer the screen
+    // never shows, which looks exactly like a black frame. The failure is
+    // logged at ERROR with every absent symbol named, and output AHB is
+    // disabled before the first worker starts.
+    let ahb_display_api = match crate::ahb_display::probe() {
+        Ok(()) => true,
+        Err(e) => {
+            write_line(
+                "ERROR",
+                "ahb",
+                &format!(
+                    "{e}; AHB output disabled before pipeline start — \
+                     presenting through WindowTarget (CPU blit)"
+                ),
+            );
+            crate::ahb_output::force_host_output();
+            false
+        }
+    };
+
     let mut exit = false;
     // The event loop revisits the window on every iteration; logging an
     // unchanged pointer/geometry each time fills the diagnostic file with
@@ -1166,20 +1188,29 @@ fn android_main(app: AndroidApp) {
                             std::mem::transmute::<WindowTarget<'_>, WindowTarget<'static>>(t)
                         };
 
-                        // Also open the Path B ASurfaceControl presenter so the
-                        // GPU-written AHB can be handed straight to SurfaceFlinger
-                        // without a CPU blit. This is best-effort: if
-                        // `libnativewindow.so` lacks `ASurfaceControl_*` symbols
-                        // (older devices), we fall back to `WindowTarget::present()`.
-                        let ahb_display =
-                            unsafe { AhbDisplay::new(win.ptr().as_ptr() as *mut c_void) };
-                        if let Err(e) = &ahb_display {
-                            log::warn!(
-                                "Path B AHB display unavailable, falling back to CPU blit: {e}"
-                            );
-                            crate::ahb_output::force_host_output();
+                        // Path B needs the API probed at startup. Creating the
+                        // control can still fail (null window, driver quirk);
+                        // that failure is loud too and also forces host output.
+                        if ahb_display_api {
+                            let ahb_display =
+                                unsafe { AhbDisplay::new(win.ptr().as_ptr() as *mut c_void) };
+                            match ahb_display {
+                                Ok(display) => {
+                                    preview.as_mut().unwrap().ahb_display = Some(display);
+                                }
+                                Err(e) => {
+                                    write_line(
+                                        "ERROR",
+                                        "ahb",
+                                        &format!(
+                                            "AHB display presenter failed: {e}; \
+                                             disabling AHB output, CPU blit will present"
+                                        ),
+                                    );
+                                    crate::ahb_output::force_host_output();
+                                }
+                            }
                         }
-                        preview.as_mut().unwrap().ahb_display = ahb_display.ok();
 
                         target.insert(t)
                     }
