@@ -166,6 +166,13 @@ pub struct PendingStats<'a> {
 /// The condition holds for every frame, so it is reported exactly once.
 static CHANNEL_MISMATCH_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the resolved output layout is logged.
+///
+/// The layout decides how many bytes the host copy takes and whether the
+/// display tensor is packed words or one value per element; a wrong guess here
+/// turns real pixels into a buffer the presenter reads as black.
+static OUTPUT_LAYOUT_REPORTED: AtomicBool = AtomicBool::new(false);
+
 /// Read MNN's last C++ error string into an owned value for diagnostics.
 #[cfg(feature = "mnn")]
 fn mnn_last_error_string() -> String {
@@ -2486,6 +2493,21 @@ impl MnnEngine {
                 layout.graph_channels,
                 p.output_format,
                 p.output_format.channel_count()
+            );
+        }
+        if !OUTPUT_LAYOUT_REPORTED.swap(true, Ordering::Relaxed) {
+            info!(
+                "output layout: name='{}' type={} shape={:?} pixels={} channels={} elem={} \
+                 packed_u32={} packed_display={} raw={}",
+                output_name,
+                out_type,
+                out_shape,
+                layout.pixels,
+                layout.graph_channels,
+                layout.graph_elem,
+                layout.packed_u32,
+                layout.packed_display,
+                layout.is_raw_output
             );
         }
         let t_prep_end = Instant::now();

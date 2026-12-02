@@ -212,6 +212,31 @@ pub(crate) struct FrameStats {
     non_black_pct: f64,
 }
 
+/// Highest alpha byte in a BGRA buffer.
+///
+/// [`frame_stats`] measures RGB only, so a frame that carries opaque alpha and
+/// no colour still reports `max 0`. Separating the two tells a display shader
+/// that wrote only alpha apart from one that wrote nothing at all.
+fn alpha_max(bgra: &[u8]) -> u8 {
+    bgra.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[3])
+        .max()
+        .unwrap_or(0)
+}
+
+/// First `count` BGRA words as `AARRGGBB` hex, for the black-frame report.
+fn bgra_word_hex(bgra: &[u8], count: usize) -> String {
+    bgra.as_chunks::<4>()
+        .0
+        .iter()
+        .take(count)
+        .map(|px| format!("{:02x}{:02x}{:02x}{:02x}", px[3], px[2], px[1], px[0]))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn frame_stats(bgra: &[u8]) -> FrameStats {
     if bgra.len() < 4 {
         return FrameStats::default();
@@ -824,22 +849,24 @@ impl Preview {
                 ));
             }
             if content.max == 0 && (self.frames == 1 || self.frames.is_multiple_of(100)) {
-                let (src, data_len, ahb_len) =
-                    self.last_frame
-                        .as_ref()
-                        .map_or(("none", 0, 0), |(data, _, _, _, ahb)| {
-                            (
-                                if ahb.is_some() { "ahb" } else { "host" },
-                                data.len(),
-                                ahb.as_ref().map_or(0, |v| v.bytes().len()),
-                            )
-                        });
+                let (src, data_len, ahb_len, alpha, head) = self.last_frame.as_ref().map_or(
+                    ("none", 0, 0, 0, String::new()),
+                    |(data, _, _, _, ahb)| {
+                        (
+                            if ahb.is_some() { "ahb" } else { "host" },
+                            data.len(),
+                            ahb.as_ref().map_or(0, |v| v.bytes().len()),
+                            alpha_max(data),
+                            bgra_word_hex(data, 4),
+                        )
+                    },
+                );
                 write_line(
                     "WARN",
                     "stats",
                     &format!(
                         "presented frame is black: source={src} host={data_len}B ahb={ahb_len}B \
-                         display={}",
+                         display={} alpha_max={alpha} first=[{head}]",
                         if self.ahb_display.is_some() {
                             "ahb"
                         } else {
@@ -1300,6 +1327,26 @@ mod tests {
     fn only_a_true_zero_copy_frame_presents_from_the_ahb() {
         assert_eq!(present_source(0, true), PresentSource::Ahb);
         assert_eq!(present_source(0, false), PresentSource::Host);
+    }
+
+    #[test]
+    fn alpha_only_frames_are_not_mistaken_for_empty_ones() {
+        // A display shader that writes alpha but no colour leaves RGB at 0.
+        // The diagnostic has to say so instead of blaming a missing buffer.
+        let mut bgra = vec![0u8; 8];
+        bgra[3] = 255;
+        bgra[7] = 255;
+        assert_eq!(frame_stats(&bgra).max, 0);
+        assert_eq!(alpha_max(&bgra), 255);
+        assert_eq!(bgra_word_hex(&bgra, 2), "ff000000 ff000000");
+    }
+
+    #[test]
+    fn packed_words_report_their_real_channels() {
+        // BGRA little-endian: b=1 g=2 r=3 a=4 prints as 04030201.
+        let px = [1u8, 2, 3, 4];
+        assert_eq!(bgra_word_hex(&px, 1), "04030201");
+        assert_eq!(alpha_max(&px), 4);
     }
 
     #[test]
