@@ -9,10 +9,10 @@
 //! uploaded files are the only runtime source.
 //!
 //! Log records are held in an in-memory buffer (10 MiB cap, ring behaviour via
-//! truncation on overflow) and mirrored to logcat. They are only flushed to the
-//! on-device file `/sdcard/download/softisp-app.log` when the control intent
-//! carries `softisp_cmd=log`. This avoids file wear and permission churn on
-//! every line while still giving the user a file when they need one.
+//! truncation on overflow) and mirrored to logcat. The buffer is flushed to the
+//! on-device file `/sdcard/download/softisp-app.log` on `softisp_cmd=log` and
+//! automatically on fatal/error records so early-launch failures still leave a
+//! file trail without per-line file churn.
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::{self, File, OpenOptions};
@@ -245,19 +245,29 @@ fn init_logcat() {
 }
 
 /// In-memory log ring: holds up to [`LOG_MEM_CAP_BYTES`] of formatted lines.
-/// On overflow the oldest entries are dropped. Flushed to disk only on the
-/// `softisp_cmd=log` control intent.
+/// On overflow the oldest entries are dropped. Lines are mirrored to logcat
+/// immediately. The ring is flushed to the on-device file on
+/// `softisp_cmd=log`, on fatal/error lines, and when an explicit flush is
+/// requested so early-launch failures leave file evidence even if the process
+/// dies before the control watcher handles a command.
 #[derive(Debug, Default)]
 struct ShimLog {
     /// Ring of formatted lines, newest at the back.
     buffer: Mutex<VecDeque<String>>,
     /// Total bytes currently held in the ring.
     bytes: Mutex<usize>,
+    /// On-device log path configured by the launcher. When set, fatal/error
+    /// lines trigger an immediate flush.
+    flush_path: Mutex<Option<PathBuf>>,
 }
 
 impl ShimLog {
     fn new() -> Self {
         Self::default()
+    }
+
+    fn set_flush_path(&self, path: PathBuf) {
+        *self.flush_path.lock().unwrap() = Some(path);
     }
 
     /// Append a formatted line to the ring, dropping the oldest entries while
@@ -286,6 +296,12 @@ impl ShimLog {
             "WARN" => warn!("[{tag}] {message}"),
             _ => info!("[{tag}] {message}"),
         }
+
+        // Fatal/error diagnostics must survive process death before a manual
+        // `softisp_cmd=log` arrives.
+        if matches!(level, "FATAL" | "ERROR") {
+            let _ = self.flush_to_configured();
+        }
     }
 
     /// Drain the ring into `writer`, returning bytes written.
@@ -299,6 +315,24 @@ impl ShimLog {
         let mut bytes = self.bytes.lock().unwrap();
         *bytes = 0;
         Ok(total)
+    }
+
+    /// Append the current ring to `path` and clear it. Used for both explicit
+    /// control-intent flushes and automatic fatal/error persistence.
+    fn flush_to_path(&self, path: &Path) -> std::io::Result<usize> {
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let n = self.drain_into(&mut file)?;
+        file.flush()?;
+        Ok(n)
+    }
+
+    fn flush_to_configured(&self) -> std::io::Result<usize> {
+        let path = self.flush_path.lock().unwrap().clone();
+        if let Some(path) = path {
+            self.flush_to_path(&path)
+        } else {
+            Ok(0)
+        }
     }
 
     /// Drop every buffered line without writing it anywhere. Used before a
@@ -970,31 +1004,18 @@ fn spawn_control_watcher(
                     "control intent: flush in-memory log to file",
                 );
                 let path = resolve_public_path(&app, "softisp-app.log");
-                match OpenOptions::new().create(true).append(true).open(&path) {
-                    Ok(mut file) => match log.drain_into(&mut file) {
-                        Ok(n) => {
-                            log.line(
-                                "INFO",
-                                "shim",
-                                &format!(
-                                    "flushed {n} bytes of in-memory log to {}",
-                                    path.display()
-                                ),
-                            );
-                        }
-                        Err(err) => {
-                            log.line(
-                                "ERROR",
-                                "shim",
-                                &format!("cannot flush log to {}: {err}", path.display()),
-                            );
-                        }
-                    },
+                match log.flush_to_path(&path) {
+                    Ok(n) => {
+                        info!(
+                            "[shim] flushed {n} bytes of in-memory log to {}",
+                            path.display()
+                        );
+                    }
                     Err(err) => {
                         log.line(
                             "ERROR",
                             "shim",
-                            &format!("cannot open {} for log flush: {err}", path.display()),
+                            &format!("cannot flush log to {}: {err}", path.display()),
                         );
                     }
                 }
@@ -1040,7 +1061,17 @@ fn spawn_control_watcher(
 fn android_main(app: AndroidApp) {
     init_logcat();
     let log = Arc::new(ShimLog::new());
+    let log_path = resolve_public_path(&app, "softisp-app.log");
+    log.set_flush_path(log_path.clone());
     log.line("INFO", "shim", "launcher started");
+    log.line(
+        "INFO",
+        "shim",
+        &format!("log flush target: {}", log_path.display()),
+    );
+    // Persist startup lines immediately so a later dlopen/ABI crash still leaves
+    // file evidence without requiring a manual `softisp_cmd=log`.
+    let _ = log.flush_to_configured();
 
     let native_dir = self_library_dir();
     let roots = search_roots(app.external_data_path(), native_dir.as_deref());
@@ -1059,9 +1090,11 @@ fn android_main(app: AndroidApp) {
     }
     #[cfg(target_os = "android")]
     remove_legacy_staged_libs(app.internal_data_path().as_deref(), &log);
+    let _ = log.flush_to_configured();
 
     let Some(source) = find_core(&roots) else {
         fatal_not_found(&log, &roots);
+        let _ = log.flush_to_configured();
         return;
     };
     log.line("INFO", "shim", &format!("found core {}", source.display()));
@@ -1076,6 +1109,7 @@ fn android_main(app: AndroidApp) {
         &format!("loading runtime libraries from {}", load_dir.display()),
     );
     log_library_md5s(load_dir, &log);
+    let _ = log.flush_to_configured();
 
     let mut loaded = Vec::new();
     let family = detect_vulkan_family();
@@ -1089,10 +1123,12 @@ fn android_main(app: AndroidApp) {
         push_unique(&mut vulkan_roots, dir.to_path_buf());
     }
     let Some(vulkan_path) = find_vulkan_wrapper(&vulkan_roots, family, &log) else {
+        let _ = log.flush_to_configured();
         return;
     };
     let vulkan_identity = vulkan_identity(native_dir.as_deref());
     let Some(vulkan) = load_library(&vulkan_path, &vulkan_identity, &log) else {
+        let _ = log.flush_to_configured();
         return;
     };
     log.line(
@@ -1116,6 +1152,7 @@ fn android_main(app: AndroidApp) {
                     source.display()
                 ),
             );
+            let _ = log.flush_to_configured();
             return;
         };
         let identity = native_dir
@@ -1123,6 +1160,7 @@ fn android_main(app: AndroidApp) {
             .map(|dir| dir.join(name))
             .unwrap_or_else(|| path.clone());
         let Some(library) = load_library(&path, &identity, &log) else {
+            let _ = log.flush_to_configured();
             return;
         };
         log.line("INFO", "shim", &format!("loaded dependency {name}"));
@@ -1135,10 +1173,12 @@ fn android_main(app: AndroidApp) {
         .map(|dir| dir.join(core_name))
         .unwrap_or_else(|| source.clone());
     let Some(core) = load_library(&source, &core_identity, &log) else {
+        let _ = log.flush_to_configured();
         return;
     };
     let core_handle = core.handle;
     let Some(entry) = android_main_from_handle(core_handle, &source, &log) else {
+        let _ = log.flush_to_configured();
         return;
     };
     loaded.push(core);
@@ -1147,10 +1187,14 @@ fn android_main(app: AndroidApp) {
     {
         let read_command = intent_reader(&app, &log).expect("intent reader must be available");
         let legacy_dir = app.internal_data_path();
+        let Some(log_owned) = Arc::into_inner(log) else {
+            error!("[shim] log Arc still shared; cannot arm control watcher");
+            return;
+        };
         spawn_control_watcher(
             app.clone(),
             read_command,
-            Arc::try_unwrap(log).expect("log Arc must have single owner"),
+            log_owned,
             core_handle,
             legacy_dir,
         );
@@ -1159,12 +1203,17 @@ fn android_main(app: AndroidApp) {
     let _ = core_handle;
 
     std::env::set_var("SOFTISP_SHIM_CHAINED", "1");
-    let log = Arc::new(ShimLog::default());
-    log.line(
-        "INFO",
-        "shim",
-        &format!("forwarding android_main to {}", source.display()),
-    );
+    #[cfg(not(target_os = "android"))]
+    if let Some(log) = Arc::into_inner(log) {
+        log.line(
+            "INFO",
+            "shim",
+            &format!("forwarding android_main to {}", source.display()),
+        );
+        let _ = log.flush_to_configured();
+    }
+    #[cfg(target_os = "android")]
+    log::info!("[shim] forwarding android_main to {}", source.display());
     unsafe { entry(app) };
 }
 
