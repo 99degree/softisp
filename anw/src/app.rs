@@ -379,6 +379,9 @@ struct Preview {
     /// Shared with the workers so the debug raw-grayscale view can be toggled
     /// without restarting the pipeline.
     show_raw: Arc<AtomicBool>,
+    /// Shared with the workers: whether the presenter consumes an AHB without
+    /// a CPU read (Path B). Cleared when the window falls back to a CPU blit.
+    ahb_present: Arc<AtomicBool>,
     /// Path B (AHB + ASurfaceControl) presenter — avoids the per-pixel CPU
     /// BGRA→RGBA blit in `WindowTarget::present()`. Owned once per window
     /// lifetime; falls back to `WindowTarget::present()` if it fails to open.
@@ -590,6 +593,7 @@ impl Preview {
         let runner =
             PipelineRunner::new(session, [engine_a, engine_b], config, Arc::clone(&show_raw));
         crate::set_pipeline_handle(runner.handle());
+        let ahb_present = runner.ahb_present();
 
         log::info!(
             "pipeline built: profile {} at {}x{}px{} (two ISP workers)",
@@ -609,6 +613,7 @@ impl Preview {
             last_present_error: None,
             frames: 0,
             show_raw,
+            ahb_present,
             ahb_display: None,
         })
     }
@@ -1223,7 +1228,11 @@ fn android_main(app: AndroidApp) {
                                 unsafe { AhbDisplay::new(win.ptr().as_ptr() as *mut c_void) };
                             match ahb_display {
                                 Ok(display) => {
-                                    preview.as_mut().unwrap().ahb_display = Some(display);
+                                    // The presenter consumes the AHB on the GPU, so
+                                    // workers may write their output straight into it.
+                                    let preview = preview.as_mut().unwrap();
+                                    preview.ahb_present.store(true, Ordering::Release);
+                                    preview.ahb_display = Some(display);
                                 }
                                 Err(e) => {
                                     write_line(

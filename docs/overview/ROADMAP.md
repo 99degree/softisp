@@ -141,6 +141,10 @@
   120 `AHB output binding lost` and 10 `still busy after 1M yields` warnings
   despite the hardening fix, so the root cause is being traced in
   `docs/isp/20261126-ahb-output-binding-loss-debug.md` before any new patch.
+  **Update (2026-12-08):** the AHB output is not readable from the CPU after the
+  GPU run even when the binding is installed, so a CPU-blit presenter can only
+  show black. The AHB output path is now gated on Path B being available; see
+  `docs/isp/20261208-ahb-output-not-cpu-readable.md`.
 - **Output rotation moved to a standalone block** (2026-11-26): the fused
   display path's `Transpose` / `Slice` rotation collapsed rotate mode 3 to
   `600x2` on device. `RotateBlock` now applies orientation to the float RGB
