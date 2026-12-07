@@ -594,6 +594,31 @@ fn vulkan_wrapper_rank(family: VulkanFamily, name: &str) -> Option<u16> {
     }
 }
 
+fn use_system_vulkan() -> bool {
+    match std::env::var("SOFTISP_VULKAN_DRIVER") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            matches!(
+                v.as_str(),
+                "system" | "builtin" | "vendor" | "hwvulkan" | "1" | "true"
+            )
+        }
+        Err(_) => false,
+    }
+}
+
+fn builtin_vulkan_driver(family: VulkanFamily) -> Option<PathBuf> {
+    let candidates: &[&str] = match family {
+        VulkanFamily::Adreno => &["/vendor/lib64/hw/vulkan.adreno.so"],
+        VulkanFamily::Mali => &["/vendor/lib64/hw/vulkan.mali.so"],
+        VulkanFamily::Unknown | VulkanFamily::System => &[
+            "/vendor/lib64/hw/vulkan.adreno.so",
+            "/vendor/lib64/hw/vulkan.mali.so",
+        ],
+    };
+    candidates.iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
 fn find_vulkan_wrapper(roots: &[PathBuf], family: VulkanFamily, log: &ShimLog) -> Option<PathBuf> {
     let mut candidates: Vec<(u16, usize, String, PathBuf)> = Vec::new();
     for (root_index, root) in roots.iter().enumerate() {
@@ -1183,20 +1208,70 @@ pub fn android_rust_shim(app: AndroidApp) {
     log_library_md5s(load_dir, &log);
 
     let mut loaded = Vec::new();
+
+    // The selected Vulkan wrapper may depend on libc++_shared.so. Load it before
+    // the wrapper so memfd-backed dlopen can resolve wrapper DT_NEEDED entries.
+    for name in ["libc++_shared.so"] {
+        let Some(path) = find_library(load_dir, name) else {
+            log.line(
+                "FATAL",
+                "shim",
+                &format!(
+                    "missing runtime dependency {name} next to {}",
+                    source.display()
+                ),
+            );
+            let _ = log.flush_to_configured();
+            return;
+        };
+        let identity = native_dir
+            .as_deref()
+            .map(|dir| dir.join(name))
+            .unwrap_or_else(|| path.clone());
+        let Some(library) = load_library(&path, &identity, &log) else {
+            let _ = log.flush_to_configured();
+            return;
+        };
+        log.line("INFO", "shim", &format!("loaded dependency {name}"));
+        loaded.push(library);
+    }
+
     let family = detect_vulkan_family();
     log.line(
         "INFO",
         "shim",
         &format!("Vulkan platform family: {family:?}"),
     );
-    let mut vulkan_roots = vec![load_dir.to_path_buf()];
-    if let Some(dir) = native_dir.as_deref() {
-        push_unique(&mut vulkan_roots, dir.to_path_buf());
-    }
-    let Some(vulkan_path) = find_vulkan_wrapper(&vulkan_roots, family, &log) else {
-        return;
+    let (vulkan_path, vulkan_identity, vulkan_label) = if use_system_vulkan() {
+        let Some(path) = builtin_vulkan_driver(family) else {
+            log.line(
+                "FATAL",
+                "shim",
+                "SOFTISP_VULKAN_DRIVER requests system builtin Vulkan, but no /vendor/lib64/hw/vulkan.*.so was found",
+            );
+            let _ = log.flush_to_configured();
+            return;
+        };
+        (
+            path,
+            PathBuf::from(VULKAN_LINK_NAME),
+            "system builtin Vulkan driver",
+        )
+    } else {
+        let mut vulkan_roots = vec![load_dir.to_path_buf()];
+        if let Some(dir) = native_dir.as_deref() {
+            push_unique(&mut vulkan_roots, dir.to_path_buf());
+        }
+        let Some(path) = find_vulkan_wrapper(&vulkan_roots, family, &log) else {
+            let _ = log.flush_to_configured();
+            return;
+        };
+        (
+            path,
+            vulkan_identity(native_dir.as_deref()),
+            "Vulkan wrapper",
+        )
     };
-    let vulkan_identity = vulkan_identity(native_dir.as_deref());
     let Some(vulkan) = load_library(&vulkan_path, &vulkan_identity, &log) else {
         return;
     };
@@ -1204,7 +1279,8 @@ pub fn android_rust_shim(app: AndroidApp) {
         "INFO",
         "shim",
         &format!(
-            "loaded Vulkan wrapper {} as {}",
+            "loaded {} {} as {}",
+            vulkan_label,
             vulkan_path.display(),
             VULKAN_LINK_NAME
         ),
@@ -1212,6 +1288,9 @@ pub fn android_rust_shim(app: AndroidApp) {
     loaded.push(vulkan);
 
     for name in RUNTIME_DEPENDENCIES {
+        if *name == "libc++_shared.so" {
+            continue;
+        }
         let Some(path) = find_library(load_dir, name) else {
             log.line(
                 "FATAL",
