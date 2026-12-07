@@ -18,19 +18,22 @@ MNN_DIRS=(cam-rust/lib/arm64-v8a cam-rust/lib/aarch64-v8a)
 
 usage() {
     cat <<'EOF'
-Usage: ./build-test-libs.sh [--core-only]
+Usage: ./build-test-libs.sh [--core-only|--loader-only]
 
 Build the libraries used by softisp-test.apk without building the APK.
 
-  (no flags)    Build MNN, strip/retune it, then build libsoftisp.so
-  --core-only   Rebuild only libsoftisp.so; keep the current MNN libs
+  (no flags)     Build MNN, strip/retune it, then build libsoftisp.so
+  --core-only    Rebuild only libsoftisp.so; keep the current MNN libs
+  --loader-only  Regenerate and rebuild vulkan.*.so loader wrappers only
 EOF
 }
 
 MNN_BUILD=1
+LOADER_ONLY=0
 case "${1:-}" in
     "") ;;
     --core-only|--no-mnn) MNN_BUILD=0 ;;
+    --loader-only) LOADER_ONLY=1; MNN_BUILD=0 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown option '$1'" >&2; usage >&2; exit 2 ;;
 esac
@@ -71,6 +74,47 @@ retune_mnn_libs() {
         exit 1
     fi
 }
+
+build_vulkan_loaders() {
+    local ndk="${ANDROID_NDK_ROOT:-$HOME/android-sdk/ndk/29.0.14206865}"
+    local cxx="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
+    if [ ! -x "$cxx" ]; then
+        echo "ERROR: NDK clang++ not found at $cxx" >&2
+        exit 1
+    fi
+    python3 scripts/gen_vulkan_loader.py
+    for dist in "${MNN_DIRS[@]}"; do
+        mkdir -p "$dist"
+    done
+    local spec name variant soname
+    for spec in \
+        "libvulkan.so:0:libvulkan.so" \
+        "vulkan.system.so:0:vulkan.system.so" \
+        "vulkan.turnip.so:1:vulkan.system.so" \
+        "vulkan.freedreno.so:2:vulkan.system.so" \
+        "vulkan.panvk.so:3:vulkan.system.so" \
+        "vulkan.panfork.so:4:vulkan.system.so" \
+        "vulkan.mali.so:5:vulkan.system.so" \
+        "vulkan.adreno.so:6:vulkan.system.so"; do
+        name=${spec%%:*}
+        spec=${spec#*:}
+        variant=${spec%%:*}
+        soname=${spec#*:}
+        echo "  vkloader $name (variant=$variant soname=$soname)"
+        "$cxx" -shared -fPIC -std=c++17 -O2 -DSOFTISP_VULKAN_VARIANT="$variant" -Wl,-soname,"$soname" \
+            -o "$MNN_DIR/$name" vulkan_loader/softisp_vulkan_loader.cpp -ldl -llog
+        for dist in "${MNN_DIRS[@]:1}"; do
+            cp -f "$MNN_DIR/$name" "$dist/$name"
+        done
+    done
+}
+
+if [ "$LOADER_ONLY" -eq 1 ]; then
+    build_vulkan_loaders
+    echo "  runtime loader libs: $MNN_DIR/vulkan.*.so"
+    echo "  upload with: ./push-test-libs.sh"
+    exit 0
+fi
 
 if [ "$MNN_BUILD" -eq 1 ]; then
     ./scripts/build_mnn_libs.sh arm64-v8a

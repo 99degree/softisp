@@ -58,6 +58,7 @@ lines.append('#include <cstdio>')
 lines.append('#include <cstdlib>')
 lines.append('#include <cstring>')
 lines.append('#include <string>')
+lines.append('#include <mutex>')
 lines.append('')
 lines.append(r'''#ifndef SOFTISP_VULKAN_VARIANT
 #define SOFTISP_VULKAN_VARIANT 0
@@ -72,9 +73,16 @@ lines.append(r'''#ifndef SOFTISP_VULKAN_VARIANT
 lines.append('')
 lines.append('static PFN_vkGetInstanceProcAddr g_hal_gipa = nullptr;')
 lines.append('static PFN_vkGetInstanceProcAddr g_fallback_gipa = nullptr;')
+lines.append('static PFN_vkGetDeviceProcAddr g_gdpa = nullptr;')
 lines.append('static void* g_hal_handle = nullptr;')
 lines.append('static void* g_fallback_handle = nullptr;')
 lines.append('static VkInstance g_instance = VK_NULL_HANDLE;')
+lines.append('static VkDevice g_device = VK_NULL_HANDLE;')
+lines.append('static VkInstance g_instances[16];')
+lines.append('static int g_instance_count = 0;')
+lines.append('static VkDevice g_devices[16];')
+lines.append('static int g_device_count = 0;')
+lines.append('static std::mutex g_registry_lock;')
 lines.append('')
 lines.append(r'''enum class PlatformFamily { Unknown, Adreno, Mali };
 
@@ -345,20 +353,150 @@ lines.append(r'''static PFN_vkGetInstanceProcAddr backend_gipa() {
     return g_hal_gipa != nullptr ? g_hal_gipa : g_fallback_gipa;
 }
 
-static PFN_vkVoidFunction resolve(VkInstance, const char* name) {
+static bool loader_debug() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* value = getenv("SOFTISP_VULKAN_DEBUG");
+        enabled = (value != nullptr && value[0] != '\0' && value[0] != '0') ? 1 : 0;
+    }
+    return enabled == 1;
+}
+
+static void register_instance(VkInstance instance) {
+    if (instance == VK_NULL_HANDLE) return;
+    std::lock_guard<std::mutex> guard(g_registry_lock);
+    for (int i = 0; i < g_instance_count; ++i) {
+        if (g_instances[i] == instance) {
+            g_instance = instance;
+            return;
+        }
+    }
+    if (g_instance_count < 16) g_instances[g_instance_count++] = instance;
+    g_instance = instance;
+}
+
+static void unregister_instance(VkInstance instance) {
+    std::lock_guard<std::mutex> guard(g_registry_lock);
+    for (int i = 0; i < g_instance_count; ++i) {
+        if (g_instances[i] == instance) {
+            g_instances[i] = g_instances[--g_instance_count];
+            break;
+        }
+    }
+    if (g_instance == instance) {
+        g_instance = g_instance_count > 0 ? g_instances[g_instance_count - 1] : VK_NULL_HANDLE;
+    }
+}
+
+static void register_device(VkDevice device) {
+    if (device == VK_NULL_HANDLE) return;
+    std::lock_guard<std::mutex> guard(g_registry_lock);
+    for (int i = 0; i < g_device_count; ++i) {
+        if (g_devices[i] == device) {
+            g_device = device;
+            return;
+        }
+    }
+    if (g_device_count < 16) g_devices[g_device_count++] = device;
+    g_device = device;
+}
+
+static void unregister_device(VkDevice device) {
+    std::lock_guard<std::mutex> guard(g_registry_lock);
+    for (int i = 0; i < g_device_count; ++i) {
+        if (g_devices[i] == device) {
+            g_devices[i] = g_devices[--g_device_count];
+            break;
+        }
+    }
+    if (g_device == device) {
+        g_device = g_device_count > 0 ? g_devices[g_device_count - 1] : VK_NULL_HANDLE;
+    }
+}
+
+static VkDevice any_device() {
+    std::lock_guard<std::mutex> guard(g_registry_lock);
+    if (g_device_count > 0) return g_devices[g_device_count - 1];
+    return g_device;
+}
+
+static void ensure_gdpa() {
+    if (g_gdpa != nullptr || g_instance == VK_NULL_HANDLE) return;
+    auto backend = backend_gipa();
+    if (backend == nullptr) return;
+    g_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(backend(g_instance, "vkGetDeviceProcAddr"));
+    if (loader_debug()) {
+        fprintf(stderr, "[softisp-vulkan] gdpa resolved=%p instance=%p\n", (void*)g_gdpa,
+                (void*)g_instance);
+    }
+}
+
+static PFN_vkVoidFunction resolve_instance(const char* name) {
     auto backend = backend_gipa();
     if (backend == nullptr) return nullptr;
     auto fn = backend(g_instance, name);
     if (!fn) fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
     return fn;
+}
+
+static PFN_vkVoidFunction resolve_device(VkDevice device, const char* name) {
+    VkDevice dev = device != VK_NULL_HANDLE ? device : any_device();
+    if (g_gdpa == nullptr) ensure_gdpa();
+    if (g_gdpa != nullptr && dev != VK_NULL_HANDLE) {
+        auto fn = g_gdpa(dev, name);
+        if (fn) return fn;
+        // Some drivers return core commands only via instance GIPA. Fall back to
+        // instance dispatch when a real instance exists (never VK_NULL_HANDLE).
+        if (g_instance != VK_NULL_HANDLE) {
+            auto backend = backend_gipa();
+            if (backend != nullptr) {
+                fn = backend(g_instance, name);
+                if (fn) return fn;
+            }
+        }
+        if (loader_debug()) {
+            fprintf(stderr,
+                    "[softisp-vulkan] unresolved %s dev=%p gdpa=%p instance=%p backend=%p\n", name,
+                    (void*)dev, (void*)g_gdpa, (void*)g_instance, (void*)backend_gipa());
+        } else {
+            fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
+        }
+        return nullptr;
+    }
+    // No device alive yet; instance GIPA can still resolve physical-device
+    // commands while an instance exists.
+    if (g_instance != VK_NULL_HANDLE) {
+        auto backend = backend_gipa();
+        if (backend != nullptr) {
+            auto fn = backend(g_instance, name);
+            if (fn) return fn;
+        }
+    }
+    if (loader_debug()) {
+        fprintf(stderr,
+                "[softisp-vulkan] unresolved %s dev=%p gdpa=%p instance=%p backend=%p (no-device)\n",
+                name, (void*)dev, (void*)g_gdpa, (void*)g_instance, (void*)backend_gipa());
+    } else {
+        fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
+    }
+    return nullptr;
+}
+
+static PFN_vkVoidFunction resolve(VkInstance, const char* name) {
+    return resolve_instance(name);
 }''')
 lines.append('')
 lines.append('extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* name);')
+lines.append('extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* name);')
 lines.append('')
+
+device_handle_types = {
+    'VkDevice','VkQueue','VkCommandBuffer'
+}
 
 registration = []
 for name in sorted(funcs):
-    if name in ('vkGetInstanceProcAddr',):
+    if name in ('vkGetInstanceProcAddr','vkGetDeviceProcAddr'):
         continue
     ret, params_s = funcs[name]
     params = split_params(params_s)
@@ -372,19 +510,68 @@ for name in sorted(funcs):
         fixed_params.append(p)
         names.append(n)
     params_s = ', '.join(fixed_params)
-    handle = first_handle(fixed_params)
-    resolve_arg = f'reinterpret_cast<VkInstance>({handle})' if handle else 'VK_NULL_HANDLE'
+    # Determine dispatch class.
+    first_type = fixed_params[0].rsplit(' ', 1)[0] if fixed_params else ''
+    # strip pointer/const spacing crudely
+    first_type = first_type.replace('const','').replace('*','').strip()
+    # handle common form "VkDevice" or "VkDevice                                    device" split above gives full decl; recompute
+    first_decl = fixed_params[0] if fixed_params else ''
+    m = re.search(r'\b(Vk[A-Za-z0-9_]+)\b', first_decl)
+    dispatch_type = m.group(1) if m else ''
+    is_device = dispatch_type in device_handle_types
+    is_global = name in ('vkCreateInstance','vkEnumerateInstanceExtensionProperties','vkEnumerateInstanceLayerProperties','vkEnumerateInstanceVersion','vkGetDeviceProcAddr')
     lines.append(f'extern "C" VKAPI_ATTR {ret} VKAPI_CALL {name}({params_s}) {{')
     lines.append(f'    using Fn = {ret} (VKAPI_CALL *)({params_s});')
-    lines.append(f'    static Fn fn = reinterpret_cast<Fn>(resolve({resolve_arg}, "{name}"));')
+    if is_global:
+        lines.append(f'    static Fn fn = reinterpret_cast<Fn>(resolve_instance("{name}"));')
+    elif is_device:
+        # device/queue/command-buffer commands must resolve via vkGetDeviceProcAddr.
+        # Use the passed device when the first arg is VkDevice; otherwise use cached device.
+        if dispatch_type == 'VkDevice':
+            dev_expr = names[0]
+        else:
+            dev_expr = 'g_device'
+        lines.append(f'    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>({dev_expr}), "{name}"));')
+    else:
+        lines.append(f'    static Fn fn = reinterpret_cast<Fn>(resolve_instance("{name}"));')
+    # Never call a null resolved entry point: turn a missing proc into a clean
+    # Vulkan error instead of a SIGSEGV at pc=0.
+    lines.append('    if (fn == nullptr) {')
+    lines.append(f'        fprintf(stderr, "[softisp-vulkan] null entry {name}\\n");')
+    if ret == 'void':
+        lines.append('        return;')
+    elif ret == 'VkResult':
+        lines.append('        return VK_ERROR_INITIALIZATION_FAILED;')
+    else:
+        lines.append('        return {};')
+    lines.append('    }')
     call_args = ', '.join(names)
     if name == 'vkCreateInstance':
         lines.append(f'    VkResult rc = fn({call_args});')
-        lines.append('    if (rc == VK_SUCCESS && pInstance != nullptr) g_instance = *pInstance;')
+        lines.append('    if (rc == VK_SUCCESS && pInstance != nullptr) register_instance(*pInstance);')
         lines.append('    return rc;')
     elif name == 'vkDestroyInstance':
         lines.append(f'    fn({call_args});')
-        lines.append('    g_instance = VK_NULL_HANDLE;')
+        # Keep g_gdpa: it is a driver code pointer that stays valid while the
+        # driver library is loaded, and MNN creates/destroys probe instances
+        # before running on a still-alive one. Nulling it here made later
+        # device commands unresolvable (vkCreateFence -> null -> SIGSEGV).
+        lines.append('    unregister_instance(instance);')
+    elif name == 'vkCreateDevice':
+        lines.append(f'    VkResult rc = fn({call_args});')
+        lines.append('    if (rc == VK_SUCCESS && pDevice != nullptr) {')
+        lines.append('        register_device(*pDevice);')
+        lines.append('        ensure_gdpa();')
+        lines.append('        if (g_gdpa == nullptr) {')
+        lines.append('            auto gipa = backend_gipa();')
+        lines.append('            if (gipa != nullptr) g_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(g_instance, "vkGetDeviceProcAddr"));')
+        lines.append('        }')
+        lines.append('    }')
+        lines.append('    return rc;')
+    elif name == 'vkDestroyDevice':
+        lines.append(f'    fn({call_args});')
+        # Retain g_gdpa for the same reason as vkDestroyInstance.
+        lines.append('    unregister_device(device);')
     else:
         lines.append(f'    return fn({call_args});')
     lines.append('}')
@@ -394,6 +581,7 @@ lines.append('')
 lines.append('struct NameEntry { const char* name; PFN_vkVoidFunction fn; };')
 lines.append('static const NameEntry g_entries[] = {')
 lines.append('    {"vkGetInstanceProcAddr", (PFN_vkVoidFunction)&vkGetInstanceProcAddr},')
+lines.append('    {"vkGetDeviceProcAddr", (PFN_vkVoidFunction)&vkGetDeviceProcAddr},')
 for name, ptr in registration:
     lines.append(f'    {{"{name}", {ptr}}},')
 lines.append('    {nullptr, nullptr},')
@@ -406,6 +594,19 @@ lines.append('        if (std::strcmp(e->name, name) == 0) return e->fn;')
 lines.append('    }')
 lines.append('    auto backend = backend_gipa();')
 lines.append('    return backend != nullptr ? backend(instance != VK_NULL_HANDLE ? instance : g_instance, name) : nullptr;')
+lines.append('}')
+lines.append('')
+lines.append('extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* name) {')
+lines.append('    if (name == nullptr) return nullptr;')
+lines.append('    for (const NameEntry* e = g_entries; e->name != nullptr; ++e) {')
+lines.append('        if (std::strcmp(e->name, name) == 0) return e->fn;')
+lines.append('    }')
+lines.append('    if (g_gdpa != nullptr && device != VK_NULL_HANDLE) {')
+lines.append('        auto fn = g_gdpa(device, name);')
+lines.append('        if (fn) return fn;')
+lines.append('    }')
+lines.append('    auto backend = backend_gipa();')
+lines.append('    return backend != nullptr ? backend(g_instance, name) : nullptr;')
 lines.append('}')
 lines.append('')
 
