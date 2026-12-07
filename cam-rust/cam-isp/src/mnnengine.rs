@@ -335,6 +335,12 @@ pub struct MnnEngine {
     /// reintroduce a host upload while the caller still expects zero-copy.
     #[cfg(feature = "mnn")]
     ahb_input_rebind: bool,
+    /// Set once the Vulkan backend has rejected the camera AHB. Importability
+    /// is a property of the buffer, so retrying every frame only churns the
+    /// input tensor's backend memory and leaves each frame black; after the
+    /// first rejection the engine stays on the verified host-upload path.
+    #[cfg(feature = "mnn")]
+    input_ahb_rejected: AtomicBool,
 }
 
 #[cfg(feature = "mnn")]
@@ -404,6 +410,8 @@ impl MnnEngine {
                         "0" | "false" | "off" | "no"
                     )
                 }),
+            #[cfg(feature = "mnn")]
+            input_ahb_rejected: AtomicBool::new(false),
         }
     }
 
@@ -1106,6 +1114,10 @@ impl MnnEngine {
             "isp_pipeline/ccm",
             "isp_pipeline/gamma",
             "DisplayBlock/gamma",
+            "DisplayBlock/one",
+            "isp_unpack32_blc/blc_vals",
+            "isp_unpack32_blc/max_val",
+            "NormalizeBlock/max_val",
         ];
         fn trace_name(name: &str) -> bool {
             TRACE_NAMES.contains(&name)
@@ -2617,7 +2629,14 @@ impl MnnEngine {
             .as_ref()
             .map_or(std::ptr::null(), |c| c.as_ptr());
         let frame_input_ptr = p.input_ahb.map_or(null_mut(), |binding| binding.ptr);
-        if frame_input_ptr != meta.input_ahb_ptr {
+        // A rejected camera AHB is never retried: importability is a property
+        // of the buffer, and each attempt releases and re-acquires the input
+        // tensor's backend memory. Leave the tensor on the host-upload path.
+        let camera_ahb_rejected = self.input_ahb_rejected.load(Ordering::Acquire);
+        if camera_ahb_rejected {
+            meta.input_ahb_ptr = null_mut();
+        }
+        if frame_input_ptr != meta.input_ahb_ptr && !camera_ahb_rejected {
             if frame_name_ptr.is_null() {
                 warn!("input AHB rebind skipped: frame input name is unknown");
             } else {
@@ -2663,6 +2682,7 @@ impl MnnEngine {
                             )));
                         }
                         warn!("input AHB rebind failed: rc={rc}; {detail}; using host upload");
+                        self.input_ahb_rejected.store(true, Ordering::Release);
                         meta.input_ahb_ptr = null_mut();
                     }
                 }
@@ -2673,7 +2693,11 @@ impl MnnEngine {
         // the frame input immediately before inference so a dropped AHB flag
         // cannot silently turn the run into a host upload. The host bytes stay
         // intact as the fallback when this rebind fails.
-        if self.ahb_input_rebind && !frame_name_ptr.is_null() && !meta.input_ahb_ptr.is_null() {
+        if self.ahb_input_rebind
+            && !camera_ahb_rejected
+            && !frame_name_ptr.is_null()
+            && !meta.input_ahb_ptr.is_null()
+        {
             let mut bound_ptr = null_mut();
             let rc = unsafe {
                 crate::mnn_sys::mnn_tensor_ahb_binding(
