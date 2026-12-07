@@ -298,6 +298,9 @@ struct Preview {
     /// Shared with the workers so the debug raw-grayscale view can be toggled
     /// without restarting the pipeline.
     show_raw: Arc<AtomicBool>,
+    /// Shared with the workers: whether the presenter consumes an AHB without
+    /// a CPU read (Path B). Cleared when the window falls back to a CPU blit.
+    ahb_present: Arc<AtomicBool>,
     /// Path B (AHB + ASurfaceControl) presenter — avoids the per-pixel CPU
     /// BGRA→RGBA blit in `WindowTarget::present()`. Owned once per window
     /// lifetime; falls back to `WindowTarget::present()` if it fails to open.
@@ -505,6 +508,7 @@ impl Preview {
         let runner =
             PipelineRunner::new(session, [engine_a, engine_b], config, Arc::clone(&show_raw));
         crate::set_pipeline_handle(runner.handle());
+        let ahb_present = runner.ahb_present();
 
         log::info!(
             "pipeline built: profile {} at {}x{}px{} (two ISP workers)",
@@ -524,6 +528,7 @@ impl Preview {
             last_present_error: None,
             frames: 0,
             show_raw,
+            ahb_present,
             ahb_display: None,
         })
     }
@@ -1067,6 +1072,12 @@ fn android_main(app: AndroidApp) {
                                 "Path B AHB display unavailable, falling back to CPU blit: {e}"
                             );
                         }
+                        let ahb_ok = ahb_display.is_ok();
+                        preview
+                            .as_mut()
+                            .unwrap()
+                            .ahb_present
+                            .store(ahb_ok, Ordering::Release);
                         preview.as_mut().unwrap().ahb_display = ahb_display.ok();
 
                         target.insert(t)

@@ -84,6 +84,7 @@ pub(crate) struct PipelineRunner {
     camera: Arc<Mutex<Option<CameraSession>>>,
     handle: PipelineHandle,
     show_raw: Arc<AtomicBool>,
+    ahb_present: Arc<AtomicBool>,
     rx: Receiver<Done>,
     workers: Vec<JoinHandle<()>>,
     next_to_present: u64,
@@ -97,6 +98,11 @@ struct WorkerShared {
     stop: Arc<AtomicBool>,
     seq: Arc<AtomicU64>,
     show_raw: Arc<AtomicBool>,
+    /// Whether the presenter can consume an AHB directly (Path B). When it
+    /// falls back to a CPU blit, the AHB's CPU mapping is the only way to read
+    /// the pixels and it is not coherent with the GPU's writes, so workers
+    /// must return host copies instead.
+    ahb_present: Arc<AtomicBool>,
     config: PipelineConfig,
     tx: Sender<Done>,
 }
@@ -108,6 +114,7 @@ impl WorkerShared {
             stop: Arc::clone(&self.stop),
             seq: Arc::clone(&self.seq),
             show_raw: Arc::clone(&self.show_raw),
+            ahb_present: Arc::clone(&self.ahb_present),
             config: self.config,
             tx: self.tx.clone(),
         }
@@ -127,12 +134,14 @@ impl PipelineRunner {
         let camera = Arc::new(Mutex::new(camera));
         let handle = PipelineHandle::new(Arc::new(AtomicBool::new(false)));
         let seq = Arc::new(AtomicU64::new(0));
+        let ahb_present = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let shared = WorkerShared {
             camera: Arc::clone(&camera),
             stop: Arc::clone(&handle.stop),
             seq,
             show_raw: Arc::clone(&show_raw),
+            ahb_present: Arc::clone(&ahb_present),
             config,
             tx,
         };
@@ -153,11 +162,18 @@ impl PipelineRunner {
             camera,
             handle,
             show_raw,
+            ahb_present,
             rx,
             workers,
             next_to_present: 0,
             pending: BTreeMap::new(),
         }
+    }
+
+    /// Shared AHB presentation switch. The owner sets it when it knows whether
+    /// the window can display a GPU-written AHB without a CPU read (Path B).
+    pub(crate) fn ahb_present(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ahb_present)
     }
 
     /// Install (or replace) the camera session. Palette probe on the main
@@ -236,6 +252,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         stop,
         seq,
         show_raw,
+        ahb_present,
         config,
         tx,
     } = shared;
@@ -263,13 +280,41 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
     let mut prepared: Option<PreparedFrame<'_>> = None;
     let mut ahb_slot: Option<AhbOutputSlot> = None;
     let mut input_ahb_slot: Option<AhbInputSlot> = None;
+    let mut ahb_wanted_last = false;
 
     while !stop.load(Ordering::Acquire) {
+        // The AHB output only pays off when the presenter hands the buffer to
+        // the compositor (Path B). A CPU blit reads the AHB through its CPU
+        // mapping, which does not observe the GPU's writes, so a frame staged
+        // into an AHB would present black. Direct Vulkan writes its own AHB
+        // and is unaffected.
+        let ahb_wanted = ahb_output::output_ahb_enabled()
+            && uses_ahb
+            && (mnn.is_none() || ahb_present.load(Ordering::Acquire));
+        if ahb_wanted != ahb_wanted_last {
+            // A prepared frame captured the previous binding mode; reusing it
+            // would pair an AHB-bound run with a host-bound prepare (or the
+            // reverse) and could leave the slot busy forever.
+            prepared = None;
+            ahb_wanted_last = ahb_wanted;
+            log::info!(
+                "worker {worker}: output AHB {} (presenter {})",
+                if ahb_wanted { "on" } else { "off" },
+                if ahb_present.load(Ordering::Acquire) {
+                    "consumes AHB"
+                } else {
+                    "uses CPU blit"
+                }
+            );
+        }
+        if !ahb_wanted && ahb_slot.is_some() {
+            ahb_slot = None;
+        }
         // One AHB per worker, allocated once the geometry is known and reused
         // for the session lifetime. Rebinding would leave MNN's imported
         // VkBuffer pointing at the old buffer, so a size change drops and
         // recreates the slot (and invalidates any staged prepare).
-        if ahb_output::output_ahb_enabled() && uses_ahb {
+        if ahb_wanted {
             if let Some((w, h)) = geometry {
                 let stale = ahb_slot
                     .as_ref()
