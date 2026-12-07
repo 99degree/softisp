@@ -308,6 +308,10 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
     let mut ahb_slot: Option<AhbOutputSlot> = None;
     let mut input_ahb_slot: Option<AhbInputSlot> = None;
     let mut ahb_wanted_last = false;
+    // Latched from the first camera frame: RAW16 camera AHBs cannot back the
+    // packed-int32 MNN input, so the MNN worker must not offer one. Direct
+    // Vulkan has its own RAW16 shader and keeps the AHB.
+    let mut mnn_input_ahb_ok = true;
 
     while !stop.load(Ordering::Acquire) {
         // The AHB output only pays off when the presenter hands the buffer to
@@ -369,7 +373,8 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         // MNN caches the imported AHB for a tensor/geometry, so the input slot
         // must stay stable until the geometry changes. A new slot invalidates
         // the prepared session; the binding is reinstalled before its resize.
-        if uses_ahb && !input_ahb_off {
+        let input_ahb_ok = !input_ahb_off && (mnn.is_none() || mnn_input_ahb_ok);
+        if uses_ahb && input_ahb_ok {
             if let Some((w, h)) = geometry {
                 let stale = input_ahb_slot
                     .as_ref()
@@ -445,6 +450,25 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         };
         geometry = Some((frame.width, frame.height));
 
+        // RAW16 camera buffers are padded and the MNN Vulkan backend rejects
+        // them as the packed-int32 input; a rejected rebind leaves the session
+        // input unusable, so the MNN worker stays on the host upload. Direct
+        // Vulkan reads RAW16 AHBs with its own strided shader and is exempt.
+        if mnn.is_some() && mnn_input_ahb_ok {
+            if let Some(ahb) = frame.ahb.as_ref() {
+                if !mnn_input_ahb_supported(ahb_format(ahb.ptr())) {
+                    mnn_input_ahb_ok = false;
+                    input_ahb_slot = None;
+                    prepared = None;
+                    log::warn!(
+                        "camera AHB is RAW16; MNN input stays on host upload \
+                         (direct Vulkan keeps its AHB path)"
+                    );
+                }
+            }
+        }
+        let input_ahb_ok = !input_ahb_off && (mnn.is_none() || mnn_input_ahb_ok);
+
         #[cfg(feature = "direct_vulkan")]
         if direct_active && mnn.is_none() && (input_ahb_slot.is_none() || ahb_slot.is_none()) {
             if let Some(slot) = ahb_slot.as_ref() {
@@ -466,7 +490,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         // into Vulkan and the shader follows its row stride. Drivers without
         // that extension still need the stable BLOB input slot and its single
         // de-stride copy.
-        let camera_ahb = if input_ahb_off || (direct_active && !direct_fd_input) {
+        let camera_ahb = if !input_ahb_ok || (direct_active && !direct_fd_input) {
             None
         } else {
             frame
@@ -743,6 +767,28 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
     }
 }
 
+/// `AHARDWAREBUFFER_FORMAT_RAW16`, the camera's Bayer plane format.
+const AHARDWAREBUFFER_FORMAT_RAW16: u32 = 0x20;
+
+/// Whether a camera AHB may back the MNN input tensor.
+///
+/// RAW16 planes are row-padded and the Vulkan backend rejects them for the
+/// packed-int32 input; a rejected rebind also leaves the session input
+/// unusable, so they must stay on the host-upload path.
+fn mnn_input_ahb_supported(format: u32) -> bool {
+    format != AHARDWAREBUFFER_FORMAT_RAW16
+}
+
+/// Describe an AHB and return its pixel format (0 when it is null).
+fn ahb_format(ahb: *mut ndk_sys::AHardwareBuffer) -> u32 {
+    if ahb.is_null() {
+        return 0;
+    }
+    let mut desc: ndk_sys::AHardwareBuffer_Desc = unsafe { std::mem::zeroed() };
+    unsafe { ndk_sys::AHardwareBuffer_describe(ahb, &mut desc) };
+    desc.format
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,6 +1059,20 @@ mod tests {
             );
         }
         runner.cancel();
+    }
+
+    #[test]
+    fn raw16_camera_ahbs_are_not_bound_to_the_mnn_input() {
+        // RAW16 is the only camera plane format we hand over today, and the
+        // Vulkan backend rejects it. A BLOB (opaque buffer) stays eligible.
+        assert!(!mnn_input_ahb_supported(AHARDWAREBUFFER_FORMAT_RAW16));
+        assert!(mnn_input_ahb_supported(0x21)); // AHARDWAREBUFFER_FORMAT_BLOB
+        assert!(mnn_input_ahb_supported(1)); // R8G8B8A8
+    }
+
+    #[test]
+    fn null_ahb_has_no_format() {
+        assert_eq!(ahb_format(std::ptr::null_mut()), 0);
     }
 
     #[test]
