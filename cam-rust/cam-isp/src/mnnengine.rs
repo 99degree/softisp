@@ -2127,9 +2127,14 @@ impl IspEngine for MnnEngine {
                     );
 
                     // In-process buffer conversion — zero disk writes
+                    info!(
+                        "MNN convert: starting ONNX->MNN ({} bytes ONNX)",
+                        onnx.len()
+                    );
                     let bytes = convert_onnx_buffer(&onnx).map_err(|e| {
                         crate::error::IspError::Conversion(format!("convert: {}", e))
                     })?;
+                    info!("MNN convert: produced {} bytes", bytes.len());
                     (bytes, Some(block_defaults))
                 }
             };
@@ -2151,6 +2156,10 @@ impl IspEngine for MnnEngine {
                 error!("MNN model bytes are empty");
                 return Err(crate::error::IspError::Mnn("MNN model bytes empty".into()));
             }
+            info!(
+                "MNN load: creating interpreter from {} bytes",
+                mnn_result.0.len()
+            );
             let interp = MnnInterpreterSafe::from_buffer(&mnn_result.0).ok_or_else(|| {
                 error!(
                     "Failed to load MNN model from buffer ({} bytes)",
@@ -2158,6 +2167,7 @@ impl IspEngine for MnnEngine {
                 );
                 crate::error::IspError::Mnn(format!("load fail ({} bytes)", mnn_result.0.len()))
             })?;
+            info!("MNN load: interpreter ready");
 
             // Read declared inputs from the MNN flatbuffer (no Vulkan session).
             let mnn_inputs =
