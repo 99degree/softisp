@@ -337,10 +337,6 @@ impl IspBlock for NormalizeBlcUnpack16Cfa {
         vec![("isp".to_string(), 1)]
     }
 
-    fn set_opset_mode(&mut self, mode: BlockOpsetMode) {
-        self.forced_mode = Some(mode);
-    }
-
     fn nodes(&self) -> Vec<Vec<u8>> {
         match self.opset_mode() {
             BlockOpsetMode::Custom => vec![self.emit_mnn_isp_min_node()],

@@ -420,6 +420,14 @@ static VkDevice any_device() {
     return g_device;
 }
 
+static bool is_global_vulkan_name(const char* name) {
+    return std::strcmp(name, "vkCreateInstance") == 0 ||
+           std::strcmp(name, "vkEnumerateInstanceExtensionProperties") == 0 ||
+           std::strcmp(name, "vkEnumerateInstanceLayerProperties") == 0 ||
+           std::strcmp(name, "vkEnumerateInstanceVersion") == 0 ||
+           std::strcmp(name, "vkGetInstanceProcAddr") == 0;
+}
+
 static void ensure_gdpa() {
     if (g_gdpa != nullptr || g_instance == VK_NULL_HANDLE) return;
     auto backend = backend_gipa();
@@ -431,7 +439,7 @@ static void ensure_gdpa() {
     }
 }
 
-static PFN_vkVoidFunction resolve_instance(const char* name) {
+static PFN_vkVoidFunction resolve_instance(VkInstance instance, const char* name) {
     auto backend = backend_gipa();
     if (backend == nullptr) return nullptr;
     // MNN resolves its Vulkan imports through the platform loader first and
@@ -495,8 +503,8 @@ static PFN_vkVoidFunction resolve_device(VkDevice device, const char* name) {
     return nullptr;
 }
 
-static PFN_vkVoidFunction resolve(VkInstance, const char* name) {
-    return resolve_instance(name);
+static PFN_vkVoidFunction resolve(VkInstance instance, const char* name) {
+    return resolve_instance(instance, name);
 }''')
 lines.append('')
 lines.append('extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* name);')
@@ -533,10 +541,12 @@ for name in sorted(funcs):
     dispatch_type = m.group(1) if m else ''
     is_device = dispatch_type in device_handle_types
     is_global = name in ('vkCreateInstance','vkEnumerateInstanceExtensionProperties','vkEnumerateInstanceLayerProperties','vkEnumerateInstanceVersion','vkGetDeviceProcAddr')
+    handle = first_handle(fixed_params)
+    resolve_arg = f'reinterpret_cast<VkInstance>({handle})' if handle else 'VK_NULL_HANDLE'
     lines.append(f'extern "C" VKAPI_ATTR {ret} VKAPI_CALL {name}({params_s}) {{')
     lines.append(f'    using Fn = {ret} (VKAPI_CALL *)({params_s});')
     if is_global:
-        lines.append(f'    static Fn fn = reinterpret_cast<Fn>(resolve_instance("{name}"));')
+        lines.append(f'    static Fn fn = reinterpret_cast<Fn>(resolve_instance(VK_NULL_HANDLE, "{name}"));')
     elif is_device:
         # device/queue/command-buffer commands must resolve via vkGetDeviceProcAddr.
         # Use the passed device when the first arg is VkDevice; otherwise use cached device.
@@ -546,7 +556,7 @@ for name in sorted(funcs):
             dev_expr = 'g_device'
         lines.append(f'    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>({dev_expr}), "{name}"));')
     else:
-        lines.append(f'    static Fn fn = reinterpret_cast<Fn>(resolve_instance("{name}"));')
+        lines.append(f'    static Fn fn = reinterpret_cast<Fn>(resolve_instance({resolve_arg}, "{name}"));')
     # Never call a null resolved entry point: turn a missing proc into a clean
     # Vulkan error instead of a SIGSEGV at pc=0.
     lines.append('    if (fn == nullptr) {')
@@ -602,7 +612,9 @@ lines.append('};')
 lines.append('')
 lines.append('extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* name) {')
 lines.append('    if (name == nullptr) return nullptr;')
-lines.append('    if (instance == VK_NULL_HANDLE && !is_global_vulkan_name(name)) return nullptr;')
+# Deliberately permissive: MNN resolves instance commands with a null
+# instance before it creates one, and a strict spec check here turns those
+# into null function pointers (SIGSEGV at pc=0 during session create).
 lines.append('    if (instance != VK_NULL_HANDLE) g_instance = instance;')
 lines.append('    for (const NameEntry* e = g_entries; e->name != nullptr; ++e) {')
 lines.append('        if (std::strcmp(e->name, name) == 0) return e->fn;')
