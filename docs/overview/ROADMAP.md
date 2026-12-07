@@ -1,6 +1,27 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-11-30. See [`AGENTS.md`](../AGENTS.md) §14 for the canonical pointer.
+> Last updated: 2026-12-08. See [`AGENTS.md`](../../AGENTS.md) §14 for the canonical pointer.
+
+## Status (2026-12-08) — MNN Vulkan session-create crash fixed
+
+- **Root cause**: the deployed Vulkan passthrough wrapper resolved device-level
+  commands (`vkCreateFence`, queues, command buffers) through instance
+  `vkGetInstanceProcAddr`. The Adreno ICD returns null there, so MNN jumped to
+  `pc = 0` while creating the session. The stale wrapper was `vulkan.system.so`
+  md5 `524f32f9…` (277 840 bytes), built before the dispatch fix.
+- **Fix**: `scripts/gen_vulkan_loader.py` now resolves device commands through
+  cached `vkGetDeviceProcAddr`, tracks multiple instances/devices, keeps
+  `g_gdpa` valid across probe-instance destruction, and turns an unresolved
+  command into a Vulkan error instead of a null call. Verbose diagnostics are
+  behind `SOFTISP_VULKAN_DEBUG=1`.
+- **Verification**: the shim app's exact FUSED graph (20 040-byte ONNX,
+  1600×1200 RAW, `PackedRgb`, portrait) crashes with the stale wrapper and
+  creates a session + runs (`runSession err=0`) with the regenerated wrapper.
+  `scripts/test_vulkan_loader.py` covers device-only and instance-only ICDs.
+  See `docs/build/20261207-vulkan-session-crash-findings.md`.
+- **Deploy**: `./build-test-libs.sh --loader-only && ./push-test-libs.sh`
+  stages wrapper md5 `e2645095…` (373 456 bytes) to `/sdcard/download`; the app
+  only needs a reload, not a core or APK rebuild.
 
 ## Status (2026-11-30) — Burn full-pipeline inference engine
 
