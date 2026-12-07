@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <mutex>
 
 #ifndef SOFTISP_VULKAN_VARIANT
 #define SOFTISP_VULKAN_VARIANT 0
@@ -24,9 +25,16 @@
 
 static PFN_vkGetInstanceProcAddr g_hal_gipa = nullptr;
 static PFN_vkGetInstanceProcAddr g_fallback_gipa = nullptr;
+static PFN_vkGetDeviceProcAddr g_gdpa = nullptr;
 static void* g_hal_handle = nullptr;
 static void* g_fallback_handle = nullptr;
 static VkInstance g_instance = VK_NULL_HANDLE;
+static VkDevice g_device = VK_NULL_HANDLE;
+static VkInstance g_instances[16];
+static int g_instance_count = 0;
+static VkDevice g_devices[16];
+static int g_device_count = 0;
+static std::mutex g_registry_lock;
 
 enum class PlatformFamily { Unknown, Adreno, Mali };
 
@@ -297,15 +305,85 @@ static PFN_vkGetInstanceProcAddr backend_gipa() {
     return g_hal_gipa != nullptr ? g_hal_gipa : g_fallback_gipa;
 }
 
-static bool is_global_vulkan_name(const char* name) {
-    return std::strcmp(name, "vkCreateInstance") == 0 ||
-           std::strcmp(name, "vkEnumerateInstanceExtensionProperties") == 0 ||
-           std::strcmp(name, "vkEnumerateInstanceLayerProperties") == 0 ||
-           std::strcmp(name, "vkEnumerateInstanceVersion") == 0 ||
-           std::strcmp(name, "vkGetInstanceProcAddr") == 0;
+static bool loader_debug() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* value = getenv("SOFTISP_VULKAN_DEBUG");
+        enabled = (value != nullptr && value[0] != '\0' && value[0] != '0') ? 1 : 0;
+    }
+    return enabled == 1;
 }
 
-static PFN_vkVoidFunction resolve(VkInstance instance, const char* name) {
+static void register_instance(VkInstance instance) {
+    if (instance == VK_NULL_HANDLE) return;
+    std::lock_guard<std::mutex> guard(g_registry_lock);
+    for (int i = 0; i < g_instance_count; ++i) {
+        if (g_instances[i] == instance) {
+            g_instance = instance;
+            return;
+        }
+    }
+    if (g_instance_count < 16) g_instances[g_instance_count++] = instance;
+    g_instance = instance;
+}
+
+static void unregister_instance(VkInstance instance) {
+    std::lock_guard<std::mutex> guard(g_registry_lock);
+    for (int i = 0; i < g_instance_count; ++i) {
+        if (g_instances[i] == instance) {
+            g_instances[i] = g_instances[--g_instance_count];
+            break;
+        }
+    }
+    if (g_instance == instance) {
+        g_instance = g_instance_count > 0 ? g_instances[g_instance_count - 1] : VK_NULL_HANDLE;
+    }
+}
+
+static void register_device(VkDevice device) {
+    if (device == VK_NULL_HANDLE) return;
+    std::lock_guard<std::mutex> guard(g_registry_lock);
+    for (int i = 0; i < g_device_count; ++i) {
+        if (g_devices[i] == device) {
+            g_device = device;
+            return;
+        }
+    }
+    if (g_device_count < 16) g_devices[g_device_count++] = device;
+    g_device = device;
+}
+
+static void unregister_device(VkDevice device) {
+    std::lock_guard<std::mutex> guard(g_registry_lock);
+    for (int i = 0; i < g_device_count; ++i) {
+        if (g_devices[i] == device) {
+            g_devices[i] = g_devices[--g_device_count];
+            break;
+        }
+    }
+    if (g_device == device) {
+        g_device = g_device_count > 0 ? g_devices[g_device_count - 1] : VK_NULL_HANDLE;
+    }
+}
+
+static VkDevice any_device() {
+    std::lock_guard<std::mutex> guard(g_registry_lock);
+    if (g_device_count > 0) return g_devices[g_device_count - 1];
+    return g_device;
+}
+
+static void ensure_gdpa() {
+    if (g_gdpa != nullptr || g_instance == VK_NULL_HANDLE) return;
+    auto backend = backend_gipa();
+    if (backend == nullptr) return;
+    g_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(backend(g_instance, "vkGetDeviceProcAddr"));
+    if (loader_debug()) {
+        fprintf(stderr, "[softisp-vulkan] gdpa resolved=%p instance=%p\n", (void*)g_gdpa,
+                (void*)g_instance);
+    }
+}
+
+static PFN_vkVoidFunction resolve_instance(const char* name) {
     auto backend = backend_gipa();
     if (backend == nullptr) return nullptr;
     // MNN resolves its Vulkan imports through the platform loader first and
@@ -326,3141 +404,5690 @@ static PFN_vkVoidFunction resolve(VkInstance instance, const char* name) {
     return fn;
 }
 
+static PFN_vkVoidFunction resolve_device(VkDevice device, const char* name) {
+    VkDevice dev = device != VK_NULL_HANDLE ? device : any_device();
+    if (g_gdpa == nullptr) ensure_gdpa();
+    if (g_gdpa != nullptr && dev != VK_NULL_HANDLE) {
+        auto fn = g_gdpa(dev, name);
+        if (fn) return fn;
+        // Some drivers return core commands only via instance GIPA. Fall back to
+        // instance dispatch when a real instance exists (never VK_NULL_HANDLE).
+        if (g_instance != VK_NULL_HANDLE) {
+            auto backend = backend_gipa();
+            if (backend != nullptr) {
+                fn = backend(g_instance, name);
+                if (fn) return fn;
+            }
+        }
+        if (loader_debug()) {
+            fprintf(stderr,
+                    "[softisp-vulkan] unresolved %s dev=%p gdpa=%p instance=%p backend=%p\n", name,
+                    (void*)dev, (void*)g_gdpa, (void*)g_instance, (void*)backend_gipa());
+        } else {
+            fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
+        }
+        return nullptr;
+    }
+    // No device alive yet; instance GIPA can still resolve physical-device
+    // commands while an instance exists.
+    if (g_instance != VK_NULL_HANDLE) {
+        auto backend = backend_gipa();
+        if (backend != nullptr) {
+            auto fn = backend(g_instance, name);
+            if (fn) return fn;
+        }
+    }
+    if (loader_debug()) {
+        fprintf(stderr,
+                "[softisp-vulkan] unresolved %s dev=%p gdpa=%p instance=%p backend=%p (no-device)\n",
+                name, (void*)dev, (void*)g_gdpa, (void*)g_instance, (void*)backend_gipa());
+    } else {
+        fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
+    }
+    return nullptr;
+}
+
+static PFN_vkVoidFunction resolve(VkInstance, const char* name) {
+    return resolve_instance(name);
+}
+
 extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* name);
+extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* name);
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAcquireDrmDisplayEXT(VkPhysicalDevice                            physicalDevice, int32_t                                     drmFd, VkDisplayKHR                                display) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, int32_t                                     drmFd, VkDisplayKHR                                display);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkAcquireDrmDisplayEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkAcquireDrmDisplayEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkAcquireDrmDisplayEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, drmFd, display);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImage2KHR(VkDevice                                    device, const VkAcquireNextImageInfoKHR*            pAcquireInfo, uint32_t*                                   pImageIndex) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkAcquireNextImageInfoKHR*            pAcquireInfo, uint32_t*                                   pImageIndex);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkAcquireNextImage2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkAcquireNextImage2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkAcquireNextImage2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pAcquireInfo, pImageIndex);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice                                    device, VkSwapchainKHR                              swapchain, uint64_t                                    timeout, VkSemaphore                                 semaphore, VkFence                                     fence, uint32_t*                                   pImageIndex) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain, uint64_t                                    timeout, VkSemaphore                                 semaphore, VkFence                                     fence, uint32_t*                                   pImageIndex);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkAcquireNextImageKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkAcquireNextImageKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkAcquireNextImageKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, swapchain, timeout, semaphore, fence, pImageIndex);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAcquirePerformanceConfigurationINTEL(VkDevice                                    device, const VkPerformanceConfigurationAcquireInfoINTEL* pAcquireInfo, VkPerformanceConfigurationINTEL*            pConfiguration) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkPerformanceConfigurationAcquireInfoINTEL* pAcquireInfo, VkPerformanceConfigurationINTEL*            pConfiguration);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkAcquirePerformanceConfigurationINTEL"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkAcquirePerformanceConfigurationINTEL"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkAcquirePerformanceConfigurationINTEL\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pAcquireInfo, pConfiguration);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAcquireProfilingLockKHR(VkDevice                                    device, const VkAcquireProfilingLockInfoKHR*        pInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkAcquireProfilingLockInfoKHR*        pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkAcquireProfilingLockKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkAcquireProfilingLockKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkAcquireProfilingLockKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(VkDevice                                    device, const VkCommandBufferAllocateInfo*          pAllocateInfo, VkCommandBuffer*                            pCommandBuffers) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkCommandBufferAllocateInfo*          pAllocateInfo, VkCommandBuffer*                            pCommandBuffers);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkAllocateCommandBuffers"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkAllocateCommandBuffers"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkAllocateCommandBuffers\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pAllocateInfo, pCommandBuffers);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(VkDevice                                    device, const VkDescriptorSetAllocateInfo*          pAllocateInfo, VkDescriptorSet*                            pDescriptorSets) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkDescriptorSetAllocateInfo*          pAllocateInfo, VkDescriptorSet*                            pDescriptorSets);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkAllocateDescriptorSets"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkAllocateDescriptorSets"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkAllocateDescriptorSets\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pAllocateInfo, pDescriptorSets);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice                                    device, const VkMemoryAllocateInfo*                 pAllocateInfo, const VkAllocationCallbacks*                pAllocator, VkDeviceMemory*                             pMemory) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkMemoryAllocateInfo*                 pAllocateInfo, const VkAllocationCallbacks*                pAllocator, VkDeviceMemory*                             pMemory);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkAllocateMemory"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkAllocateMemory"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkAllocateMemory\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pAllocateInfo, pAllocator, pMemory);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(VkCommandBuffer                             commandBuffer, const VkCommandBufferBeginInfo*             pBeginInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCommandBufferBeginInfo*             pBeginInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkBeginCommandBuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkBeginCommandBuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBeginCommandBuffer\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(commandBuffer, pBeginInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindAccelerationStructureMemoryNV(VkDevice                                    device, uint32_t                                    bindInfoCount, const VkBindAccelerationStructureMemoryInfoNV* pBindInfos) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    bindInfoCount, const VkBindAccelerationStructureMemoryInfoNV* pBindInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkBindAccelerationStructureMemoryNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkBindAccelerationStructureMemoryNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBindAccelerationStructureMemoryNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, bindInfoCount, pBindInfos);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(VkDevice                                    device, VkBuffer                                    buffer, VkDeviceMemory                              memory, VkDeviceSize                                memoryOffset) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkBuffer                                    buffer, VkDeviceMemory                              memory, VkDeviceSize                                memoryOffset);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkBindBufferMemory"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkBindBufferMemory"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBindBufferMemory\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, buffer, memory, memoryOffset);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2(VkDevice                                    device, uint32_t                                    bindInfoCount, const VkBindBufferMemoryInfo*               pBindInfos) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    bindInfoCount, const VkBindBufferMemoryInfo*               pBindInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkBindBufferMemory2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkBindBufferMemory2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBindBufferMemory2\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, bindInfoCount, pBindInfos);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2KHR(VkDevice                                    device, uint32_t                                    bindInfoCount, const VkBindBufferMemoryInfo*               pBindInfos) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    bindInfoCount, const VkBindBufferMemoryInfo*               pBindInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkBindBufferMemory2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkBindBufferMemory2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBindBufferMemory2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, bindInfoCount, pBindInfos);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory(VkDevice                                    device, VkImage                                     image, VkDeviceMemory                              memory, VkDeviceSize                                memoryOffset) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkImage                                     image, VkDeviceMemory                              memory, VkDeviceSize                                memoryOffset);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkBindImageMemory"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkBindImageMemory"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBindImageMemory\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, image, memory, memoryOffset);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(VkDevice                                    device, uint32_t                                    bindInfoCount, const VkBindImageMemoryInfo*                pBindInfos) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    bindInfoCount, const VkBindImageMemoryInfo*                pBindInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkBindImageMemory2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkBindImageMemory2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBindImageMemory2\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, bindInfoCount, pBindInfos);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2KHR(VkDevice                                    device, uint32_t                                    bindInfoCount, const VkBindImageMemoryInfo*                pBindInfos) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    bindInfoCount, const VkBindImageMemoryInfo*                pBindInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkBindImageMemory2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkBindImageMemory2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBindImageMemory2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, bindInfoCount, pBindInfos);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindOpticalFlowSessionImageNV(VkDevice                                    device, VkOpticalFlowSessionNV                      session, VkOpticalFlowSessionBindingPointNV          bindingPoint, VkImageView                                 view, VkImageLayout                               layout) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkOpticalFlowSessionNV                      session, VkOpticalFlowSessionBindingPointNV          bindingPoint, VkImageView                                 view, VkImageLayout                               layout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkBindOpticalFlowSessionImageNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkBindOpticalFlowSessionImageNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBindOpticalFlowSessionImageNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, session, bindingPoint, view, layout);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindVideoSessionMemoryKHR(VkDevice                                    device, VkVideoSessionKHR                           videoSession, uint32_t                                    bindSessionMemoryInfoCount, const VkBindVideoSessionMemoryInfoKHR*      pBindSessionMemoryInfos) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkVideoSessionKHR                           videoSession, uint32_t                                    bindSessionMemoryInfoCount, const VkBindVideoSessionMemoryInfoKHR*      pBindSessionMemoryInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkBindVideoSessionMemoryKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkBindVideoSessionMemoryKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBindVideoSessionMemoryKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, videoSession, bindSessionMemoryInfoCount, pBindSessionMemoryInfos);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBuildAccelerationStructuresKHR(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, uint32_t                                    infoCount, const VkAccelerationStructureBuildGeometryInfoKHR* pInfos, const VkAccelerationStructureBuildRangeInfoKHR* const* ppBuildRangeInfos) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, uint32_t                                    infoCount, const VkAccelerationStructureBuildGeometryInfoKHR* pInfos, const VkAccelerationStructureBuildRangeInfoKHR* const* ppBuildRangeInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkBuildAccelerationStructuresKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkBuildAccelerationStructuresKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBuildAccelerationStructuresKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, deferredOperation, infoCount, pInfos, ppBuildRangeInfos);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBuildMicromapsEXT(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, uint32_t                                    infoCount, const VkMicromapBuildInfoEXT*               pInfos) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, uint32_t                                    infoCount, const VkMicromapBuildInfoEXT*               pInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkBuildMicromapsEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkBuildMicromapsEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkBuildMicromapsEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, deferredOperation, infoCount, pInfos);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginConditionalRenderingEXT(VkCommandBuffer                             commandBuffer, const VkConditionalRenderingBeginInfoEXT*   pConditionalRenderingBegin) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkConditionalRenderingBeginInfoEXT*   pConditionalRenderingBegin);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBeginConditionalRenderingEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBeginConditionalRenderingEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBeginConditionalRenderingEXT\n");
+        return;
+    }
     return fn(commandBuffer, pConditionalRenderingBegin);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginDebugUtilsLabelEXT(VkCommandBuffer                             commandBuffer, const VkDebugUtilsLabelEXT*                 pLabelInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkDebugUtilsLabelEXT*                 pLabelInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBeginDebugUtilsLabelEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBeginDebugUtilsLabelEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBeginDebugUtilsLabelEXT\n");
+        return;
+    }
     return fn(commandBuffer, pLabelInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    query, VkQueryControlFlags                         flags) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    query, VkQueryControlFlags                         flags);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBeginQuery"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBeginQuery"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBeginQuery\n");
+        return;
+    }
     return fn(commandBuffer, queryPool, query, flags);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQueryIndexedEXT(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    query, VkQueryControlFlags                         flags, uint32_t                                    index) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    query, VkQueryControlFlags                         flags, uint32_t                                    index);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBeginQueryIndexedEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBeginQueryIndexedEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBeginQueryIndexedEXT\n");
+        return;
+    }
     return fn(commandBuffer, queryPool, query, flags, index);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(VkCommandBuffer                             commandBuffer, const VkRenderPassBeginInfo*                pRenderPassBegin, VkSubpassContents                           contents) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkRenderPassBeginInfo*                pRenderPassBegin, VkSubpassContents                           contents);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBeginRenderPass"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBeginRenderPass"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBeginRenderPass\n");
+        return;
+    }
     return fn(commandBuffer, pRenderPassBegin, contents);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass2(VkCommandBuffer                             commandBuffer, const VkRenderPassBeginInfo*                pRenderPassBegin, const VkSubpassBeginInfo*                   pSubpassBeginInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkRenderPassBeginInfo*                pRenderPassBegin, const VkSubpassBeginInfo*                   pSubpassBeginInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBeginRenderPass2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBeginRenderPass2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBeginRenderPass2\n");
+        return;
+    }
     return fn(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass2KHR(VkCommandBuffer                             commandBuffer, const VkRenderPassBeginInfo*                pRenderPassBegin, const VkSubpassBeginInfo*                   pSubpassBeginInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkRenderPassBeginInfo*                pRenderPassBegin, const VkSubpassBeginInfo*                   pSubpassBeginInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBeginRenderPass2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBeginRenderPass2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBeginRenderPass2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRendering(VkCommandBuffer                             commandBuffer, const VkRenderingInfo*                      pRenderingInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkRenderingInfo*                      pRenderingInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBeginRendering"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBeginRendering"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBeginRendering\n");
+        return;
+    }
     return fn(commandBuffer, pRenderingInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderingKHR(VkCommandBuffer                             commandBuffer, const VkRenderingInfo*                      pRenderingInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkRenderingInfo*                      pRenderingInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBeginRenderingKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBeginRenderingKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBeginRenderingKHR\n");
+        return;
+    }
     return fn(commandBuffer, pRenderingInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginTransformFeedbackEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    firstCounterBuffer, uint32_t                                    counterBufferCount, const VkBuffer*                             pCounterBuffers, const VkDeviceSize*                         pCounterBufferOffsets) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstCounterBuffer, uint32_t                                    counterBufferCount, const VkBuffer*                             pCounterBuffers, const VkDeviceSize*                         pCounterBufferOffsets);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBeginTransformFeedbackEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBeginTransformFeedbackEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBeginTransformFeedbackEXT\n");
+        return;
+    }
     return fn(commandBuffer, firstCounterBuffer, counterBufferCount, pCounterBuffers, pCounterBufferOffsets);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginVideoCodingKHR(VkCommandBuffer                             commandBuffer, const VkVideoBeginCodingInfoKHR*            pBeginInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkVideoBeginCodingInfoKHR*            pBeginInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBeginVideoCodingKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBeginVideoCodingKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBeginVideoCodingKHR\n");
+        return;
+    }
     return fn(commandBuffer, pBeginInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(VkCommandBuffer                             commandBuffer, const VkBindDescriptorBufferEmbeddedSamplersInfoEXT* pBindDescriptorBufferEmbeddedSamplersInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkBindDescriptorBufferEmbeddedSamplersInfoEXT* pBindDescriptorBufferEmbeddedSamplersInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindDescriptorBufferEmbeddedSamplers2EXT\n");
+        return;
+    }
     return fn(commandBuffer, pBindDescriptorBufferEmbeddedSamplersInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorBufferEmbeddedSamplersEXT(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipelineLayout                            layout, uint32_t                                    set) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipelineLayout                            layout, uint32_t                                    set);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindDescriptorBufferEmbeddedSamplersEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindDescriptorBufferEmbeddedSamplersEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindDescriptorBufferEmbeddedSamplersEXT\n");
+        return;
+    }
     return fn(commandBuffer, pipelineBindPoint, layout, set);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorBuffersEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    bufferCount, const VkDescriptorBufferBindingInfoEXT*     pBindingInfos) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    bufferCount, const VkDescriptorBufferBindingInfoEXT*     pBindingInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindDescriptorBuffersEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindDescriptorBuffersEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindDescriptorBuffersEXT\n");
+        return;
+    }
     return fn(commandBuffer, bufferCount, pBindingInfos);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipelineLayout                            layout, uint32_t                                    firstSet, uint32_t                                    descriptorSetCount, const VkDescriptorSet*                      pDescriptorSets, uint32_t                                    dynamicOffsetCount, const uint32_t*                             pDynamicOffsets) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipelineLayout                            layout, uint32_t                                    firstSet, uint32_t                                    descriptorSetCount, const VkDescriptorSet*                      pDescriptorSets, uint32_t                                    dynamicOffsetCount, const uint32_t*                             pDynamicOffsets);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindDescriptorSets"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindDescriptorSets"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindDescriptorSets\n");
+        return;
+    }
     return fn(commandBuffer, pipelineBindPoint, layout, firstSet, descriptorSetCount, pDescriptorSets, dynamicOffsetCount, pDynamicOffsets);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets2KHR(VkCommandBuffer                             commandBuffer, const VkBindDescriptorSetsInfoKHR*          pBindDescriptorSetsInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkBindDescriptorSetsInfoKHR*          pBindDescriptorSetsInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindDescriptorSets2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindDescriptorSets2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindDescriptorSets2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pBindDescriptorSetsInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkIndexType                                 indexType) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkIndexType                                 indexType);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindIndexBuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindIndexBuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindIndexBuffer\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, indexType);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer2KHR(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkDeviceSize                                size, VkIndexType                                 indexType) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkDeviceSize                                size, VkIndexType                                 indexType);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindIndexBuffer2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindIndexBuffer2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindIndexBuffer2KHR\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, size, indexType);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindInvocationMaskHUAWEI(VkCommandBuffer                             commandBuffer, VkImageView                                 imageView, VkImageLayout                               imageLayout) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkImageView                                 imageView, VkImageLayout                               imageLayout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindInvocationMaskHUAWEI"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindInvocationMaskHUAWEI"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindInvocationMaskHUAWEI\n");
+        return;
+    }
     return fn(commandBuffer, imageView, imageLayout);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipeline                                  pipeline) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipeline                                  pipeline);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindPipeline"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindPipeline"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindPipeline\n");
+        return;
+    }
     return fn(commandBuffer, pipelineBindPoint, pipeline);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipelineShaderGroupNV(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipeline                                  pipeline, uint32_t                                    groupIndex) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipeline                                  pipeline, uint32_t                                    groupIndex);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindPipelineShaderGroupNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindPipelineShaderGroupNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindPipelineShaderGroupNV\n");
+        return;
+    }
     return fn(commandBuffer, pipelineBindPoint, pipeline, groupIndex);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindShadersEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    stageCount, const VkShaderStageFlagBits*                pStages, const VkShaderEXT*                          pShaders) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    stageCount, const VkShaderStageFlagBits*                pStages, const VkShaderEXT*                          pShaders);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindShadersEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindShadersEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindShadersEXT\n");
+        return;
+    }
     return fn(commandBuffer, stageCount, pStages, pShaders);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindShadingRateImageNV(VkCommandBuffer                             commandBuffer, VkImageView                                 imageView, VkImageLayout                               imageLayout) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkImageView                                 imageView, VkImageLayout                               imageLayout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindShadingRateImageNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindShadingRateImageNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindShadingRateImageNV\n");
+        return;
+    }
     return fn(commandBuffer, imageView, imageLayout);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindTransformFeedbackBuffersEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    firstBinding, uint32_t                                    bindingCount, const VkBuffer*                             pBuffers, const VkDeviceSize*                         pOffsets, const VkDeviceSize*                         pSizes) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstBinding, uint32_t                                    bindingCount, const VkBuffer*                             pBuffers, const VkDeviceSize*                         pOffsets, const VkDeviceSize*                         pSizes);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindTransformFeedbackBuffersEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindTransformFeedbackBuffersEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindTransformFeedbackBuffersEXT\n");
+        return;
+    }
     return fn(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(VkCommandBuffer                             commandBuffer, uint32_t                                    firstBinding, uint32_t                                    bindingCount, const VkBuffer*                             pBuffers, const VkDeviceSize*                         pOffsets) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstBinding, uint32_t                                    bindingCount, const VkBuffer*                             pBuffers, const VkDeviceSize*                         pOffsets);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindVertexBuffers"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindVertexBuffers"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindVertexBuffers\n");
+        return;
+    }
     return fn(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers2(VkCommandBuffer                             commandBuffer, uint32_t                                    firstBinding, uint32_t                                    bindingCount, const VkBuffer*                             pBuffers, const VkDeviceSize*                         pOffsets, const VkDeviceSize*                         pSizes, const VkDeviceSize*                         pStrides) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstBinding, uint32_t                                    bindingCount, const VkBuffer*                             pBuffers, const VkDeviceSize*                         pOffsets, const VkDeviceSize*                         pSizes, const VkDeviceSize*                         pStrides);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindVertexBuffers2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindVertexBuffers2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindVertexBuffers2\n");
+        return;
+    }
     return fn(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers2EXT(VkCommandBuffer                             commandBuffer, uint32_t                                    firstBinding, uint32_t                                    bindingCount, const VkBuffer*                             pBuffers, const VkDeviceSize*                         pOffsets, const VkDeviceSize*                         pSizes, const VkDeviceSize*                         pStrides) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstBinding, uint32_t                                    bindingCount, const VkBuffer*                             pBuffers, const VkDeviceSize*                         pOffsets, const VkDeviceSize*                         pSizes, const VkDeviceSize*                         pStrides);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBindVertexBuffers2EXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBindVertexBuffers2EXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBindVertexBuffers2EXT\n");
+        return;
+    }
     return fn(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(VkCommandBuffer                             commandBuffer, VkImage                                     srcImage, VkImageLayout                               srcImageLayout, VkImage                                     dstImage, VkImageLayout                               dstImageLayout, uint32_t                                    regionCount, const VkImageBlit*                          pRegions, VkFilter                                    filter) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkImage                                     srcImage, VkImageLayout                               srcImageLayout, VkImage                                     dstImage, VkImageLayout                               dstImageLayout, uint32_t                                    regionCount, const VkImageBlit*                          pRegions, VkFilter                                    filter);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBlitImage"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBlitImage"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBlitImage\n");
+        return;
+    }
     return fn(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions, filter);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage2(VkCommandBuffer                             commandBuffer, const VkBlitImageInfo2*                     pBlitImageInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkBlitImageInfo2*                     pBlitImageInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBlitImage2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBlitImage2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBlitImage2\n");
+        return;
+    }
     return fn(commandBuffer, pBlitImageInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage2KHR(VkCommandBuffer                             commandBuffer, const VkBlitImageInfo2*                     pBlitImageInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkBlitImageInfo2*                     pBlitImageInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBlitImage2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBlitImage2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBlitImage2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pBlitImageInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBuildAccelerationStructureNV(VkCommandBuffer                             commandBuffer, const VkAccelerationStructureInfoNV*        pInfo, VkBuffer                                    instanceData, VkDeviceSize                                instanceOffset, VkBool32                                    update, VkAccelerationStructureNV                   dst, VkAccelerationStructureNV                   src, VkBuffer                                    scratch, VkDeviceSize                                scratchOffset) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkAccelerationStructureInfoNV*        pInfo, VkBuffer                                    instanceData, VkDeviceSize                                instanceOffset, VkBool32                                    update, VkAccelerationStructureNV                   dst, VkAccelerationStructureNV                   src, VkBuffer                                    scratch, VkDeviceSize                                scratchOffset);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBuildAccelerationStructureNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBuildAccelerationStructureNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBuildAccelerationStructureNV\n");
+        return;
+    }
     return fn(commandBuffer, pInfo, instanceData, instanceOffset, update, dst, src, scratch, scratchOffset);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBuildAccelerationStructuresIndirectKHR(VkCommandBuffer                             commandBuffer, uint32_t                                    infoCount, const VkAccelerationStructureBuildGeometryInfoKHR* pInfos, const VkDeviceAddress*                      pIndirectDeviceAddresses, const uint32_t*                             pIndirectStrides, const uint32_t* const*                      ppMaxPrimitiveCounts) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    infoCount, const VkAccelerationStructureBuildGeometryInfoKHR* pInfos, const VkDeviceAddress*                      pIndirectDeviceAddresses, const uint32_t*                             pIndirectStrides, const uint32_t* const*                      ppMaxPrimitiveCounts);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBuildAccelerationStructuresIndirectKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBuildAccelerationStructuresIndirectKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBuildAccelerationStructuresIndirectKHR\n");
+        return;
+    }
     return fn(commandBuffer, infoCount, pInfos, pIndirectDeviceAddresses, pIndirectStrides, ppMaxPrimitiveCounts);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBuildAccelerationStructuresKHR(VkCommandBuffer                             commandBuffer, uint32_t                                    infoCount, const VkAccelerationStructureBuildGeometryInfoKHR* pInfos, const VkAccelerationStructureBuildRangeInfoKHR* const* ppBuildRangeInfos) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    infoCount, const VkAccelerationStructureBuildGeometryInfoKHR* pInfos, const VkAccelerationStructureBuildRangeInfoKHR* const* ppBuildRangeInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBuildAccelerationStructuresKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBuildAccelerationStructuresKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBuildAccelerationStructuresKHR\n");
+        return;
+    }
     return fn(commandBuffer, infoCount, pInfos, ppBuildRangeInfos);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBuildMicromapsEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    infoCount, const VkMicromapBuildInfoEXT*               pInfos) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    infoCount, const VkMicromapBuildInfoEXT*               pInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdBuildMicromapsEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdBuildMicromapsEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdBuildMicromapsEXT\n");
+        return;
+    }
     return fn(commandBuffer, infoCount, pInfos);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(VkCommandBuffer                             commandBuffer, uint32_t                                    attachmentCount, const VkClearAttachment*                    pAttachments, uint32_t                                    rectCount, const VkClearRect*                          pRects) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    attachmentCount, const VkClearAttachment*                    pAttachments, uint32_t                                    rectCount, const VkClearRect*                          pRects);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdClearAttachments"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdClearAttachments"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdClearAttachments\n");
+        return;
+    }
     return fn(commandBuffer, attachmentCount, pAttachments, rectCount, pRects);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(VkCommandBuffer                             commandBuffer, VkImage                                     image, VkImageLayout                               imageLayout, const VkClearColorValue*                    pColor, uint32_t                                    rangeCount, const VkImageSubresourceRange*              pRanges) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkImage                                     image, VkImageLayout                               imageLayout, const VkClearColorValue*                    pColor, uint32_t                                    rangeCount, const VkImageSubresourceRange*              pRanges);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdClearColorImage"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdClearColorImage"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdClearColorImage\n");
+        return;
+    }
     return fn(commandBuffer, image, imageLayout, pColor, rangeCount, pRanges);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(VkCommandBuffer                             commandBuffer, VkImage                                     image, VkImageLayout                               imageLayout, const VkClearDepthStencilValue*             pDepthStencil, uint32_t                                    rangeCount, const VkImageSubresourceRange*              pRanges) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkImage                                     image, VkImageLayout                               imageLayout, const VkClearDepthStencilValue*             pDepthStencil, uint32_t                                    rangeCount, const VkImageSubresourceRange*              pRanges);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdClearDepthStencilImage"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdClearDepthStencilImage"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdClearDepthStencilImage\n");
+        return;
+    }
     return fn(commandBuffer, image, imageLayout, pDepthStencil, rangeCount, pRanges);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdControlVideoCodingKHR(VkCommandBuffer                             commandBuffer, const VkVideoCodingControlInfoKHR*          pCodingControlInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkVideoCodingControlInfoKHR*          pCodingControlInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdControlVideoCodingKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdControlVideoCodingKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdControlVideoCodingKHR\n");
+        return;
+    }
     return fn(commandBuffer, pCodingControlInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyAccelerationStructureKHR(VkCommandBuffer                             commandBuffer, const VkCopyAccelerationStructureInfoKHR*   pInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyAccelerationStructureInfoKHR*   pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyAccelerationStructureKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyAccelerationStructureKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyAccelerationStructureKHR\n");
+        return;
+    }
     return fn(commandBuffer, pInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyAccelerationStructureNV(VkCommandBuffer                             commandBuffer, VkAccelerationStructureNV                   dst, VkAccelerationStructureNV                   src, VkCopyAccelerationStructureModeKHR          mode) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkAccelerationStructureNV                   dst, VkAccelerationStructureNV                   src, VkCopyAccelerationStructureModeKHR          mode);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyAccelerationStructureNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyAccelerationStructureNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyAccelerationStructureNV\n");
+        return;
+    }
     return fn(commandBuffer, dst, src, mode);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer                             commandBuffer, const VkCopyAccelerationStructureToMemoryInfoKHR* pInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyAccelerationStructureToMemoryInfoKHR* pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyAccelerationStructureToMemoryKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyAccelerationStructureToMemoryKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyAccelerationStructureToMemoryKHR\n");
+        return;
+    }
     return fn(commandBuffer, pInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(VkCommandBuffer                             commandBuffer, VkBuffer                                    srcBuffer, VkBuffer                                    dstBuffer, uint32_t                                    regionCount, const VkBufferCopy*                         pRegions) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    srcBuffer, VkBuffer                                    dstBuffer, uint32_t                                    regionCount, const VkBufferCopy*                         pRegions);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyBuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyBuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyBuffer\n");
+        return;
+    }
     return fn(commandBuffer, srcBuffer, dstBuffer, regionCount, pRegions);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer2(VkCommandBuffer                             commandBuffer, const VkCopyBufferInfo2*                    pCopyBufferInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyBufferInfo2*                    pCopyBufferInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyBuffer2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyBuffer2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyBuffer2\n");
+        return;
+    }
     return fn(commandBuffer, pCopyBufferInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer2KHR(VkCommandBuffer                             commandBuffer, const VkCopyBufferInfo2*                    pCopyBufferInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyBufferInfo2*                    pCopyBufferInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyBuffer2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyBuffer2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyBuffer2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pCopyBufferInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(VkCommandBuffer                             commandBuffer, VkBuffer                                    srcBuffer, VkImage                                     dstImage, VkImageLayout                               dstImageLayout, uint32_t                                    regionCount, const VkBufferImageCopy*                    pRegions) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    srcBuffer, VkImage                                     dstImage, VkImageLayout                               dstImageLayout, uint32_t                                    regionCount, const VkBufferImageCopy*                    pRegions);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyBufferToImage"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyBufferToImage"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyBufferToImage\n");
+        return;
+    }
     return fn(commandBuffer, srcBuffer, dstImage, dstImageLayout, regionCount, pRegions);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage2(VkCommandBuffer                             commandBuffer, const VkCopyBufferToImageInfo2*             pCopyBufferToImageInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyBufferToImageInfo2*             pCopyBufferToImageInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyBufferToImage2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyBufferToImage2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyBufferToImage2\n");
+        return;
+    }
     return fn(commandBuffer, pCopyBufferToImageInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage2KHR(VkCommandBuffer                             commandBuffer, const VkCopyBufferToImageInfo2*             pCopyBufferToImageInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyBufferToImageInfo2*             pCopyBufferToImageInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyBufferToImage2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyBufferToImage2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyBufferToImage2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pCopyBufferToImageInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(VkCommandBuffer                             commandBuffer, VkImage                                     srcImage, VkImageLayout                               srcImageLayout, VkImage                                     dstImage, VkImageLayout                               dstImageLayout, uint32_t                                    regionCount, const VkImageCopy*                          pRegions) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkImage                                     srcImage, VkImageLayout                               srcImageLayout, VkImage                                     dstImage, VkImageLayout                               dstImageLayout, uint32_t                                    regionCount, const VkImageCopy*                          pRegions);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyImage"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyImage"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyImage\n");
+        return;
+    }
     return fn(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage2(VkCommandBuffer                             commandBuffer, const VkCopyImageInfo2*                     pCopyImageInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyImageInfo2*                     pCopyImageInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyImage2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyImage2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyImage2\n");
+        return;
+    }
     return fn(commandBuffer, pCopyImageInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage2KHR(VkCommandBuffer                             commandBuffer, const VkCopyImageInfo2*                     pCopyImageInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyImageInfo2*                     pCopyImageInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyImage2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyImage2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyImage2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pCopyImageInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer                             commandBuffer, VkImage                                     srcImage, VkImageLayout                               srcImageLayout, VkBuffer                                    dstBuffer, uint32_t                                    regionCount, const VkBufferImageCopy*                    pRegions) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkImage                                     srcImage, VkImageLayout                               srcImageLayout, VkBuffer                                    dstBuffer, uint32_t                                    regionCount, const VkBufferImageCopy*                    pRegions);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyImageToBuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyImageToBuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyImageToBuffer\n");
+        return;
+    }
     return fn(commandBuffer, srcImage, srcImageLayout, dstBuffer, regionCount, pRegions);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer2(VkCommandBuffer                             commandBuffer, const VkCopyImageToBufferInfo2*             pCopyImageToBufferInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyImageToBufferInfo2*             pCopyImageToBufferInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyImageToBuffer2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyImageToBuffer2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyImageToBuffer2\n");
+        return;
+    }
     return fn(commandBuffer, pCopyImageToBufferInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer2KHR(VkCommandBuffer                             commandBuffer, const VkCopyImageToBufferInfo2*             pCopyImageToBufferInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyImageToBufferInfo2*             pCopyImageToBufferInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyImageToBuffer2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyImageToBuffer2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyImageToBuffer2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pCopyImageToBufferInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyMemoryIndirectNV(VkCommandBuffer                             commandBuffer, VkDeviceAddress                             copyBufferAddress, uint32_t                                    copyCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkDeviceAddress                             copyBufferAddress, uint32_t                                    copyCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyMemoryIndirectNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyMemoryIndirectNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyMemoryIndirectNV\n");
+        return;
+    }
     return fn(commandBuffer, copyBufferAddress, copyCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer                             commandBuffer, const VkCopyMemoryToAccelerationStructureInfoKHR* pInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyMemoryToAccelerationStructureInfoKHR* pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyMemoryToAccelerationStructureKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyMemoryToAccelerationStructureKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyMemoryToAccelerationStructureKHR\n");
+        return;
+    }
     return fn(commandBuffer, pInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyMemoryToImageIndirectNV(VkCommandBuffer                             commandBuffer, VkDeviceAddress                             copyBufferAddress, uint32_t                                    copyCount, uint32_t                                    stride, VkImage                                     dstImage, VkImageLayout                               dstImageLayout, const VkImageSubresourceLayers*             pImageSubresources) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkDeviceAddress                             copyBufferAddress, uint32_t                                    copyCount, uint32_t                                    stride, VkImage                                     dstImage, VkImageLayout                               dstImageLayout, const VkImageSubresourceLayers*             pImageSubresources);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyMemoryToImageIndirectNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyMemoryToImageIndirectNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyMemoryToImageIndirectNV\n");
+        return;
+    }
     return fn(commandBuffer, copyBufferAddress, copyCount, stride, dstImage, dstImageLayout, pImageSubresources);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyMemoryToMicromapEXT(VkCommandBuffer                             commandBuffer, const VkCopyMemoryToMicromapInfoEXT*        pInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyMemoryToMicromapInfoEXT*        pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyMemoryToMicromapEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyMemoryToMicromapEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyMemoryToMicromapEXT\n");
+        return;
+    }
     return fn(commandBuffer, pInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyMicromapEXT(VkCommandBuffer                             commandBuffer, const VkCopyMicromapInfoEXT*                pInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyMicromapInfoEXT*                pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyMicromapEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyMicromapEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyMicromapEXT\n");
+        return;
+    }
     return fn(commandBuffer, pInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyMicromapToMemoryEXT(VkCommandBuffer                             commandBuffer, const VkCopyMicromapToMemoryInfoEXT*        pInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCopyMicromapToMemoryInfoEXT*        pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyMicromapToMemoryEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyMicromapToMemoryEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyMicromapToMemoryEXT\n");
+        return;
+    }
     return fn(commandBuffer, pInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    firstQuery, uint32_t                                    queryCount, VkBuffer                                    dstBuffer, VkDeviceSize                                dstOffset, VkDeviceSize                                stride, VkQueryResultFlags                          flags) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    firstQuery, uint32_t                                    queryCount, VkBuffer                                    dstBuffer, VkDeviceSize                                dstOffset, VkDeviceSize                                stride, VkQueryResultFlags                          flags);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCopyQueryPoolResults"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCopyQueryPoolResults"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCopyQueryPoolResults\n");
+        return;
+    }
     return fn(commandBuffer, queryPool, firstQuery, queryCount, dstBuffer, dstOffset, stride, flags);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCuLaunchKernelNVX(VkCommandBuffer                             commandBuffer, const VkCuLaunchInfoNVX*                    pLaunchInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCuLaunchInfoNVX*                    pLaunchInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCuLaunchKernelNVX"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCuLaunchKernelNVX"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCuLaunchKernelNVX\n");
+        return;
+    }
     return fn(commandBuffer, pLaunchInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCudaLaunchKernelNV(VkCommandBuffer                             commandBuffer, const VkCudaLaunchInfoNV*                   pLaunchInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkCudaLaunchInfoNV*                   pLaunchInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdCudaLaunchKernelNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdCudaLaunchKernelNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdCudaLaunchKernelNV\n");
+        return;
+    }
     return fn(commandBuffer, pLaunchInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDebugMarkerBeginEXT(VkCommandBuffer                             commandBuffer, const VkDebugMarkerMarkerInfoEXT*           pMarkerInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkDebugMarkerMarkerInfoEXT*           pMarkerInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDebugMarkerBeginEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDebugMarkerBeginEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDebugMarkerBeginEXT\n");
+        return;
+    }
     return fn(commandBuffer, pMarkerInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDebugMarkerEndEXT(VkCommandBuffer                             commandBuffer) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDebugMarkerEndEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDebugMarkerEndEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDebugMarkerEndEXT\n");
+        return;
+    }
     return fn(commandBuffer);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDebugMarkerInsertEXT(VkCommandBuffer                             commandBuffer, const VkDebugMarkerMarkerInfoEXT*           pMarkerInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkDebugMarkerMarkerInfoEXT*           pMarkerInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDebugMarkerInsertEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDebugMarkerInsertEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDebugMarkerInsertEXT\n");
+        return;
+    }
     return fn(commandBuffer, pMarkerInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDecodeVideoKHR(VkCommandBuffer                             commandBuffer, const VkVideoDecodeInfoKHR*                 pDecodeInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkVideoDecodeInfoKHR*                 pDecodeInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDecodeVideoKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDecodeVideoKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDecodeVideoKHR\n");
+        return;
+    }
     return fn(commandBuffer, pDecodeInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDecompressMemoryIndirectCountNV(VkCommandBuffer                             commandBuffer, VkDeviceAddress                             indirectCommandsAddress, VkDeviceAddress                             indirectCommandsCountAddress, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkDeviceAddress                             indirectCommandsAddress, VkDeviceAddress                             indirectCommandsCountAddress, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDecompressMemoryIndirectCountNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDecompressMemoryIndirectCountNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDecompressMemoryIndirectCountNV\n");
+        return;
+    }
     return fn(commandBuffer, indirectCommandsAddress, indirectCommandsCountAddress, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDecompressMemoryNV(VkCommandBuffer                             commandBuffer, uint32_t                                    decompressRegionCount, const VkDecompressMemoryRegionNV*           pDecompressMemoryRegions) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    decompressRegionCount, const VkDecompressMemoryRegionNV*           pDecompressMemoryRegions);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDecompressMemoryNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDecompressMemoryNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDecompressMemoryNV\n");
+        return;
+    }
     return fn(commandBuffer, decompressRegionCount, pDecompressMemoryRegions);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer                             commandBuffer, uint32_t                                    groupCountX, uint32_t                                    groupCountY, uint32_t                                    groupCountZ) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    groupCountX, uint32_t                                    groupCountY, uint32_t                                    groupCountZ);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDispatch"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDispatch"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDispatch\n");
+        return;
+    }
     return fn(commandBuffer, groupCountX, groupCountY, groupCountZ);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchBase(VkCommandBuffer                             commandBuffer, uint32_t                                    baseGroupX, uint32_t                                    baseGroupY, uint32_t                                    baseGroupZ, uint32_t                                    groupCountX, uint32_t                                    groupCountY, uint32_t                                    groupCountZ) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    baseGroupX, uint32_t                                    baseGroupY, uint32_t                                    baseGroupZ, uint32_t                                    groupCountX, uint32_t                                    groupCountY, uint32_t                                    groupCountZ);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDispatchBase"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDispatchBase"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDispatchBase\n");
+        return;
+    }
     return fn(commandBuffer, baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY, groupCountZ);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchBaseKHR(VkCommandBuffer                             commandBuffer, uint32_t                                    baseGroupX, uint32_t                                    baseGroupY, uint32_t                                    baseGroupZ, uint32_t                                    groupCountX, uint32_t                                    groupCountY, uint32_t                                    groupCountZ) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    baseGroupX, uint32_t                                    baseGroupY, uint32_t                                    baseGroupZ, uint32_t                                    groupCountX, uint32_t                                    groupCountY, uint32_t                                    groupCountZ);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDispatchBaseKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDispatchBaseKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDispatchBaseKHR\n");
+        return;
+    }
     return fn(commandBuffer, baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY, groupCountZ);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDispatchIndirect"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDispatchIndirect"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDispatchIndirect\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer                             commandBuffer, uint32_t                                    vertexCount, uint32_t                                    instanceCount, uint32_t                                    firstVertex, uint32_t                                    firstInstance) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    vertexCount, uint32_t                                    instanceCount, uint32_t                                    firstVertex, uint32_t                                    firstInstance);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDraw"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDraw"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDraw\n");
+        return;
+    }
     return fn(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawClusterHUAWEI(VkCommandBuffer                             commandBuffer, uint32_t                                    groupCountX, uint32_t                                    groupCountY, uint32_t                                    groupCountZ) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    groupCountX, uint32_t                                    groupCountY, uint32_t                                    groupCountZ);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawClusterHUAWEI"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawClusterHUAWEI"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawClusterHUAWEI\n");
+        return;
+    }
     return fn(commandBuffer, groupCountX, groupCountY, groupCountZ);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawClusterIndirectHUAWEI(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawClusterIndirectHUAWEI"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawClusterIndirectHUAWEI"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawClusterIndirectHUAWEI\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer                             commandBuffer, uint32_t                                    indexCount, uint32_t                                    instanceCount, uint32_t                                    firstIndex, int32_t                                     vertexOffset, uint32_t                                    firstInstance) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    indexCount, uint32_t                                    instanceCount, uint32_t                                    firstIndex, int32_t                                     vertexOffset, uint32_t                                    firstInstance);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawIndexed"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawIndexed"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawIndexed\n");
+        return;
+    }
     return fn(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirect(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, uint32_t                                    drawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, uint32_t                                    drawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawIndexedIndirect"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawIndexedIndirect"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawIndexedIndirect\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, drawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCount(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawIndexedIndirectCount"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawIndexedIndirectCount"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawIndexedIndirectCount\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCountAMD(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawIndexedIndirectCountAMD"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawIndexedIndirectCountAMD"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawIndexedIndirectCountAMD\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCountKHR(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawIndexedIndirectCountKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawIndexedIndirectCountKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawIndexedIndirectCountKHR\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirect(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, uint32_t                                    drawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, uint32_t                                    drawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawIndirect"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawIndirect"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawIndirect\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, drawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectByteCountEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    instanceCount, uint32_t                                    firstInstance, VkBuffer                                    counterBuffer, VkDeviceSize                                counterBufferOffset, uint32_t                                    counterOffset, uint32_t                                    vertexStride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    instanceCount, uint32_t                                    firstInstance, VkBuffer                                    counterBuffer, VkDeviceSize                                counterBufferOffset, uint32_t                                    counterOffset, uint32_t                                    vertexStride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawIndirectByteCountEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawIndirectByteCountEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawIndirectByteCountEXT\n");
+        return;
+    }
     return fn(commandBuffer, instanceCount, firstInstance, counterBuffer, counterBufferOffset, counterOffset, vertexStride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCount(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawIndirectCount"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawIndirectCount"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawIndirectCount\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCountAMD(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawIndirectCountAMD"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawIndirectCountAMD"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawIndirectCountAMD\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCountKHR(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawIndirectCountKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawIndirectCountKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawIndirectCountKHR\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    groupCountX, uint32_t                                    groupCountY, uint32_t                                    groupCountZ) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    groupCountX, uint32_t                                    groupCountY, uint32_t                                    groupCountZ);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawMeshTasksEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawMeshTasksEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawMeshTasksEXT\n");
+        return;
+    }
     return fn(commandBuffer, groupCountX, groupCountY, groupCountZ);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawMeshTasksIndirectCountEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawMeshTasksIndirectCountEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawMeshTasksIndirectCountEXT\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectCountNV(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, VkBuffer                                    countBuffer, VkDeviceSize                                countBufferOffset, uint32_t                                    maxDrawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawMeshTasksIndirectCountNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawMeshTasksIndirectCountNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawMeshTasksIndirectCountNV\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectEXT(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, uint32_t                                    drawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, uint32_t                                    drawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawMeshTasksIndirectEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawMeshTasksIndirectEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawMeshTasksIndirectEXT\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, drawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectNV(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, uint32_t                                    drawCount, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    buffer, VkDeviceSize                                offset, uint32_t                                    drawCount, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawMeshTasksIndirectNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawMeshTasksIndirectNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawMeshTasksIndirectNV\n");
+        return;
+    }
     return fn(commandBuffer, buffer, offset, drawCount, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksNV(VkCommandBuffer                             commandBuffer, uint32_t                                    taskCount, uint32_t                                    firstTask) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    taskCount, uint32_t                                    firstTask);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawMeshTasksNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawMeshTasksNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawMeshTasksNV\n");
+        return;
+    }
     return fn(commandBuffer, taskCount, firstTask);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMultiEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    drawCount, const VkMultiDrawInfoEXT*                   pVertexInfo, uint32_t                                    instanceCount, uint32_t                                    firstInstance, uint32_t                                    stride) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    drawCount, const VkMultiDrawInfoEXT*                   pVertexInfo, uint32_t                                    instanceCount, uint32_t                                    firstInstance, uint32_t                                    stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawMultiEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawMultiEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawMultiEXT\n");
+        return;
+    }
     return fn(commandBuffer, drawCount, pVertexInfo, instanceCount, firstInstance, stride);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMultiIndexedEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    drawCount, const VkMultiDrawIndexedInfoEXT*            pIndexInfo, uint32_t                                    instanceCount, uint32_t                                    firstInstance, uint32_t                                    stride, const int32_t*                              pVertexOffset) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    drawCount, const VkMultiDrawIndexedInfoEXT*            pIndexInfo, uint32_t                                    instanceCount, uint32_t                                    firstInstance, uint32_t                                    stride, const int32_t*                              pVertexOffset);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdDrawMultiIndexedEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdDrawMultiIndexedEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdDrawMultiIndexedEXT\n");
+        return;
+    }
     return fn(commandBuffer, drawCount, pIndexInfo, instanceCount, firstInstance, stride, pVertexOffset);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEncodeVideoKHR(VkCommandBuffer                             commandBuffer, const VkVideoEncodeInfoKHR*                 pEncodeInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkVideoEncodeInfoKHR*                 pEncodeInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEncodeVideoKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEncodeVideoKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEncodeVideoKHR\n");
+        return;
+    }
     return fn(commandBuffer, pEncodeInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndConditionalRenderingEXT(VkCommandBuffer                             commandBuffer) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEndConditionalRenderingEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEndConditionalRenderingEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEndConditionalRenderingEXT\n");
+        return;
+    }
     return fn(commandBuffer);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndDebugUtilsLabelEXT(VkCommandBuffer                             commandBuffer) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEndDebugUtilsLabelEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEndDebugUtilsLabelEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEndDebugUtilsLabelEXT\n");
+        return;
+    }
     return fn(commandBuffer);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    query) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    query);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEndQuery"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEndQuery"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEndQuery\n");
+        return;
+    }
     return fn(commandBuffer, queryPool, query);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQueryIndexedEXT(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    query, uint32_t                                    index) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    query, uint32_t                                    index);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEndQueryIndexedEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEndQueryIndexedEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEndQueryIndexedEXT\n");
+        return;
+    }
     return fn(commandBuffer, queryPool, query, index);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass(VkCommandBuffer                             commandBuffer) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEndRenderPass"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEndRenderPass"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEndRenderPass\n");
+        return;
+    }
     return fn(commandBuffer);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass2(VkCommandBuffer                             commandBuffer, const VkSubpassEndInfo*                     pSubpassEndInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkSubpassEndInfo*                     pSubpassEndInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEndRenderPass2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEndRenderPass2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEndRenderPass2\n");
+        return;
+    }
     return fn(commandBuffer, pSubpassEndInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass2KHR(VkCommandBuffer                             commandBuffer, const VkSubpassEndInfo*                     pSubpassEndInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkSubpassEndInfo*                     pSubpassEndInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEndRenderPass2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEndRenderPass2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEndRenderPass2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pSubpassEndInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndRendering(VkCommandBuffer                             commandBuffer) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEndRendering"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEndRendering"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEndRendering\n");
+        return;
+    }
     return fn(commandBuffer);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderingKHR(VkCommandBuffer                             commandBuffer) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEndRenderingKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEndRenderingKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEndRenderingKHR\n");
+        return;
+    }
     return fn(commandBuffer);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndTransformFeedbackEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    firstCounterBuffer, uint32_t                                    counterBufferCount, const VkBuffer*                             pCounterBuffers, const VkDeviceSize*                         pCounterBufferOffsets) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstCounterBuffer, uint32_t                                    counterBufferCount, const VkBuffer*                             pCounterBuffers, const VkDeviceSize*                         pCounterBufferOffsets);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEndTransformFeedbackEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEndTransformFeedbackEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEndTransformFeedbackEXT\n");
+        return;
+    }
     return fn(commandBuffer, firstCounterBuffer, counterBufferCount, pCounterBuffers, pCounterBufferOffsets);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndVideoCodingKHR(VkCommandBuffer                             commandBuffer, const VkVideoEndCodingInfoKHR*              pEndCodingInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkVideoEndCodingInfoKHR*              pEndCodingInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdEndVideoCodingKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdEndVideoCodingKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdEndVideoCodingKHR\n");
+        return;
+    }
     return fn(commandBuffer, pEndCodingInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(VkCommandBuffer                             commandBuffer, uint32_t                                    commandBufferCount, const VkCommandBuffer*                      pCommandBuffers) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    commandBufferCount, const VkCommandBuffer*                      pCommandBuffers);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdExecuteCommands"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdExecuteCommands"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdExecuteCommands\n");
+        return;
+    }
     return fn(commandBuffer, commandBufferCount, pCommandBuffers);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteGeneratedCommandsNV(VkCommandBuffer                             commandBuffer, VkBool32                                    isPreprocessed, const VkGeneratedCommandsInfoNV*            pGeneratedCommandsInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    isPreprocessed, const VkGeneratedCommandsInfoNV*            pGeneratedCommandsInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdExecuteGeneratedCommandsNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdExecuteGeneratedCommandsNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdExecuteGeneratedCommandsNV\n");
+        return;
+    }
     return fn(commandBuffer, isPreprocessed, pGeneratedCommandsInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(VkCommandBuffer                             commandBuffer, VkBuffer                                    dstBuffer, VkDeviceSize                                dstOffset, VkDeviceSize                                size, uint32_t                                    data) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    dstBuffer, VkDeviceSize                                dstOffset, VkDeviceSize                                size, uint32_t                                    data);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdFillBuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdFillBuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdFillBuffer\n");
+        return;
+    }
     return fn(commandBuffer, dstBuffer, dstOffset, size, data);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdInsertDebugUtilsLabelEXT(VkCommandBuffer                             commandBuffer, const VkDebugUtilsLabelEXT*                 pLabelInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkDebugUtilsLabelEXT*                 pLabelInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdInsertDebugUtilsLabelEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdInsertDebugUtilsLabelEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdInsertDebugUtilsLabelEXT\n");
+        return;
+    }
     return fn(commandBuffer, pLabelInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdNextSubpass(VkCommandBuffer                             commandBuffer, VkSubpassContents                           contents) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkSubpassContents                           contents);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdNextSubpass"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdNextSubpass"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdNextSubpass\n");
+        return;
+    }
     return fn(commandBuffer, contents);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdNextSubpass2(VkCommandBuffer                             commandBuffer, const VkSubpassBeginInfo*                   pSubpassBeginInfo, const VkSubpassEndInfo*                     pSubpassEndInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkSubpassBeginInfo*                   pSubpassBeginInfo, const VkSubpassEndInfo*                     pSubpassEndInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdNextSubpass2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdNextSubpass2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdNextSubpass2\n");
+        return;
+    }
     return fn(commandBuffer, pSubpassBeginInfo, pSubpassEndInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdNextSubpass2KHR(VkCommandBuffer                             commandBuffer, const VkSubpassBeginInfo*                   pSubpassBeginInfo, const VkSubpassEndInfo*                     pSubpassEndInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkSubpassBeginInfo*                   pSubpassBeginInfo, const VkSubpassEndInfo*                     pSubpassEndInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdNextSubpass2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdNextSubpass2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdNextSubpass2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pSubpassBeginInfo, pSubpassEndInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdOpticalFlowExecuteNV(VkCommandBuffer                             commandBuffer, VkOpticalFlowSessionNV                      session, const VkOpticalFlowExecuteInfoNV*           pExecuteInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkOpticalFlowSessionNV                      session, const VkOpticalFlowExecuteInfoNV*           pExecuteInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdOpticalFlowExecuteNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdOpticalFlowExecuteNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdOpticalFlowExecuteNV\n");
+        return;
+    }
     return fn(commandBuffer, session, pExecuteInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer                             commandBuffer, VkPipelineStageFlags                        srcStageMask, VkPipelineStageFlags                        dstStageMask, VkDependencyFlags                           dependencyFlags, uint32_t                                    memoryBarrierCount, const VkMemoryBarrier*                      pMemoryBarriers, uint32_t                                    bufferMemoryBarrierCount, const VkBufferMemoryBarrier*                pBufferMemoryBarriers, uint32_t                                    imageMemoryBarrierCount, const VkImageMemoryBarrier*                 pImageMemoryBarriers) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineStageFlags                        srcStageMask, VkPipelineStageFlags                        dstStageMask, VkDependencyFlags                           dependencyFlags, uint32_t                                    memoryBarrierCount, const VkMemoryBarrier*                      pMemoryBarriers, uint32_t                                    bufferMemoryBarrierCount, const VkBufferMemoryBarrier*                pBufferMemoryBarriers, uint32_t                                    imageMemoryBarrierCount, const VkImageMemoryBarrier*                 pImageMemoryBarriers);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdPipelineBarrier"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdPipelineBarrier"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdPipelineBarrier\n");
+        return;
+    }
     return fn(commandBuffer, srcStageMask, dstStageMask, dependencyFlags, memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount, pBufferMemoryBarriers, imageMemoryBarrierCount, pImageMemoryBarriers);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(VkCommandBuffer                             commandBuffer, const VkDependencyInfo*                     pDependencyInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkDependencyInfo*                     pDependencyInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdPipelineBarrier2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdPipelineBarrier2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdPipelineBarrier2\n");
+        return;
+    }
     return fn(commandBuffer, pDependencyInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2KHR(VkCommandBuffer                             commandBuffer, const VkDependencyInfo*                     pDependencyInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkDependencyInfo*                     pDependencyInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdPipelineBarrier2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdPipelineBarrier2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdPipelineBarrier2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pDependencyInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPreprocessGeneratedCommandsNV(VkCommandBuffer                             commandBuffer, const VkGeneratedCommandsInfoNV*            pGeneratedCommandsInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkGeneratedCommandsInfoNV*            pGeneratedCommandsInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdPreprocessGeneratedCommandsNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdPreprocessGeneratedCommandsNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdPreprocessGeneratedCommandsNV\n");
+        return;
+    }
     return fn(commandBuffer, pGeneratedCommandsInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(VkCommandBuffer                             commandBuffer, VkPipelineLayout                            layout, VkShaderStageFlags                          stageFlags, uint32_t                                    offset, uint32_t                                    size, const void*                                 pValues) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineLayout                            layout, VkShaderStageFlags                          stageFlags, uint32_t                                    offset, uint32_t                                    size, const void*                                 pValues);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdPushConstants"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdPushConstants"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdPushConstants\n");
+        return;
+    }
     return fn(commandBuffer, layout, stageFlags, offset, size, pValues);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants2KHR(VkCommandBuffer                             commandBuffer, const VkPushConstantsInfoKHR*               pPushConstantsInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkPushConstantsInfoKHR*               pPushConstantsInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdPushConstants2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdPushConstants2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdPushConstants2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pPushConstantsInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSet2KHR(VkCommandBuffer                             commandBuffer, const VkPushDescriptorSetInfoKHR*           pPushDescriptorSetInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkPushDescriptorSetInfoKHR*           pPushDescriptorSetInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdPushDescriptorSet2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdPushDescriptorSet2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdPushDescriptorSet2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pPushDescriptorSetInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetKHR(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipelineLayout                            layout, uint32_t                                    set, uint32_t                                    descriptorWriteCount, const VkWriteDescriptorSet*                 pDescriptorWrites) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipelineLayout                            layout, uint32_t                                    set, uint32_t                                    descriptorWriteCount, const VkWriteDescriptorSet*                 pDescriptorWrites);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdPushDescriptorSetKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdPushDescriptorSetKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdPushDescriptorSetKHR\n");
+        return;
+    }
     return fn(commandBuffer, pipelineBindPoint, layout, set, descriptorWriteCount, pDescriptorWrites);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer                             commandBuffer, const VkPushDescriptorSetWithTemplateInfoKHR* pPushDescriptorSetWithTemplateInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkPushDescriptorSetWithTemplateInfoKHR* pPushDescriptorSetWithTemplateInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdPushDescriptorSetWithTemplate2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdPushDescriptorSetWithTemplate2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdPushDescriptorSetWithTemplate2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pPushDescriptorSetWithTemplateInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer                             commandBuffer, VkDescriptorUpdateTemplate                  descriptorUpdateTemplate, VkPipelineLayout                            layout, uint32_t                                    set, const void*                                 pData) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkDescriptorUpdateTemplate                  descriptorUpdateTemplate, VkPipelineLayout                            layout, uint32_t                                    set, const void*                                 pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdPushDescriptorSetWithTemplateKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdPushDescriptorSetWithTemplateKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdPushDescriptorSetWithTemplateKHR\n");
+        return;
+    }
     return fn(commandBuffer, descriptorUpdateTemplate, layout, set, pData);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent(VkCommandBuffer                             commandBuffer, VkEvent                                     event, VkPipelineStageFlags                        stageMask) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkEvent                                     event, VkPipelineStageFlags                        stageMask);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdResetEvent"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdResetEvent"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdResetEvent\n");
+        return;
+    }
     return fn(commandBuffer, event, stageMask);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent2(VkCommandBuffer                             commandBuffer, VkEvent                                     event, VkPipelineStageFlags2                       stageMask) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkEvent                                     event, VkPipelineStageFlags2                       stageMask);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdResetEvent2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdResetEvent2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdResetEvent2\n");
+        return;
+    }
     return fn(commandBuffer, event, stageMask);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent2KHR(VkCommandBuffer                             commandBuffer, VkEvent                                     event, VkPipelineStageFlags2                       stageMask) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkEvent                                     event, VkPipelineStageFlags2                       stageMask);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdResetEvent2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdResetEvent2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdResetEvent2KHR\n");
+        return;
+    }
     return fn(commandBuffer, event, stageMask);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    firstQuery, uint32_t                                    queryCount) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkQueryPool                                 queryPool, uint32_t                                    firstQuery, uint32_t                                    queryCount);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdResetQueryPool"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdResetQueryPool"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdResetQueryPool\n");
+        return;
+    }
     return fn(commandBuffer, queryPool, firstQuery, queryCount);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage(VkCommandBuffer                             commandBuffer, VkImage                                     srcImage, VkImageLayout                               srcImageLayout, VkImage                                     dstImage, VkImageLayout                               dstImageLayout, uint32_t                                    regionCount, const VkImageResolve*                       pRegions) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkImage                                     srcImage, VkImageLayout                               srcImageLayout, VkImage                                     dstImage, VkImageLayout                               dstImageLayout, uint32_t                                    regionCount, const VkImageResolve*                       pRegions);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdResolveImage"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdResolveImage"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdResolveImage\n");
+        return;
+    }
     return fn(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage2(VkCommandBuffer                             commandBuffer, const VkResolveImageInfo2*                  pResolveImageInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkResolveImageInfo2*                  pResolveImageInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdResolveImage2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdResolveImage2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdResolveImage2\n");
+        return;
+    }
     return fn(commandBuffer, pResolveImageInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage2KHR(VkCommandBuffer                             commandBuffer, const VkResolveImageInfo2*                  pResolveImageInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkResolveImageInfo2*                  pResolveImageInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdResolveImage2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdResolveImage2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdResolveImage2KHR\n");
+        return;
+    }
     return fn(commandBuffer, pResolveImageInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetAlphaToCoverageEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    alphaToCoverageEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    alphaToCoverageEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetAlphaToCoverageEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetAlphaToCoverageEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetAlphaToCoverageEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, alphaToCoverageEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetAlphaToOneEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    alphaToOneEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    alphaToOneEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetAlphaToOneEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetAlphaToOneEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetAlphaToOneEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, alphaToOneEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetAttachmentFeedbackLoopEnableEXT(VkCommandBuffer                             commandBuffer, VkImageAspectFlags                          aspectMask) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkImageAspectFlags                          aspectMask);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetAttachmentFeedbackLoopEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetAttachmentFeedbackLoopEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetAttachmentFeedbackLoopEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, aspectMask);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetBlendConstants(VkCommandBuffer                             commandBuffer, const float                                 blendConstants[4]) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const float                                 blendConstants[4]);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetBlendConstants"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetBlendConstants"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetBlendConstants\n");
+        return;
+    }
     return fn(commandBuffer, blendConstants);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetCheckpointNV(VkCommandBuffer                             commandBuffer, const void*                                 pCheckpointMarker) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const void*                                 pCheckpointMarker);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetCheckpointNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetCheckpointNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetCheckpointNV\n");
+        return;
+    }
     return fn(commandBuffer, pCheckpointMarker);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetCoarseSampleOrderNV(VkCommandBuffer                             commandBuffer, VkCoarseSampleOrderTypeNV                   sampleOrderType, uint32_t                                    customSampleOrderCount, const VkCoarseSampleOrderCustomNV*          pCustomSampleOrders) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkCoarseSampleOrderTypeNV                   sampleOrderType, uint32_t                                    customSampleOrderCount, const VkCoarseSampleOrderCustomNV*          pCustomSampleOrders);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetCoarseSampleOrderNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetCoarseSampleOrderNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetCoarseSampleOrderNV\n");
+        return;
+    }
     return fn(commandBuffer, sampleOrderType, customSampleOrderCount, pCustomSampleOrders);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetColorBlendAdvancedEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    firstAttachment, uint32_t                                    attachmentCount, const VkColorBlendAdvancedEXT*              pColorBlendAdvanced) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstAttachment, uint32_t                                    attachmentCount, const VkColorBlendAdvancedEXT*              pColorBlendAdvanced);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetColorBlendAdvancedEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetColorBlendAdvancedEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetColorBlendAdvancedEXT\n");
+        return;
+    }
     return fn(commandBuffer, firstAttachment, attachmentCount, pColorBlendAdvanced);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetColorBlendEnableEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    firstAttachment, uint32_t                                    attachmentCount, const VkBool32*                             pColorBlendEnables) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstAttachment, uint32_t                                    attachmentCount, const VkBool32*                             pColorBlendEnables);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetColorBlendEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetColorBlendEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetColorBlendEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, firstAttachment, attachmentCount, pColorBlendEnables);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetColorBlendEquationEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    firstAttachment, uint32_t                                    attachmentCount, const VkColorBlendEquationEXT*              pColorBlendEquations) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstAttachment, uint32_t                                    attachmentCount, const VkColorBlendEquationEXT*              pColorBlendEquations);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetColorBlendEquationEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetColorBlendEquationEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetColorBlendEquationEXT\n");
+        return;
+    }
     return fn(commandBuffer, firstAttachment, attachmentCount, pColorBlendEquations);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetColorWriteEnableEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    attachmentCount, const VkBool32*                             pColorWriteEnables) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    attachmentCount, const VkBool32*                             pColorWriteEnables);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetColorWriteEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetColorWriteEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetColorWriteEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, attachmentCount, pColorWriteEnables);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetColorWriteMaskEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    firstAttachment, uint32_t                                    attachmentCount, const VkColorComponentFlags*                pColorWriteMasks) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstAttachment, uint32_t                                    attachmentCount, const VkColorComponentFlags*                pColorWriteMasks);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetColorWriteMaskEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetColorWriteMaskEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetColorWriteMaskEXT\n");
+        return;
+    }
     return fn(commandBuffer, firstAttachment, attachmentCount, pColorWriteMasks);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetConservativeRasterizationModeEXT(VkCommandBuffer                             commandBuffer, VkConservativeRasterizationModeEXT          conservativeRasterizationMode) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkConservativeRasterizationModeEXT          conservativeRasterizationMode);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetConservativeRasterizationModeEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetConservativeRasterizationModeEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetConservativeRasterizationModeEXT\n");
+        return;
+    }
     return fn(commandBuffer, conservativeRasterizationMode);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetCoverageModulationModeNV(VkCommandBuffer                             commandBuffer, VkCoverageModulationModeNV                  coverageModulationMode) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkCoverageModulationModeNV                  coverageModulationMode);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetCoverageModulationModeNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetCoverageModulationModeNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetCoverageModulationModeNV\n");
+        return;
+    }
     return fn(commandBuffer, coverageModulationMode);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetCoverageModulationTableEnableNV(VkCommandBuffer                             commandBuffer, VkBool32                                    coverageModulationTableEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    coverageModulationTableEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetCoverageModulationTableEnableNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetCoverageModulationTableEnableNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetCoverageModulationTableEnableNV\n");
+        return;
+    }
     return fn(commandBuffer, coverageModulationTableEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetCoverageModulationTableNV(VkCommandBuffer                             commandBuffer, uint32_t                                    coverageModulationTableCount, const float*                                pCoverageModulationTable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    coverageModulationTableCount, const float*                                pCoverageModulationTable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetCoverageModulationTableNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetCoverageModulationTableNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetCoverageModulationTableNV\n");
+        return;
+    }
     return fn(commandBuffer, coverageModulationTableCount, pCoverageModulationTable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetCoverageReductionModeNV(VkCommandBuffer                             commandBuffer, VkCoverageReductionModeNV                   coverageReductionMode) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkCoverageReductionModeNV                   coverageReductionMode);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetCoverageReductionModeNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetCoverageReductionModeNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetCoverageReductionModeNV\n");
+        return;
+    }
     return fn(commandBuffer, coverageReductionMode);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetCoverageToColorEnableNV(VkCommandBuffer                             commandBuffer, VkBool32                                    coverageToColorEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    coverageToColorEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetCoverageToColorEnableNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetCoverageToColorEnableNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetCoverageToColorEnableNV\n");
+        return;
+    }
     return fn(commandBuffer, coverageToColorEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetCoverageToColorLocationNV(VkCommandBuffer                             commandBuffer, uint32_t                                    coverageToColorLocation) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    coverageToColorLocation);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetCoverageToColorLocationNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetCoverageToColorLocationNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetCoverageToColorLocationNV\n");
+        return;
+    }
     return fn(commandBuffer, coverageToColorLocation);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetCullMode(VkCommandBuffer                             commandBuffer, VkCullModeFlags                             cullMode) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkCullModeFlags                             cullMode);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetCullMode"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetCullMode"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetCullMode\n");
+        return;
+    }
     return fn(commandBuffer, cullMode);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetCullModeEXT(VkCommandBuffer                             commandBuffer, VkCullModeFlags                             cullMode) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkCullModeFlags                             cullMode);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetCullModeEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetCullModeEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetCullModeEXT\n");
+        return;
+    }
     return fn(commandBuffer, cullMode);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBias(VkCommandBuffer                             commandBuffer, float                                       depthBiasConstantFactor, float                                       depthBiasClamp, float                                       depthBiasSlopeFactor) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, float                                       depthBiasConstantFactor, float                                       depthBiasClamp, float                                       depthBiasSlopeFactor);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthBias"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthBias"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthBias\n");
+        return;
+    }
     return fn(commandBuffer, depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBias2EXT(VkCommandBuffer                             commandBuffer, const VkDepthBiasInfoEXT*                   pDepthBiasInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkDepthBiasInfoEXT*                   pDepthBiasInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthBias2EXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthBias2EXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthBias2EXT\n");
+        return;
+    }
     return fn(commandBuffer, pDepthBiasInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBiasEnable(VkCommandBuffer                             commandBuffer, VkBool32                                    depthBiasEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    depthBiasEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthBiasEnable"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthBiasEnable"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthBiasEnable\n");
+        return;
+    }
     return fn(commandBuffer, depthBiasEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBiasEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    depthBiasEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    depthBiasEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthBiasEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthBiasEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthBiasEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, depthBiasEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBounds(VkCommandBuffer                             commandBuffer, float                                       minDepthBounds, float                                       maxDepthBounds) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, float                                       minDepthBounds, float                                       maxDepthBounds);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthBounds"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthBounds"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthBounds\n");
+        return;
+    }
     return fn(commandBuffer, minDepthBounds, maxDepthBounds);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBoundsTestEnable(VkCommandBuffer                             commandBuffer, VkBool32                                    depthBoundsTestEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    depthBoundsTestEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthBoundsTestEnable"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthBoundsTestEnable"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthBoundsTestEnable\n");
+        return;
+    }
     return fn(commandBuffer, depthBoundsTestEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBoundsTestEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    depthBoundsTestEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    depthBoundsTestEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthBoundsTestEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthBoundsTestEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthBoundsTestEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, depthBoundsTestEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClampEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    depthClampEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    depthClampEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthClampEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthClampEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthClampEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, depthClampEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClipEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    depthClipEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    depthClipEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthClipEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthClipEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthClipEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, depthClipEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClipNegativeOneToOneEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    negativeOneToOne) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    negativeOneToOne);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthClipNegativeOneToOneEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthClipNegativeOneToOneEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthClipNegativeOneToOneEXT\n");
+        return;
+    }
     return fn(commandBuffer, negativeOneToOne);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthCompareOp(VkCommandBuffer                             commandBuffer, VkCompareOp                                 depthCompareOp) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkCompareOp                                 depthCompareOp);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthCompareOp"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthCompareOp"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthCompareOp\n");
+        return;
+    }
     return fn(commandBuffer, depthCompareOp);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthCompareOpEXT(VkCommandBuffer                             commandBuffer, VkCompareOp                                 depthCompareOp) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkCompareOp                                 depthCompareOp);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthCompareOpEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthCompareOpEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthCompareOpEXT\n");
+        return;
+    }
     return fn(commandBuffer, depthCompareOp);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthTestEnable(VkCommandBuffer                             commandBuffer, VkBool32                                    depthTestEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    depthTestEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthTestEnable"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthTestEnable"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthTestEnable\n");
+        return;
+    }
     return fn(commandBuffer, depthTestEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthTestEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    depthTestEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    depthTestEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthTestEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthTestEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthTestEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, depthTestEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthWriteEnable(VkCommandBuffer                             commandBuffer, VkBool32                                    depthWriteEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    depthWriteEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthWriteEnable"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthWriteEnable"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthWriteEnable\n");
+        return;
+    }
     return fn(commandBuffer, depthWriteEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthWriteEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    depthWriteEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    depthWriteEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDepthWriteEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDepthWriteEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDepthWriteEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, depthWriteEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer                             commandBuffer, const VkSetDescriptorBufferOffsetsInfoEXT*  pSetDescriptorBufferOffsetsInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkSetDescriptorBufferOffsetsInfoEXT*  pSetDescriptorBufferOffsetsInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDescriptorBufferOffsets2EXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDescriptorBufferOffsets2EXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDescriptorBufferOffsets2EXT\n");
+        return;
+    }
     return fn(commandBuffer, pSetDescriptorBufferOffsetsInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipelineLayout                            layout, uint32_t                                    firstSet, uint32_t                                    setCount, const uint32_t*                             pBufferIndices, const VkDeviceSize*                         pOffsets) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipelineLayout                            layout, uint32_t                                    firstSet, uint32_t                                    setCount, const uint32_t*                             pBufferIndices, const VkDeviceSize*                         pOffsets);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDescriptorBufferOffsetsEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDescriptorBufferOffsetsEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDescriptorBufferOffsetsEXT\n");
+        return;
+    }
     return fn(commandBuffer, pipelineBindPoint, layout, firstSet, setCount, pBufferIndices, pOffsets);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDeviceMask(VkCommandBuffer                             commandBuffer, uint32_t                                    deviceMask) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    deviceMask);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDeviceMask"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDeviceMask"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDeviceMask\n");
+        return;
+    }
     return fn(commandBuffer, deviceMask);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDeviceMaskKHR(VkCommandBuffer                             commandBuffer, uint32_t                                    deviceMask) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    deviceMask);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDeviceMaskKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDeviceMaskKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDeviceMaskKHR\n");
+        return;
+    }
     return fn(commandBuffer, deviceMask);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDiscardRectangleEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    firstDiscardRectangle, uint32_t                                    discardRectangleCount, const VkRect2D*                             pDiscardRectangles) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstDiscardRectangle, uint32_t                                    discardRectangleCount, const VkRect2D*                             pDiscardRectangles);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDiscardRectangleEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDiscardRectangleEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDiscardRectangleEXT\n");
+        return;
+    }
     return fn(commandBuffer, firstDiscardRectangle, discardRectangleCount, pDiscardRectangles);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDiscardRectangleEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    discardRectangleEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    discardRectangleEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDiscardRectangleEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDiscardRectangleEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDiscardRectangleEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, discardRectangleEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDiscardRectangleModeEXT(VkCommandBuffer                             commandBuffer, VkDiscardRectangleModeEXT                   discardRectangleMode) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkDiscardRectangleModeEXT                   discardRectangleMode);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetDiscardRectangleModeEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetDiscardRectangleModeEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetDiscardRectangleModeEXT\n");
+        return;
+    }
     return fn(commandBuffer, discardRectangleMode);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent(VkCommandBuffer                             commandBuffer, VkEvent                                     event, VkPipelineStageFlags                        stageMask) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkEvent                                     event, VkPipelineStageFlags                        stageMask);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetEvent"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetEvent"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetEvent\n");
+        return;
+    }
     return fn(commandBuffer, event, stageMask);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent2(VkCommandBuffer                             commandBuffer, VkEvent                                     event, const VkDependencyInfo*                     pDependencyInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkEvent                                     event, const VkDependencyInfo*                     pDependencyInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetEvent2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetEvent2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetEvent2\n");
+        return;
+    }
     return fn(commandBuffer, event, pDependencyInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent2KHR(VkCommandBuffer                             commandBuffer, VkEvent                                     event, const VkDependencyInfo*                     pDependencyInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkEvent                                     event, const VkDependencyInfo*                     pDependencyInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetEvent2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetEvent2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetEvent2KHR\n");
+        return;
+    }
     return fn(commandBuffer, event, pDependencyInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetExclusiveScissorEnableNV(VkCommandBuffer                             commandBuffer, uint32_t                                    firstExclusiveScissor, uint32_t                                    exclusiveScissorCount, const VkBool32*                             pExclusiveScissorEnables) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstExclusiveScissor, uint32_t                                    exclusiveScissorCount, const VkBool32*                             pExclusiveScissorEnables);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetExclusiveScissorEnableNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetExclusiveScissorEnableNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetExclusiveScissorEnableNV\n");
+        return;
+    }
     return fn(commandBuffer, firstExclusiveScissor, exclusiveScissorCount, pExclusiveScissorEnables);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetExclusiveScissorNV(VkCommandBuffer                             commandBuffer, uint32_t                                    firstExclusiveScissor, uint32_t                                    exclusiveScissorCount, const VkRect2D*                             pExclusiveScissors) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstExclusiveScissor, uint32_t                                    exclusiveScissorCount, const VkRect2D*                             pExclusiveScissors);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetExclusiveScissorNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetExclusiveScissorNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetExclusiveScissorNV\n");
+        return;
+    }
     return fn(commandBuffer, firstExclusiveScissor, exclusiveScissorCount, pExclusiveScissors);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetExtraPrimitiveOverestimationSizeEXT(VkCommandBuffer                             commandBuffer, float                                       extraPrimitiveOverestimationSize) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, float                                       extraPrimitiveOverestimationSize);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetExtraPrimitiveOverestimationSizeEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetExtraPrimitiveOverestimationSizeEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetExtraPrimitiveOverestimationSizeEXT\n");
+        return;
+    }
     return fn(commandBuffer, extraPrimitiveOverestimationSize);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetFragmentShadingRateEnumNV(VkCommandBuffer                             commandBuffer, VkFragmentShadingRateNV                     shadingRate, const VkFragmentShadingRateCombinerOpKHR    combinerOps[2]) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkFragmentShadingRateNV                     shadingRate, const VkFragmentShadingRateCombinerOpKHR    combinerOps[2]);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetFragmentShadingRateEnumNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetFragmentShadingRateEnumNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetFragmentShadingRateEnumNV\n");
+        return;
+    }
     return fn(commandBuffer, shadingRate, combinerOps);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetFragmentShadingRateKHR(VkCommandBuffer                             commandBuffer, const VkExtent2D*                           pFragmentSize, const VkFragmentShadingRateCombinerOpKHR    combinerOps[2]) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkExtent2D*                           pFragmentSize, const VkFragmentShadingRateCombinerOpKHR    combinerOps[2]);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetFragmentShadingRateKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetFragmentShadingRateKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetFragmentShadingRateKHR\n");
+        return;
+    }
     return fn(commandBuffer, pFragmentSize, combinerOps);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetFrontFace(VkCommandBuffer                             commandBuffer, VkFrontFace                                 frontFace) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkFrontFace                                 frontFace);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetFrontFace"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetFrontFace"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetFrontFace\n");
+        return;
+    }
     return fn(commandBuffer, frontFace);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetFrontFaceEXT(VkCommandBuffer                             commandBuffer, VkFrontFace                                 frontFace) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkFrontFace                                 frontFace);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetFrontFaceEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetFrontFaceEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetFrontFaceEXT\n");
+        return;
+    }
     return fn(commandBuffer, frontFace);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLineRasterizationModeEXT(VkCommandBuffer                             commandBuffer, VkLineRasterizationModeEXT                  lineRasterizationMode) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkLineRasterizationModeEXT                  lineRasterizationMode);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetLineRasterizationModeEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetLineRasterizationModeEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetLineRasterizationModeEXT\n");
+        return;
+    }
     return fn(commandBuffer, lineRasterizationMode);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLineStippleEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    lineStippleFactor, uint16_t                                    lineStipplePattern) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    lineStippleFactor, uint16_t                                    lineStipplePattern);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetLineStippleEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetLineStippleEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetLineStippleEXT\n");
+        return;
+    }
     return fn(commandBuffer, lineStippleFactor, lineStipplePattern);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLineStippleEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    stippledLineEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    stippledLineEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetLineStippleEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetLineStippleEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetLineStippleEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, stippledLineEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLineWidth(VkCommandBuffer                             commandBuffer, float                                       lineWidth) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, float                                       lineWidth);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetLineWidth"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetLineWidth"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetLineWidth\n");
+        return;
+    }
     return fn(commandBuffer, lineWidth);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEXT(VkCommandBuffer                             commandBuffer, VkLogicOp                                   logicOp) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkLogicOp                                   logicOp);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetLogicOpEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetLogicOpEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetLogicOpEXT\n");
+        return;
+    }
     return fn(commandBuffer, logicOp);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    logicOpEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    logicOpEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetLogicOpEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetLogicOpEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetLogicOpEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, logicOpEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPatchControlPointsEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    patchControlPoints) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    patchControlPoints);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetPatchControlPointsEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetPatchControlPointsEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetPatchControlPointsEXT\n");
+        return;
+    }
     return fn(commandBuffer, patchControlPoints);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCmdSetPerformanceMarkerINTEL(VkCommandBuffer                             commandBuffer, const VkPerformanceMarkerInfoINTEL*         pMarkerInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkPerformanceMarkerInfoINTEL*         pMarkerInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetPerformanceMarkerINTEL"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetPerformanceMarkerINTEL"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetPerformanceMarkerINTEL\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(commandBuffer, pMarkerInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCmdSetPerformanceOverrideINTEL(VkCommandBuffer                             commandBuffer, const VkPerformanceOverrideInfoINTEL*       pOverrideInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkPerformanceOverrideInfoINTEL*       pOverrideInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetPerformanceOverrideINTEL"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetPerformanceOverrideINTEL"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetPerformanceOverrideINTEL\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(commandBuffer, pOverrideInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCmdSetPerformanceStreamMarkerINTEL(VkCommandBuffer                             commandBuffer, const VkPerformanceStreamMarkerInfoINTEL*   pMarkerInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkPerformanceStreamMarkerInfoINTEL*   pMarkerInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetPerformanceStreamMarkerINTEL"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetPerformanceStreamMarkerINTEL"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetPerformanceStreamMarkerINTEL\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(commandBuffer, pMarkerInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPolygonModeEXT(VkCommandBuffer                             commandBuffer, VkPolygonMode                               polygonMode) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPolygonMode                               polygonMode);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetPolygonModeEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetPolygonModeEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetPolygonModeEXT\n");
+        return;
+    }
     return fn(commandBuffer, polygonMode);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPrimitiveRestartEnable(VkCommandBuffer                             commandBuffer, VkBool32                                    primitiveRestartEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    primitiveRestartEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetPrimitiveRestartEnable"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetPrimitiveRestartEnable"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetPrimitiveRestartEnable\n");
+        return;
+    }
     return fn(commandBuffer, primitiveRestartEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPrimitiveRestartEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    primitiveRestartEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    primitiveRestartEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetPrimitiveRestartEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetPrimitiveRestartEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetPrimitiveRestartEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, primitiveRestartEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPrimitiveTopology(VkCommandBuffer                             commandBuffer, VkPrimitiveTopology                         primitiveTopology) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPrimitiveTopology                         primitiveTopology);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetPrimitiveTopology"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetPrimitiveTopology"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetPrimitiveTopology\n");
+        return;
+    }
     return fn(commandBuffer, primitiveTopology);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPrimitiveTopologyEXT(VkCommandBuffer                             commandBuffer, VkPrimitiveTopology                         primitiveTopology) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPrimitiveTopology                         primitiveTopology);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetPrimitiveTopologyEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetPrimitiveTopologyEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetPrimitiveTopologyEXT\n");
+        return;
+    }
     return fn(commandBuffer, primitiveTopology);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetProvokingVertexModeEXT(VkCommandBuffer                             commandBuffer, VkProvokingVertexModeEXT                    provokingVertexMode) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkProvokingVertexModeEXT                    provokingVertexMode);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetProvokingVertexModeEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetProvokingVertexModeEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetProvokingVertexModeEXT\n");
+        return;
+    }
     return fn(commandBuffer, provokingVertexMode);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizationSamplesEXT(VkCommandBuffer                             commandBuffer, VkSampleCountFlagBits                       rasterizationSamples) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkSampleCountFlagBits                       rasterizationSamples);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetRasterizationSamplesEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetRasterizationSamplesEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetRasterizationSamplesEXT\n");
+        return;
+    }
     return fn(commandBuffer, rasterizationSamples);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizationStreamEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    rasterizationStream) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    rasterizationStream);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetRasterizationStreamEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetRasterizationStreamEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetRasterizationStreamEXT\n");
+        return;
+    }
     return fn(commandBuffer, rasterizationStream);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizerDiscardEnable(VkCommandBuffer                             commandBuffer, VkBool32                                    rasterizerDiscardEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    rasterizerDiscardEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetRasterizerDiscardEnable"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetRasterizerDiscardEnable"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetRasterizerDiscardEnable\n");
+        return;
+    }
     return fn(commandBuffer, rasterizerDiscardEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizerDiscardEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    rasterizerDiscardEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    rasterizerDiscardEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetRasterizerDiscardEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetRasterizerDiscardEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetRasterizerDiscardEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, rasterizerDiscardEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetRayTracingPipelineStackSizeKHR(VkCommandBuffer                             commandBuffer, uint32_t                                    pipelineStackSize) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    pipelineStackSize);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetRayTracingPipelineStackSizeKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetRayTracingPipelineStackSizeKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetRayTracingPipelineStackSizeKHR\n");
+        return;
+    }
     return fn(commandBuffer, pipelineStackSize);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetRepresentativeFragmentTestEnableNV(VkCommandBuffer                             commandBuffer, VkBool32                                    representativeFragmentTestEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    representativeFragmentTestEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetRepresentativeFragmentTestEnableNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetRepresentativeFragmentTestEnableNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetRepresentativeFragmentTestEnableNV\n");
+        return;
+    }
     return fn(commandBuffer, representativeFragmentTestEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetSampleLocationsEXT(VkCommandBuffer                             commandBuffer, const VkSampleLocationsInfoEXT*             pSampleLocationsInfo) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkSampleLocationsInfoEXT*             pSampleLocationsInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetSampleLocationsEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetSampleLocationsEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetSampleLocationsEXT\n");
+        return;
+    }
     return fn(commandBuffer, pSampleLocationsInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetSampleLocationsEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    sampleLocationsEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    sampleLocationsEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetSampleLocationsEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetSampleLocationsEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetSampleLocationsEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, sampleLocationsEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetSampleMaskEXT(VkCommandBuffer                             commandBuffer, VkSampleCountFlagBits                       samples, const VkSampleMask*                         pSampleMask) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkSampleCountFlagBits                       samples, const VkSampleMask*                         pSampleMask);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetSampleMaskEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetSampleMaskEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetSampleMaskEXT\n");
+        return;
+    }
     return fn(commandBuffer, samples, pSampleMask);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer                             commandBuffer, uint32_t                                    firstScissor, uint32_t                                    scissorCount, const VkRect2D*                             pScissors) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstScissor, uint32_t                                    scissorCount, const VkRect2D*                             pScissors);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetScissor"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetScissor"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetScissor\n");
+        return;
+    }
     return fn(commandBuffer, firstScissor, scissorCount, pScissors);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetScissorWithCount(VkCommandBuffer                             commandBuffer, uint32_t                                    scissorCount, const VkRect2D*                             pScissors) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    scissorCount, const VkRect2D*                             pScissors);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetScissorWithCount"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetScissorWithCount"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetScissorWithCount\n");
+        return;
+    }
     return fn(commandBuffer, scissorCount, pScissors);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetScissorWithCountEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    scissorCount, const VkRect2D*                             pScissors) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    scissorCount, const VkRect2D*                             pScissors);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetScissorWithCountEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetScissorWithCountEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetScissorWithCountEXT\n");
+        return;
+    }
     return fn(commandBuffer, scissorCount, pScissors);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetShadingRateImageEnableNV(VkCommandBuffer                             commandBuffer, VkBool32                                    shadingRateImageEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    shadingRateImageEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetShadingRateImageEnableNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetShadingRateImageEnableNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetShadingRateImageEnableNV\n");
+        return;
+    }
     return fn(commandBuffer, shadingRateImageEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilCompareMask(VkCommandBuffer                             commandBuffer, VkStencilFaceFlags                          faceMask, uint32_t                                    compareMask) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkStencilFaceFlags                          faceMask, uint32_t                                    compareMask);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetStencilCompareMask"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetStencilCompareMask"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetStencilCompareMask\n");
+        return;
+    }
     return fn(commandBuffer, faceMask, compareMask);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilOp(VkCommandBuffer                             commandBuffer, VkStencilFaceFlags                          faceMask, VkStencilOp                                 failOp, VkStencilOp                                 passOp, VkStencilOp                                 depthFailOp, VkCompareOp                                 compareOp) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkStencilFaceFlags                          faceMask, VkStencilOp                                 failOp, VkStencilOp                                 passOp, VkStencilOp                                 depthFailOp, VkCompareOp                                 compareOp);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetStencilOp"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetStencilOp"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetStencilOp\n");
+        return;
+    }
     return fn(commandBuffer, faceMask, failOp, passOp, depthFailOp, compareOp);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilOpEXT(VkCommandBuffer                             commandBuffer, VkStencilFaceFlags                          faceMask, VkStencilOp                                 failOp, VkStencilOp                                 passOp, VkStencilOp                                 depthFailOp, VkCompareOp                                 compareOp) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkStencilFaceFlags                          faceMask, VkStencilOp                                 failOp, VkStencilOp                                 passOp, VkStencilOp                                 depthFailOp, VkCompareOp                                 compareOp);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetStencilOpEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetStencilOpEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetStencilOpEXT\n");
+        return;
+    }
     return fn(commandBuffer, faceMask, failOp, passOp, depthFailOp, compareOp);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilReference(VkCommandBuffer                             commandBuffer, VkStencilFaceFlags                          faceMask, uint32_t                                    reference) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkStencilFaceFlags                          faceMask, uint32_t                                    reference);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetStencilReference"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetStencilReference"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetStencilReference\n");
+        return;
+    }
     return fn(commandBuffer, faceMask, reference);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilTestEnable(VkCommandBuffer                             commandBuffer, VkBool32                                    stencilTestEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    stencilTestEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetStencilTestEnable"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetStencilTestEnable"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetStencilTestEnable\n");
+        return;
+    }
     return fn(commandBuffer, stencilTestEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilTestEnableEXT(VkCommandBuffer                             commandBuffer, VkBool32                                    stencilTestEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    stencilTestEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetStencilTestEnableEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetStencilTestEnableEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetStencilTestEnableEXT\n");
+        return;
+    }
     return fn(commandBuffer, stencilTestEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilWriteMask(VkCommandBuffer                             commandBuffer, VkStencilFaceFlags                          faceMask, uint32_t                                    writeMask) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkStencilFaceFlags                          faceMask, uint32_t                                    writeMask);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetStencilWriteMask"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetStencilWriteMask"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetStencilWriteMask\n");
+        return;
+    }
     return fn(commandBuffer, faceMask, writeMask);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetTessellationDomainOriginEXT(VkCommandBuffer                             commandBuffer, VkTessellationDomainOrigin                  domainOrigin) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkTessellationDomainOrigin                  domainOrigin);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetTessellationDomainOriginEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetTessellationDomainOriginEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetTessellationDomainOriginEXT\n");
+        return;
+    }
     return fn(commandBuffer, domainOrigin);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetVertexInputEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    vertexBindingDescriptionCount, const VkVertexInputBindingDescription2EXT*  pVertexBindingDescriptions, uint32_t                                    vertexAttributeDescriptionCount, const VkVertexInputAttributeDescription2EXT* pVertexAttributeDescriptions) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    vertexBindingDescriptionCount, const VkVertexInputBindingDescription2EXT*  pVertexBindingDescriptions, uint32_t                                    vertexAttributeDescriptionCount, const VkVertexInputAttributeDescription2EXT* pVertexAttributeDescriptions);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetVertexInputEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetVertexInputEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetVertexInputEXT\n");
+        return;
+    }
     return fn(commandBuffer, vertexBindingDescriptionCount, pVertexBindingDescriptions, vertexAttributeDescriptionCount, pVertexAttributeDescriptions);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer                             commandBuffer, uint32_t                                    firstViewport, uint32_t                                    viewportCount, const VkViewport*                           pViewports) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstViewport, uint32_t                                    viewportCount, const VkViewport*                           pViewports);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetViewport"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetViewport"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetViewport\n");
+        return;
+    }
     return fn(commandBuffer, firstViewport, viewportCount, pViewports);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewportShadingRatePaletteNV(VkCommandBuffer                             commandBuffer, uint32_t                                    firstViewport, uint32_t                                    viewportCount, const VkShadingRatePaletteNV*               pShadingRatePalettes) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstViewport, uint32_t                                    viewportCount, const VkShadingRatePaletteNV*               pShadingRatePalettes);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetViewportShadingRatePaletteNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetViewportShadingRatePaletteNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetViewportShadingRatePaletteNV\n");
+        return;
+    }
     return fn(commandBuffer, firstViewport, viewportCount, pShadingRatePalettes);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewportSwizzleNV(VkCommandBuffer                             commandBuffer, uint32_t                                    firstViewport, uint32_t                                    viewportCount, const VkViewportSwizzleNV*                  pViewportSwizzles) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstViewport, uint32_t                                    viewportCount, const VkViewportSwizzleNV*                  pViewportSwizzles);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetViewportSwizzleNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetViewportSwizzleNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetViewportSwizzleNV\n");
+        return;
+    }
     return fn(commandBuffer, firstViewport, viewportCount, pViewportSwizzles);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewportWScalingEnableNV(VkCommandBuffer                             commandBuffer, VkBool32                                    viewportWScalingEnable) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBool32                                    viewportWScalingEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetViewportWScalingEnableNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetViewportWScalingEnableNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetViewportWScalingEnableNV\n");
+        return;
+    }
     return fn(commandBuffer, viewportWScalingEnable);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewportWScalingNV(VkCommandBuffer                             commandBuffer, uint32_t                                    firstViewport, uint32_t                                    viewportCount, const VkViewportWScalingNV*                 pViewportWScalings) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    firstViewport, uint32_t                                    viewportCount, const VkViewportWScalingNV*                 pViewportWScalings);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetViewportWScalingNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetViewportWScalingNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetViewportWScalingNV\n");
+        return;
+    }
     return fn(commandBuffer, firstViewport, viewportCount, pViewportWScalings);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewportWithCount(VkCommandBuffer                             commandBuffer, uint32_t                                    viewportCount, const VkViewport*                           pViewports) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    viewportCount, const VkViewport*                           pViewports);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetViewportWithCount"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetViewportWithCount"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetViewportWithCount\n");
+        return;
+    }
     return fn(commandBuffer, viewportCount, pViewports);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewportWithCountEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    viewportCount, const VkViewport*                           pViewports) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    viewportCount, const VkViewport*                           pViewports);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSetViewportWithCountEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSetViewportWithCountEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSetViewportWithCountEXT\n");
+        return;
+    }
     return fn(commandBuffer, viewportCount, pViewports);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSubpassShadingHUAWEI(VkCommandBuffer                             commandBuffer) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdSubpassShadingHUAWEI"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdSubpassShadingHUAWEI"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdSubpassShadingHUAWEI\n");
+        return;
+    }
     return fn(commandBuffer);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdTraceRaysIndirect2KHR(VkCommandBuffer                             commandBuffer, VkDeviceAddress                             indirectDeviceAddress) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkDeviceAddress                             indirectDeviceAddress);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdTraceRaysIndirect2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdTraceRaysIndirect2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdTraceRaysIndirect2KHR\n");
+        return;
+    }
     return fn(commandBuffer, indirectDeviceAddress);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdTraceRaysIndirectKHR(VkCommandBuffer                             commandBuffer, const VkStridedDeviceAddressRegionKHR*      pRaygenShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pMissShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pHitShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pCallableShaderBindingTable, VkDeviceAddress                             indirectDeviceAddress) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkStridedDeviceAddressRegionKHR*      pRaygenShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pMissShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pHitShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pCallableShaderBindingTable, VkDeviceAddress                             indirectDeviceAddress);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdTraceRaysIndirectKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdTraceRaysIndirectKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdTraceRaysIndirectKHR\n");
+        return;
+    }
     return fn(commandBuffer, pRaygenShaderBindingTable, pMissShaderBindingTable, pHitShaderBindingTable, pCallableShaderBindingTable, indirectDeviceAddress);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdTraceRaysKHR(VkCommandBuffer                             commandBuffer, const VkStridedDeviceAddressRegionKHR*      pRaygenShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pMissShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pHitShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pCallableShaderBindingTable, uint32_t                                    width, uint32_t                                    height, uint32_t                                    depth) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, const VkStridedDeviceAddressRegionKHR*      pRaygenShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pMissShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pHitShaderBindingTable, const VkStridedDeviceAddressRegionKHR*      pCallableShaderBindingTable, uint32_t                                    width, uint32_t                                    height, uint32_t                                    depth);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdTraceRaysKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdTraceRaysKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdTraceRaysKHR\n");
+        return;
+    }
     return fn(commandBuffer, pRaygenShaderBindingTable, pMissShaderBindingTable, pHitShaderBindingTable, pCallableShaderBindingTable, width, height, depth);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdTraceRaysNV(VkCommandBuffer                             commandBuffer, VkBuffer                                    raygenShaderBindingTableBuffer, VkDeviceSize                                raygenShaderBindingOffset, VkBuffer                                    missShaderBindingTableBuffer, VkDeviceSize                                missShaderBindingOffset, VkDeviceSize                                missShaderBindingStride, VkBuffer                                    hitShaderBindingTableBuffer, VkDeviceSize                                hitShaderBindingOffset, VkDeviceSize                                hitShaderBindingStride, VkBuffer                                    callableShaderBindingTableBuffer, VkDeviceSize                                callableShaderBindingOffset, VkDeviceSize                                callableShaderBindingStride, uint32_t                                    width, uint32_t                                    height, uint32_t                                    depth) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    raygenShaderBindingTableBuffer, VkDeviceSize                                raygenShaderBindingOffset, VkBuffer                                    missShaderBindingTableBuffer, VkDeviceSize                                missShaderBindingOffset, VkDeviceSize                                missShaderBindingStride, VkBuffer                                    hitShaderBindingTableBuffer, VkDeviceSize                                hitShaderBindingOffset, VkDeviceSize                                hitShaderBindingStride, VkBuffer                                    callableShaderBindingTableBuffer, VkDeviceSize                                callableShaderBindingOffset, VkDeviceSize                                callableShaderBindingStride, uint32_t                                    width, uint32_t                                    height, uint32_t                                    depth);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdTraceRaysNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdTraceRaysNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdTraceRaysNV\n");
+        return;
+    }
     return fn(commandBuffer, raygenShaderBindingTableBuffer, raygenShaderBindingOffset, missShaderBindingTableBuffer, missShaderBindingOffset, missShaderBindingStride, hitShaderBindingTableBuffer, hitShaderBindingOffset, hitShaderBindingStride, callableShaderBindingTableBuffer, callableShaderBindingOffset, callableShaderBindingStride, width, height, depth);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdUpdateBuffer(VkCommandBuffer                             commandBuffer, VkBuffer                                    dstBuffer, VkDeviceSize                                dstOffset, VkDeviceSize                                dataSize, const void*                                 pData) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkBuffer                                    dstBuffer, VkDeviceSize                                dstOffset, VkDeviceSize                                dataSize, const void*                                 pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdUpdateBuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdUpdateBuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdUpdateBuffer\n");
+        return;
+    }
     return fn(commandBuffer, dstBuffer, dstOffset, dataSize, pData);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdUpdatePipelineIndirectBufferNV(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipeline                                  pipeline) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineBindPoint                         pipelineBindPoint, VkPipeline                                  pipeline);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdUpdatePipelineIndirectBufferNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdUpdatePipelineIndirectBufferNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdUpdatePipelineIndirectBufferNV\n");
+        return;
+    }
     return fn(commandBuffer, pipelineBindPoint, pipeline);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents(VkCommandBuffer                             commandBuffer, uint32_t                                    eventCount, const VkEvent*                              pEvents, VkPipelineStageFlags                        srcStageMask, VkPipelineStageFlags                        dstStageMask, uint32_t                                    memoryBarrierCount, const VkMemoryBarrier*                      pMemoryBarriers, uint32_t                                    bufferMemoryBarrierCount, const VkBufferMemoryBarrier*                pBufferMemoryBarriers, uint32_t                                    imageMemoryBarrierCount, const VkImageMemoryBarrier*                 pImageMemoryBarriers) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    eventCount, const VkEvent*                              pEvents, VkPipelineStageFlags                        srcStageMask, VkPipelineStageFlags                        dstStageMask, uint32_t                                    memoryBarrierCount, const VkMemoryBarrier*                      pMemoryBarriers, uint32_t                                    bufferMemoryBarrierCount, const VkBufferMemoryBarrier*                pBufferMemoryBarriers, uint32_t                                    imageMemoryBarrierCount, const VkImageMemoryBarrier*                 pImageMemoryBarriers);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdWaitEvents"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdWaitEvents"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdWaitEvents\n");
+        return;
+    }
     return fn(commandBuffer, eventCount, pEvents, srcStageMask, dstStageMask, memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount, pBufferMemoryBarriers, imageMemoryBarrierCount, pImageMemoryBarriers);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents2(VkCommandBuffer                             commandBuffer, uint32_t                                    eventCount, const VkEvent*                              pEvents, const VkDependencyInfo*                     pDependencyInfos) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    eventCount, const VkEvent*                              pEvents, const VkDependencyInfo*                     pDependencyInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdWaitEvents2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdWaitEvents2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdWaitEvents2\n");
+        return;
+    }
     return fn(commandBuffer, eventCount, pEvents, pDependencyInfos);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents2KHR(VkCommandBuffer                             commandBuffer, uint32_t                                    eventCount, const VkEvent*                              pEvents, const VkDependencyInfo*                     pDependencyInfos) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    eventCount, const VkEvent*                              pEvents, const VkDependencyInfo*                     pDependencyInfos);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdWaitEvents2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdWaitEvents2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdWaitEvents2KHR\n");
+        return;
+    }
     return fn(commandBuffer, eventCount, pEvents, pDependencyInfos);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer                             commandBuffer, uint32_t                                    accelerationStructureCount, const VkAccelerationStructureKHR*           pAccelerationStructures, VkQueryType                                 queryType, VkQueryPool                                 queryPool, uint32_t                                    firstQuery) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    accelerationStructureCount, const VkAccelerationStructureKHR*           pAccelerationStructures, VkQueryType                                 queryType, VkQueryPool                                 queryPool, uint32_t                                    firstQuery);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdWriteAccelerationStructuresPropertiesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdWriteAccelerationStructuresPropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdWriteAccelerationStructuresPropertiesKHR\n");
+        return;
+    }
     return fn(commandBuffer, accelerationStructureCount, pAccelerationStructures, queryType, queryPool, firstQuery);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteAccelerationStructuresPropertiesNV(VkCommandBuffer                             commandBuffer, uint32_t                                    accelerationStructureCount, const VkAccelerationStructureNV*            pAccelerationStructures, VkQueryType                                 queryType, VkQueryPool                                 queryPool, uint32_t                                    firstQuery) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    accelerationStructureCount, const VkAccelerationStructureNV*            pAccelerationStructures, VkQueryType                                 queryType, VkQueryPool                                 queryPool, uint32_t                                    firstQuery);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdWriteAccelerationStructuresPropertiesNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdWriteAccelerationStructuresPropertiesNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdWriteAccelerationStructuresPropertiesNV\n");
+        return;
+    }
     return fn(commandBuffer, accelerationStructureCount, pAccelerationStructures, queryType, queryPool, firstQuery);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteBufferMarker2AMD(VkCommandBuffer                             commandBuffer, VkPipelineStageFlags2                       stage, VkBuffer                                    dstBuffer, VkDeviceSize                                dstOffset, uint32_t                                    marker) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineStageFlags2                       stage, VkBuffer                                    dstBuffer, VkDeviceSize                                dstOffset, uint32_t                                    marker);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdWriteBufferMarker2AMD"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdWriteBufferMarker2AMD"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdWriteBufferMarker2AMD\n");
+        return;
+    }
     return fn(commandBuffer, stage, dstBuffer, dstOffset, marker);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteBufferMarkerAMD(VkCommandBuffer                             commandBuffer, VkPipelineStageFlagBits                     pipelineStage, VkBuffer                                    dstBuffer, VkDeviceSize                                dstOffset, uint32_t                                    marker) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineStageFlagBits                     pipelineStage, VkBuffer                                    dstBuffer, VkDeviceSize                                dstOffset, uint32_t                                    marker);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdWriteBufferMarkerAMD"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdWriteBufferMarkerAMD"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdWriteBufferMarkerAMD\n");
+        return;
+    }
     return fn(commandBuffer, pipelineStage, dstBuffer, dstOffset, marker);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteMicromapsPropertiesEXT(VkCommandBuffer                             commandBuffer, uint32_t                                    micromapCount, const VkMicromapEXT*                        pMicromaps, VkQueryType                                 queryType, VkQueryPool                                 queryPool, uint32_t                                    firstQuery) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, uint32_t                                    micromapCount, const VkMicromapEXT*                        pMicromaps, VkQueryType                                 queryType, VkQueryPool                                 queryPool, uint32_t                                    firstQuery);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdWriteMicromapsPropertiesEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdWriteMicromapsPropertiesEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdWriteMicromapsPropertiesEXT\n");
+        return;
+    }
     return fn(commandBuffer, micromapCount, pMicromaps, queryType, queryPool, firstQuery);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(VkCommandBuffer                             commandBuffer, VkPipelineStageFlagBits                     pipelineStage, VkQueryPool                                 queryPool, uint32_t                                    query) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineStageFlagBits                     pipelineStage, VkQueryPool                                 queryPool, uint32_t                                    query);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdWriteTimestamp"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdWriteTimestamp"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdWriteTimestamp\n");
+        return;
+    }
     return fn(commandBuffer, pipelineStage, queryPool, query);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp2(VkCommandBuffer                             commandBuffer, VkPipelineStageFlags2                       stage, VkQueryPool                                 queryPool, uint32_t                                    query) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineStageFlags2                       stage, VkQueryPool                                 queryPool, uint32_t                                    query);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdWriteTimestamp2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdWriteTimestamp2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdWriteTimestamp2\n");
+        return;
+    }
     return fn(commandBuffer, stage, queryPool, query);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp2KHR(VkCommandBuffer                             commandBuffer, VkPipelineStageFlags2                       stage, VkQueryPool                                 queryPool, uint32_t                                    query) {
     using Fn = void (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkPipelineStageFlags2                       stage, VkQueryPool                                 queryPool, uint32_t                                    query);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkCmdWriteTimestamp2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkCmdWriteTimestamp2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCmdWriteTimestamp2KHR\n");
+        return;
+    }
     return fn(commandBuffer, stage, queryPool, query);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCompileDeferredNV(VkDevice                                    device, VkPipeline                                  pipeline, uint32_t                                    shader) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPipeline                                  pipeline, uint32_t                                    shader);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCompileDeferredNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCompileDeferredNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCompileDeferredNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pipeline, shader);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCopyAccelerationStructureKHR(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyAccelerationStructureInfoKHR*   pInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyAccelerationStructureInfoKHR*   pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCopyAccelerationStructureKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCopyAccelerationStructureKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCopyAccelerationStructureKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, deferredOperation, pInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCopyAccelerationStructureToMemoryKHR(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyAccelerationStructureToMemoryInfoKHR* pInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyAccelerationStructureToMemoryInfoKHR* pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCopyAccelerationStructureToMemoryKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCopyAccelerationStructureToMemoryKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCopyAccelerationStructureToMemoryKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, deferredOperation, pInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCopyImageToImageEXT(VkDevice                                    device, const VkCopyImageToImageInfoEXT*            pCopyImageToImageInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkCopyImageToImageInfoEXT*            pCopyImageToImageInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCopyImageToImageEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCopyImageToImageEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCopyImageToImageEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCopyImageToImageInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCopyImageToMemoryEXT(VkDevice                                    device, const VkCopyImageToMemoryInfoEXT*           pCopyImageToMemoryInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkCopyImageToMemoryInfoEXT*           pCopyImageToMemoryInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCopyImageToMemoryEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCopyImageToMemoryEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCopyImageToMemoryEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCopyImageToMemoryInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCopyMemoryToAccelerationStructureKHR(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyMemoryToAccelerationStructureInfoKHR* pInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyMemoryToAccelerationStructureInfoKHR* pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCopyMemoryToAccelerationStructureKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCopyMemoryToAccelerationStructureKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCopyMemoryToAccelerationStructureKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, deferredOperation, pInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCopyMemoryToImageEXT(VkDevice                                    device, const VkCopyMemoryToImageInfoEXT*           pCopyMemoryToImageInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkCopyMemoryToImageInfoEXT*           pCopyMemoryToImageInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCopyMemoryToImageEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCopyMemoryToImageEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCopyMemoryToImageEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCopyMemoryToImageInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCopyMemoryToMicromapEXT(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyMemoryToMicromapInfoEXT*        pInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyMemoryToMicromapInfoEXT*        pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCopyMemoryToMicromapEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCopyMemoryToMicromapEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCopyMemoryToMicromapEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, deferredOperation, pInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCopyMicromapEXT(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyMicromapInfoEXT*                pInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyMicromapInfoEXT*                pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCopyMicromapEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCopyMicromapEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCopyMicromapEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, deferredOperation, pInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCopyMicromapToMemoryEXT(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyMicromapToMemoryInfoEXT*        pInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, const VkCopyMicromapToMemoryInfoEXT*        pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCopyMicromapToMemoryEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCopyMicromapToMemoryEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCopyMicromapToMemoryEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, deferredOperation, pInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateAccelerationStructureKHR(VkDevice                                    device, const VkAccelerationStructureCreateInfoKHR* pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkAccelerationStructureKHR*                 pAccelerationStructure) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkAccelerationStructureCreateInfoKHR* pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkAccelerationStructureKHR*                 pAccelerationStructure);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateAccelerationStructureKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateAccelerationStructureKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateAccelerationStructureKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pAccelerationStructure);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateAccelerationStructureNV(VkDevice                                    device, const VkAccelerationStructureCreateInfoNV*  pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkAccelerationStructureNV*                  pAccelerationStructure) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkAccelerationStructureCreateInfoNV*  pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkAccelerationStructureNV*                  pAccelerationStructure);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateAccelerationStructureNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateAccelerationStructureNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateAccelerationStructureNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pAccelerationStructure);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateAndroidSurfaceKHR(VkInstance                                  instance, const VkAndroidSurfaceCreateInfoKHR*        pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSurfaceKHR*                               pSurface) {
     using Fn = VkResult (VKAPI_CALL *)(VkInstance                                  instance, const VkAndroidSurfaceCreateInfoKHR*        pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSurfaceKHR*                               pSurface);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkCreateAndroidSurfaceKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkCreateAndroidSurfaceKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateAndroidSurfaceKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(instance, pCreateInfo, pAllocator, pSurface);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(VkDevice                                    device, const VkBufferCreateInfo*                   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkBuffer*                                   pBuffer) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkBufferCreateInfo*                   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkBuffer*                                   pBuffer);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateBuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateBuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateBuffer\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pBuffer);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(VkDevice                                    device, const VkBufferViewCreateInfo*               pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkBufferView*                               pView) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkBufferViewCreateInfo*               pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkBufferView*                               pView);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateBufferView"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateBufferView"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateBufferView\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pView);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(VkDevice                                    device, const VkCommandPoolCreateInfo*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkCommandPool*                              pCommandPool) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkCommandPoolCreateInfo*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkCommandPool*                              pCommandPool);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateCommandPool"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateCommandPool"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateCommandPool\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pCommandPool);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice                                    device, VkPipelineCache                             pipelineCache, uint32_t                                    createInfoCount, const VkComputePipelineCreateInfo*          pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkPipeline*                                 pPipelines) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPipelineCache                             pipelineCache, uint32_t                                    createInfoCount, const VkComputePipelineCreateInfo*          pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkPipeline*                                 pPipelines);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateComputePipelines"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateComputePipelines"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateComputePipelines\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateCuFunctionNVX(VkDevice                                    device, const VkCuFunctionCreateInfoNVX*            pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkCuFunctionNVX*                            pFunction) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkCuFunctionCreateInfoNVX*            pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkCuFunctionNVX*                            pFunction);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateCuFunctionNVX"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateCuFunctionNVX"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateCuFunctionNVX\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pFunction);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateCuModuleNVX(VkDevice                                    device, const VkCuModuleCreateInfoNVX*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkCuModuleNVX*                              pModule) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkCuModuleCreateInfoNVX*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkCuModuleNVX*                              pModule);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateCuModuleNVX"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateCuModuleNVX"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateCuModuleNVX\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pModule);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateCudaFunctionNV(VkDevice                                    device, const VkCudaFunctionCreateInfoNV*           pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkCudaFunctionNV*                           pFunction) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkCudaFunctionCreateInfoNV*           pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkCudaFunctionNV*                           pFunction);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateCudaFunctionNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateCudaFunctionNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateCudaFunctionNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pFunction);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateCudaModuleNV(VkDevice                                    device, const VkCudaModuleCreateInfoNV*             pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkCudaModuleNV*                             pModule) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkCudaModuleCreateInfoNV*             pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkCudaModuleNV*                             pModule);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateCudaModuleNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateCudaModuleNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateCudaModuleNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pModule);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDebugReportCallbackEXT(VkInstance                                  instance, const VkDebugReportCallbackCreateInfoEXT*   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDebugReportCallbackEXT*                   pCallback) {
     using Fn = VkResult (VKAPI_CALL *)(VkInstance                                  instance, const VkDebugReportCallbackCreateInfoEXT*   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDebugReportCallbackEXT*                   pCallback);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkCreateDebugReportCallbackEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkCreateDebugReportCallbackEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateDebugReportCallbackEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(instance, pCreateInfo, pAllocator, pCallback);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDebugUtilsMessengerEXT(VkInstance                                  instance, const VkDebugUtilsMessengerCreateInfoEXT*   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDebugUtilsMessengerEXT*                   pMessenger) {
     using Fn = VkResult (VKAPI_CALL *)(VkInstance                                  instance, const VkDebugUtilsMessengerCreateInfoEXT*   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDebugUtilsMessengerEXT*                   pMessenger);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkCreateDebugUtilsMessengerEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkCreateDebugUtilsMessengerEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateDebugUtilsMessengerEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(instance, pCreateInfo, pAllocator, pMessenger);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDeferredOperationKHR(VkDevice                                    device, const VkAllocationCallbacks*                pAllocator, VkDeferredOperationKHR*                     pDeferredOperation) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkAllocationCallbacks*                pAllocator, VkDeferredOperationKHR*                     pDeferredOperation);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateDeferredOperationKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateDeferredOperationKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateDeferredOperationKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pAllocator, pDeferredOperation);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(VkDevice                                    device, const VkDescriptorPoolCreateInfo*           pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDescriptorPool*                           pDescriptorPool) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkDescriptorPoolCreateInfo*           pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDescriptorPool*                           pDescriptorPool);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateDescriptorPool"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateDescriptorPool"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateDescriptorPool\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pDescriptorPool);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(VkDevice                                    device, const VkDescriptorSetLayoutCreateInfo*      pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDescriptorSetLayout*                      pSetLayout) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkDescriptorSetLayoutCreateInfo*      pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDescriptorSetLayout*                      pSetLayout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateDescriptorSetLayout"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateDescriptorSetLayout"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateDescriptorSetLayout\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pSetLayout);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(VkDevice                                    device, const VkDescriptorUpdateTemplateCreateInfo* pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDescriptorUpdateTemplate*                 pDescriptorUpdateTemplate) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkDescriptorUpdateTemplateCreateInfo* pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDescriptorUpdateTemplate*                 pDescriptorUpdateTemplate);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateDescriptorUpdateTemplate"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateDescriptorUpdateTemplate"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateDescriptorUpdateTemplate\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pDescriptorUpdateTemplate);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplateKHR(VkDevice                                    device, const VkDescriptorUpdateTemplateCreateInfo* pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDescriptorUpdateTemplate*                 pDescriptorUpdateTemplate) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkDescriptorUpdateTemplateCreateInfo* pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDescriptorUpdateTemplate*                 pDescriptorUpdateTemplate);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateDescriptorUpdateTemplateKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateDescriptorUpdateTemplateKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateDescriptorUpdateTemplateKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pDescriptorUpdateTemplate);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice                            physicalDevice, const VkDeviceCreateInfo*                   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDevice*                                   pDevice) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkDeviceCreateInfo*                   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDevice*                                   pDevice);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkCreateDevice"));
-    return fn(physicalDevice, pCreateInfo, pAllocator, pDevice);
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkCreateDevice"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateDevice\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkResult rc = fn(physicalDevice, pCreateInfo, pAllocator, pDevice);
+    if (rc == VK_SUCCESS && pDevice != nullptr) {
+        register_device(*pDevice);
+        ensure_gdpa();
+        if (g_gdpa == nullptr) {
+            auto gipa = backend_gipa();
+            if (gipa != nullptr) g_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(g_instance, "vkGetDeviceProcAddr"));
+        }
+    }
+    return rc;
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDisplayModeKHR(VkPhysicalDevice                            physicalDevice, VkDisplayKHR                                display, const VkDisplayModeCreateInfoKHR*           pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDisplayModeKHR*                           pMode) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkDisplayKHR                                display, const VkDisplayModeCreateInfoKHR*           pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkDisplayModeKHR*                           pMode);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkCreateDisplayModeKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkCreateDisplayModeKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateDisplayModeKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, display, pCreateInfo, pAllocator, pMode);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDisplayPlaneSurfaceKHR(VkInstance                                  instance, const VkDisplaySurfaceCreateInfoKHR*        pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSurfaceKHR*                               pSurface) {
     using Fn = VkResult (VKAPI_CALL *)(VkInstance                                  instance, const VkDisplaySurfaceCreateInfoKHR*        pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSurfaceKHR*                               pSurface);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkCreateDisplayPlaneSurfaceKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkCreateDisplayPlaneSurfaceKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateDisplayPlaneSurfaceKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(instance, pCreateInfo, pAllocator, pSurface);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateEvent(VkDevice                                    device, const VkEventCreateInfo*                    pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkEvent*                                    pEvent) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkEventCreateInfo*                    pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkEvent*                                    pEvent);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateEvent"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateEvent"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateEvent\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pEvent);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFence(VkDevice                                    device, const VkFenceCreateInfo*                    pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkFence*                                    pFence) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkFenceCreateInfo*                    pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkFence*                                    pFence);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateFence"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateFence"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateFence\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pFence);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(VkDevice                                    device, const VkFramebufferCreateInfo*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkFramebuffer*                              pFramebuffer) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkFramebufferCreateInfo*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkFramebuffer*                              pFramebuffer);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateFramebuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateFramebuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateFramebuffer\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pFramebuffer);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice                                    device, VkPipelineCache                             pipelineCache, uint32_t                                    createInfoCount, const VkGraphicsPipelineCreateInfo*         pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkPipeline*                                 pPipelines) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPipelineCache                             pipelineCache, uint32_t                                    createInfoCount, const VkGraphicsPipelineCreateInfo*         pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkPipeline*                                 pPipelines);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateGraphicsPipelines"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateGraphicsPipelines"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateGraphicsPipelines\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateHeadlessSurfaceEXT(VkInstance                                  instance, const VkHeadlessSurfaceCreateInfoEXT*       pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSurfaceKHR*                               pSurface) {
     using Fn = VkResult (VKAPI_CALL *)(VkInstance                                  instance, const VkHeadlessSurfaceCreateInfoEXT*       pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSurfaceKHR*                               pSurface);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkCreateHeadlessSurfaceEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkCreateHeadlessSurfaceEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateHeadlessSurfaceEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(instance, pCreateInfo, pAllocator, pSurface);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice                                    device, const VkImageCreateInfo*                    pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkImage*                                    pImage) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkImageCreateInfo*                    pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkImage*                                    pImage);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateImage"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateImage"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateImage\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pImage);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateImageView(VkDevice                                    device, const VkImageViewCreateInfo*                pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkImageView*                                pView) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkImageViewCreateInfo*                pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkImageView*                                pView);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateImageView"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateImageView"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateImageView\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pView);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateIndirectCommandsLayoutNV(VkDevice                                    device, const VkIndirectCommandsLayoutCreateInfoNV* pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkIndirectCommandsLayoutNV*                 pIndirectCommandsLayout) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkIndirectCommandsLayoutCreateInfoNV* pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkIndirectCommandsLayoutNV*                 pIndirectCommandsLayout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateIndirectCommandsLayoutNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateIndirectCommandsLayoutNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateIndirectCommandsLayoutNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pIndirectCommandsLayout);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo*                 pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkInstance*                                 pInstance) {
     using Fn = VkResult (VKAPI_CALL *)(const VkInstanceCreateInfo*                 pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkInstance*                                 pInstance);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(pInstance), "vkCreateInstance"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkCreateInstance"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateInstance\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkResult rc = fn(pCreateInfo, pAllocator, pInstance);
-    if (rc == VK_SUCCESS && pInstance != nullptr) g_instance = *pInstance;
+    if (rc == VK_SUCCESS && pInstance != nullptr) register_instance(*pInstance);
     return rc;
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateMicromapEXT(VkDevice                                    device, const VkMicromapCreateInfoEXT*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkMicromapEXT*                              pMicromap) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkMicromapCreateInfoEXT*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkMicromapEXT*                              pMicromap);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateMicromapEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateMicromapEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateMicromapEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pMicromap);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateOpticalFlowSessionNV(VkDevice                                    device, const VkOpticalFlowSessionCreateInfoNV*     pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkOpticalFlowSessionNV*                     pSession) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkOpticalFlowSessionCreateInfoNV*     pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkOpticalFlowSessionNV*                     pSession);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateOpticalFlowSessionNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateOpticalFlowSessionNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateOpticalFlowSessionNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pSession);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(VkDevice                                    device, const VkPipelineCacheCreateInfo*            pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkPipelineCache*                            pPipelineCache) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkPipelineCacheCreateInfo*            pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkPipelineCache*                            pPipelineCache);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreatePipelineCache"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreatePipelineCache"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreatePipelineCache\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pPipelineCache);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(VkDevice                                    device, const VkPipelineLayoutCreateInfo*           pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkPipelineLayout*                           pPipelineLayout) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkPipelineLayoutCreateInfo*           pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkPipelineLayout*                           pPipelineLayout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreatePipelineLayout"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreatePipelineLayout"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreatePipelineLayout\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pPipelineLayout);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePrivateDataSlot(VkDevice                                    device, const VkPrivateDataSlotCreateInfo*          pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkPrivateDataSlot*                          pPrivateDataSlot) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkPrivateDataSlotCreateInfo*          pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkPrivateDataSlot*                          pPrivateDataSlot);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreatePrivateDataSlot"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreatePrivateDataSlot"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreatePrivateDataSlot\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pPrivateDataSlot);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePrivateDataSlotEXT(VkDevice                                    device, const VkPrivateDataSlotCreateInfo*          pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkPrivateDataSlot*                          pPrivateDataSlot) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkPrivateDataSlotCreateInfo*          pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkPrivateDataSlot*                          pPrivateDataSlot);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreatePrivateDataSlotEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreatePrivateDataSlotEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreatePrivateDataSlotEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pPrivateDataSlot);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice                                    device, const VkQueryPoolCreateInfo*                pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkQueryPool*                                pQueryPool) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkQueryPoolCreateInfo*                pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkQueryPool*                                pQueryPool);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateQueryPool"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateQueryPool"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateQueryPool\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pQueryPool);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRayTracingPipelinesKHR(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, VkPipelineCache                             pipelineCache, uint32_t                                    createInfoCount, const VkRayTracingPipelineCreateInfoKHR*    pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkPipeline*                                 pPipelines) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      deferredOperation, VkPipelineCache                             pipelineCache, uint32_t                                    createInfoCount, const VkRayTracingPipelineCreateInfoKHR*    pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkPipeline*                                 pPipelines);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateRayTracingPipelinesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateRayTracingPipelinesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateRayTracingPipelinesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, deferredOperation, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRayTracingPipelinesNV(VkDevice                                    device, VkPipelineCache                             pipelineCache, uint32_t                                    createInfoCount, const VkRayTracingPipelineCreateInfoNV*     pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkPipeline*                                 pPipelines) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPipelineCache                             pipelineCache, uint32_t                                    createInfoCount, const VkRayTracingPipelineCreateInfoNV*     pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkPipeline*                                 pPipelines);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateRayTracingPipelinesNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateRayTracingPipelinesNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateRayTracingPipelinesNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(VkDevice                                    device, const VkRenderPassCreateInfo*               pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkRenderPass*                               pRenderPass) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkRenderPassCreateInfo*               pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkRenderPass*                               pRenderPass);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateRenderPass"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateRenderPass"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateRenderPass\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pRenderPass);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(VkDevice                                    device, const VkRenderPassCreateInfo2*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkRenderPass*                               pRenderPass) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkRenderPassCreateInfo2*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkRenderPass*                               pRenderPass);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateRenderPass2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateRenderPass2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateRenderPass2\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pRenderPass);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2KHR(VkDevice                                    device, const VkRenderPassCreateInfo2*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkRenderPass*                               pRenderPass) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkRenderPassCreateInfo2*              pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkRenderPass*                               pRenderPass);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateRenderPass2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateRenderPass2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateRenderPass2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pRenderPass);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSampler(VkDevice                                    device, const VkSamplerCreateInfo*                  pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSampler*                                  pSampler) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkSamplerCreateInfo*                  pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSampler*                                  pSampler);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateSampler"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateSampler"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateSampler\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pSampler);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversion(VkDevice                                    device, const VkSamplerYcbcrConversionCreateInfo*   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSamplerYcbcrConversion*                   pYcbcrConversion) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkSamplerYcbcrConversionCreateInfo*   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSamplerYcbcrConversion*                   pYcbcrConversion);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateSamplerYcbcrConversion"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateSamplerYcbcrConversion"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateSamplerYcbcrConversion\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pYcbcrConversion);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversionKHR(VkDevice                                    device, const VkSamplerYcbcrConversionCreateInfo*   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSamplerYcbcrConversion*                   pYcbcrConversion) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkSamplerYcbcrConversionCreateInfo*   pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSamplerYcbcrConversion*                   pYcbcrConversion);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateSamplerYcbcrConversionKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateSamplerYcbcrConversionKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateSamplerYcbcrConversionKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pYcbcrConversion);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSemaphore(VkDevice                                    device, const VkSemaphoreCreateInfo*                pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSemaphore*                                pSemaphore) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkSemaphoreCreateInfo*                pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSemaphore*                                pSemaphore);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateSemaphore"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateSemaphore"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateSemaphore\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pSemaphore);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(VkDevice                                    device, const VkShaderModuleCreateInfo*             pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkShaderModule*                             pShaderModule) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkShaderModuleCreateInfo*             pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkShaderModule*                             pShaderModule);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateShaderModule"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateShaderModule"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateShaderModule\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pShaderModule);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateShadersEXT(VkDevice                                    device, uint32_t                                    createInfoCount, const VkShaderCreateInfoEXT*                pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkShaderEXT*                                pShaders) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    createInfoCount, const VkShaderCreateInfoEXT*                pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkShaderEXT*                                pShaders);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateShadersEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateShadersEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateShadersEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, createInfoCount, pCreateInfos, pAllocator, pShaders);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSharedSwapchainsKHR(VkDevice                                    device, uint32_t                                    swapchainCount, const VkSwapchainCreateInfoKHR*             pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkSwapchainKHR*                             pSwapchains) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    swapchainCount, const VkSwapchainCreateInfoKHR*             pCreateInfos, const VkAllocationCallbacks*                pAllocator, VkSwapchainKHR*                             pSwapchains);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateSharedSwapchainsKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateSharedSwapchainsKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateSharedSwapchainsKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, swapchainCount, pCreateInfos, pAllocator, pSwapchains);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice                                    device, const VkSwapchainCreateInfoKHR*             pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSwapchainKHR*                             pSwapchain) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkSwapchainCreateInfoKHR*             pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkSwapchainKHR*                             pSwapchain);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateSwapchainKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateSwapchainKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateSwapchainKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pSwapchain);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateValidationCacheEXT(VkDevice                                    device, const VkValidationCacheCreateInfoEXT*       pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkValidationCacheEXT*                       pValidationCache) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkValidationCacheCreateInfoEXT*       pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkValidationCacheEXT*                       pValidationCache);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateValidationCacheEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateValidationCacheEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateValidationCacheEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pValidationCache);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateVideoSessionKHR(VkDevice                                    device, const VkVideoSessionCreateInfoKHR*          pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkVideoSessionKHR*                          pVideoSession) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkVideoSessionCreateInfoKHR*          pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkVideoSessionKHR*                          pVideoSession);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateVideoSessionKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateVideoSessionKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateVideoSessionKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pVideoSession);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateVideoSessionParametersKHR(VkDevice                                    device, const VkVideoSessionParametersCreateInfoKHR* pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkVideoSessionParametersKHR*                pVideoSessionParameters) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkVideoSessionParametersCreateInfoKHR* pCreateInfo, const VkAllocationCallbacks*                pAllocator, VkVideoSessionParametersKHR*                pVideoSessionParameters);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkCreateVideoSessionParametersKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkCreateVideoSessionParametersKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkCreateVideoSessionParametersKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pCreateInfo, pAllocator, pVideoSessionParameters);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkDebugMarkerSetObjectNameEXT(VkDevice                                    device, const VkDebugMarkerObjectNameInfoEXT*       pNameInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkDebugMarkerObjectNameInfoEXT*       pNameInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDebugMarkerSetObjectNameEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDebugMarkerSetObjectNameEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDebugMarkerSetObjectNameEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pNameInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkDebugMarkerSetObjectTagEXT(VkDevice                                    device, const VkDebugMarkerObjectTagInfoEXT*        pTagInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkDebugMarkerObjectTagInfoEXT*        pTagInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDebugMarkerSetObjectTagEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDebugMarkerSetObjectTagEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDebugMarkerSetObjectTagEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pTagInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDebugReportMessageEXT(VkInstance                                  instance, VkDebugReportFlagsEXT                       flags, VkDebugReportObjectTypeEXT                  objectType, uint64_t                                    object, size_t                                      location, int32_t                                     messageCode, const char*                                 pLayerPrefix, const char*                                 pMessage) {
     using Fn = void (VKAPI_CALL *)(VkInstance                                  instance, VkDebugReportFlagsEXT                       flags, VkDebugReportObjectTypeEXT                  objectType, uint64_t                                    object, size_t                                      location, int32_t                                     messageCode, const char*                                 pLayerPrefix, const char*                                 pMessage);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkDebugReportMessageEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkDebugReportMessageEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDebugReportMessageEXT\n");
+        return;
+    }
     return fn(instance, flags, objectType, object, location, messageCode, pLayerPrefix, pMessage);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkDeferredOperationJoinKHR(VkDevice                                    device, VkDeferredOperationKHR                      operation) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      operation);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDeferredOperationJoinKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDeferredOperationJoinKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDeferredOperationJoinKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, operation);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyAccelerationStructureKHR(VkDevice                                    device, VkAccelerationStructureKHR                  accelerationStructure, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkAccelerationStructureKHR                  accelerationStructure, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyAccelerationStructureKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyAccelerationStructureKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyAccelerationStructureKHR\n");
+        return;
+    }
     return fn(device, accelerationStructure, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyAccelerationStructureNV(VkDevice                                    device, VkAccelerationStructureNV                   accelerationStructure, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkAccelerationStructureNV                   accelerationStructure, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyAccelerationStructureNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyAccelerationStructureNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyAccelerationStructureNV\n");
+        return;
+    }
     return fn(device, accelerationStructure, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice                                    device, VkBuffer                                    buffer, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkBuffer                                    buffer, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyBuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyBuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyBuffer\n");
+        return;
+    }
     return fn(device, buffer, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyBufferView(VkDevice                                    device, VkBufferView                                bufferView, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkBufferView                                bufferView, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyBufferView"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyBufferView"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyBufferView\n");
+        return;
+    }
     return fn(device, bufferView, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyCommandPool(VkDevice                                    device, VkCommandPool                               commandPool, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkCommandPool                               commandPool, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyCommandPool"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyCommandPool"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyCommandPool\n");
+        return;
+    }
     return fn(device, commandPool, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyCuFunctionNVX(VkDevice                                    device, VkCuFunctionNVX                             function, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkCuFunctionNVX                             function, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyCuFunctionNVX"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyCuFunctionNVX"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyCuFunctionNVX\n");
+        return;
+    }
     return fn(device, function, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyCuModuleNVX(VkDevice                                    device, VkCuModuleNVX                               module, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkCuModuleNVX                               module, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyCuModuleNVX"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyCuModuleNVX"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyCuModuleNVX\n");
+        return;
+    }
     return fn(device, module, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyCudaFunctionNV(VkDevice                                    device, VkCudaFunctionNV                            function, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkCudaFunctionNV                            function, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyCudaFunctionNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyCudaFunctionNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyCudaFunctionNV\n");
+        return;
+    }
     return fn(device, function, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyCudaModuleNV(VkDevice                                    device, VkCudaModuleNV                              module, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkCudaModuleNV                              module, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyCudaModuleNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyCudaModuleNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyCudaModuleNV\n");
+        return;
+    }
     return fn(device, module, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDebugReportCallbackEXT(VkInstance                                  instance, VkDebugReportCallbackEXT                    callback, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkInstance                                  instance, VkDebugReportCallbackEXT                    callback, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkDestroyDebugReportCallbackEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkDestroyDebugReportCallbackEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyDebugReportCallbackEXT\n");
+        return;
+    }
     return fn(instance, callback, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDebugUtilsMessengerEXT(VkInstance                                  instance, VkDebugUtilsMessengerEXT                    messenger, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkInstance                                  instance, VkDebugUtilsMessengerEXT                    messenger, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkDestroyDebugUtilsMessengerEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkDestroyDebugUtilsMessengerEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyDebugUtilsMessengerEXT\n");
+        return;
+    }
     return fn(instance, messenger, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDeferredOperationKHR(VkDevice                                    device, VkDeferredOperationKHR                      operation, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      operation, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyDeferredOperationKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyDeferredOperationKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyDeferredOperationKHR\n");
+        return;
+    }
     return fn(device, operation, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorPool(VkDevice                                    device, VkDescriptorPool                            descriptorPool, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDescriptorPool                            descriptorPool, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyDescriptorPool"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyDescriptorPool"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyDescriptorPool\n");
+        return;
+    }
     return fn(device, descriptorPool, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorSetLayout(VkDevice                                    device, VkDescriptorSetLayout                       descriptorSetLayout, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDescriptorSetLayout                       descriptorSetLayout, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyDescriptorSetLayout"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyDescriptorSetLayout"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyDescriptorSetLayout\n");
+        return;
+    }
     return fn(device, descriptorSetLayout, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorUpdateTemplate(VkDevice                                    device, VkDescriptorUpdateTemplate                  descriptorUpdateTemplate, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDescriptorUpdateTemplate                  descriptorUpdateTemplate, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyDescriptorUpdateTemplate"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyDescriptorUpdateTemplate"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyDescriptorUpdateTemplate\n");
+        return;
+    }
     return fn(device, descriptorUpdateTemplate, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorUpdateTemplateKHR(VkDevice                                    device, VkDescriptorUpdateTemplate                  descriptorUpdateTemplate, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDescriptorUpdateTemplate                  descriptorUpdateTemplate, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyDescriptorUpdateTemplateKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyDescriptorUpdateTemplateKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyDescriptorUpdateTemplateKHR\n");
+        return;
+    }
     return fn(device, descriptorUpdateTemplate, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice                                    device, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyDevice"));
-    return fn(device, pAllocator);
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyDevice"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyDevice\n");
+        return;
+    }
+    fn(device, pAllocator);
+    unregister_device(device);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyEvent(VkDevice                                    device, VkEvent                                     event, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkEvent                                     event, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyEvent"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyEvent"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyEvent\n");
+        return;
+    }
     return fn(device, event, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyFence(VkDevice                                    device, VkFence                                     fence, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkFence                                     fence, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyFence"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyFence"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyFence\n");
+        return;
+    }
     return fn(device, fence, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(VkDevice                                    device, VkFramebuffer                               framebuffer, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkFramebuffer                               framebuffer, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyFramebuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyFramebuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyFramebuffer\n");
+        return;
+    }
     return fn(device, framebuffer, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice                                    device, VkImage                                     image, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkImage                                     image, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyImage"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyImage"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyImage\n");
+        return;
+    }
     return fn(device, image, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyImageView(VkDevice                                    device, VkImageView                                 imageView, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkImageView                                 imageView, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyImageView"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyImageView"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyImageView\n");
+        return;
+    }
     return fn(device, imageView, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyIndirectCommandsLayoutNV(VkDevice                                    device, VkIndirectCommandsLayoutNV                  indirectCommandsLayout, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkIndirectCommandsLayoutNV                  indirectCommandsLayout, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyIndirectCommandsLayoutNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyIndirectCommandsLayoutNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyIndirectCommandsLayoutNV\n");
+        return;
+    }
     return fn(device, indirectCommandsLayout, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance                                  instance, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkInstance                                  instance, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkDestroyInstance"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkDestroyInstance"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyInstance\n");
+        return;
+    }
     fn(instance, pAllocator);
-    // Keep the last handle: MNN destroys probe instances before the session
-    // creation, and GIPA lookups still need an instance.
+    unregister_instance(instance);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyMicromapEXT(VkDevice                                    device, VkMicromapEXT                               micromap, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkMicromapEXT                               micromap, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyMicromapEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyMicromapEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyMicromapEXT\n");
+        return;
+    }
     return fn(device, micromap, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyOpticalFlowSessionNV(VkDevice                                    device, VkOpticalFlowSessionNV                      session, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkOpticalFlowSessionNV                      session, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyOpticalFlowSessionNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyOpticalFlowSessionNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyOpticalFlowSessionNV\n");
+        return;
+    }
     return fn(device, session, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPipeline(VkDevice                                    device, VkPipeline                                  pipeline, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkPipeline                                  pipeline, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyPipeline"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyPipeline"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyPipeline\n");
+        return;
+    }
     return fn(device, pipeline, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineCache(VkDevice                                    device, VkPipelineCache                             pipelineCache, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkPipelineCache                             pipelineCache, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyPipelineCache"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyPipelineCache"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyPipelineCache\n");
+        return;
+    }
     return fn(device, pipelineCache, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineLayout(VkDevice                                    device, VkPipelineLayout                            pipelineLayout, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkPipelineLayout                            pipelineLayout, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyPipelineLayout"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyPipelineLayout"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyPipelineLayout\n");
+        return;
+    }
     return fn(device, pipelineLayout, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPrivateDataSlot(VkDevice                                    device, VkPrivateDataSlot                           privateDataSlot, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkPrivateDataSlot                           privateDataSlot, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyPrivateDataSlot"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyPrivateDataSlot"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyPrivateDataSlot\n");
+        return;
+    }
     return fn(device, privateDataSlot, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPrivateDataSlotEXT(VkDevice                                    device, VkPrivateDataSlot                           privateDataSlot, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkPrivateDataSlot                           privateDataSlot, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyPrivateDataSlotEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyPrivateDataSlotEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyPrivateDataSlotEXT\n");
+        return;
+    }
     return fn(device, privateDataSlot, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyQueryPool(VkDevice                                    device, VkQueryPool                                 queryPool, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkQueryPool                                 queryPool, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyQueryPool"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyQueryPool"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyQueryPool\n");
+        return;
+    }
     return fn(device, queryPool, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(VkDevice                                    device, VkRenderPass                                renderPass, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkRenderPass                                renderPass, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyRenderPass"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyRenderPass"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyRenderPass\n");
+        return;
+    }
     return fn(device, renderPass, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroySampler(VkDevice                                    device, VkSampler                                   sampler, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkSampler                                   sampler, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroySampler"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroySampler"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroySampler\n");
+        return;
+    }
     return fn(device, sampler, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroySamplerYcbcrConversion(VkDevice                                    device, VkSamplerYcbcrConversion                    ycbcrConversion, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkSamplerYcbcrConversion                    ycbcrConversion, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroySamplerYcbcrConversion"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroySamplerYcbcrConversion"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroySamplerYcbcrConversion\n");
+        return;
+    }
     return fn(device, ycbcrConversion, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroySamplerYcbcrConversionKHR(VkDevice                                    device, VkSamplerYcbcrConversion                    ycbcrConversion, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkSamplerYcbcrConversion                    ycbcrConversion, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroySamplerYcbcrConversionKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroySamplerYcbcrConversionKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroySamplerYcbcrConversionKHR\n");
+        return;
+    }
     return fn(device, ycbcrConversion, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroySemaphore(VkDevice                                    device, VkSemaphore                                 semaphore, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkSemaphore                                 semaphore, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroySemaphore"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroySemaphore"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroySemaphore\n");
+        return;
+    }
     return fn(device, semaphore, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyShaderEXT(VkDevice                                    device, VkShaderEXT                                 shader, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkShaderEXT                                 shader, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyShaderEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyShaderEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyShaderEXT\n");
+        return;
+    }
     return fn(device, shader, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyShaderModule(VkDevice                                    device, VkShaderModule                              shaderModule, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkShaderModule                              shaderModule, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyShaderModule"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyShaderModule"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyShaderModule\n");
+        return;
+    }
     return fn(device, shaderModule, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroySurfaceKHR(VkInstance                                  instance, VkSurfaceKHR                                surface, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkInstance                                  instance, VkSurfaceKHR                                surface, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkDestroySurfaceKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkDestroySurfaceKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroySurfaceKHR\n");
+        return;
+    }
     return fn(instance, surface, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroySwapchainKHR(VkDevice                                    device, VkSwapchainKHR                              swapchain, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroySwapchainKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroySwapchainKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroySwapchainKHR\n");
+        return;
+    }
     return fn(device, swapchain, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyValidationCacheEXT(VkDevice                                    device, VkValidationCacheEXT                        validationCache, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkValidationCacheEXT                        validationCache, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyValidationCacheEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyValidationCacheEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyValidationCacheEXT\n");
+        return;
+    }
     return fn(device, validationCache, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyVideoSessionKHR(VkDevice                                    device, VkVideoSessionKHR                           videoSession, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkVideoSessionKHR                           videoSession, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyVideoSessionKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyVideoSessionKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyVideoSessionKHR\n");
+        return;
+    }
     return fn(device, videoSession, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyVideoSessionParametersKHR(VkDevice                                    device, VkVideoSessionParametersKHR                 videoSessionParameters, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkVideoSessionParametersKHR                 videoSessionParameters, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDestroyVideoSessionParametersKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDestroyVideoSessionParametersKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDestroyVideoSessionParametersKHR\n");
+        return;
+    }
     return fn(device, videoSessionParameters, pAllocator);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice                                    device) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDeviceWaitIdle"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDeviceWaitIdle"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDeviceWaitIdle\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkDisplayPowerControlEXT(VkDevice                                    device, VkDisplayKHR                                display, const VkDisplayPowerInfoEXT*                pDisplayPowerInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDisplayKHR                                display, const VkDisplayPowerInfoEXT*                pDisplayPowerInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkDisplayPowerControlEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkDisplayPowerControlEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkDisplayPowerControlEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, display, pDisplayPowerInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer                             commandBuffer) {
     using Fn = VkResult (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkEndCommandBuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkEndCommandBuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkEndCommandBuffer\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(commandBuffer);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(VkPhysicalDevice                            physicalDevice, const char*                                 pLayerName, uint32_t*                                   pPropertyCount, VkExtensionProperties*                      pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const char*                                 pLayerName, uint32_t*                                   pPropertyCount, VkExtensionProperties*                      pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkEnumerateDeviceExtensionProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkEnumerateDeviceExtensionProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkEnumerateDeviceExtensionProperties\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pLayerName, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceLayerProperties(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkLayerProperties*                          pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkLayerProperties*                          pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkEnumerateDeviceLayerProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkEnumerateDeviceLayerProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkEnumerateDeviceLayerProperties\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char*                                 pLayerName, uint32_t*                                   pPropertyCount, VkExtensionProperties*                      pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(const char*                                 pLayerName, uint32_t*                                   pPropertyCount, VkExtensionProperties*                      pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(pProperties), "vkEnumerateInstanceExtensionProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkEnumerateInstanceExtensionProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkEnumerateInstanceExtensionProperties\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(pLayerName, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t*                                   pPropertyCount, VkLayerProperties*                          pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(uint32_t*                                   pPropertyCount, VkLayerProperties*                          pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(pProperties), "vkEnumerateInstanceLayerProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkEnumerateInstanceLayerProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkEnumerateInstanceLayerProperties\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceVersion(uint32_t*                                   pApiVersion) {
     using Fn = VkResult (VKAPI_CALL *)(uint32_t*                                   pApiVersion);
-    static Fn fn = reinterpret_cast<Fn>(resolve(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkEnumerateInstanceVersion"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkEnumerateInstanceVersion\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(pApiVersion);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDeviceGroups(VkInstance                                  instance, uint32_t*                                   pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties*            pPhysicalDeviceGroupProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkInstance                                  instance, uint32_t*                                   pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties*            pPhysicalDeviceGroupProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkEnumeratePhysicalDeviceGroups"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkEnumeratePhysicalDeviceGroups"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkEnumeratePhysicalDeviceGroups\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDeviceGroupsKHR(VkInstance                                  instance, uint32_t*                                   pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties*            pPhysicalDeviceGroupProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkInstance                                  instance, uint32_t*                                   pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties*            pPhysicalDeviceGroupProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkEnumeratePhysicalDeviceGroupsKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkEnumeratePhysicalDeviceGroupsKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkEnumeratePhysicalDeviceGroupsKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(VkPhysicalDevice                            physicalDevice, uint32_t                                    queueFamilyIndex, uint32_t*                                   pCounterCount, VkPerformanceCounterKHR*                    pCounters, VkPerformanceCounterDescriptionKHR*         pCounterDescriptions) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t                                    queueFamilyIndex, uint32_t*                                   pCounterCount, VkPerformanceCounterKHR*                    pCounters, VkPerformanceCounterDescriptionKHR*         pCounterDescriptions);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, queueFamilyIndex, pCounterCount, pCounters, pCounterDescriptions);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDevices(VkInstance                                  instance, uint32_t*                                   pPhysicalDeviceCount, VkPhysicalDevice*                           pPhysicalDevices) {
     using Fn = VkResult (VKAPI_CALL *)(VkInstance                                  instance, uint32_t*                                   pPhysicalDeviceCount, VkPhysicalDevice*                           pPhysicalDevices);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkEnumeratePhysicalDevices"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkEnumeratePhysicalDevices"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkEnumeratePhysicalDevices\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(instance, pPhysicalDeviceCount, pPhysicalDevices);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(VkDevice                                    device, uint32_t                                    memoryRangeCount, const VkMappedMemoryRange*                  pMemoryRanges) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    memoryRangeCount, const VkMappedMemoryRange*                  pMemoryRanges);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkFlushMappedMemoryRanges"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkFlushMappedMemoryRanges"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkFlushMappedMemoryRanges\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, memoryRangeCount, pMemoryRanges);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkFreeCommandBuffers(VkDevice                                    device, VkCommandPool                               commandPool, uint32_t                                    commandBufferCount, const VkCommandBuffer*                      pCommandBuffers) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkCommandPool                               commandPool, uint32_t                                    commandBufferCount, const VkCommandBuffer*                      pCommandBuffers);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkFreeCommandBuffers"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkFreeCommandBuffers"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkFreeCommandBuffers\n");
+        return;
+    }
     return fn(device, commandPool, commandBufferCount, pCommandBuffers);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkFreeDescriptorSets(VkDevice                                    device, VkDescriptorPool                            descriptorPool, uint32_t                                    descriptorSetCount, const VkDescriptorSet*                      pDescriptorSets) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDescriptorPool                            descriptorPool, uint32_t                                    descriptorSetCount, const VkDescriptorSet*                      pDescriptorSets);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkFreeDescriptorSets"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkFreeDescriptorSets"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkFreeDescriptorSets\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, descriptorPool, descriptorSetCount, pDescriptorSets);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice                                    device, VkDeviceMemory                              memory, const VkAllocationCallbacks*                pAllocator) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDeviceMemory                              memory, const VkAllocationCallbacks*                pAllocator);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkFreeMemory"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkFreeMemory"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkFreeMemory\n");
+        return;
+    }
     return fn(device, memory, pAllocator);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetAccelerationStructureBuildSizesKHR(VkDevice                                    device, VkAccelerationStructureBuildTypeKHR         buildType, const VkAccelerationStructureBuildGeometryInfoKHR* pBuildInfo, const uint32_t*                             pMaxPrimitiveCounts, VkAccelerationStructureBuildSizesInfoKHR*   pSizeInfo) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkAccelerationStructureBuildTypeKHR         buildType, const VkAccelerationStructureBuildGeometryInfoKHR* pBuildInfo, const uint32_t*                             pMaxPrimitiveCounts, VkAccelerationStructureBuildSizesInfoKHR*   pSizeInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetAccelerationStructureBuildSizesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetAccelerationStructureBuildSizesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetAccelerationStructureBuildSizesKHR\n");
+        return;
+    }
     return fn(device, buildType, pBuildInfo, pMaxPrimitiveCounts, pSizeInfo);
 }
 extern "C" VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetAccelerationStructureDeviceAddressKHR(VkDevice                                    device, const VkAccelerationStructureDeviceAddressInfoKHR* pInfo) {
     using Fn = VkDeviceAddress (VKAPI_CALL *)(VkDevice                                    device, const VkAccelerationStructureDeviceAddressInfoKHR* pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetAccelerationStructureDeviceAddressKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetAccelerationStructureDeviceAddressKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetAccelerationStructureDeviceAddressKHR\n");
+        return {};
+    }
     return fn(device, pInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetAccelerationStructureHandleNV(VkDevice                                    device, VkAccelerationStructureNV                   accelerationStructure, size_t                                      dataSize, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkAccelerationStructureNV                   accelerationStructure, size_t                                      dataSize, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetAccelerationStructureHandleNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetAccelerationStructureHandleNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetAccelerationStructureHandleNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, accelerationStructure, dataSize, pData);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetAccelerationStructureMemoryRequirementsNV(VkDevice                                    device, const VkAccelerationStructureMemoryRequirementsInfoNV* pInfo, VkMemoryRequirements2KHR*                   pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkAccelerationStructureMemoryRequirementsInfoNV* pInfo, VkMemoryRequirements2KHR*                   pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetAccelerationStructureMemoryRequirementsNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetAccelerationStructureMemoryRequirementsNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetAccelerationStructureMemoryRequirementsNV\n");
+        return;
+    }
     return fn(device, pInfo, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT(VkDevice                                    device, const VkAccelerationStructureCaptureDescriptorDataInfoEXT* pInfo, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkAccelerationStructureCaptureDescriptorDataInfoEXT* pInfo, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pInfo, pData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetAndroidHardwareBufferPropertiesANDROID(VkDevice                                    device, const struct AHardwareBuffer*               buffer, VkAndroidHardwareBufferPropertiesANDROID*   pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const struct AHardwareBuffer*               buffer, VkAndroidHardwareBufferPropertiesANDROID*   pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetAndroidHardwareBufferPropertiesANDROID"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetAndroidHardwareBufferPropertiesANDROID"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetAndroidHardwareBufferPropertiesANDROID\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, buffer, pProperties);
 }
 extern "C" VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetBufferDeviceAddress(VkDevice                                    device, const VkBufferDeviceAddressInfo*            pInfo) {
     using Fn = VkDeviceAddress (VKAPI_CALL *)(VkDevice                                    device, const VkBufferDeviceAddressInfo*            pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetBufferDeviceAddress"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetBufferDeviceAddress"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetBufferDeviceAddress\n");
+        return {};
+    }
     return fn(device, pInfo);
 }
 extern "C" VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetBufferDeviceAddressEXT(VkDevice                                    device, const VkBufferDeviceAddressInfo*            pInfo) {
     using Fn = VkDeviceAddress (VKAPI_CALL *)(VkDevice                                    device, const VkBufferDeviceAddressInfo*            pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetBufferDeviceAddressEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetBufferDeviceAddressEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetBufferDeviceAddressEXT\n");
+        return {};
+    }
     return fn(device, pInfo);
 }
 extern "C" VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetBufferDeviceAddressKHR(VkDevice                                    device, const VkBufferDeviceAddressInfo*            pInfo) {
     using Fn = VkDeviceAddress (VKAPI_CALL *)(VkDevice                                    device, const VkBufferDeviceAddressInfo*            pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetBufferDeviceAddressKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetBufferDeviceAddressKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetBufferDeviceAddressKHR\n");
+        return {};
+    }
     return fn(device, pInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(VkDevice                                    device, VkBuffer                                    buffer, VkMemoryRequirements*                       pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkBuffer                                    buffer, VkMemoryRequirements*                       pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetBufferMemoryRequirements"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetBufferMemoryRequirements"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetBufferMemoryRequirements\n");
+        return;
+    }
     return fn(device, buffer, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2(VkDevice                                    device, const VkBufferMemoryRequirementsInfo2*      pInfo, VkMemoryRequirements2*                      pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkBufferMemoryRequirementsInfo2*      pInfo, VkMemoryRequirements2*                      pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetBufferMemoryRequirements2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetBufferMemoryRequirements2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetBufferMemoryRequirements2\n");
+        return;
+    }
     return fn(device, pInfo, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2KHR(VkDevice                                    device, const VkBufferMemoryRequirementsInfo2*      pInfo, VkMemoryRequirements2*                      pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkBufferMemoryRequirementsInfo2*      pInfo, VkMemoryRequirements2*                      pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetBufferMemoryRequirements2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetBufferMemoryRequirements2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetBufferMemoryRequirements2KHR\n");
+        return;
+    }
     return fn(device, pInfo, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR uint64_t VKAPI_CALL vkGetBufferOpaqueCaptureAddress(VkDevice                                    device, const VkBufferDeviceAddressInfo*            pInfo) {
     using Fn = uint64_t (VKAPI_CALL *)(VkDevice                                    device, const VkBufferDeviceAddressInfo*            pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetBufferOpaqueCaptureAddress"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetBufferOpaqueCaptureAddress"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetBufferOpaqueCaptureAddress\n");
+        return {};
+    }
     return fn(device, pInfo);
 }
 extern "C" VKAPI_ATTR uint64_t VKAPI_CALL vkGetBufferOpaqueCaptureAddressKHR(VkDevice                                    device, const VkBufferDeviceAddressInfo*            pInfo) {
     using Fn = uint64_t (VKAPI_CALL *)(VkDevice                                    device, const VkBufferDeviceAddressInfo*            pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetBufferOpaqueCaptureAddressKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetBufferOpaqueCaptureAddressKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetBufferOpaqueCaptureAddressKHR\n");
+        return {};
+    }
     return fn(device, pInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetBufferOpaqueCaptureDescriptorDataEXT(VkDevice                                    device, const VkBufferCaptureDescriptorDataInfoEXT* pInfo, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkBufferCaptureDescriptorDataInfoEXT* pInfo, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetBufferOpaqueCaptureDescriptorDataEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetBufferOpaqueCaptureDescriptorDataEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetBufferOpaqueCaptureDescriptorDataEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pInfo, pData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetCalibratedTimestampsEXT(VkDevice                                    device, uint32_t                                    timestampCount, const VkCalibratedTimestampInfoKHR*         pTimestampInfos, uint64_t*                                   pTimestamps, uint64_t*                                   pMaxDeviation) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    timestampCount, const VkCalibratedTimestampInfoKHR*         pTimestampInfos, uint64_t*                                   pTimestamps, uint64_t*                                   pMaxDeviation);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetCalibratedTimestampsEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetCalibratedTimestampsEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetCalibratedTimestampsEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, timestampCount, pTimestampInfos, pTimestamps, pMaxDeviation);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetCalibratedTimestampsKHR(VkDevice                                    device, uint32_t                                    timestampCount, const VkCalibratedTimestampInfoKHR*         pTimestampInfos, uint64_t*                                   pTimestamps, uint64_t*                                   pMaxDeviation) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    timestampCount, const VkCalibratedTimestampInfoKHR*         pTimestampInfos, uint64_t*                                   pTimestamps, uint64_t*                                   pMaxDeviation);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetCalibratedTimestampsKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetCalibratedTimestampsKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetCalibratedTimestampsKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, timestampCount, pTimestampInfos, pTimestamps, pMaxDeviation);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetCudaModuleCacheNV(VkDevice                                    device, VkCudaModuleNV                              module, size_t*                                     pCacheSize, void*                                       pCacheData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkCudaModuleNV                              module, size_t*                                     pCacheSize, void*                                       pCacheData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetCudaModuleCacheNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetCudaModuleCacheNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetCudaModuleCacheNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, module, pCacheSize, pCacheData);
 }
 extern "C" VKAPI_ATTR uint32_t VKAPI_CALL vkGetDeferredOperationMaxConcurrencyKHR(VkDevice                                    device, VkDeferredOperationKHR                      operation) {
     using Fn = uint32_t (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      operation);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeferredOperationMaxConcurrencyKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeferredOperationMaxConcurrencyKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeferredOperationMaxConcurrencyKHR\n");
+        return {};
+    }
     return fn(device, operation);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDeferredOperationResultKHR(VkDevice                                    device, VkDeferredOperationKHR                      operation) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeferredOperationKHR                      operation);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeferredOperationResultKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeferredOperationResultKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeferredOperationResultKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, operation);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorEXT(VkDevice                                    device, const VkDescriptorGetInfoEXT*               pDescriptorInfo, size_t                                      dataSize, void*                                       pDescriptor) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDescriptorGetInfoEXT*               pDescriptorInfo, size_t                                      dataSize, void*                                       pDescriptor);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDescriptorEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDescriptorEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDescriptorEXT\n");
+        return;
+    }
     return fn(device, pDescriptorInfo, dataSize, pDescriptor);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetHostMappingVALVE(VkDevice                                    device, VkDescriptorSet                             descriptorSet, void**                                      ppData) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDescriptorSet                             descriptorSet, void**                                      ppData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDescriptorSetHostMappingVALVE"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDescriptorSetHostMappingVALVE"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDescriptorSetHostMappingVALVE\n");
+        return;
+    }
     return fn(device, descriptorSet, ppData);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutBindingOffsetEXT(VkDevice                                    device, VkDescriptorSetLayout                       layout, uint32_t                                    binding, VkDeviceSize*                               pOffset) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDescriptorSetLayout                       layout, uint32_t                                    binding, VkDeviceSize*                               pOffset);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDescriptorSetLayoutBindingOffsetEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDescriptorSetLayoutBindingOffsetEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDescriptorSetLayoutBindingOffsetEXT\n");
+        return;
+    }
     return fn(device, layout, binding, pOffset);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutHostMappingInfoVALVE(VkDevice                                    device, const VkDescriptorSetBindingReferenceVALVE* pBindingReference, VkDescriptorSetLayoutHostMappingInfoVALVE*  pHostMapping) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDescriptorSetBindingReferenceVALVE* pBindingReference, VkDescriptorSetLayoutHostMappingInfoVALVE*  pHostMapping);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDescriptorSetLayoutHostMappingInfoVALVE"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDescriptorSetLayoutHostMappingInfoVALVE"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDescriptorSetLayoutHostMappingInfoVALVE\n");
+        return;
+    }
     return fn(device, pBindingReference, pHostMapping);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSizeEXT(VkDevice                                    device, VkDescriptorSetLayout                       layout, VkDeviceSize*                               pLayoutSizeInBytes) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDescriptorSetLayout                       layout, VkDeviceSize*                               pLayoutSizeInBytes);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDescriptorSetLayoutSizeEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDescriptorSetLayoutSizeEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDescriptorSetLayoutSizeEXT\n");
+        return;
+    }
     return fn(device, layout, pLayoutSizeInBytes);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSupport(VkDevice                                    device, const VkDescriptorSetLayoutCreateInfo*      pCreateInfo, VkDescriptorSetLayoutSupport*               pSupport) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDescriptorSetLayoutCreateInfo*      pCreateInfo, VkDescriptorSetLayoutSupport*               pSupport);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDescriptorSetLayoutSupport"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDescriptorSetLayoutSupport"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDescriptorSetLayoutSupport\n");
+        return;
+    }
     return fn(device, pCreateInfo, pSupport);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSupportKHR(VkDevice                                    device, const VkDescriptorSetLayoutCreateInfo*      pCreateInfo, VkDescriptorSetLayoutSupport*               pSupport) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDescriptorSetLayoutCreateInfo*      pCreateInfo, VkDescriptorSetLayoutSupport*               pSupport);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDescriptorSetLayoutSupportKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDescriptorSetLayoutSupportKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDescriptorSetLayoutSupportKHR\n");
+        return;
+    }
     return fn(device, pCreateInfo, pSupport);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceAccelerationStructureCompatibilityKHR(VkDevice                                    device, const VkAccelerationStructureVersionInfoKHR* pVersionInfo, VkAccelerationStructureCompatibilityKHR*    pCompatibility) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkAccelerationStructureVersionInfoKHR* pVersionInfo, VkAccelerationStructureCompatibilityKHR*    pCompatibility);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceAccelerationStructureCompatibilityKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceAccelerationStructureCompatibilityKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceAccelerationStructureCompatibilityKHR\n");
+        return;
+    }
     return fn(device, pVersionInfo, pCompatibility);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(VkDevice                                    device, const VkDeviceBufferMemoryRequirements*     pInfo, VkMemoryRequirements2*                      pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDeviceBufferMemoryRequirements*     pInfo, VkMemoryRequirements2*                      pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceBufferMemoryRequirements"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceBufferMemoryRequirements"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceBufferMemoryRequirements\n");
+        return;
+    }
     return fn(device, pInfo, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirementsKHR(VkDevice                                    device, const VkDeviceBufferMemoryRequirements*     pInfo, VkMemoryRequirements2*                      pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDeviceBufferMemoryRequirements*     pInfo, VkMemoryRequirements2*                      pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceBufferMemoryRequirementsKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceBufferMemoryRequirementsKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceBufferMemoryRequirementsKHR\n");
+        return;
+    }
     return fn(device, pInfo, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDeviceFaultInfoEXT(VkDevice                                    device, VkDeviceFaultCountsEXT*                     pFaultCounts, VkDeviceFaultInfoEXT*                       pFaultInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeviceFaultCountsEXT*                     pFaultCounts, VkDeviceFaultInfoEXT*                       pFaultInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceFaultInfoEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceFaultInfoEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceFaultInfoEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pFaultCounts, pFaultInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceGroupPeerMemoryFeatures(VkDevice                                    device, uint32_t                                    heapIndex, uint32_t                                    localDeviceIndex, uint32_t                                    remoteDeviceIndex, VkPeerMemoryFeatureFlags*                   pPeerMemoryFeatures) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    heapIndex, uint32_t                                    localDeviceIndex, uint32_t                                    remoteDeviceIndex, VkPeerMemoryFeatureFlags*                   pPeerMemoryFeatures);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceGroupPeerMemoryFeatures"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceGroupPeerMemoryFeatures"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceGroupPeerMemoryFeatures\n");
+        return;
+    }
     return fn(device, heapIndex, localDeviceIndex, remoteDeviceIndex, pPeerMemoryFeatures);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceGroupPeerMemoryFeaturesKHR(VkDevice                                    device, uint32_t                                    heapIndex, uint32_t                                    localDeviceIndex, uint32_t                                    remoteDeviceIndex, VkPeerMemoryFeatureFlags*                   pPeerMemoryFeatures) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    heapIndex, uint32_t                                    localDeviceIndex, uint32_t                                    remoteDeviceIndex, VkPeerMemoryFeatureFlags*                   pPeerMemoryFeatures);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceGroupPeerMemoryFeaturesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceGroupPeerMemoryFeaturesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceGroupPeerMemoryFeaturesKHR\n");
+        return;
+    }
     return fn(device, heapIndex, localDeviceIndex, remoteDeviceIndex, pPeerMemoryFeatures);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDeviceGroupPresentCapabilitiesKHR(VkDevice                                    device, VkDeviceGroupPresentCapabilitiesKHR*        pDeviceGroupPresentCapabilities) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeviceGroupPresentCapabilitiesKHR*        pDeviceGroupPresentCapabilities);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceGroupPresentCapabilitiesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceGroupPresentCapabilitiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceGroupPresentCapabilitiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pDeviceGroupPresentCapabilities);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDeviceGroupSurfacePresentModesKHR(VkDevice                                    device, VkSurfaceKHR                                surface, VkDeviceGroupPresentModeFlagsKHR*           pModes) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSurfaceKHR                                surface, VkDeviceGroupPresentModeFlagsKHR*           pModes);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceGroupSurfacePresentModesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceGroupSurfacePresentModesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceGroupSurfacePresentModesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, surface, pModes);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirements(VkDevice                                    device, const VkDeviceImageMemoryRequirements*      pInfo, VkMemoryRequirements2*                      pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDeviceImageMemoryRequirements*      pInfo, VkMemoryRequirements2*                      pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceImageMemoryRequirements"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceImageMemoryRequirements"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceImageMemoryRequirements\n");
+        return;
+    }
     return fn(device, pInfo, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirementsKHR(VkDevice                                    device, const VkDeviceImageMemoryRequirements*      pInfo, VkMemoryRequirements2*                      pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDeviceImageMemoryRequirements*      pInfo, VkMemoryRequirements2*                      pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceImageMemoryRequirementsKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceImageMemoryRequirementsKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceImageMemoryRequirementsKHR\n");
+        return;
+    }
     return fn(device, pInfo, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageSparseMemoryRequirements(VkDevice                                    device, const VkDeviceImageMemoryRequirements*      pInfo, uint32_t*                                   pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2*           pSparseMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDeviceImageMemoryRequirements*      pInfo, uint32_t*                                   pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2*           pSparseMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceImageSparseMemoryRequirements"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceImageSparseMemoryRequirements"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceImageSparseMemoryRequirements\n");
+        return;
+    }
     return fn(device, pInfo, pSparseMemoryRequirementCount, pSparseMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageSparseMemoryRequirementsKHR(VkDevice                                    device, const VkDeviceImageMemoryRequirements*      pInfo, uint32_t*                                   pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2*           pSparseMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDeviceImageMemoryRequirements*      pInfo, uint32_t*                                   pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2*           pSparseMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceImageSparseMemoryRequirementsKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceImageSparseMemoryRequirementsKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceImageSparseMemoryRequirementsKHR\n");
+        return;
+    }
     return fn(device, pInfo, pSparseMemoryRequirementCount, pSparseMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageSubresourceLayoutKHR(VkDevice                                    device, const VkDeviceImageSubresourceInfoKHR*      pInfo, VkSubresourceLayout2KHR*                    pLayout) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDeviceImageSubresourceInfoKHR*      pInfo, VkSubresourceLayout2KHR*                    pLayout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceImageSubresourceLayoutKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceImageSubresourceLayoutKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceImageSubresourceLayoutKHR\n");
+        return;
+    }
     return fn(device, pInfo, pLayout);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceMemoryCommitment(VkDevice                                    device, VkDeviceMemory                              memory, VkDeviceSize*                               pCommittedMemoryInBytes) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDeviceMemory                              memory, VkDeviceSize*                               pCommittedMemoryInBytes);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceMemoryCommitment"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceMemoryCommitment"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceMemoryCommitment\n");
+        return;
+    }
     return fn(device, memory, pCommittedMemoryInBytes);
 }
 extern "C" VKAPI_ATTR uint64_t VKAPI_CALL vkGetDeviceMemoryOpaqueCaptureAddress(VkDevice                                    device, const VkDeviceMemoryOpaqueCaptureAddressInfo* pInfo) {
     using Fn = uint64_t (VKAPI_CALL *)(VkDevice                                    device, const VkDeviceMemoryOpaqueCaptureAddressInfo* pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceMemoryOpaqueCaptureAddress"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceMemoryOpaqueCaptureAddress"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceMemoryOpaqueCaptureAddress\n");
+        return {};
+    }
     return fn(device, pInfo);
 }
 extern "C" VKAPI_ATTR uint64_t VKAPI_CALL vkGetDeviceMemoryOpaqueCaptureAddressKHR(VkDevice                                    device, const VkDeviceMemoryOpaqueCaptureAddressInfo* pInfo) {
     using Fn = uint64_t (VKAPI_CALL *)(VkDevice                                    device, const VkDeviceMemoryOpaqueCaptureAddressInfo* pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceMemoryOpaqueCaptureAddressKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceMemoryOpaqueCaptureAddressKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceMemoryOpaqueCaptureAddressKHR\n");
+        return {};
+    }
     return fn(device, pInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceMicromapCompatibilityEXT(VkDevice                                    device, const VkMicromapVersionInfoEXT*             pVersionInfo, VkAccelerationStructureCompatibilityKHR*    pCompatibility) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkMicromapVersionInfoEXT*             pVersionInfo, VkAccelerationStructureCompatibilityKHR*    pCompatibility);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceMicromapCompatibilityEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceMicromapCompatibilityEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceMicromapCompatibilityEXT\n");
+        return;
+    }
     return fn(device, pVersionInfo, pCompatibility);
-}
-extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice                                    device, const char*                                 pName) {
-    using Fn = PFN_vkVoidFunction (VKAPI_CALL *)(VkDevice                                    device, const char*                                 pName);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceProcAddr"));
-    return fn(device, pName);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue(VkDevice                                    device, uint32_t                                    queueFamilyIndex, uint32_t                                    queueIndex, VkQueue*                                    pQueue) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    queueFamilyIndex, uint32_t                                    queueIndex, VkQueue*                                    pQueue);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceQueue"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceQueue"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceQueue\n");
+        return;
+    }
     return fn(device, queueFamilyIndex, queueIndex, pQueue);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue2(VkDevice                                    device, const VkDeviceQueueInfo2*                   pQueueInfo, VkQueue*                                    pQueue) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkDeviceQueueInfo2*                   pQueueInfo, VkQueue*                                    pQueue);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceQueue2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceQueue2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceQueue2\n");
+        return;
+    }
     return fn(device, pQueueInfo, pQueue);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI(VkDevice                                    device, VkRenderPass                                renderpass, VkExtent2D*                                 pMaxWorkgroupSize) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkRenderPass                                renderpass, VkExtent2D*                                 pMaxWorkgroupSize);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, renderpass, pMaxWorkgroupSize);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDisplayModeProperties2KHR(VkPhysicalDevice                            physicalDevice, VkDisplayKHR                                display, uint32_t*                                   pPropertyCount, VkDisplayModeProperties2KHR*                pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkDisplayKHR                                display, uint32_t*                                   pPropertyCount, VkDisplayModeProperties2KHR*                pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetDisplayModeProperties2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetDisplayModeProperties2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDisplayModeProperties2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, display, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDisplayModePropertiesKHR(VkPhysicalDevice                            physicalDevice, VkDisplayKHR                                display, uint32_t*                                   pPropertyCount, VkDisplayModePropertiesKHR*                 pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkDisplayKHR                                display, uint32_t*                                   pPropertyCount, VkDisplayModePropertiesKHR*                 pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetDisplayModePropertiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetDisplayModePropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDisplayModePropertiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, display, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDisplayPlaneCapabilities2KHR(VkPhysicalDevice                            physicalDevice, const VkDisplayPlaneInfo2KHR*               pDisplayPlaneInfo, VkDisplayPlaneCapabilities2KHR*             pCapabilities) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkDisplayPlaneInfo2KHR*               pDisplayPlaneInfo, VkDisplayPlaneCapabilities2KHR*             pCapabilities);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetDisplayPlaneCapabilities2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetDisplayPlaneCapabilities2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDisplayPlaneCapabilities2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pDisplayPlaneInfo, pCapabilities);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDisplayPlaneCapabilitiesKHR(VkPhysicalDevice                            physicalDevice, VkDisplayModeKHR                            mode, uint32_t                                    planeIndex, VkDisplayPlaneCapabilitiesKHR*              pCapabilities) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkDisplayModeKHR                            mode, uint32_t                                    planeIndex, VkDisplayPlaneCapabilitiesKHR*              pCapabilities);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetDisplayPlaneCapabilitiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetDisplayPlaneCapabilitiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDisplayPlaneCapabilitiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, mode, planeIndex, pCapabilities);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDisplayPlaneSupportedDisplaysKHR(VkPhysicalDevice                            physicalDevice, uint32_t                                    planeIndex, uint32_t*                                   pDisplayCount, VkDisplayKHR*                               pDisplays) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t                                    planeIndex, uint32_t*                                   pDisplayCount, VkDisplayKHR*                               pDisplays);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetDisplayPlaneSupportedDisplaysKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetDisplayPlaneSupportedDisplaysKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDisplayPlaneSupportedDisplaysKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, planeIndex, pDisplayCount, pDisplays);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDrmDisplayEXT(VkPhysicalDevice                            physicalDevice, int32_t                                     drmFd, uint32_t                                    connectorId, VkDisplayKHR*                               display) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, int32_t                                     drmFd, uint32_t                                    connectorId, VkDisplayKHR*                               display);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetDrmDisplayEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetDrmDisplayEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDrmDisplayEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, drmFd, connectorId, display);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetDynamicRenderingTilePropertiesQCOM(VkDevice                                    device, const VkRenderingInfo*                      pRenderingInfo, VkTilePropertiesQCOM*                       pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkRenderingInfo*                      pRenderingInfo, VkTilePropertiesQCOM*                       pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetDynamicRenderingTilePropertiesQCOM"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetDynamicRenderingTilePropertiesQCOM"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetDynamicRenderingTilePropertiesQCOM\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pRenderingInfo, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetEncodedVideoSessionParametersKHR(VkDevice                                    device, const VkVideoEncodeSessionParametersGetInfoKHR* pVideoSessionParametersInfo, VkVideoEncodeSessionParametersFeedbackInfoKHR* pFeedbackInfo, size_t*                                     pDataSize, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkVideoEncodeSessionParametersGetInfoKHR* pVideoSessionParametersInfo, VkVideoEncodeSessionParametersFeedbackInfoKHR* pFeedbackInfo, size_t*                                     pDataSize, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetEncodedVideoSessionParametersKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetEncodedVideoSessionParametersKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetEncodedVideoSessionParametersKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pVideoSessionParametersInfo, pFeedbackInfo, pDataSize, pData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetEventStatus(VkDevice                                    device, VkEvent                                     event) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkEvent                                     event);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetEventStatus"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetEventStatus"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetEventStatus\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, event);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceFdKHR(VkDevice                                    device, const VkFenceGetFdInfoKHR*                  pGetFdInfo, int*                                        pFd) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkFenceGetFdInfoKHR*                  pGetFdInfo, int*                                        pFd);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetFenceFdKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetFenceFdKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetFenceFdKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pGetFdInfo, pFd);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice                                    device, VkFence                                     fence) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkFence                                     fence);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetFenceStatus"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetFenceStatus"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetFenceStatus\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, fence);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetFramebufferTilePropertiesQCOM(VkDevice                                    device, VkFramebuffer                               framebuffer, uint32_t*                                   pPropertiesCount, VkTilePropertiesQCOM*                       pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkFramebuffer                               framebuffer, uint32_t*                                   pPropertiesCount, VkTilePropertiesQCOM*                       pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetFramebufferTilePropertiesQCOM"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetFramebufferTilePropertiesQCOM"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetFramebufferTilePropertiesQCOM\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, framebuffer, pPropertiesCount, pProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetGeneratedCommandsMemoryRequirementsNV(VkDevice                                    device, const VkGeneratedCommandsMemoryRequirementsInfoNV* pInfo, VkMemoryRequirements2*                      pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkGeneratedCommandsMemoryRequirementsInfoNV* pInfo, VkMemoryRequirements2*                      pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetGeneratedCommandsMemoryRequirementsNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetGeneratedCommandsMemoryRequirementsNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetGeneratedCommandsMemoryRequirementsNV\n");
+        return;
+    }
     return fn(device, pInfo, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetImageDrmFormatModifierPropertiesEXT(VkDevice                                    device, VkImage                                     image, VkImageDrmFormatModifierPropertiesEXT*      pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkImage                                     image, VkImageDrmFormatModifierPropertiesEXT*      pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageDrmFormatModifierPropertiesEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageDrmFormatModifierPropertiesEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageDrmFormatModifierPropertiesEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, image, pProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(VkDevice                                    device, VkImage                                     image, VkMemoryRequirements*                       pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkImage                                     image, VkMemoryRequirements*                       pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageMemoryRequirements"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageMemoryRequirements"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageMemoryRequirements\n");
+        return;
+    }
     return fn(device, image, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2(VkDevice                                    device, const VkImageMemoryRequirementsInfo2*       pInfo, VkMemoryRequirements2*                      pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkImageMemoryRequirementsInfo2*       pInfo, VkMemoryRequirements2*                      pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageMemoryRequirements2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageMemoryRequirements2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageMemoryRequirements2\n");
+        return;
+    }
     return fn(device, pInfo, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2KHR(VkDevice                                    device, const VkImageMemoryRequirementsInfo2*       pInfo, VkMemoryRequirements2*                      pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkImageMemoryRequirementsInfo2*       pInfo, VkMemoryRequirements2*                      pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageMemoryRequirements2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageMemoryRequirements2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageMemoryRequirements2KHR\n");
+        return;
+    }
     return fn(device, pInfo, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetImageOpaqueCaptureDescriptorDataEXT(VkDevice                                    device, const VkImageCaptureDescriptorDataInfoEXT*  pInfo, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkImageCaptureDescriptorDataInfoEXT*  pInfo, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageOpaqueCaptureDescriptorDataEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageOpaqueCaptureDescriptorDataEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageOpaqueCaptureDescriptorDataEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pInfo, pData);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements(VkDevice                                    device, VkImage                                     image, uint32_t*                                   pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements*            pSparseMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkImage                                     image, uint32_t*                                   pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements*            pSparseMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageSparseMemoryRequirements"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageSparseMemoryRequirements"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageSparseMemoryRequirements\n");
+        return;
+    }
     return fn(device, image, pSparseMemoryRequirementCount, pSparseMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements2(VkDevice                                    device, const VkImageSparseMemoryRequirementsInfo2* pInfo, uint32_t*                                   pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2*           pSparseMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkImageSparseMemoryRequirementsInfo2* pInfo, uint32_t*                                   pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2*           pSparseMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageSparseMemoryRequirements2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageSparseMemoryRequirements2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageSparseMemoryRequirements2\n");
+        return;
+    }
     return fn(device, pInfo, pSparseMemoryRequirementCount, pSparseMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements2KHR(VkDevice                                    device, const VkImageSparseMemoryRequirementsInfo2* pInfo, uint32_t*                                   pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2*           pSparseMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkImageSparseMemoryRequirementsInfo2* pInfo, uint32_t*                                   pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2*           pSparseMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageSparseMemoryRequirements2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageSparseMemoryRequirements2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageSparseMemoryRequirements2KHR\n");
+        return;
+    }
     return fn(device, pInfo, pSparseMemoryRequirementCount, pSparseMemoryRequirements);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(VkDevice                                    device, VkImage                                     image, const VkImageSubresource*                   pSubresource, VkSubresourceLayout*                        pLayout) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkImage                                     image, const VkImageSubresource*                   pSubresource, VkSubresourceLayout*                        pLayout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageSubresourceLayout"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageSubresourceLayout"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageSubresourceLayout\n");
+        return;
+    }
     return fn(device, image, pSubresource, pLayout);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout2EXT(VkDevice                                    device, VkImage                                     image, const VkImageSubresource2KHR*               pSubresource, VkSubresourceLayout2KHR*                    pLayout) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkImage                                     image, const VkImageSubresource2KHR*               pSubresource, VkSubresourceLayout2KHR*                    pLayout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageSubresourceLayout2EXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageSubresourceLayout2EXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageSubresourceLayout2EXT\n");
+        return;
+    }
     return fn(device, image, pSubresource, pLayout);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout2KHR(VkDevice                                    device, VkImage                                     image, const VkImageSubresource2KHR*               pSubresource, VkSubresourceLayout2KHR*                    pLayout) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkImage                                     image, const VkImageSubresource2KHR*               pSubresource, VkSubresourceLayout2KHR*                    pLayout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageSubresourceLayout2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageSubresourceLayout2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageSubresourceLayout2KHR\n");
+        return;
+    }
     return fn(device, image, pSubresource, pLayout);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetImageViewAddressNVX(VkDevice                                    device, VkImageView                                 imageView, VkImageViewAddressPropertiesNVX*            pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkImageView                                 imageView, VkImageViewAddressPropertiesNVX*            pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageViewAddressNVX"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageViewAddressNVX"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageViewAddressNVX\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, imageView, pProperties);
 }
 extern "C" VKAPI_ATTR uint32_t VKAPI_CALL vkGetImageViewHandleNVX(VkDevice                                    device, const VkImageViewHandleInfoNVX*             pInfo) {
     using Fn = uint32_t (VKAPI_CALL *)(VkDevice                                    device, const VkImageViewHandleInfoNVX*             pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageViewHandleNVX"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageViewHandleNVX"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageViewHandleNVX\n");
+        return {};
+    }
     return fn(device, pInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetImageViewOpaqueCaptureDescriptorDataEXT(VkDevice                                    device, const VkImageViewCaptureDescriptorDataInfoEXT* pInfo, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkImageViewCaptureDescriptorDataInfoEXT* pInfo, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetImageViewOpaqueCaptureDescriptorDataEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetImageViewOpaqueCaptureDescriptorDataEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetImageViewOpaqueCaptureDescriptorDataEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pInfo, pData);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetLatencyTimingsNV(VkDevice                                    device, VkSwapchainKHR                              swapchain, VkGetLatencyMarkerInfoNV*                   pLatencyMarkerInfo) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain, VkGetLatencyMarkerInfoNV*                   pLatencyMarkerInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetLatencyTimingsNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetLatencyTimingsNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetLatencyTimingsNV\n");
+        return;
+    }
     return fn(device, swapchain, pLatencyMarkerInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryAndroidHardwareBufferANDROID(VkDevice                                    device, const VkMemoryGetAndroidHardwareBufferInfoANDROID* pInfo, struct AHardwareBuffer**                    pBuffer) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkMemoryGetAndroidHardwareBufferInfoANDROID* pInfo, struct AHardwareBuffer**                    pBuffer);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetMemoryAndroidHardwareBufferANDROID"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetMemoryAndroidHardwareBufferANDROID"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetMemoryAndroidHardwareBufferANDROID\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pInfo, pBuffer);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryFdKHR(VkDevice                                    device, const VkMemoryGetFdInfoKHR*                 pGetFdInfo, int*                                        pFd) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkMemoryGetFdInfoKHR*                 pGetFdInfo, int*                                        pFd);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetMemoryFdKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetMemoryFdKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetMemoryFdKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pGetFdInfo, pFd);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryFdPropertiesKHR(VkDevice                                    device, VkExternalMemoryHandleTypeFlagBits          handleType, int                                         fd, VkMemoryFdPropertiesKHR*                    pMemoryFdProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkExternalMemoryHandleTypeFlagBits          handleType, int                                         fd, VkMemoryFdPropertiesKHR*                    pMemoryFdProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetMemoryFdPropertiesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetMemoryFdPropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetMemoryFdPropertiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, handleType, fd, pMemoryFdProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryHostPointerPropertiesEXT(VkDevice                                    device, VkExternalMemoryHandleTypeFlagBits          handleType, const void*                                 pHostPointer, VkMemoryHostPointerPropertiesEXT*           pMemoryHostPointerProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkExternalMemoryHandleTypeFlagBits          handleType, const void*                                 pHostPointer, VkMemoryHostPointerPropertiesEXT*           pMemoryHostPointerProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetMemoryHostPointerPropertiesEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetMemoryHostPointerPropertiesEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetMemoryHostPointerPropertiesEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, handleType, pHostPointer, pMemoryHostPointerProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryRemoteAddressNV(VkDevice                                    device, const VkMemoryGetRemoteAddressInfoNV*       pMemoryGetRemoteAddressInfo, VkRemoteAddressNV*                          pAddress) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkMemoryGetRemoteAddressInfoNV*       pMemoryGetRemoteAddressInfo, VkRemoteAddressNV*                          pAddress);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetMemoryRemoteAddressNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetMemoryRemoteAddressNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetMemoryRemoteAddressNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pMemoryGetRemoteAddressInfo, pAddress);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetMicromapBuildSizesEXT(VkDevice                                    device, VkAccelerationStructureBuildTypeKHR         buildType, const VkMicromapBuildInfoEXT*               pBuildInfo, VkMicromapBuildSizesInfoEXT*                pSizeInfo) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkAccelerationStructureBuildTypeKHR         buildType, const VkMicromapBuildInfoEXT*               pBuildInfo, VkMicromapBuildSizesInfoEXT*                pSizeInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetMicromapBuildSizesEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetMicromapBuildSizesEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetMicromapBuildSizesEXT\n");
+        return;
+    }
     return fn(device, buildType, pBuildInfo, pSizeInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPastPresentationTimingGOOGLE(VkDevice                                    device, VkSwapchainKHR                              swapchain, uint32_t*                                   pPresentationTimingCount, VkPastPresentationTimingGOOGLE*             pPresentationTimings) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain, uint32_t*                                   pPresentationTimingCount, VkPastPresentationTimingGOOGLE*             pPresentationTimings);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetPastPresentationTimingGOOGLE"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetPastPresentationTimingGOOGLE"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPastPresentationTimingGOOGLE\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, swapchain, pPresentationTimingCount, pPresentationTimings);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPerformanceParameterINTEL(VkDevice                                    device, VkPerformanceParameterTypeINTEL             parameter, VkPerformanceValueINTEL*                    pValue) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPerformanceParameterTypeINTEL             parameter, VkPerformanceValueINTEL*                    pValue);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetPerformanceParameterINTEL"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetPerformanceParameterINTEL"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPerformanceParameterINTEL\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, parameter, pValue);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pTimeDomainCount, VkTimeDomainKHR*                            pTimeDomains) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pTimeDomainCount, VkTimeDomainKHR*                            pTimeDomains);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceCalibrateableTimeDomainsEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pTimeDomainCount, pTimeDomains);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pTimeDomainCount, VkTimeDomainKHR*                            pTimeDomains) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pTimeDomainCount, VkTimeDomainKHR*                            pTimeDomains);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceCalibrateableTimeDomainsKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pTimeDomainCount, pTimeDomains);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkCooperativeMatrixPropertiesKHR*           pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkCooperativeMatrixPropertiesKHR*           pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceCooperativeMatrixPropertiesNV(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkCooperativeMatrixPropertiesNV*            pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkCooperativeMatrixPropertiesNV*            pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceCooperativeMatrixPropertiesNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceCooperativeMatrixPropertiesNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceDisplayPlaneProperties2KHR(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkDisplayPlaneProperties2KHR*               pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkDisplayPlaneProperties2KHR*               pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceDisplayPlaneProperties2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceDisplayPlaneProperties2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceDisplayPlaneProperties2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceDisplayPlanePropertiesKHR(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkDisplayPlanePropertiesKHR*                pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkDisplayPlanePropertiesKHR*                pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceDisplayPlanePropertiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceDisplayPlanePropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceDisplayPlanePropertiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceDisplayProperties2KHR(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkDisplayProperties2KHR*                    pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkDisplayProperties2KHR*                    pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceDisplayProperties2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceDisplayProperties2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceDisplayProperties2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceDisplayPropertiesKHR(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkDisplayPropertiesKHR*                     pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pPropertyCount, VkDisplayPropertiesKHR*                     pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceDisplayPropertiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceDisplayPropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceDisplayPropertiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalBufferInfo*   pExternalBufferInfo, VkExternalBufferProperties*                 pExternalBufferProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalBufferInfo*   pExternalBufferInfo, VkExternalBufferProperties*                 pExternalBufferProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceExternalBufferProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceExternalBufferProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceExternalBufferProperties\n");
+        return;
+    }
     return fn(physicalDevice, pExternalBufferInfo, pExternalBufferProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalBufferPropertiesKHR(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalBufferInfo*   pExternalBufferInfo, VkExternalBufferProperties*                 pExternalBufferProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalBufferInfo*   pExternalBufferInfo, VkExternalBufferProperties*                 pExternalBufferProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceExternalBufferPropertiesKHR\n");
+        return;
+    }
     return fn(physicalDevice, pExternalBufferInfo, pExternalBufferProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalFenceInfo*    pExternalFenceInfo, VkExternalFenceProperties*                  pExternalFenceProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalFenceInfo*    pExternalFenceInfo, VkExternalFenceProperties*                  pExternalFenceProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceExternalFenceProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceExternalFenceProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceExternalFenceProperties\n");
+        return;
+    }
     return fn(physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalFencePropertiesKHR(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalFenceInfo*    pExternalFenceInfo, VkExternalFenceProperties*                  pExternalFenceProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalFenceInfo*    pExternalFenceInfo, VkExternalFenceProperties*                  pExternalFenceProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceExternalFencePropertiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceExternalFencePropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceExternalFencePropertiesKHR\n");
+        return;
+    }
     return fn(physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceExternalImageFormatPropertiesNV(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkImageType                                 type, VkImageTiling                               tiling, VkImageUsageFlags                           usage, VkImageCreateFlags                          flags, VkExternalMemoryHandleTypeFlagsNV           externalHandleType, VkExternalImageFormatPropertiesNV*          pExternalImageFormatProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkImageType                                 type, VkImageTiling                               tiling, VkImageUsageFlags                           usage, VkImageCreateFlags                          flags, VkExternalMemoryHandleTypeFlagsNV           externalHandleType, VkExternalImageFormatPropertiesNV*          pExternalImageFormatProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceExternalImageFormatPropertiesNV"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceExternalImageFormatPropertiesNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceExternalImageFormatPropertiesNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, format, type, tiling, usage, flags, externalHandleType, pExternalImageFormatProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo* pExternalSemaphoreInfo, VkExternalSemaphoreProperties*              pExternalSemaphoreProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo* pExternalSemaphoreInfo, VkExternalSemaphoreProperties*              pExternalSemaphoreProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceExternalSemaphoreProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceExternalSemaphoreProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceExternalSemaphoreProperties\n");
+        return;
+    }
     return fn(physicalDevice, pExternalSemaphoreInfo, pExternalSemaphoreProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo* pExternalSemaphoreInfo, VkExternalSemaphoreProperties*              pExternalSemaphoreProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo* pExternalSemaphoreInfo, VkExternalSemaphoreProperties*              pExternalSemaphoreProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceExternalSemaphorePropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceExternalSemaphorePropertiesKHR\n");
+        return;
+    }
     return fn(physicalDevice, pExternalSemaphoreInfo, pExternalSemaphoreProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceFeatures*                   pFeatures) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceFeatures*                   pFeatures);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceFeatures"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceFeatures"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceFeatures\n");
+        return;
+    }
     return fn(physicalDevice, pFeatures);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceFeatures2*                  pFeatures) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceFeatures2*                  pFeatures);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceFeatures2"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceFeatures2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceFeatures2\n");
+        return;
+    }
     return fn(physicalDevice, pFeatures);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2KHR(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceFeatures2*                  pFeatures) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceFeatures2*                  pFeatures);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceFeatures2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceFeatures2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceFeatures2KHR\n");
+        return;
+    }
     return fn(physicalDevice, pFeatures);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkFormatProperties*                         pFormatProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkFormatProperties*                         pFormatProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceFormatProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceFormatProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceFormatProperties\n");
+        return;
+    }
     return fn(physicalDevice, format, pFormatProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkFormatProperties2*                        pFormatProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkFormatProperties2*                        pFormatProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceFormatProperties2"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceFormatProperties2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceFormatProperties2\n");
+        return;
+    }
     return fn(physicalDevice, format, pFormatProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2KHR(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkFormatProperties2*                        pFormatProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkFormatProperties2*                        pFormatProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceFormatProperties2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceFormatProperties2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceFormatProperties2KHR\n");
+        return;
+    }
     return fn(physicalDevice, format, pFormatProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceFragmentShadingRatesKHR(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pFragmentShadingRateCount, VkPhysicalDeviceFragmentShadingRateKHR*     pFragmentShadingRates) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pFragmentShadingRateCount, VkPhysicalDeviceFragmentShadingRateKHR*     pFragmentShadingRates);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceFragmentShadingRatesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceFragmentShadingRatesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceFragmentShadingRatesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pFragmentShadingRateCount, pFragmentShadingRates);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkImageType                                 type, VkImageTiling                               tiling, VkImageUsageFlags                           usage, VkImageCreateFlags                          flags, VkImageFormatProperties*                    pImageFormatProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkImageType                                 type, VkImageTiling                               tiling, VkImageUsageFlags                           usage, VkImageCreateFlags                          flags, VkImageFormatProperties*                    pImageFormatProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceImageFormatProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceImageFormatProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceImageFormatProperties\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, format, type, tiling, usage, flags, pImageFormatProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceImageFormatInfo2*     pImageFormatInfo, VkImageFormatProperties2*                   pImageFormatProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceImageFormatInfo2*     pImageFormatInfo, VkImageFormatProperties2*                   pImageFormatProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceImageFormatProperties2"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceImageFormatProperties2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceImageFormatProperties2\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pImageFormatInfo, pImageFormatProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceImageFormatInfo2*     pImageFormatInfo, VkImageFormatProperties2*                   pImageFormatProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceImageFormatInfo2*     pImageFormatInfo, VkImageFormatProperties2*                   pImageFormatProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceImageFormatProperties2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceImageFormatProperties2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceImageFormatProperties2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pImageFormatInfo, pImageFormatProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceMemoryProperties*           pMemoryProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceMemoryProperties*           pMemoryProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceMemoryProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceMemoryProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceMemoryProperties\n");
+        return;
+    }
     return fn(physicalDevice, pMemoryProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceMemoryProperties2*          pMemoryProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceMemoryProperties2*          pMemoryProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceMemoryProperties2"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceMemoryProperties2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceMemoryProperties2\n");
+        return;
+    }
     return fn(physicalDevice, pMemoryProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties2KHR(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceMemoryProperties2*          pMemoryProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceMemoryProperties2*          pMemoryProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceMemoryProperties2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceMemoryProperties2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceMemoryProperties2KHR\n");
+        return;
+    }
     return fn(physicalDevice, pMemoryProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMultisamplePropertiesEXT(VkPhysicalDevice                            physicalDevice, VkSampleCountFlagBits                       samples, VkMultisamplePropertiesEXT*                 pMultisampleProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkSampleCountFlagBits                       samples, VkMultisamplePropertiesEXT*                 pMultisampleProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceMultisamplePropertiesEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceMultisamplePropertiesEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceMultisamplePropertiesEXT\n");
+        return;
+    }
     return fn(physicalDevice, samples, pMultisampleProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceOpticalFlowImageFormatsNV(VkPhysicalDevice                            physicalDevice, const VkOpticalFlowImageFormatInfoNV*       pOpticalFlowImageFormatInfo, uint32_t*                                   pFormatCount, VkOpticalFlowImageFormatPropertiesNV*       pImageFormatProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkOpticalFlowImageFormatInfoNV*       pOpticalFlowImageFormatInfo, uint32_t*                                   pFormatCount, VkOpticalFlowImageFormatPropertiesNV*       pImageFormatProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceOpticalFlowImageFormatsNV"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceOpticalFlowImageFormatsNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceOpticalFlowImageFormatsNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pOpticalFlowImageFormatInfo, pFormatCount, pImageFormatProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDevicePresentRectanglesKHR(VkPhysicalDevice                            physicalDevice, VkSurfaceKHR                                surface, uint32_t*                                   pRectCount, VkRect2D*                                   pRects) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkSurfaceKHR                                surface, uint32_t*                                   pRectCount, VkRect2D*                                   pRects);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDevicePresentRectanglesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDevicePresentRectanglesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDevicePresentRectanglesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, surface, pRectCount, pRects);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceProperties*                 pProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceProperties*                 pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceProperties\n");
+        return;
+    }
     return fn(physicalDevice, pProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceProperties2*                pProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceProperties2*                pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceProperties2"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceProperties2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceProperties2\n");
+        return;
+    }
     return fn(physicalDevice, pProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceProperties2*                pProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkPhysicalDeviceProperties2*                pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceProperties2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceProperties2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceProperties2KHR\n");
+        return;
+    }
     return fn(physicalDevice, pProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR(VkPhysicalDevice                            physicalDevice, const VkQueryPoolPerformanceCreateInfoKHR*  pPerformanceQueryCreateInfo, uint32_t*                                   pNumPasses) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkQueryPoolPerformanceCreateInfoKHR*  pPerformanceQueryCreateInfo, uint32_t*                                   pNumPasses);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR\n");
+        return;
+    }
     return fn(physicalDevice, pPerformanceQueryCreateInfo, pNumPasses);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pQueueFamilyPropertyCount, VkQueueFamilyProperties*                    pQueueFamilyProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pQueueFamilyPropertyCount, VkQueueFamilyProperties*                    pQueueFamilyProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceQueueFamilyProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceQueueFamilyProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceQueueFamilyProperties\n");
+        return;
+    }
     return fn(physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pQueueFamilyPropertyCount, VkQueueFamilyProperties2*                   pQueueFamilyProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pQueueFamilyPropertyCount, VkQueueFamilyProperties2*                   pQueueFamilyProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceQueueFamilyProperties2"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceQueueFamilyProperties2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceQueueFamilyProperties2\n");
+        return;
+    }
     return fn(physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties2KHR(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pQueueFamilyPropertyCount, VkQueueFamilyProperties2*                   pQueueFamilyProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pQueueFamilyPropertyCount, VkQueueFamilyProperties2*                   pQueueFamilyProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceQueueFamilyProperties2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceQueueFamilyProperties2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceQueueFamilyProperties2KHR\n");
+        return;
+    }
     return fn(physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkImageType                                 type, VkSampleCountFlagBits                       samples, VkImageUsageFlags                           usage, VkImageTiling                               tiling, uint32_t*                                   pPropertyCount, VkSparseImageFormatProperties*              pProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkFormat                                    format, VkImageType                                 type, VkSampleCountFlagBits                       samples, VkImageUsageFlags                           usage, VkImageTiling                               tiling, uint32_t*                                   pPropertyCount, VkSparseImageFormatProperties*              pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceSparseImageFormatProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceSparseImageFormatProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceSparseImageFormatProperties\n");
+        return;
+    }
     return fn(physicalDevice, format, type, samples, usage, tiling, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2* pFormatInfo, uint32_t*                                   pPropertyCount, VkSparseImageFormatProperties2*             pProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2* pFormatInfo, uint32_t*                                   pPropertyCount, VkSparseImageFormatProperties2*             pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceSparseImageFormatProperties2"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceSparseImageFormatProperties2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceSparseImageFormatProperties2\n");
+        return;
+    }
     return fn(physicalDevice, pFormatInfo, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties2KHR(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2* pFormatInfo, uint32_t*                                   pPropertyCount, VkSparseImageFormatProperties2*             pProperties) {
     using Fn = void (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2* pFormatInfo, uint32_t*                                   pPropertyCount, VkSparseImageFormatProperties2*             pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceSparseImageFormatProperties2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceSparseImageFormatProperties2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceSparseImageFormatProperties2KHR\n");
+        return;
+    }
     return fn(physicalDevice, pFormatInfo, pPropertyCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pCombinationCount, VkFramebufferMixedSamplesCombinationNV*     pCombinations) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pCombinationCount, VkFramebufferMixedSamplesCombinationNV*     pCombinations);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pCombinationCount, pCombinations);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilities2EXT(VkPhysicalDevice                            physicalDevice, VkSurfaceKHR                                surface, VkSurfaceCapabilities2EXT*                  pSurfaceCapabilities) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkSurfaceKHR                                surface, VkSurfaceCapabilities2EXT*                  pSurfaceCapabilities);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceSurfaceCapabilities2EXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceSurfaceCapabilities2EXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceSurfaceCapabilities2EXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, surface, pSurfaceCapabilities);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR*      pSurfaceInfo, VkSurfaceCapabilities2KHR*                  pSurfaceCapabilities) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR*      pSurfaceInfo, VkSurfaceCapabilities2KHR*                  pSurfaceCapabilities);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceSurfaceCapabilities2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pSurfaceInfo, pSurfaceCapabilities);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice                            physicalDevice, VkSurfaceKHR                                surface, VkSurfaceCapabilitiesKHR*                   pSurfaceCapabilities) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkSurfaceKHR                                surface, VkSurfaceCapabilitiesKHR*                   pSurfaceCapabilities);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceSurfaceCapabilitiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, surface, pSurfaceCapabilities);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR*      pSurfaceInfo, uint32_t*                                   pSurfaceFormatCount, VkSurfaceFormat2KHR*                        pSurfaceFormats) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR*      pSurfaceInfo, uint32_t*                                   pSurfaceFormatCount, VkSurfaceFormat2KHR*                        pSurfaceFormats);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceSurfaceFormats2KHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceSurfaceFormats2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceSurfaceFormats2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pSurfaceInfo, pSurfaceFormatCount, pSurfaceFormats);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice                            physicalDevice, VkSurfaceKHR                                surface, uint32_t*                                   pSurfaceFormatCount, VkSurfaceFormatKHR*                         pSurfaceFormats) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkSurfaceKHR                                surface, uint32_t*                                   pSurfaceFormatCount, VkSurfaceFormatKHR*                         pSurfaceFormats);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceSurfaceFormatsKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceSurfaceFormatsKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceSurfaceFormatsKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, surface, pSurfaceFormatCount, pSurfaceFormats);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice                            physicalDevice, VkSurfaceKHR                                surface, uint32_t*                                   pPresentModeCount, VkPresentModeKHR*                           pPresentModes) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkSurfaceKHR                                surface, uint32_t*                                   pPresentModeCount, VkPresentModeKHR*                           pPresentModes);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceSurfacePresentModesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceSurfacePresentModesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceSurfacePresentModesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, surface, pPresentModeCount, pPresentModes);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice                            physicalDevice, uint32_t                                    queueFamilyIndex, VkSurfaceKHR                                surface, VkBool32*                                   pSupported) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t                                    queueFamilyIndex, VkSurfaceKHR                                surface, VkBool32*                                   pSupported);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceSurfaceSupportKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceSurfaceSupportKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceSurfaceSupportKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, queueFamilyIndex, surface, pSupported);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceToolProperties(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pToolCount, VkPhysicalDeviceToolProperties*             pToolProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pToolCount, VkPhysicalDeviceToolProperties*             pToolProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceToolProperties"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceToolProperties"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceToolProperties\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pToolCount, pToolProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceToolPropertiesEXT(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pToolCount, VkPhysicalDeviceToolProperties*             pToolProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, uint32_t*                                   pToolCount, VkPhysicalDeviceToolProperties*             pToolProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceToolPropertiesEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceToolPropertiesEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceToolPropertiesEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pToolCount, pToolProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice                            physicalDevice, const VkVideoProfileInfoKHR*                pVideoProfile, VkVideoCapabilitiesKHR*                     pCapabilities) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkVideoProfileInfoKHR*                pVideoProfile, VkVideoCapabilitiesKHR*                     pCapabilities);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceVideoCapabilitiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceVideoCapabilitiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceVideoCapabilitiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pVideoProfile, pCapabilities);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceVideoEncodeQualityLevelInfoKHR* pQualityLevelInfo, VkVideoEncodeQualityLevelPropertiesKHR*     pQualityLevelProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceVideoEncodeQualityLevelInfoKHR* pQualityLevelInfo, VkVideoEncodeQualityLevelPropertiesKHR*     pQualityLevelProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pQualityLevelInfo, pQualityLevelProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceVideoFormatPropertiesKHR(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceVideoFormatInfoKHR*   pVideoFormatInfo, uint32_t*                                   pVideoFormatPropertyCount, VkVideoFormatPropertiesKHR*                 pVideoFormatProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, const VkPhysicalDeviceVideoFormatInfoKHR*   pVideoFormatInfo, uint32_t*                                   pVideoFormatPropertyCount, VkVideoFormatPropertiesKHR*                 pVideoFormatProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkGetPhysicalDeviceVideoFormatPropertiesKHR"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkGetPhysicalDeviceVideoFormatPropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPhysicalDeviceVideoFormatPropertiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, pVideoFormatInfo, pVideoFormatPropertyCount, pVideoFormatProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(VkDevice                                    device, VkPipelineCache                             pipelineCache, size_t*                                     pDataSize, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPipelineCache                             pipelineCache, size_t*                                     pDataSize, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetPipelineCacheData"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetPipelineCacheData"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPipelineCacheData\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pipelineCache, pDataSize, pData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineExecutableInternalRepresentationsKHR(VkDevice                                    device, const VkPipelineExecutableInfoKHR*          pExecutableInfo, uint32_t*                                   pInternalRepresentationCount, VkPipelineExecutableInternalRepresentationKHR* pInternalRepresentations) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkPipelineExecutableInfoKHR*          pExecutableInfo, uint32_t*                                   pInternalRepresentationCount, VkPipelineExecutableInternalRepresentationKHR* pInternalRepresentations);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetPipelineExecutableInternalRepresentationsKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetPipelineExecutableInternalRepresentationsKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPipelineExecutableInternalRepresentationsKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pExecutableInfo, pInternalRepresentationCount, pInternalRepresentations);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineExecutablePropertiesKHR(VkDevice                                    device, const VkPipelineInfoKHR*                    pPipelineInfo, uint32_t*                                   pExecutableCount, VkPipelineExecutablePropertiesKHR*          pProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkPipelineInfoKHR*                    pPipelineInfo, uint32_t*                                   pExecutableCount, VkPipelineExecutablePropertiesKHR*          pProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetPipelineExecutablePropertiesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetPipelineExecutablePropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPipelineExecutablePropertiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pPipelineInfo, pExecutableCount, pProperties);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineExecutableStatisticsKHR(VkDevice                                    device, const VkPipelineExecutableInfoKHR*          pExecutableInfo, uint32_t*                                   pStatisticCount, VkPipelineExecutableStatisticKHR*           pStatistics) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkPipelineExecutableInfoKHR*          pExecutableInfo, uint32_t*                                   pStatisticCount, VkPipelineExecutableStatisticKHR*           pStatistics);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetPipelineExecutableStatisticsKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetPipelineExecutableStatisticsKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPipelineExecutableStatisticsKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pExecutableInfo, pStatisticCount, pStatistics);
 }
 extern "C" VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetPipelineIndirectDeviceAddressNV(VkDevice                                    device, const VkPipelineIndirectDeviceAddressInfoNV* pInfo) {
     using Fn = VkDeviceAddress (VKAPI_CALL *)(VkDevice                                    device, const VkPipelineIndirectDeviceAddressInfoNV* pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetPipelineIndirectDeviceAddressNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetPipelineIndirectDeviceAddressNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPipelineIndirectDeviceAddressNV\n");
+        return {};
+    }
     return fn(device, pInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPipelineIndirectMemoryRequirementsNV(VkDevice                                    device, const VkComputePipelineCreateInfo*          pCreateInfo, VkMemoryRequirements2*                      pMemoryRequirements) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkComputePipelineCreateInfo*          pCreateInfo, VkMemoryRequirements2*                      pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetPipelineIndirectMemoryRequirementsNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetPipelineIndirectMemoryRequirementsNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPipelineIndirectMemoryRequirementsNV\n");
+        return;
+    }
     return fn(device, pCreateInfo, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelinePropertiesEXT(VkDevice                                    device, const VkPipelineInfoEXT*                    pPipelineInfo, VkBaseOutStructure*                         pPipelineProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkPipelineInfoEXT*                    pPipelineInfo, VkBaseOutStructure*                         pPipelineProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetPipelinePropertiesEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetPipelinePropertiesEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPipelinePropertiesEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pPipelineInfo, pPipelineProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPrivateData(VkDevice                                    device, VkObjectType                                objectType, uint64_t                                    objectHandle, VkPrivateDataSlot                           privateDataSlot, uint64_t*                                   pData) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkObjectType                                objectType, uint64_t                                    objectHandle, VkPrivateDataSlot                           privateDataSlot, uint64_t*                                   pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetPrivateData"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetPrivateData"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPrivateData\n");
+        return;
+    }
     return fn(device, objectType, objectHandle, privateDataSlot, pData);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPrivateDataEXT(VkDevice                                    device, VkObjectType                                objectType, uint64_t                                    objectHandle, VkPrivateDataSlot                           privateDataSlot, uint64_t*                                   pData) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkObjectType                                objectType, uint64_t                                    objectHandle, VkPrivateDataSlot                           privateDataSlot, uint64_t*                                   pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetPrivateDataEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetPrivateDataEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetPrivateDataEXT\n");
+        return;
+    }
     return fn(device, objectType, objectHandle, privateDataSlot, pData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice                                    device, VkQueryPool                                 queryPool, uint32_t                                    firstQuery, uint32_t                                    queryCount, size_t                                      dataSize, void*                                       pData, VkDeviceSize                                stride, VkQueryResultFlags                          flags) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkQueryPool                                 queryPool, uint32_t                                    firstQuery, uint32_t                                    queryCount, size_t                                      dataSize, void*                                       pData, VkDeviceSize                                stride, VkQueryResultFlags                          flags);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetQueryPoolResults"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetQueryPoolResults"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetQueryPoolResults\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetQueueCheckpointData2NV(VkQueue                                     queue, uint32_t*                                   pCheckpointDataCount, VkCheckpointData2NV*                        pCheckpointData) {
     using Fn = void (VKAPI_CALL *)(VkQueue                                     queue, uint32_t*                                   pCheckpointDataCount, VkCheckpointData2NV*                        pCheckpointData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkGetQueueCheckpointData2NV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkGetQueueCheckpointData2NV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetQueueCheckpointData2NV\n");
+        return;
+    }
     return fn(queue, pCheckpointDataCount, pCheckpointData);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetQueueCheckpointDataNV(VkQueue                                     queue, uint32_t*                                   pCheckpointDataCount, VkCheckpointDataNV*                         pCheckpointData) {
     using Fn = void (VKAPI_CALL *)(VkQueue                                     queue, uint32_t*                                   pCheckpointDataCount, VkCheckpointDataNV*                         pCheckpointData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkGetQueueCheckpointDataNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkGetQueueCheckpointDataNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetQueueCheckpointDataNV\n");
+        return;
+    }
     return fn(queue, pCheckpointDataCount, pCheckpointData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetRayTracingCaptureReplayShaderGroupHandlesKHR(VkDevice                                    device, VkPipeline                                  pipeline, uint32_t                                    firstGroup, uint32_t                                    groupCount, size_t                                      dataSize, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPipeline                                  pipeline, uint32_t                                    firstGroup, uint32_t                                    groupCount, size_t                                      dataSize, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetRayTracingCaptureReplayShaderGroupHandlesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetRayTracingCaptureReplayShaderGroupHandlesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetRayTracingCaptureReplayShaderGroupHandlesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pipeline, firstGroup, groupCount, dataSize, pData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetRayTracingShaderGroupHandlesKHR(VkDevice                                    device, VkPipeline                                  pipeline, uint32_t                                    firstGroup, uint32_t                                    groupCount, size_t                                      dataSize, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPipeline                                  pipeline, uint32_t                                    firstGroup, uint32_t                                    groupCount, size_t                                      dataSize, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetRayTracingShaderGroupHandlesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetRayTracingShaderGroupHandlesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetRayTracingShaderGroupHandlesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pipeline, firstGroup, groupCount, dataSize, pData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetRayTracingShaderGroupHandlesNV(VkDevice                                    device, VkPipeline                                  pipeline, uint32_t                                    firstGroup, uint32_t                                    groupCount, size_t                                      dataSize, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPipeline                                  pipeline, uint32_t                                    firstGroup, uint32_t                                    groupCount, size_t                                      dataSize, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetRayTracingShaderGroupHandlesNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetRayTracingShaderGroupHandlesNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetRayTracingShaderGroupHandlesNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pipeline, firstGroup, groupCount, dataSize, pData);
 }
 extern "C" VKAPI_ATTR VkDeviceSize VKAPI_CALL vkGetRayTracingShaderGroupStackSizeKHR(VkDevice                                    device, VkPipeline                                  pipeline, uint32_t                                    group, VkShaderGroupShaderKHR                      groupShader) {
     using Fn = VkDeviceSize (VKAPI_CALL *)(VkDevice                                    device, VkPipeline                                  pipeline, uint32_t                                    group, VkShaderGroupShaderKHR                      groupShader);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetRayTracingShaderGroupStackSizeKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetRayTracingShaderGroupStackSizeKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetRayTracingShaderGroupStackSizeKHR\n");
+        return {};
+    }
     return fn(device, pipeline, group, groupShader);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetRefreshCycleDurationGOOGLE(VkDevice                                    device, VkSwapchainKHR                              swapchain, VkRefreshCycleDurationGOOGLE*               pDisplayTimingProperties) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain, VkRefreshCycleDurationGOOGLE*               pDisplayTimingProperties);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetRefreshCycleDurationGOOGLE"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetRefreshCycleDurationGOOGLE"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetRefreshCycleDurationGOOGLE\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, swapchain, pDisplayTimingProperties);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetRenderAreaGranularity(VkDevice                                    device, VkRenderPass                                renderPass, VkExtent2D*                                 pGranularity) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkRenderPass                                renderPass, VkExtent2D*                                 pGranularity);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetRenderAreaGranularity"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetRenderAreaGranularity"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetRenderAreaGranularity\n");
+        return;
+    }
     return fn(device, renderPass, pGranularity);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetRenderingAreaGranularityKHR(VkDevice                                    device, const VkRenderingAreaInfoKHR*               pRenderingAreaInfo, VkExtent2D*                                 pGranularity) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkRenderingAreaInfoKHR*               pRenderingAreaInfo, VkExtent2D*                                 pGranularity);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetRenderingAreaGranularityKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetRenderingAreaGranularityKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetRenderingAreaGranularityKHR\n");
+        return;
+    }
     return fn(device, pRenderingAreaInfo, pGranularity);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSamplerOpaqueCaptureDescriptorDataEXT(VkDevice                                    device, const VkSamplerCaptureDescriptorDataInfoEXT* pInfo, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkSamplerCaptureDescriptorDataInfoEXT* pInfo, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetSamplerOpaqueCaptureDescriptorDataEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetSamplerOpaqueCaptureDescriptorDataEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetSamplerOpaqueCaptureDescriptorDataEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pInfo, pData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(VkDevice                                    device, VkSemaphore                                 semaphore, uint64_t*                                   pValue) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSemaphore                                 semaphore, uint64_t*                                   pValue);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetSemaphoreCounterValue"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetSemaphoreCounterValue"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetSemaphoreCounterValue\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, semaphore, pValue);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValueKHR(VkDevice                                    device, VkSemaphore                                 semaphore, uint64_t*                                   pValue) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSemaphore                                 semaphore, uint64_t*                                   pValue);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetSemaphoreCounterValueKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetSemaphoreCounterValueKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetSemaphoreCounterValueKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, semaphore, pValue);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreFdKHR(VkDevice                                    device, const VkSemaphoreGetFdInfoKHR*              pGetFdInfo, int*                                        pFd) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkSemaphoreGetFdInfoKHR*              pGetFdInfo, int*                                        pFd);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetSemaphoreFdKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetSemaphoreFdKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetSemaphoreFdKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pGetFdInfo, pFd);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetShaderBinaryDataEXT(VkDevice                                    device, VkShaderEXT                                 shader, size_t*                                     pDataSize, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkShaderEXT                                 shader, size_t*                                     pDataSize, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetShaderBinaryDataEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetShaderBinaryDataEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetShaderBinaryDataEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, shader, pDataSize, pData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetShaderInfoAMD(VkDevice                                    device, VkPipeline                                  pipeline, VkShaderStageFlagBits                       shaderStage, VkShaderInfoTypeAMD                         infoType, size_t*                                     pInfoSize, void*                                       pInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPipeline                                  pipeline, VkShaderStageFlagBits                       shaderStage, VkShaderInfoTypeAMD                         infoType, size_t*                                     pInfoSize, void*                                       pInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetShaderInfoAMD"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetShaderInfoAMD"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetShaderInfoAMD\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pipeline, shaderStage, infoType, pInfoSize, pInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetShaderModuleCreateInfoIdentifierEXT(VkDevice                                    device, const VkShaderModuleCreateInfo*             pCreateInfo, VkShaderModuleIdentifierEXT*                pIdentifier) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, const VkShaderModuleCreateInfo*             pCreateInfo, VkShaderModuleIdentifierEXT*                pIdentifier);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetShaderModuleCreateInfoIdentifierEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetShaderModuleCreateInfoIdentifierEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetShaderModuleCreateInfoIdentifierEXT\n");
+        return;
+    }
     return fn(device, pCreateInfo, pIdentifier);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetShaderModuleIdentifierEXT(VkDevice                                    device, VkShaderModule                              shaderModule, VkShaderModuleIdentifierEXT*                pIdentifier) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkShaderModule                              shaderModule, VkShaderModuleIdentifierEXT*                pIdentifier);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetShaderModuleIdentifierEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetShaderModuleIdentifierEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetShaderModuleIdentifierEXT\n");
+        return;
+    }
     return fn(device, shaderModule, pIdentifier);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSwapchainCounterEXT(VkDevice                                    device, VkSwapchainKHR                              swapchain, VkSurfaceCounterFlagBitsEXT                 counter, uint64_t*                                   pCounterValue) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain, VkSurfaceCounterFlagBitsEXT                 counter, uint64_t*                                   pCounterValue);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetSwapchainCounterEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetSwapchainCounterEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetSwapchainCounterEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, swapchain, counter, pCounterValue);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSwapchainImagesKHR(VkDevice                                    device, VkSwapchainKHR                              swapchain, uint32_t*                                   pSwapchainImageCount, VkImage*                                    pSwapchainImages) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain, uint32_t*                                   pSwapchainImageCount, VkImage*                                    pSwapchainImages);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetSwapchainImagesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetSwapchainImagesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetSwapchainImagesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, swapchain, pSwapchainImageCount, pSwapchainImages);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSwapchainStatusKHR(VkDevice                                    device, VkSwapchainKHR                              swapchain) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetSwapchainStatusKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetSwapchainStatusKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetSwapchainStatusKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, swapchain);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetValidationCacheDataEXT(VkDevice                                    device, VkValidationCacheEXT                        validationCache, size_t*                                     pDataSize, void*                                       pData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkValidationCacheEXT                        validationCache, size_t*                                     pDataSize, void*                                       pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetValidationCacheDataEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetValidationCacheDataEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetValidationCacheDataEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, validationCache, pDataSize, pData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetVideoSessionMemoryRequirementsKHR(VkDevice                                    device, VkVideoSessionKHR                           videoSession, uint32_t*                                   pMemoryRequirementsCount, VkVideoSessionMemoryRequirementsKHR*        pMemoryRequirements) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkVideoSessionKHR                           videoSession, uint32_t*                                   pMemoryRequirementsCount, VkVideoSessionMemoryRequirementsKHR*        pMemoryRequirements);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkGetVideoSessionMemoryRequirementsKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkGetVideoSessionMemoryRequirementsKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkGetVideoSessionMemoryRequirementsKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, videoSession, pMemoryRequirementsCount, pMemoryRequirements);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkImportFenceFdKHR(VkDevice                                    device, const VkImportFenceFdInfoKHR*               pImportFenceFdInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkImportFenceFdInfoKHR*               pImportFenceFdInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkImportFenceFdKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkImportFenceFdKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkImportFenceFdKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pImportFenceFdInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkImportSemaphoreFdKHR(VkDevice                                    device, const VkImportSemaphoreFdInfoKHR*           pImportSemaphoreFdInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkImportSemaphoreFdInfoKHR*           pImportSemaphoreFdInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkImportSemaphoreFdKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkImportSemaphoreFdKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkImportSemaphoreFdKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pImportSemaphoreFdInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkInitializePerformanceApiINTEL(VkDevice                                    device, const VkInitializePerformanceApiInfoINTEL*  pInitializeInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkInitializePerformanceApiInfoINTEL*  pInitializeInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkInitializePerformanceApiINTEL"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkInitializePerformanceApiINTEL"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkInitializePerformanceApiINTEL\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pInitializeInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkInvalidateMappedMemoryRanges(VkDevice                                    device, uint32_t                                    memoryRangeCount, const VkMappedMemoryRange*                  pMemoryRanges) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    memoryRangeCount, const VkMappedMemoryRange*                  pMemoryRanges);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkInvalidateMappedMemoryRanges"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkInvalidateMappedMemoryRanges"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkInvalidateMappedMemoryRanges\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, memoryRangeCount, pMemoryRanges);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkLatencySleepNV(VkDevice                                    device, VkSwapchainKHR                              swapchain, const VkLatencySleepInfoNV*                 pSleepInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain, const VkLatencySleepInfoNV*                 pSleepInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkLatencySleepNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkLatencySleepNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkLatencySleepNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, swapchain, pSleepInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice                                    device, VkDeviceMemory                              memory, VkDeviceSize                                offset, VkDeviceSize                                size, VkMemoryMapFlags                            flags, void**                                      ppData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDeviceMemory                              memory, VkDeviceSize                                offset, VkDeviceSize                                size, VkMemoryMapFlags                            flags, void**                                      ppData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkMapMemory"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkMapMemory"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkMapMemory\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, memory, offset, size, flags, ppData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory2KHR(VkDevice                                    device, const VkMemoryMapInfoKHR*                   pMemoryMapInfo, void**                                      ppData) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkMemoryMapInfoKHR*                   pMemoryMapInfo, void**                                      ppData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkMapMemory2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkMapMemory2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkMapMemory2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pMemoryMapInfo, ppData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMergePipelineCaches(VkDevice                                    device, VkPipelineCache                             dstCache, uint32_t                                    srcCacheCount, const VkPipelineCache*                      pSrcCaches) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPipelineCache                             dstCache, uint32_t                                    srcCacheCount, const VkPipelineCache*                      pSrcCaches);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkMergePipelineCaches"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkMergePipelineCaches"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkMergePipelineCaches\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, dstCache, srcCacheCount, pSrcCaches);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMergeValidationCachesEXT(VkDevice                                    device, VkValidationCacheEXT                        dstCache, uint32_t                                    srcCacheCount, const VkValidationCacheEXT*                 pSrcCaches) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkValidationCacheEXT                        dstCache, uint32_t                                    srcCacheCount, const VkValidationCacheEXT*                 pSrcCaches);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkMergeValidationCachesEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkMergeValidationCachesEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkMergeValidationCachesEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, dstCache, srcCacheCount, pSrcCaches);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkQueueBeginDebugUtilsLabelEXT(VkQueue                                     queue, const VkDebugUtilsLabelEXT*                 pLabelInfo) {
     using Fn = void (VKAPI_CALL *)(VkQueue                                     queue, const VkDebugUtilsLabelEXT*                 pLabelInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkQueueBeginDebugUtilsLabelEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkQueueBeginDebugUtilsLabelEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkQueueBeginDebugUtilsLabelEXT\n");
+        return;
+    }
     return fn(queue, pLabelInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue                                     queue, uint32_t                                    bindInfoCount, const VkBindSparseInfo*                     pBindInfo, VkFence                                     fence) {
     using Fn = VkResult (VKAPI_CALL *)(VkQueue                                     queue, uint32_t                                    bindInfoCount, const VkBindSparseInfo*                     pBindInfo, VkFence                                     fence);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkQueueBindSparse"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkQueueBindSparse"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkQueueBindSparse\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(queue, bindInfoCount, pBindInfo, fence);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkQueueEndDebugUtilsLabelEXT(VkQueue                                     queue) {
     using Fn = void (VKAPI_CALL *)(VkQueue                                     queue);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkQueueEndDebugUtilsLabelEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkQueueEndDebugUtilsLabelEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkQueueEndDebugUtilsLabelEXT\n");
+        return;
+    }
     return fn(queue);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkQueueInsertDebugUtilsLabelEXT(VkQueue                                     queue, const VkDebugUtilsLabelEXT*                 pLabelInfo) {
     using Fn = void (VKAPI_CALL *)(VkQueue                                     queue, const VkDebugUtilsLabelEXT*                 pLabelInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkQueueInsertDebugUtilsLabelEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkQueueInsertDebugUtilsLabelEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkQueueInsertDebugUtilsLabelEXT\n");
+        return;
+    }
     return fn(queue, pLabelInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkQueueNotifyOutOfBandNV(VkQueue                                     queue, const VkOutOfBandQueueTypeInfoNV*           pQueueTypeInfo) {
     using Fn = void (VKAPI_CALL *)(VkQueue                                     queue, const VkOutOfBandQueueTypeInfoNV*           pQueueTypeInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkQueueNotifyOutOfBandNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkQueueNotifyOutOfBandNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkQueueNotifyOutOfBandNV\n");
+        return;
+    }
     return fn(queue, pQueueTypeInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue                                     queue, const VkPresentInfoKHR*                     pPresentInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkQueue                                     queue, const VkPresentInfoKHR*                     pPresentInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkQueuePresentKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkQueuePresentKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkQueuePresentKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(queue, pPresentInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueSetPerformanceConfigurationINTEL(VkQueue                                     queue, VkPerformanceConfigurationINTEL             configuration) {
     using Fn = VkResult (VKAPI_CALL *)(VkQueue                                     queue, VkPerformanceConfigurationINTEL             configuration);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkQueueSetPerformanceConfigurationINTEL"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkQueueSetPerformanceConfigurationINTEL"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkQueueSetPerformanceConfigurationINTEL\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(queue, configuration);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue                                     queue, uint32_t                                    submitCount, const VkSubmitInfo*                         pSubmits, VkFence                                     fence) {
     using Fn = VkResult (VKAPI_CALL *)(VkQueue                                     queue, uint32_t                                    submitCount, const VkSubmitInfo*                         pSubmits, VkFence                                     fence);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkQueueSubmit"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkQueueSubmit"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkQueueSubmit\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(queue, submitCount, pSubmits, fence);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue                                     queue, uint32_t                                    submitCount, const VkSubmitInfo2*                        pSubmits, VkFence                                     fence) {
     using Fn = VkResult (VKAPI_CALL *)(VkQueue                                     queue, uint32_t                                    submitCount, const VkSubmitInfo2*                        pSubmits, VkFence                                     fence);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkQueueSubmit2"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkQueueSubmit2"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkQueueSubmit2\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(queue, submitCount, pSubmits, fence);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2KHR(VkQueue                                     queue, uint32_t                                    submitCount, const VkSubmitInfo2*                        pSubmits, VkFence                                     fence) {
     using Fn = VkResult (VKAPI_CALL *)(VkQueue                                     queue, uint32_t                                    submitCount, const VkSubmitInfo2*                        pSubmits, VkFence                                     fence);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkQueueSubmit2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkQueueSubmit2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkQueueSubmit2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(queue, submitCount, pSubmits, fence);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue                                     queue) {
     using Fn = VkResult (VKAPI_CALL *)(VkQueue                                     queue);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(queue), "vkQueueWaitIdle"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkQueueWaitIdle"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkQueueWaitIdle\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(queue);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkRegisterDeviceEventEXT(VkDevice                                    device, const VkDeviceEventInfoEXT*                 pDeviceEventInfo, const VkAllocationCallbacks*                pAllocator, VkFence*                                    pFence) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkDeviceEventInfoEXT*                 pDeviceEventInfo, const VkAllocationCallbacks*                pAllocator, VkFence*                                    pFence);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkRegisterDeviceEventEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkRegisterDeviceEventEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkRegisterDeviceEventEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pDeviceEventInfo, pAllocator, pFence);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkRegisterDisplayEventEXT(VkDevice                                    device, VkDisplayKHR                                display, const VkDisplayEventInfoEXT*                pDisplayEventInfo, const VkAllocationCallbacks*                pAllocator, VkFence*                                    pFence) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDisplayKHR                                display, const VkDisplayEventInfoEXT*                pDisplayEventInfo, const VkAllocationCallbacks*                pAllocator, VkFence*                                    pFence);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkRegisterDisplayEventEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkRegisterDisplayEventEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkRegisterDisplayEventEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, display, pDisplayEventInfo, pAllocator, pFence);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkReleaseDisplayEXT(VkPhysicalDevice                            physicalDevice, VkDisplayKHR                                display) {
     using Fn = VkResult (VKAPI_CALL *)(VkPhysicalDevice                            physicalDevice, VkDisplayKHR                                display);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(physicalDevice), "vkReleaseDisplayEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkReleaseDisplayEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkReleaseDisplayEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(physicalDevice, display);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkReleasePerformanceConfigurationINTEL(VkDevice                                    device, VkPerformanceConfigurationINTEL             configuration) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkPerformanceConfigurationINTEL             configuration);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkReleasePerformanceConfigurationINTEL"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkReleasePerformanceConfigurationINTEL"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkReleasePerformanceConfigurationINTEL\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, configuration);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkReleaseProfilingLockKHR(VkDevice                                    device) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkReleaseProfilingLockKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkReleaseProfilingLockKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkReleaseProfilingLockKHR\n");
+        return;
+    }
     return fn(device);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkReleaseSwapchainImagesEXT(VkDevice                                    device, const VkReleaseSwapchainImagesInfoEXT*      pReleaseInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkReleaseSwapchainImagesInfoEXT*      pReleaseInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkReleaseSwapchainImagesEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkReleaseSwapchainImagesEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkReleaseSwapchainImagesEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pReleaseInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(VkCommandBuffer                             commandBuffer, VkCommandBufferResetFlags                   flags) {
     using Fn = VkResult (VKAPI_CALL *)(VkCommandBuffer                             commandBuffer, VkCommandBufferResetFlags                   flags);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(commandBuffer), "vkResetCommandBuffer"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(g_device), "vkResetCommandBuffer"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkResetCommandBuffer\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(commandBuffer, flags);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(VkDevice                                    device, VkCommandPool                               commandPool, VkCommandPoolResetFlags                     flags) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkCommandPool                               commandPool, VkCommandPoolResetFlags                     flags);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkResetCommandPool"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkResetCommandPool"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkResetCommandPool\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, commandPool, flags);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetDescriptorPool(VkDevice                                    device, VkDescriptorPool                            descriptorPool, VkDescriptorPoolResetFlags                  flags) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkDescriptorPool                            descriptorPool, VkDescriptorPoolResetFlags                  flags);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkResetDescriptorPool"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkResetDescriptorPool"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkResetDescriptorPool\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, descriptorPool, flags);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetEvent(VkDevice                                    device, VkEvent                                     event) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkEvent                                     event);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkResetEvent"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkResetEvent"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkResetEvent\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, event);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice                                    device, uint32_t                                    fenceCount, const VkFence*                              pFences) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    fenceCount, const VkFence*                              pFences);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkResetFences"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkResetFences"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkResetFences\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, fenceCount, pFences);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(VkDevice                                    device, VkQueryPool                                 queryPool, uint32_t                                    firstQuery, uint32_t                                    queryCount) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkQueryPool                                 queryPool, uint32_t                                    firstQuery, uint32_t                                    queryCount);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkResetQueryPool"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkResetQueryPool"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkResetQueryPool\n");
+        return;
+    }
     return fn(device, queryPool, firstQuery, queryCount);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkResetQueryPoolEXT(VkDevice                                    device, VkQueryPool                                 queryPool, uint32_t                                    firstQuery, uint32_t                                    queryCount) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkQueryPool                                 queryPool, uint32_t                                    firstQuery, uint32_t                                    queryCount);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkResetQueryPoolEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkResetQueryPoolEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkResetQueryPoolEXT\n");
+        return;
+    }
     return fn(device, queryPool, firstQuery, queryCount);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetDebugUtilsObjectNameEXT(VkDevice                                    device, const VkDebugUtilsObjectNameInfoEXT*        pNameInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkDebugUtilsObjectNameInfoEXT*        pNameInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSetDebugUtilsObjectNameEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSetDebugUtilsObjectNameEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSetDebugUtilsObjectNameEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pNameInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetDebugUtilsObjectTagEXT(VkDevice                                    device, const VkDebugUtilsObjectTagInfoEXT*         pTagInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkDebugUtilsObjectTagInfoEXT*         pTagInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSetDebugUtilsObjectTagEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSetDebugUtilsObjectTagEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSetDebugUtilsObjectTagEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pTagInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkSetDeviceMemoryPriorityEXT(VkDevice                                    device, VkDeviceMemory                              memory, float                                       priority) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDeviceMemory                              memory, float                                       priority);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSetDeviceMemoryPriorityEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSetDeviceMemoryPriorityEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSetDeviceMemoryPriorityEXT\n");
+        return;
+    }
     return fn(device, memory, priority);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetEvent(VkDevice                                    device, VkEvent                                     event) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkEvent                                     event);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSetEvent"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSetEvent"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSetEvent\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, event);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkSetHdrMetadataEXT(VkDevice                                    device, uint32_t                                    swapchainCount, const VkSwapchainKHR*                       pSwapchains, const VkHdrMetadataEXT*                     pMetadata) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    swapchainCount, const VkSwapchainKHR*                       pSwapchains, const VkHdrMetadataEXT*                     pMetadata);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSetHdrMetadataEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSetHdrMetadataEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSetHdrMetadataEXT\n");
+        return;
+    }
     return fn(device, swapchainCount, pSwapchains, pMetadata);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkSetLatencyMarkerNV(VkDevice                                    device, VkSwapchainKHR                              swapchain, const VkSetLatencyMarkerInfoNV*             pLatencyMarkerInfo) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain, const VkSetLatencyMarkerInfoNV*             pLatencyMarkerInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSetLatencyMarkerNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSetLatencyMarkerNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSetLatencyMarkerNV\n");
+        return;
+    }
     return fn(device, swapchain, pLatencyMarkerInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetLatencySleepModeNV(VkDevice                                    device, VkSwapchainKHR                              swapchain, const VkLatencySleepModeInfoNV*             pSleepModeInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain, const VkLatencySleepModeInfoNV*             pSleepModeInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSetLatencySleepModeNV"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSetLatencySleepModeNV"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSetLatencySleepModeNV\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, swapchain, pSleepModeInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkSetLocalDimmingAMD(VkDevice                                    device, VkSwapchainKHR                              swapChain, VkBool32                                    localDimmingEnable) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapChain, VkBool32                                    localDimmingEnable);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSetLocalDimmingAMD"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSetLocalDimmingAMD"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSetLocalDimmingAMD\n");
+        return;
+    }
     return fn(device, swapChain, localDimmingEnable);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetPrivateData(VkDevice                                    device, VkObjectType                                objectType, uint64_t                                    objectHandle, VkPrivateDataSlot                           privateDataSlot, uint64_t                                    data) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkObjectType                                objectType, uint64_t                                    objectHandle, VkPrivateDataSlot                           privateDataSlot, uint64_t                                    data);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSetPrivateData"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSetPrivateData"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSetPrivateData\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, objectType, objectHandle, privateDataSlot, data);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetPrivateDataEXT(VkDevice                                    device, VkObjectType                                objectType, uint64_t                                    objectHandle, VkPrivateDataSlot                           privateDataSlot, uint64_t                                    data) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkObjectType                                objectType, uint64_t                                    objectHandle, VkPrivateDataSlot                           privateDataSlot, uint64_t                                    data);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSetPrivateDataEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSetPrivateDataEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSetPrivateDataEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, objectType, objectHandle, privateDataSlot, data);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(VkDevice                                    device, const VkSemaphoreSignalInfo*                pSignalInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkSemaphoreSignalInfo*                pSignalInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSignalSemaphore"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSignalSemaphore"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSignalSemaphore\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pSignalInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphoreKHR(VkDevice                                    device, const VkSemaphoreSignalInfo*                pSignalInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkSemaphoreSignalInfo*                pSignalInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkSignalSemaphoreKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkSignalSemaphoreKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSignalSemaphoreKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pSignalInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkSubmitDebugUtilsMessageEXT(VkInstance                                  instance, VkDebugUtilsMessageSeverityFlagBitsEXT      messageSeverity, VkDebugUtilsMessageTypeFlagsEXT             messageTypes, const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData) {
     using Fn = void (VKAPI_CALL *)(VkInstance                                  instance, VkDebugUtilsMessageSeverityFlagBitsEXT      messageSeverity, VkDebugUtilsMessageTypeFlagsEXT             messageTypes, const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(instance), "vkSubmitDebugUtilsMessageEXT"));
+    static Fn fn = reinterpret_cast<Fn>(resolve_instance("vkSubmitDebugUtilsMessageEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkSubmitDebugUtilsMessageEXT\n");
+        return;
+    }
     return fn(instance, messageSeverity, messageTypes, pCallbackData);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkTransitionImageLayoutEXT(VkDevice                                    device, uint32_t                                    transitionCount, const VkHostImageLayoutTransitionInfoEXT*   pTransitions) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    transitionCount, const VkHostImageLayoutTransitionInfoEXT*   pTransitions);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkTransitionImageLayoutEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkTransitionImageLayoutEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkTransitionImageLayoutEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, transitionCount, pTransitions);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkTrimCommandPool(VkDevice                                    device, VkCommandPool                               commandPool, VkCommandPoolTrimFlags                      flags) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkCommandPool                               commandPool, VkCommandPoolTrimFlags                      flags);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkTrimCommandPool"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkTrimCommandPool"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkTrimCommandPool\n");
+        return;
+    }
     return fn(device, commandPool, flags);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkTrimCommandPoolKHR(VkDevice                                    device, VkCommandPool                               commandPool, VkCommandPoolTrimFlags                      flags) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkCommandPool                               commandPool, VkCommandPoolTrimFlags                      flags);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkTrimCommandPoolKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkTrimCommandPoolKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkTrimCommandPoolKHR\n");
+        return;
+    }
     return fn(device, commandPool, flags);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkUninitializePerformanceApiINTEL(VkDevice                                    device) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkUninitializePerformanceApiINTEL"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkUninitializePerformanceApiINTEL"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkUninitializePerformanceApiINTEL\n");
+        return;
+    }
     return fn(device);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice                                    device, VkDeviceMemory                              memory) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDeviceMemory                              memory);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkUnmapMemory"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkUnmapMemory"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkUnmapMemory\n");
+        return;
+    }
     return fn(device, memory);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkUnmapMemory2KHR(VkDevice                                    device, const VkMemoryUnmapInfoKHR*                 pMemoryUnmapInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkMemoryUnmapInfoKHR*                 pMemoryUnmapInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkUnmapMemory2KHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkUnmapMemory2KHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkUnmapMemory2KHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pMemoryUnmapInfo);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSetWithTemplate(VkDevice                                    device, VkDescriptorSet                             descriptorSet, VkDescriptorUpdateTemplate                  descriptorUpdateTemplate, const void*                                 pData) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDescriptorSet                             descriptorSet, VkDescriptorUpdateTemplate                  descriptorUpdateTemplate, const void*                                 pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkUpdateDescriptorSetWithTemplate"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkUpdateDescriptorSetWithTemplate"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkUpdateDescriptorSetWithTemplate\n");
+        return;
+    }
     return fn(device, descriptorSet, descriptorUpdateTemplate, pData);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSetWithTemplateKHR(VkDevice                                    device, VkDescriptorSet                             descriptorSet, VkDescriptorUpdateTemplate                  descriptorUpdateTemplate, const void*                                 pData) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, VkDescriptorSet                             descriptorSet, VkDescriptorUpdateTemplate                  descriptorUpdateTemplate, const void*                                 pData);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkUpdateDescriptorSetWithTemplateKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkUpdateDescriptorSetWithTemplateKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkUpdateDescriptorSetWithTemplateKHR\n");
+        return;
+    }
     return fn(device, descriptorSet, descriptorUpdateTemplate, pData);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(VkDevice                                    device, uint32_t                                    descriptorWriteCount, const VkWriteDescriptorSet*                 pDescriptorWrites, uint32_t                                    descriptorCopyCount, const VkCopyDescriptorSet*                  pDescriptorCopies) {
     using Fn = void (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    descriptorWriteCount, const VkWriteDescriptorSet*                 pDescriptorWrites, uint32_t                                    descriptorCopyCount, const VkCopyDescriptorSet*                  pDescriptorCopies);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkUpdateDescriptorSets"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkUpdateDescriptorSets"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkUpdateDescriptorSets\n");
+        return;
+    }
     return fn(device, descriptorWriteCount, pDescriptorWrites, descriptorCopyCount, pDescriptorCopies);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkUpdateVideoSessionParametersKHR(VkDevice                                    device, VkVideoSessionParametersKHR                 videoSessionParameters, const VkVideoSessionParametersUpdateInfoKHR* pUpdateInfo) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkVideoSessionParametersKHR                 videoSessionParameters, const VkVideoSessionParametersUpdateInfoKHR* pUpdateInfo);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkUpdateVideoSessionParametersKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkUpdateVideoSessionParametersKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkUpdateVideoSessionParametersKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, videoSessionParameters, pUpdateInfo);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice                                    device, uint32_t                                    fenceCount, const VkFence*                              pFences, VkBool32                                    waitAll, uint64_t                                    timeout) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    fenceCount, const VkFence*                              pFences, VkBool32                                    waitAll, uint64_t                                    timeout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkWaitForFences"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkWaitForFences"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkWaitForFences\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, fenceCount, pFences, waitAll, timeout);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitForPresentKHR(VkDevice                                    device, VkSwapchainKHR                              swapchain, uint64_t                                    presentId, uint64_t                                    timeout) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, VkSwapchainKHR                              swapchain, uint64_t                                    presentId, uint64_t                                    timeout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkWaitForPresentKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkWaitForPresentKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkWaitForPresentKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, swapchain, presentId, timeout);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(VkDevice                                    device, const VkSemaphoreWaitInfo*                  pWaitInfo, uint64_t                                    timeout) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkSemaphoreWaitInfo*                  pWaitInfo, uint64_t                                    timeout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkWaitSemaphores"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkWaitSemaphores"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkWaitSemaphores\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pWaitInfo, timeout);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphoresKHR(VkDevice                                    device, const VkSemaphoreWaitInfo*                  pWaitInfo, uint64_t                                    timeout) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, const VkSemaphoreWaitInfo*                  pWaitInfo, uint64_t                                    timeout);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkWaitSemaphoresKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkWaitSemaphoresKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkWaitSemaphoresKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, pWaitInfo, timeout);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWriteAccelerationStructuresPropertiesKHR(VkDevice                                    device, uint32_t                                    accelerationStructureCount, const VkAccelerationStructureKHR*           pAccelerationStructures, VkQueryType                                 queryType, size_t                                      dataSize, void*                                       pData, size_t                                      stride) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    accelerationStructureCount, const VkAccelerationStructureKHR*           pAccelerationStructures, VkQueryType                                 queryType, size_t                                      dataSize, void*                                       pData, size_t                                      stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkWriteAccelerationStructuresPropertiesKHR"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkWriteAccelerationStructuresPropertiesKHR"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkWriteAccelerationStructuresPropertiesKHR\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, accelerationStructureCount, pAccelerationStructures, queryType, dataSize, pData, stride);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWriteMicromapsPropertiesEXT(VkDevice                                    device, uint32_t                                    micromapCount, const VkMicromapEXT*                        pMicromaps, VkQueryType                                 queryType, size_t                                      dataSize, void*                                       pData, size_t                                      stride) {
     using Fn = VkResult (VKAPI_CALL *)(VkDevice                                    device, uint32_t                                    micromapCount, const VkMicromapEXT*                        pMicromaps, VkQueryType                                 queryType, size_t                                      dataSize, void*                                       pData, size_t                                      stride);
-    static Fn fn = reinterpret_cast<Fn>(resolve(reinterpret_cast<VkInstance>(device), "vkWriteMicromapsPropertiesEXT"));
+    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>(device), "vkWriteMicromapsPropertiesEXT"));
+    if (fn == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] null entry vkWriteMicromapsPropertiesEXT\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return fn(device, micromapCount, pMicromaps, queryType, dataSize, pData, stride);
 }
 
 struct NameEntry { const char* name; PFN_vkVoidFunction fn; };
 static const NameEntry g_entries[] = {
     {"vkGetInstanceProcAddr", (PFN_vkVoidFunction)&vkGetInstanceProcAddr},
+    {"vkGetDeviceProcAddr", (PFN_vkVoidFunction)&vkGetDeviceProcAddr},
     {"vkAcquireDrmDisplayEXT", (PFN_vkVoidFunction)&vkAcquireDrmDisplayEXT},
     {"vkAcquireNextImage2KHR", (PFN_vkVoidFunction)&vkAcquireNextImage2KHR},
     {"vkAcquireNextImageKHR", (PFN_vkVoidFunction)&vkAcquireNextImageKHR},
@@ -3898,7 +6525,6 @@ static const NameEntry g_entries[] = {
     {"vkGetDeviceMemoryOpaqueCaptureAddress", (PFN_vkVoidFunction)&vkGetDeviceMemoryOpaqueCaptureAddress},
     {"vkGetDeviceMemoryOpaqueCaptureAddressKHR", (PFN_vkVoidFunction)&vkGetDeviceMemoryOpaqueCaptureAddressKHR},
     {"vkGetDeviceMicromapCompatibilityEXT", (PFN_vkVoidFunction)&vkGetDeviceMicromapCompatibilityEXT},
-    {"vkGetDeviceProcAddr", (PFN_vkVoidFunction)&vkGetDeviceProcAddr},
     {"vkGetDeviceQueue", (PFN_vkVoidFunction)&vkGetDeviceQueue},
     {"vkGetDeviceQueue2", (PFN_vkVoidFunction)&vkGetDeviceQueue2},
     {"vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI", (PFN_vkVoidFunction)&vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI},
@@ -4098,5 +6724,18 @@ extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInst
     }
     auto backend = backend_gipa();
     return backend != nullptr ? backend(instance != VK_NULL_HANDLE ? instance : g_instance, name) : nullptr;
+}
+
+extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* name) {
+    if (name == nullptr) return nullptr;
+    for (const NameEntry* e = g_entries; e->name != nullptr; ++e) {
+        if (std::strcmp(e->name, name) == 0) return e->fn;
+    }
+    if (g_gdpa != nullptr && device != VK_NULL_HANDLE) {
+        auto fn = g_gdpa(device, name);
+        if (fn) return fn;
+    }
+    auto backend = backend_gipa();
+    return backend != nullptr ? backend(g_instance, name) : nullptr;
 }
 
