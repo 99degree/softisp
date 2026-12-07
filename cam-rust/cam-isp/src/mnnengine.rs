@@ -2005,9 +2005,14 @@ impl IspEngine for MnnEngine {
                     );
 
                     // In-process buffer conversion — zero disk writes
+                    info!(
+                        "MNN convert: starting ONNX->MNN ({} bytes ONNX)",
+                        onnx.len()
+                    );
                     let bytes = convert_onnx_buffer(&onnx).map_err(|e| {
                         crate::error::IspError::Conversion(format!("convert: {}", e))
                     })?;
+                    info!("MNN convert: produced {} bytes", bytes.len());
                     (bytes, Some(block_defaults))
                 }
             };
@@ -2016,6 +2021,10 @@ impl IspEngine for MnnEngine {
                 error!("MNN model bytes are empty");
                 return Err(crate::error::IspError::Mnn("MNN model bytes empty".into()));
             }
+            info!(
+                "MNN load: creating interpreter from {} bytes",
+                mnn_result.0.len()
+            );
             let interp = MnnInterpreterSafe::from_buffer(&mnn_result.0).ok_or_else(|| {
                 error!(
                     "Failed to load MNN model from buffer ({} bytes)",
@@ -2023,8 +2032,13 @@ impl IspEngine for MnnEngine {
                 );
                 crate::error::IspError::Mnn(format!("load fail ({} bytes)", mnn_result.0.len()))
             })?;
+            info!("MNN load: interpreter ready");
 
             // Use first session to probe model input type (before building pool)
+            info!(
+                "MNN probe: creating session backend={:?} threads=4 fp16_storage={}",
+                self.backend, self.fp16_storage
+            );
             let probe_sess = interp
                 .create_session(self.backend.to_sys(), 4, self.fp16_storage)
                 .ok_or_else(|| {
@@ -2043,6 +2057,7 @@ impl IspEngine for MnnEngine {
                         "probe session create fail (Vulkan backend unavailable): {last_err_str}"
                     ))
                 })?;
+            info!("MNN probe: session created");
             // Resolve the frame input by NAME: getSessionInput(nullptr) returns
             // the alphabetically-first input, which is a runtime-fed weight
             // tensor in multi-input models (e.g. CCMBLOCK/CCM_MATRIX <
