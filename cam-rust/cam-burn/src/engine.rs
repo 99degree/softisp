@@ -7,13 +7,20 @@ use burn::prelude::Device;
 use cam_isp::controller::IspController;
 use cam_isp::engine::{register_engine, EngineFactory, IspEngine, ProcessParams};
 use cam_isp::error::{IspError, IspResult};
-use cam_isp::pipeline::{FramePhaseTimings, IspAuxOutput, IspBlock, IspFrame};
+use cam_isp::pipeline::{BlockOpsetMode, FramePhaseTimings, IspAuxOutput, IspBlock, IspFrame};
 use cam_types::FrameFormat;
 
 use crate::error::BurnEngineError;
 use crate::features::RectifierFeatures;
 use crate::model::{IspRectifier, RectifierConfig, RectifierOutput};
 use crate::pipeline::BurnPipeline;
+
+/// Selection priority when the Burn factories are registered.
+///
+/// Higher than MNN's Vulkan backend (99) and the CPU engine (70): a build that
+/// opts into Burn wants the Burn path to be the one auto-selection returns.
+/// Registration stays feature-gated, so MNN-only builds are unaffected.
+const BURN_PRIORITY: i32 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BurnBackend {
@@ -234,7 +241,7 @@ impl IspEngine for BurnEngine {
     }
 
     fn priority(&self) -> i32 {
-        0
+        BURN_PRIORITY
     }
 
     fn is_loaded(&self) -> bool {
@@ -251,8 +258,8 @@ impl IspEngine for BurnEngine {
 
     fn build(
         &mut self,
-        pipeline_head: Box<dyn IspBlock>,
-        aux_blocks: Vec<Box<dyn IspBlock>>,
+        mut pipeline_head: Box<dyn IspBlock>,
+        mut aux_blocks: Vec<Box<dyn IspBlock>>,
         warp_block: Option<Box<dyn IspBlock>>,
         opset_version: i64,
     ) -> IspResult<()> {
@@ -260,6 +267,13 @@ impl IspEngine for BurnEngine {
             return Err(IspError::Unsupported(
                 "Burn pixel pipeline does not support a GDC warp block".into(),
             ));
+        }
+        // Profiles request fused `isp.*` ops for the MNN path, but the committed
+        // Burn models are generated from the primitive form of the same chains.
+        // Retarget exactly like `build.rs` does before matching the chain.
+        pipeline_head.set_opset_mode(BlockOpsetMode::Primitive);
+        for block in &mut aux_blocks {
+            block.set_opset_mode(BlockOpsetMode::Primitive);
         }
         let pipeline = BurnPipeline::new(
             pipeline_head.as_ref(),
@@ -291,13 +305,13 @@ fn to_isp_error(error: BurnEngineError) -> IspError {
 
 /// Register Burn engine factories.
 ///
-/// Both factories are opt-in: `priority()` returns zero so `select_engine()`
-/// keeps the CPU/MNN behaviour unchanged, while
-/// `select_engine_by_name("burn_cpu")` resolves explicitly.
+/// Registration is opt-in through the caller's feature gate, but once
+/// registered the Burn backends take [`BURN_PRIORITY`] so `select_engine()`
+/// returns Burn instead of MNN or the CPU engine.
 pub fn register_factories() {
     let factory = EngineFactory {
         name: BurnBackend::Cpu.id(),
-        priority: 0,
+        priority: BURN_PRIORITY,
         create_fn: Box::new(|| Box::new(BurnEngine::new(BurnBackend::Cpu)) as Box<dyn IspEngine>),
     };
     register_engine(factory);
@@ -306,7 +320,7 @@ pub fn register_factories() {
     {
         let factory = EngineFactory {
             name: BurnBackend::Vulkan.id(),
-            priority: 0,
+            priority: BURN_PRIORITY,
             create_fn: Box::new(|| {
                 Box::new(BurnEngine::new(BurnBackend::Vulkan)) as Box<dyn IspEngine>
             }),
@@ -344,7 +358,7 @@ mod tests {
         let engine = build_engine();
         assert!(engine.is_loaded());
         assert_eq!(engine.backend_name(), "burn_cpu");
-        assert_eq!(engine.priority(), 0);
+        assert_eq!(engine.priority(), BURN_PRIORITY);
 
         let width = 8u32;
         let height = 8u32;
@@ -366,10 +380,30 @@ mod tests {
     }
 
     #[test]
-    fn factories_are_named_and_opt_in() {
+    fn build_retargets_fused_profile_chain_to_primitive() {
+        // The app builds FUSED with `opset_mode = 2` (fused isp.* ops) and a
+        // sensor-orientation RotateBlock. The Burn models are generated from
+        // the primitive, rotate-free form, so `build` must accept the app chain
+        // and replay the orientation itself.
+        let mut profile = PipelineProfile::FUSED;
+        profile.rotate_mode = 1;
+        let mut blocks = profile.build_blocks(64, 64, 0);
+        let head = blocks.remove(0);
+        let aux = profile.build_aux_blocks(64, 64);
+        blocks.extend(aux);
+
+        let mut engine = BurnEngine::new(BurnBackend::Cpu);
+        engine
+            .build(head, blocks, None, 21)
+            .expect("app-shaped FUSED chain should build");
+        assert!(engine.is_loaded());
+    }
+
+    #[test]
+    fn factories_are_named_and_preferred() {
         register_factories();
         let engine = select_engine_by_name("burn_cpu").expect("burn_cpu factory");
         assert_eq!(engine.backend_name(), "burn_cpu");
-        assert_eq!(engine.priority(), 0);
+        assert_eq!(engine.priority(), BURN_PRIORITY);
     }
 }

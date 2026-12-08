@@ -385,15 +385,22 @@ fn shape<const D: usize>(dims: &[i64], len: usize) -> IspResult<[usize; D]> {
     Ok(shape)
 }
 
-fn chain_ids(head: &dyn IspBlock, aux: &[Box<dyn IspBlock>]) -> Vec<String> {
-    let mut ids = Vec::new();
+fn chain_blocks<'a>(head: &'a dyn IspBlock, aux: &'a [Box<dyn IspBlock>]) -> Vec<&'a dyn IspBlock> {
+    let mut blocks = Vec::new();
     let mut current = Some(head);
     while let Some(block) = current {
-        ids.push(block.id().to_string());
+        blocks.push(block);
         current = block.next().map(|next| next.as_ref());
     }
-    ids.extend(aux.iter().map(|block| block.id().to_string()));
-    ids
+    blocks.extend(aux.iter().map(|block| block.as_ref()));
+    blocks
+}
+
+fn chain_ids(head: &dyn IspBlock, aux: &[Box<dyn IspBlock>]) -> Vec<String> {
+    chain_blocks(head, aux)
+        .iter()
+        .map(|block| block.id().to_string())
+        .collect()
 }
 
 fn canonical_blocks(kind: PipelineKind) -> Vec<Box<dyn IspBlock>> {
@@ -406,13 +413,31 @@ fn canonical_blocks(kind: PipelineKind) -> Vec<Box<dyn IspBlock>> {
     blocks
 }
 
-fn detect_kind(head: &dyn IspBlock, aux: &[Box<dyn IspBlock>]) -> IspResult<PipelineKind> {
-    let actual = chain_ids(head, aux);
+fn detect_kind(
+    head: &dyn IspBlock,
+    aux: &[Box<dyn IspBlock>],
+) -> IspResult<(PipelineKind, Option<i32>)> {
+    // The committed models are generated from rotate-free canonical chains.
+    // The app inserts a RotateBlock for the sensor orientation, so strip it
+    // from the structural match and replay the permutation on the host.
+    let mut rotate_mode = None;
+    let mut actual = Vec::new();
+    for block in chain_blocks(head, aux) {
+        if let Some(mode) = block.rotate_mode() {
+            if rotate_mode.replace(mode).is_some() {
+                return Err(IspError::Unsupported(
+                    "Burn engine chain has more than one orientation block".into(),
+                ));
+            }
+            continue;
+        }
+        actual.push(block.id().to_string());
+    }
     for kind in PipelineKind::ALL {
         let blocks = canonical_blocks(kind);
         let expected = chain_ids(blocks[0].as_ref(), &blocks[1..]);
         if expected == actual {
-            return Ok(kind);
+            return Ok((kind, rotate_mode));
         }
     }
     Err(IspError::Unsupported(format!(
@@ -432,6 +457,8 @@ pub(crate) struct BurnPipeline {
     device: Device,
     inputs: Inputs,
     model: PipelineModel,
+    /// Sensor-orientation permutation replayed after the generated model.
+    rotate_mode: Option<i32>,
 }
 
 struct RuntimeContext {
@@ -483,7 +510,7 @@ impl BurnPipeline {
                 "Burn pipeline models are generated for opset 21, got {opset_version}"
             )));
         }
-        let kind = detect_kind(head, aux)?;
+        let (kind, rotate_mode) = detect_kind(head, aux)?;
         let mut chain: Vec<&dyn IspBlock> = Vec::new();
         let mut current = Some(head);
         while let Some(block) = current {
@@ -515,6 +542,7 @@ impl BurnPipeline {
             device,
             inputs,
             model,
+            rotate_mode,
         })
     }
 
@@ -947,7 +975,8 @@ impl BurnPipeline {
             None => None,
         };
 
-        let (data, float_data, width, height) = decode_rgb(rgb, params.output_format)?;
+        let (data, float_data, width, height) =
+            decode_rgb(rgb, params.output_format, self.rotate_mode)?;
         let external = match params.output_buffer {
             Some((ptr, len)) => {
                 if ptr.is_null() || len < data.len() {
@@ -1000,7 +1029,87 @@ fn tensor_f32<const D: usize>(tensor: Tensor<D>, max: usize) -> IspResult<Vec<f3
 
 type DecodedRgb = (Vec<u8>, Option<Vec<f32>>, usize, usize);
 
-fn decode_rgb(tensor: Tensor<4>, format: OutputFormat) -> IspResult<DecodedRgb> {
+/// One orientation step, matching `RotateBlock`'s ONNX decomposition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RotateStep {
+    Transpose,
+    HFlip,
+    VFlip,
+}
+
+fn rotate_steps(mode: i32) -> &'static [RotateStep] {
+    match mode {
+        1 => &[RotateStep::Transpose, RotateStep::HFlip],
+        2 => &[RotateStep::HFlip, RotateStep::VFlip],
+        3 => &[RotateStep::Transpose, RotateStep::VFlip],
+        4 => &[RotateStep::HFlip],
+        5 => &[RotateStep::VFlip],
+        _ => &[],
+    }
+}
+
+/// Replay `RotateBlock`'s permutation on a planar `[3,H,W]` f32 buffer.
+///
+/// The same steps run per plane: `Transpose` swaps H/W (perm `[0,1,3,2]`),
+/// `HFlip` reverses each row, `VFlip` reverses the row order. Keeping the
+/// decomposition identical to the ONNX block is what makes the Burn output
+/// match the MNN path pixel for pixel.
+fn rotate_frame(
+    values: &[f32],
+    height: usize,
+    width: usize,
+    mode: i32,
+) -> (Vec<f32>, usize, usize) {
+    let mut current = values.to_vec();
+    let mut height = height;
+    let mut width = width;
+    for step in rotate_steps(mode) {
+        match step {
+            RotateStep::Transpose => {
+                let plane = height * width;
+                let planes = current.len() / plane;
+                let mut transposed = vec![0.0f32; current.len()];
+                for p in 0..planes {
+                    let source = &current[p * plane..(p + 1) * plane];
+                    let target = &mut transposed[p * plane..(p + 1) * plane];
+                    for y in 0..height {
+                        for x in 0..width {
+                            target[x * height + y] = source[y * width + x];
+                        }
+                    }
+                }
+                std::mem::swap(&mut height, &mut width);
+                current = transposed;
+            }
+            RotateStep::HFlip => {
+                for row in current.chunks_exact_mut(width) {
+                    row.reverse();
+                }
+            }
+            RotateStep::VFlip => {
+                let plane = height * width;
+                let planes = current.len() / plane;
+                let mut flipped = vec![0.0f32; current.len()];
+                for p in 0..planes {
+                    for y in 0..height {
+                        let source = &current[p * plane + y * width..p * plane + (y + 1) * width];
+                        let target = &mut flipped[p * plane + (height - 1 - y) * width
+                            ..p * plane + (height - y) * width];
+                        target.copy_from_slice(source);
+                    }
+                }
+                current = flipped;
+            }
+        }
+    }
+    (current, height, width)
+}
+
+fn decode_rgb(
+    tensor: Tensor<4>,
+    format: OutputFormat,
+    rotate_mode: Option<i32>,
+) -> IspResult<DecodedRgb> {
     let dims = tensor.dims().to_vec();
     let data = tensor.into_data();
     let values = data.as_slice::<f32>().map_err(|error| {
@@ -1011,8 +1120,7 @@ fn decode_rgb(tensor: Tensor<4>, format: OutputFormat) -> IspResult<DecodedRgb> 
             "Burn RGB pipeline output has unexpected shape {dims:?}; expected [1,3,H,W]"
         )));
     }
-    let height = dims[2];
-    let width = dims[3];
+    let (height, width) = (dims[2], dims[3]);
     let plane = height * width;
     if values.len() < plane * 3 {
         return Err(IspError::Unsupported(format!(
@@ -1021,6 +1129,11 @@ fn decode_rgb(tensor: Tensor<4>, format: OutputFormat) -> IspResult<DecodedRgb> 
             plane * 3
         )));
     }
+    let (values, height, width) = match rotate_mode {
+        Some(mode) if mode != 0 => rotate_frame(values, height, width, mode),
+        _ => (values[..plane * 3].to_vec(), height, width),
+    };
+    let plane = height * width;
     let r = &values[..plane];
     let g = &values[plane..plane * 2];
     let b = &values[plane * 2..plane * 3];
@@ -1030,10 +1143,10 @@ fn decode_rgb(tensor: Tensor<4>, format: OutputFormat) -> IspResult<DecodedRgb> 
     match format {
         OutputFormat::FloatRgb => {
             bytes.reserve(values.len() * 4);
-            for value in values {
+            for value in &values {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
-            floats = Some(values.to_vec());
+            floats = Some(values.clone());
         }
         OutputFormat::FloatBgra => {
             let mut planar = Vec::with_capacity(plane * 4);
@@ -1374,8 +1487,33 @@ mod tests {
             let blocks = canonical_blocks(kind);
             let detected = detect_kind(blocks[0].as_ref(), &blocks[1..])
                 .unwrap_or_else(|error| panic!("{} chain not detected: {error}", kind.label()));
-            assert_eq!(detected, kind);
+            assert_eq!(detected, (kind, None));
         }
+    }
+
+    #[test]
+    fn detects_orientation_block_and_replays_it() {
+        let mut blocks = canonical_blocks(PipelineKind::Fused);
+        let rotate = cam_isp::blocks::RotateBlock::new(1, 8, 8);
+        let position = blocks
+            .iter()
+            .position(|block| block.id() == "display")
+            .expect("FUSED chain has a display block");
+        blocks.insert(position, Box::new(rotate));
+        let head = blocks.remove(0);
+        let (kind, rotate_mode) = detect_kind(head.as_ref(), &blocks)
+            .unwrap_or_else(|error| panic!("rotated chain not detected: {error}"));
+        assert_eq!(kind, PipelineKind::Fused);
+        assert_eq!(rotate_mode, Some(1));
+
+        // 2x3 image, one plane repeated: rot90 swaps the dimensions.
+        let values: Vec<f32> = (0..18).map(|value| value as f32).collect();
+        let (rotated, height, width) = rotate_frame(&values, 2, 3, 1);
+        assert_eq!((height, width), (3, 2));
+        // Transpose of [[0,1,2],[3,4,5]] is [[0,3],[1,4],[2,5]];
+        // HFlip then gives [[3,0],[4,1],[5,2]].
+        let first_plane: Vec<f32> = rotated[..6].to_vec();
+        assert_eq!(first_plane, vec![3.0, 0.0, 4.0, 1.0, 5.0, 2.0]);
     }
 
     #[test]
@@ -1429,7 +1567,7 @@ mod tests {
         let values = vec![0.25f32; 3 * 4 * 4];
         let tensor = Tensor::from_data(TensorData::new(values, [1, 3, 4, 4]), &device);
         for format in ALL_OUTPUT_FORMATS {
-            let (bytes, floats, width, height) = decode_rgb(tensor.clone(), format)
+            let (bytes, floats, width, height) = decode_rgb(tensor.clone(), format, None)
                 .unwrap_or_else(|error| panic!("{format:?}: {error}"));
             assert_eq!((width, height), (4, 4));
             assert_eq!(bytes.len(), 4 * 4 * format.bytes_per_pixel());

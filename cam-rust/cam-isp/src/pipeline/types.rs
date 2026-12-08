@@ -405,6 +405,16 @@ pub trait IspBlock: Send + std::fmt::Debug {
         None
     }
 
+    /// Orientation permutation this block applies to the display frame.
+    ///
+    /// Only [`RotateBlock`](crate::blocks::RotateBlock) reports one. Engines
+    /// that execute a generated graph built from a rotate-free canonical chain
+    /// (Burn) use it to reproduce the permutation on the host instead of
+    /// rejecting the app's chain. Default `None`: not an orientation stage.
+    fn rotate_mode(&self) -> Option<i32> {
+        None
+    }
+
     /// Additional graph inputs (e.g., "sensor_max", "sizes").
     /// Each entry: (tensor_name, elem_type, shape_dims as i64).
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {

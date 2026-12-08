@@ -169,6 +169,10 @@ impl IspBlock for RotateBlock {
         Some(((self.in_h, self.in_w), self.out_dims()))
     }
 
+    fn rotate_mode(&self) -> Option<i32> {
+        Some(self.rotate_mode)
+    }
+
     fn nodes(&self) -> Vec<Vec<u8>> {
         let steps = self.steps();
         if steps.is_empty() {
