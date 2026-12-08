@@ -1,6 +1,45 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-12-08. See [`AGENTS.md`](../../AGENTS.md) §14 for the canonical pointer.
+> Last updated: 2026-12-09. See [`AGENTS.md`](../../AGENTS.md) §14 for the canonical pointer.
+
+## Status (2026-12-09) — Loader naming reconciled; shim build repaired
+
+- **Loader chain**: the loader-reconcile merge left two bindings behind —
+  `cam-isp` linked `-lsoftisp_vulkan` and `retune_mnn_libs` retuned MNN's
+  `DT_NEEDED` to `libsoftisp_vulkan.so`, while the shim, `push-test-libs.sh`,
+  `build-apk.sh` and `SOFTISP_VULKAN_LOADER.md` had moved to the wrapper
+  scheme (`vulkan.*.so`, shared SONAME `vulkan.system.so`). Nothing built or
+  pushed `libsoftisp_vulkan.so` anymore, so core/MNN `DT_NEEDED` resolved
+  against a stale pre-GDPA copy. Now the link-time alias `libsoftisp_vulkan.so`
+  carries SONAME `vulkan.system.so`, the retune targets `vulkan.system.so`
+  (migrating the old entry), runtime `dlopen` preferences ask for
+  `vulkan.system.so`, and `push-test-libs.sh` rejects both stale names.
+  Verified with `readelf` on the core + MNN libs; staged to
+  `/sdcard/download`. Supersedes the binding half of the 2026-11-30 rename
+  block below. See `docs/build/20261130-shim-mnn-convert-crash.md`.
+- **Shim build repaired**: `d6848b43`/`fa4cb9a3` shipped the shim without ever
+  compiling it (CI neither builds, tests, nor clippies `android-shim-app`):
+  four `flush_to_configured` call sites had no method (E0599 — the cdylib
+  itself did not build), a single-element loop failed
+  `clippy::single_element_loop`, and `vulkan_wrapper_rank`'s last-resort
+  `Some(200)` contradicted its own test for the `System` family. All three
+  fixed; `flush_to_configured` drains the ring to the configured file sink
+  only while it is enabled. See
+  `docs/build/20261209-shim-flush-to-configured.md`.
+- **Test hygiene**: on the Termux host `cfg!(target_os = "android")` is true,
+  so shim tests appended 1000-line overflow bursts into the live
+  `/sdcard/download/softisp-app.log` (5000 had accumulated). Tests now use a
+  per-process temp log; the polluted file was restored to its last real line.
+- **Gate**: `cargo fmt --all --check`; clippy `-D warnings` for cam-isp
+  (`rectifier direct_vulkan`), cam-hal-android, softisp-anw, softisp-shim;
+  `cargo test -p cam-isp --lib --features rectifier` → 862 passed;
+  `cargo test -p softisp-shim` → 12 passed; `./build-test-apk.sh` →
+  `target/debug/apk/softisp-test.apk`.
+- **Pending on device**: install the fresh shim APK (the installed one
+  predates the wrapper preselect), reload, then verify `engine direct_vulkan`
+  presents frames (camera error 4 status) before stepping to the MNN engine —
+  blocked while the device is locked (`Background activity launch blocked`
+  from Termux).
 
 ## Status (2026-12-08) — MNN Vulkan session-create crash fixed
 
