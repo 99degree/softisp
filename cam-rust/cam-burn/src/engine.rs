@@ -103,29 +103,55 @@ impl BurnEngine {
         predicted: &RectifierOutput,
         isp_params: &'a cam_isp::isp_params::IspParams,
     ) -> ProcessParams<'a> {
-        let process_tone = predicted.to_process_tone_params(&params.tone_params);
-        let mut tuned_isp = predicted.to_isp_params(isp_params);
-        tuned_isp.tone = predicted.to_isp_tone_params(&isp_params.tone);
-        tuned_isp.saturation.factor = process_tone.saturation;
-        tuned_isp.sharpen.amount = process_tone.sharpness;
-        let (controller_ccm, controller_awb) = self
+        let (controller_ccm, controller_awb, controller_tone) = self
             .controller
             .lock()
-            .map(|controller| (controller.get_ccm(), controller.get_awb_gains()))
-            .unwrap_or(([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [1.0; 3]));
-        let (ccm, wb) = match validated_ccm(&predicted.ccm) {
-            Some(ccm) => (ccm, normalize_wb(predicted.wb)),
+            .map(|controller| {
+                (
+                    controller.get_ccm(),
+                    controller.get_awb_gains(),
+                    controller.get_tone_params(),
+                )
+            })
+            .unwrap_or((
+                [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                cam_types::ToneParams::default(),
+            ));
+
+        let mut tuned_isp = predicted.to_isp_params(isp_params);
+        let (ccm, wb, process_tone) = match validated_ccm(&predicted.ccm) {
+            Some(ccm) => {
+                tuned_isp.tone = predicted.to_isp_tone_params(&isp_params.tone);
+                (
+                    ccm,
+                    normalize_wb(predicted.wb),
+                    predicted.to_process_tone_params(&params.tone_params),
+                )
+            }
             None => {
                 static WARNED: Once = Once::new();
                 WARNED.call_once(|| {
                     log::warn!(
-                        "neural CCM {:?} is not neutral-preserving; using the controller CCM and AWB",
+                        "neural CCM {:?} is not neutral-preserving; using the controller CCM, AWB and tone",
                         predicted.ccm
                     );
                 });
-                (controller_ccm, controller_awb)
+                tuned_isp.tone = cam_isp::isp_params::ToneParams {
+                    contrast: controller_tone.contrast,
+                    brightness: controller_tone.brightness,
+                    gamma: controller_tone.gamma,
+                    black_crush: 0.0,
+                    white_clip: 1.0,
+                    curve_lut: Vec::new(),
+                };
+                (controller_ccm, controller_awb, controller_tone)
             }
         };
+        tuned_isp.wb = cam_isp::isp_params::WbParams::new(wb[0], wb[1], wb[2]);
+        tuned_isp.ccm = cam_isp::isp_params::CcmParams::new(ccm);
+        tuned_isp.saturation.factor = process_tone.saturation;
+        tuned_isp.sharpen.amount = process_tone.sharpness;
         let bayer = gains_by_plane(&wb, params.bayer_pattern);
         ProcessParams {
             width: params.width,

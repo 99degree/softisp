@@ -139,6 +139,15 @@ Two independent defects were found by bisecting the pipeline parameters:
    committed model is degenerate for this head, so the guard keeps it
    disabled until the model is retrained or replaced.
 
+   The neural tone head was also overriding the controller's tone. It predicts
+   gamma ≈ 1.08 while the classical controller converges to 2.2-2.6, so the
+   picture lost most of its exposure lift and darkened to black over ~25 s.
+   The fallback now keeps the controller's CCM, AWB **and** tone together.
+   After redeploying, the on-device run is neutral grey instead of magenta or
+   black (`rgb mean` ~[25, 23, 24], non-black 100%, CCT 4711) and no frame is
+   fully black. It is still dim and slow (~4 s/frame in that run), which are
+   the remaining quality follow-ups.
+
 After redeploying, the on-device run (16:59) shows one guard warning and no
 magenta: `rgb mean` moves from `[0,0,0]` to `[10.6, 57.6, 60.4]` over 105
 frames as AWB converges (CCT 4722), `non-black` rises to 80.7%, and there are
