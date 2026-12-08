@@ -649,5 +649,7 @@ DIRECT_VULKAN=1 DIRECT_ONLY=1 ./build-test-libs.sh --core-only   # or with MNN
 ./shim-debug.sh verify
 ```
 
-`DIRECT_ONLY=1` builds without the `mnn` feature; `ENGINE_NAME` selects
-`direct_vulkan` because `direct_vulkan` wins over `mnn`.
+`DIRECT_ONLY=1` builds `softisp-anw` without its `mnn` feature; `ENGINE_NAME`
+selects `direct_vulkan` because `direct_vulkan` wins over `mnn`.
+(`cam-ipa` still turns on `cam-isp/mnn`, so the MNN runtime libs remain
+DT_NEEDED; only the engine choice changes.)
