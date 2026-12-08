@@ -4,6 +4,7 @@ use std::sync::{Mutex, Once};
 use std::time::Instant;
 
 use burn::prelude::Device;
+use cam_isp::bayer_planes::gains_by_plane;
 use cam_isp::controller::IspController;
 use cam_isp::engine::{register_engine, EngineFactory, IspEngine, ProcessParams};
 use cam_isp::error::{IspError, IspResult};
@@ -107,13 +108,25 @@ impl BurnEngine {
         tuned_isp.tone = predicted.to_isp_tone_params(&isp_params.tone);
         tuned_isp.saturation.factor = process_tone.saturation;
         tuned_isp.sharpen.amount = process_tone.sharpness;
-        let controller_ccm = self
+        let (controller_ccm, controller_awb) = self
             .controller
             .lock()
-            .map(|controller| controller.get_ccm())
-            .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-        let ccm = guard_ccm(&predicted.ccm, &controller_ccm);
-        let wb = normalize_wb(predicted.wb);
+            .map(|controller| (controller.get_ccm(), controller.get_awb_gains()))
+            .unwrap_or(([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+        let (ccm, wb) = match validated_ccm(&predicted.ccm) {
+            Some(ccm) => (ccm, normalize_wb(predicted.wb)),
+            None => {
+                static WARNED: Once = Once::new();
+                WARNED.call_once(|| {
+                    log::warn!(
+                        "neural CCM {:?} is not neutral-preserving; using the controller CCM and AWB",
+                        predicted.ccm
+                    );
+                });
+                (controller_ccm, controller_awb)
+            }
+        };
+        let bayer = gains_by_plane(&wb, params.bayer_pattern);
         ProcessParams {
             width: params.width,
             height: params.height,
@@ -124,7 +137,7 @@ impl BurnEngine {
             target_height: params.target_height,
             ccm_matrix: Some(ccm),
             tone_params: process_tone,
-            bayer_gains: Some([wb[0], wb[1], wb[1], wb[2]]),
+            bayer_gains: Some(bayer),
             awb_gains: Some(wb),
             bayer_pattern: params.bayer_pattern,
             analog_gain: params.analog_gain,
@@ -319,16 +332,10 @@ fn is_usable_ccm(ccm: &[f32; 9]) -> bool {
         })
 }
 
-/// Accept a neutral-preserving CCM, normalised per row; otherwise fall back.
-fn guard_ccm(predicted: &[f32; 9], fallback: &[f32; 9]) -> [f32; 9] {
+/// Accept a neutral-preserving CCM, normalised per row; otherwise `None`.
+fn validated_ccm(predicted: &[f32; 9]) -> Option<[f32; 9]> {
     if !is_usable_ccm(predicted) {
-        static WARNED: Once = Once::new();
-        WARNED.call_once(|| {
-            log::warn!(
-                "neural CCM {predicted:?} is not neutral-preserving; using the controller CCM"
-            );
-        });
-        return *fallback;
+        return None;
     }
     let mut ccm = *predicted;
     for row in 0..3 {
@@ -337,7 +344,7 @@ fn guard_ccm(predicted: &[f32; 9], fallback: &[f32; 9]) -> [f32; 9] {
             ccm[row * 3 + column] /= sum;
         }
     }
-    ccm
+    Some(ccm)
 }
 
 /// The rectifier's WB head is specified with green as the reference channel.
@@ -455,21 +462,20 @@ mod tests {
 
     #[test]
     fn neural_ccm_guard_rejects_non_neutral_matrix() {
-        let fallback = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
         // The committed rectifier's current output: rows sum to far from one.
         let predicted = [
             0.037, -0.290, -0.352, //
             -0.093, -0.230, 0.263, //
             -0.614, 0.479, -0.149,
         ];
-        assert_eq!(guard_ccm(&predicted, &fallback), fallback);
+        assert_eq!(validated_ccm(&predicted), None);
 
         let valid = [
             1.2, -0.2, 0.0, //
             -0.1, 1.1, 0.0, //
             0.0, -0.3, 1.3,
         ];
-        let guarded = guard_ccm(&valid, &fallback);
+        let guarded = validated_ccm(&valid).expect("valid ccm");
         for row in 0..3 {
             let sum: f32 = guarded[row * 3..row * 3 + 3].iter().sum();
             assert!((sum - 1.0).abs() < 1e-5, "row {row} sums to {sum}");

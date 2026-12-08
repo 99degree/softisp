@@ -128,9 +128,16 @@ Two independent defects were found by bisecting the pipeline parameters:
    the WB green channel is the reference (≈1.0). Neither holds. `tuned_params`
    now normalises WB by its green channel and rejects a CCM whose rows do not
    sum into [0.5, 1.5] or whose entries exceed ±2, falling back to the
-   controller's guarded CCM with a one-time warning. With the committed model
-   the guard always falls back; the neural CCM stays disabled until the model
-   is validated against the training feature encoding.
+   controller's guarded CCM *and* AWB with a one-time warning.
+
+   The metadata encoding in `features.rs` also drifted from the training
+   layout (`collect_teacher_dataset_production.py`: cct, wb[3], exposure in
+   seconds, iso/100, focus, sharpness, brightness, contrast, noise, then 15
+   AWB extras and 26 CCM extras), but re-encoding is not the fix: feeding the
+   model the training layout, the current layout, or all zeros changes its CCM
+   rows by less than 0.05 (all sum to roughly -0.9 / -0.1 / -0.4). The
+   committed model is degenerate for this head, so the guard keeps it
+   disabled until the model is retrained or replaced.
 
 After redeploying, the on-device run (16:59) shows one guard warning and no
 magenta: `rgb mean` moves from `[0,0,0]` to `[10.6, 57.6, 60.4]` over 105
