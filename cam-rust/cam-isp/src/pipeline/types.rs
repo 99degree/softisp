@@ -1840,6 +1840,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "benchmark"]
     fn test_compose_benchmark_returns_time() {
         let mut blocks: Vec<Box<dyn IspBlock>> = vec![
             Box::new(UnpackBlock::new().with_concrete_dims(480, 640)),
@@ -1902,6 +1903,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "benchmark"]
     fn test_compose_full_benchmark() {
         let mut blocks: Vec<Box<dyn IspBlock>> = vec![
             Box::new(UnpackBlock::new().with_concrete_dims(480, 640)),

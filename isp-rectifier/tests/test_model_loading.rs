@@ -1,3 +1,5 @@
+#![cfg(feature = "onnx-runtime")]
+
 //! Test loading ONNX models
 
 #[cfg(test)]

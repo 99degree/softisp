@@ -12,24 +12,38 @@ For the shim-only on-device loop, the local sequence is
 `./build-test-libs.sh --core-only` → `./push-test-libs.sh` →
 `./shim-debug.sh reload`; see `docs/build/SHIM_DEBUG_WORKFLOW.md`.
 
+## Test tiers
+
+The default run is the light functional tier:
+
+- **Light (default)** - unit tests in every crate. No ONNX model loading, no
+  4K pixel execution, no benchmarks, no GPU/device access:
+  `./build.sh test` (one Cargo invocation with a unified feature set; see
+  `docs/build/UNIFIED_BUILD.md`).
+- **Heavy** - tests that load ONNX models or execute full pipelines at 4K.
+  Marked `#[ignore = "heavy: ..."]`; run with
+  `cargo test -p cam-isp --lib -- --ignored`.
+- **Benchmarks / perf** - marked `#[ignore = "benchmark"]` and never run by
+  default. Run them explicitly (`-- --ignored`) when measuring.
+- **Device / GPU** - marked `#[ignore]`, require real hardware (Vulkan, MNN).
+
+`isp-rectifier`'s Rust ONNX tests are compiled only with
+`--features onnx-runtime`; their benchmark cases stay ignored even then.
+
 ## Quick Test (default)
 Runs only fast unit tests (no CPU pipeline execution):
 
 ```bash
 cargo test --lib -p cam-isp
-# or
-bash bench-tests.sh quick
 ```
 
-**Result:** 813 tests pass in ~18s
+**Result:** 862 tests pass in ~3s (2026-12-08, `--features rectifier`)
 
 ## Extended Test (includes CPU pipeline)
 Runs all unit tests plus CPU pipeline integration tests (slow!):
 
 ```bash
 cargo test --lib -p cam-isp -- --include-ignored
-# or
-bash bench-tests.sh extended
 ```
 
 **Result:** 705 tests pass + 2 additional pipeline tests (4×4 frame, 10 frames)

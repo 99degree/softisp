@@ -1,3 +1,5 @@
+#![cfg(feature = "onnx-runtime")]
+
 //! Performance benchmark for real ONNX models using tract
 
 use std::path::PathBuf;
@@ -72,60 +74,70 @@ fn bench_model(name: &str, path: &PathBuf) {
 }
 
 #[test]
+#[ignore = "benchmark"]
 fn bench_light_model() {
     let path = models_dir().join("fusedispcontroller_light.onnx");
     bench_model("LIGHT-FP32", &path);
 }
 
 #[test]
+#[ignore = "benchmark"]
 fn bench_light_int8_model() {
     let path = models_dir().join("fusedispcontroller_light_int8.onnx");
     bench_model("LIGHT-INT8", &path);
 }
 
 #[test]
+#[ignore = "benchmark"]
 fn bench_light_fp16_model() {
     // FP16 models require FP16 support in tract, which is limited
     eprintln!("Skipping LIGHT-FP16: tract FP16 support is limited");
 }
 
 #[test]
+#[ignore = "benchmark"]
 fn bench_medium_model() {
     let path = models_dir().join("fusedispcontroller_medium.onnx");
     bench_model("MEDIUM-FP32", &path);
 }
 
 #[test]
+#[ignore = "benchmark"]
 fn bench_medium_int8_model() {
     let path = models_dir().join("fusedispcontroller_medium_int8.onnx");
     bench_model("MEDIUM-INT8", &path);
 }
 
 #[test]
+#[ignore = "benchmark"]
 fn bench_medium_fp16_model() {
     // FP16 models require FP16 support in tract, which is limited
     eprintln!("Skipping MEDIUM-FP16: tract FP16 support is limited");
 }
 
 #[test]
+#[ignore = "benchmark"]
 fn bench_fp32_model() {
     let path = models_dir().join("fusedispcontroller.onnx");
     bench_model("FP32", &path);
 }
 
 #[test]
+#[ignore = "benchmark"]
 fn bench_int8_model() {
     let path = models_dir().join("fusedispcontroller_int8.onnx");
     bench_model("INT8", &path);
 }
 
 #[test]
+#[ignore = "benchmark"]
 fn bench_fp16_model() {
     // FP16 models require FP16 support in tract, which is limited
     eprintln!("Skipping FP16: tract FP16 support is limited");
 }
 
 #[test]
+#[ignore = "benchmark"]
 fn bench_all_models_comparison() {
     let iterations = 20;
     let mut results = Vec::new();

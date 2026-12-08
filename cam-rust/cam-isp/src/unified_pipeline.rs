@@ -1136,6 +1136,7 @@ mod tests {
 
     /// Full integration: 4K bayer → FHD ARGB8888 → unified pipeline process.
     #[test]
+    #[ignore = "heavy: 4K pipeline execution"]
     fn test_unified_4k_bayer_fhd_argb8888() {
         crate::init();
         // 4K bayer input → FHD output, ARGB8888 format
