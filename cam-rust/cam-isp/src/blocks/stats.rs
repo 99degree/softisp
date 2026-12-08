@@ -78,6 +78,9 @@ impl IspBlock for StatsDownscaleBlock {
     fn tensor_ns(&self) -> String {
         "StatsDownscaleBlock".into()
     }
+    fn is_stats_preprocess(&self) -> bool {
+        true
+    }
     fn frame_tensor(&self) -> Option<&str> {
         Some(&self.frame_tensor)
     }

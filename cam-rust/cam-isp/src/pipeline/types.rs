@@ -415,6 +415,17 @@ pub trait IspBlock: Send + std::fmt::Debug {
         None
     }
 
+    /// True for input-shape-dependent preprocessing of the statistics branch.
+    ///
+    /// `StatsDownscaleBlock` is inserted only when the statistics tensor
+    /// exceeds `stats_downscale_max`, so one profile yields different chains
+    /// at different resolutions. Engines matching a chain against a canonical
+    /// graph (Burn) ignore it: it feeds reductions the generated model
+    /// computes internally. Default `false`: a regular pipeline stage.
+    fn is_stats_preprocess(&self) -> bool {
+        false
+    }
+
     /// Additional graph inputs (e.g., "sensor_max", "sizes").
     /// Each entry: (tensor_name, elem_type, shape_dims as i64).
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {

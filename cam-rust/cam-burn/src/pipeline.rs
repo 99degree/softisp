@@ -417,12 +417,17 @@ fn detect_kind(
     head: &dyn IspBlock,
     aux: &[Box<dyn IspBlock>],
 ) -> IspResult<(PipelineKind, Option<i32>)> {
-    // The committed models are generated from rotate-free canonical chains.
-    // The app inserts a RotateBlock for the sensor orientation, so strip it
-    // from the structural match and replay the permutation on the host.
+    // The committed models are generated from canonical chains built at a
+    // fixed size. The app adds two stages that depend on the real sensor:
+    // a RotateBlock for the orientation and, above the stats downscale limit,
+    // a StatsDownscaleBlock. Neither exists in the generated graph, so strip
+    // them from the structural match; the orientation is replayed on the host.
     let mut rotate_mode = None;
     let mut actual = Vec::new();
     for block in chain_blocks(head, aux) {
+        if block.is_stats_preprocess() {
+            continue;
+        }
         if let Some(mode) = block.rotate_mode() {
             if rotate_mode.replace(mode).is_some() {
                 return Err(IspError::Unsupported(
@@ -1489,6 +1494,28 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{} chain not detected: {error}", kind.label()));
             assert_eq!(detected, (kind, None));
         }
+    }
+
+    #[test]
+    fn detects_chain_with_stats_downscale() {
+        // Above `stats_downscale_max` the profile inserts a shared
+        // StatsDownscaleBlock into the aux chain. It is not part of the
+        // generated model, so detection must ignore it.
+        let profile = PipelineProfile::FUSED;
+        let mut blocks = profile.build_blocks(1024, 768, 0);
+        blocks.extend(profile.build_aux_blocks(768, 1024));
+        for block in &mut blocks {
+            block.set_opset_mode(BlockOpsetMode::Primitive);
+        }
+        assert!(
+            blocks.iter().any(|block| block.id() == "stats_downscale"),
+            "1024x768 should insert the stats downscale"
+        );
+        let head = blocks.remove(0);
+        let (kind, rotate_mode) = detect_kind(head.as_ref(), &blocks)
+            .unwrap_or_else(|error| panic!("downscaled chain not detected: {error}"));
+        assert_eq!(kind, PipelineKind::Fused);
+        assert_eq!(rotate_mode, None);
     }
 
     #[test]
