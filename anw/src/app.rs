@@ -1024,7 +1024,9 @@ pub(crate) fn raw_to_grayscale_bgra(frame: &RawFrame) -> Vec<u8> {
 /// engine, whose runtime libraries are bundled into the APK's
 /// `lib/arm64-v8a` by `runtime_libs`; Burn takes precedence when both are
 /// enabled. Without either feature the CPU engine is the only choice.
-#[cfg(feature = "burn")]
+#[cfg(feature = "burn-vulkan")]
+const ENGINE_NAME: &str = "burn_vulkan";
+#[cfg(all(feature = "burn", not(feature = "burn-vulkan")))]
 const ENGINE_NAME: &str = "burn_cpu";
 #[cfg(all(feature = "direct_vulkan", not(feature = "burn")))]
 const ENGINE_NAME: &str = "direct_vulkan";
