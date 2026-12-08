@@ -5,7 +5,7 @@
 //! plus BurnPack weights; `onnx-import` only regenerates them.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use burn::prelude::{Device, Int, Tensor};
 use burn::tensor::TensorData;
@@ -413,6 +413,19 @@ fn canonical_blocks(kind: PipelineKind) -> Vec<Box<dyn IspBlock>> {
     blocks
 }
 
+/// Canonical chain ids for LITE, MED, HEAVY and FUSED, in `PipelineKind::ALL`
+/// order. Built once: composing a profile wires blocks and logs every stage,
+/// and both engines call detection during startup.
+fn canonical_chain_ids() -> &'static [Vec<String>; 4] {
+    static IDS: OnceLock<[Vec<String>; 4]> = OnceLock::new();
+    IDS.get_or_init(|| {
+        std::array::from_fn(|index| {
+            let blocks = canonical_blocks(PipelineKind::ALL[index]);
+            chain_ids(blocks[0].as_ref(), &blocks[1..])
+        })
+    })
+}
+
 fn detect_kind(
     head: &dyn IspBlock,
     aux: &[Box<dyn IspBlock>],
@@ -438,11 +451,9 @@ fn detect_kind(
         }
         actual.push(block.id().to_string());
     }
-    for kind in PipelineKind::ALL {
-        let blocks = canonical_blocks(kind);
-        let expected = chain_ids(blocks[0].as_ref(), &blocks[1..]);
-        if expected == actual {
-            return Ok((kind, rotate_mode));
+    for (index, expected) in canonical_chain_ids().iter().enumerate() {
+        if *expected == actual {
+            return Ok((PipelineKind::ALL[index], rotate_mode));
         }
     }
     Err(IspError::Unsupported(format!(

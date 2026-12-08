@@ -502,6 +502,10 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
             }
         };
         geometry = Some((frame.width, frame.height));
+        // The three worker phases must be exclusive or the log's "frame took"
+        // sums the same milliseconds two or three times: capture used to
+        // include staging and inference, staging included inference.
+        let capture_ns = capture_t0.elapsed().as_nanos() as u64;
 
         // RAW16 camera buffers are padded and the MNN Vulkan backend rejects
         // them as the packed-int32 input; a rejected rebind leaves the session
@@ -582,6 +586,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         };
 
         let mut engine_inference_ns = 0u64;
+        let mut stage_ns = 0u64;
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
             prepared = None;
             (
@@ -646,6 +651,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
             }
             #[cfg(feature = "direct_vulkan")]
             if direct.is_some() && mnn.is_none() {
+                stage_ns = stage_t0.elapsed().as_nanos() as u64;
                 match engine.process(&params) {
                     Ok(out) => {
                         let kind = if config.float_output() {
@@ -657,8 +663,8 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                             seq: s,
                             worker,
                             raw,
-                            t_capture_ns: capture_t0.elapsed().as_nanos() as u64,
-                            t_stage_ns: stage_t0.elapsed().as_nanos() as u64,
+                            t_capture_ns: capture_ns,
+                            t_stage_ns: stage_ns,
                             t_mnn_prepare_ns: 0,
                             t_mnn_inference_ns: out.inference_duration_ns,
                             t_mnn_output_ns: 0,
@@ -688,8 +694,8 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                             seq: s,
                             worker,
                             raw,
-                            t_capture_ns: capture_t0.elapsed().as_nanos() as u64,
-                            t_stage_ns: stage_t0.elapsed().as_nanos() as u64,
+                            t_capture_ns: capture_ns,
+                            t_stage_ns: stage_ns,
                             t_mnn_prepare_ns: 0,
                             t_mnn_inference_ns: 0,
                             t_mnn_output_ns: 0,
@@ -709,6 +715,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                 }
             }
 
+            stage_ns = stage_t0.elapsed().as_nanos() as u64;
             let expected = PrepareParams::from(&params);
             let staged_result = match (mnn, prepared.take()) {
                 (Some(mnn), Some(prep)) if prep.prepare_params() == expected => {
@@ -741,8 +748,8 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                         seq: s,
                         worker,
                         raw,
-                        t_capture_ns: capture_t0.elapsed().as_nanos() as u64,
-                        t_stage_ns: stage_t0.elapsed().as_nanos() as u64,
+                        t_capture_ns: capture_ns,
+                        t_stage_ns: stage_ns,
                         t_mnn_prepare_ns: 0, // engine-internal; see PreparedMeta.prep_setup_ns/prep_tensors_ns
                         t_mnn_inference_ns: inf_ns,
                         t_mnn_output_ns: out_ns,
@@ -810,8 +817,8 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
             seq: s,
             worker,
             raw,
-            t_capture_ns: capture_t0.elapsed().as_nanos() as u64,
-            t_stage_ns: stage_t0.elapsed().as_nanos() as u64,
+            t_capture_ns: capture_ns,
+            t_stage_ns: stage_ns,
             t_mnn_prepare_ns: 0,
             t_mnn_inference_ns: engine_inference_ns,
             t_mnn_output_ns: 0,
