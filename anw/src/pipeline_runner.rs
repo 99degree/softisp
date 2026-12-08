@@ -572,6 +572,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
             (host_bytes, false)
         };
 
+        let mut engine_inference_ns = 0u64;
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
             prepared = None;
             (
@@ -781,6 +782,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                             } else {
                                 FrameKind::Bgra
                             };
+                            engine_inference_ns = out.inference_duration_ns;
                             (out.data, out.width, out.height, kind, None)
                         }
                         Err(e) => (
@@ -802,7 +804,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
             t_capture_ns: capture_t0.elapsed().as_nanos() as u64,
             t_stage_ns: stage_t0.elapsed().as_nanos() as u64,
             t_mnn_prepare_ns: 0,
-            t_mnn_inference_ns: 0,
+            t_mnn_inference_ns: engine_inference_ns,
             t_mnn_output_ns: 0,
             error,
             data,

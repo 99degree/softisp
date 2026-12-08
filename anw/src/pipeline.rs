@@ -21,6 +21,18 @@ use cam_isp::engine::{OutputFormat, ProcessParams};
 /// `present()` still returns `Ok`.
 pub const OUTPUT_FORMAT: OutputFormat = OutputFormat::PackedRgb;
 
+/// Format the engine is asked to decode for the camera preview.
+///
+/// `PackedRgb` is right for MNN: its fused `isp.display_uint32_bgra` shader
+/// writes one BGRA word per pixel and the host presents the words directly.
+/// Burn decodes on the host instead, and the window blit wants interleaved
+/// BGRA bytes, so it is asked for `Bgra` (4 bytes/pixel) rather than the
+/// primitive two-pixels-per-word packing.
+#[cfg(feature = "burn")]
+pub const ENGINE_OUTPUT_FORMAT: OutputFormat = OutputFormat::Bgra;
+#[cfg(not(feature = "burn"))]
+pub const ENGINE_OUTPUT_FORMAT: OutputFormat = OUTPUT_FORMAT;
+
 /// Description of the sensor the pipeline is being driven from.
 #[derive(Debug, Clone, Copy)]
 pub struct PipelineConfig {
@@ -59,9 +71,9 @@ impl PipelineConfig {
         // Black level from the sensor's `ACAMERA_SENSOR_BLACK_LEVEL_PATTERN`
         // drives BlcBlock / Blc50Block subtraction at the head of the chain.
         params.blc_values = Some(self.black_level);
-        // `PackedRgb`: the fused display shader writes packed BGRA bytes,
-        // which the window can present without any host-side conversion.
-        params.output_format = OUTPUT_FORMAT;
+        // See `ENGINE_OUTPUT_FORMAT`: MNN presents the fused shader's words
+        // directly, while Burn host-decodes to interleaved BGRA.
+        params.output_format = ENGINE_OUTPUT_FORMAT;
         params.timestamp_ns = ts_ns;
         params
     }
@@ -108,7 +120,7 @@ mod tests {
         assert_eq!(p.sensor_max, 4095.0);
         assert_eq!(p.bayer_pattern, 2);
         assert_eq!(p.timestamp_ns, 1234);
-        assert_eq!(p.output_format, OUTPUT_FORMAT);
+        assert_eq!(p.output_format, ENGINE_OUTPUT_FORMAT);
         assert_eq!(p.width, 2);
         assert_eq!(p.height, 1);
         assert_eq!(p.blc_values, Some([0.0; 4]));

@@ -64,6 +64,37 @@ The block is not part of the generated Burn model (it only feeds reductions the
 model computes internally), so `IspBlock::is_stats_preprocess()` now marks it
 and Burn strips it from the structural match, like the orientation block.
 
+## First on-device run
+
+With the chain match fixed, the app built both Burn engines and ran:
+
+```
+Registered engine: burn_cpu (priority=100)
+Selected engine: burn_cpu (priority=100)
+ISP engine: burn_cpu
+pipeline built: profile FUSED at 1600x1200px (two ISP workers)
+```
+
+The orientation replay worked: an 800x600 landscape RGB frame came out as
+600x800 portrait. Two problems showed up in the frame loop:
+
+1. Every frame was rejected by the presenter:
+   `present failed: source frame too small: 960000 bytes for 600x800 BGRA,
+   need 1920000`. Burn decoded `PackedRgb` as two pixels per word, but the
+   window blit expects the fused display layout: one BGRA word per pixel
+   (`isp.display_uint32_bgra`). The frame stats read the packed bytes as BGRA
+   and reported magenta, a consequence of the same mismatch.
+2. Frame timing showed `mnn_inference 0.0` for Burn, because only the MNN path
+   propagated the engine's `inference_duration_ns` into the log line.
+
+Fixes: the Burn build now requests `OutputFormat::Bgra` (the host-decoded,
+interleaved layout the presenter consumes); MNN keeps `PackedRgb` because its
+fused shader writes the words directly. The generic engine path now forwards
+`inference_duration_ns`, so Burn inference time appears in the frame log.
+
+Remaining: `burn_cpu` runs at roughly one frame per second at 1600x1200
+(NdArray CPU); the Vulkan Burn backend is the follow-up for real-time rates.
+
 ## Verification
 
 - `cargo fmt --all -- --check`
