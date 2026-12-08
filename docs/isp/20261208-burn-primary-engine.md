@@ -154,6 +154,35 @@ frames as AWB converges (CCT 4722), `non-black` rises to 80.7%, and there are
 no `ERROR`/`FATAL` lines. The frame is still dim and slow (~1.8 s/frame at
 1600x1200 on `burn_cpu`), which are the remaining quality follow-ups.
 
+## Parity with the MNN path
+
+`BurnEngine` now mirrors `MnnEngine` on the wiring that the app relies on:
+
+- **Shared 3A controller.** `BurnEngine::share_controller` accepts the same
+  `Arc<Mutex<IspController>>` as MNN, so the two ping-pong workers agree on
+  AWB/CCM/tone. `set_stats_enabled` marks engine B as a consumer only, exactly
+  like the MNN wiring.
+- **Zone statistics.** The zone output's `(rows, cols)` now reach the engine,
+  which initialises `IspController`'s zone grid before feeding it.
+- **AHB slots.** `pipeline_runner` treats Burn like MNN when deciding
+  `uses_ahb`: the input staging AHB (opt-in) and output AHB (when the presenter
+  consumes one) are offered to Burn, and Burn takes the CPU window for the
+  output buffer. Burn is kept off the raw camera AHB handle, which needs a GPU
+  import it does not have; it reads the CPU-mapped staging AHB instead.
+
+Still different from MNN:
+
+- **Backend.** MNN runs its fused ops on Vulkan; Burn runs the primitive graph
+  on the NdArray CPU backend (`burn_cpu`). Frame time is seconds, not
+  milliseconds. `cam-burn` has an optional `vulkan` feature, but enabling it on
+  the device is a separate build/verification step.
+- **Stats handoff.** MNN stages stats through the rolling write/process/ready
+  slots; Burn updates the controller from the pipeline output directly and
+  rotates afterwards. With engine B as a pure consumer the visible behaviour
+  matches, but the deferred-readback path is not byte-identical.
+- **Zone grid size.** The committed models bake the 64x64 AveragePool kernel,
+  so at sensor resolution Burn produces a much finer zone grid than MNN's 6x8.
+
 ## Verification
 
 ## Verification

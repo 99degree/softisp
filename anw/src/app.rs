@@ -25,6 +25,8 @@ use crate::presentation::WindowTarget;
 use crate::storage::{probe, Access};
 use android_activity::ndk::native_window::NativeWindow;
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+#[cfg(feature = "burn")]
+use cam_burn::BurnEngine;
 use cam_isp::controller::IspController;
 use cam_isp::engine::{select_engine_by_name, IspEngine};
 use cam_isp::mnnengine::MnnEngine;
@@ -559,6 +561,11 @@ impl Preview {
             mnn.share_controller(&shared_controller);
             mnn.set_stats_enabled(true);
         }
+        #[cfg(feature = "burn")]
+        if let Some(burn) = engine.as_any_mut().downcast_mut::<BurnEngine>() {
+            burn.share_controller(&shared_controller);
+            burn.set_stats_enabled(true);
+        }
 
         log_build_resources("engine A build start");
         engine
@@ -573,6 +580,11 @@ impl Preview {
             mnn.set_normalizes_at_input(!profile.normalize_at_display);
             mnn.share_controller(&shared_controller);
             mnn.set_stats_enabled(false);
+        }
+        #[cfg(feature = "burn")]
+        if let Some(burn) = engine_b.as_any_mut().downcast_mut::<BurnEngine>() {
+            burn.share_controller(&shared_controller);
+            burn.set_stats_enabled(false);
         }
         log_build_resources("engine B build start");
         engine_b

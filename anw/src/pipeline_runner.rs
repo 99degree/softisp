@@ -280,6 +280,13 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         tx,
     } = shared;
     let mnn = engine.as_any().downcast_ref::<MnnEngine>();
+    #[cfg(feature = "burn")]
+    let burn_active = engine
+        .as_any()
+        .downcast_ref::<cam_burn::BurnEngine>()
+        .is_some();
+    #[cfg(not(feature = "burn"))]
+    let burn_active = false;
     #[cfg(feature = "direct_vulkan")]
     let direct = engine.as_any().downcast_ref::<DirectVulkanEngine>();
     #[cfg(feature = "direct_vulkan")]
@@ -291,9 +298,9 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
     #[cfg(not(feature = "direct_vulkan"))]
     let direct_fd_input = false;
     #[cfg(feature = "direct_vulkan")]
-    let uses_ahb = mnn.is_some() || direct.is_some();
+    let uses_ahb = mnn.is_some() || burn_active || direct.is_some();
     #[cfg(not(feature = "direct_vulkan"))]
-    let uses_ahb = mnn.is_some();
+    let uses_ahb = mnn.is_some() || burn_active;
     let input_ahb_off = input_ahb_disabled(
         std::env::var_os("SOFTISP_INPUT_AHB").is_some()
             || std::path::Path::new("/sdcard/download/softisp-input-ahb-on").exists(),
@@ -540,7 +547,9 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         // into Vulkan and the shader follows its row stride. Drivers without
         // that extension still need the stable BLOB input slot and its single
         // de-stride copy.
-        let camera_ahb = if !input_ahb_ok || (direct_active && !direct_fd_input) {
+        // Burn reads the pooled, CPU-mapped staging AHB; it cannot consume the
+        // camera's AHB handle directly (that needs a GPU import).
+        let camera_ahb = if !input_ahb_ok || burn_active || (direct_active && !direct_fd_input) {
             None
         } else {
             frame
@@ -609,7 +618,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                 // from overwriting pixels the surface may still be reading.
                 slot.wait_free();
                 slot.mark_busy();
-                if mnn.is_some() {
+                if mnn.is_some() || burn_active {
                     match slot.begin_worker_window() {
                         Ok(()) => {
                             let (binding, buf) = slot.buffers();

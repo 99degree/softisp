@@ -493,6 +493,8 @@ pub(crate) struct PipelineOutput {
     pub tone_stats: Option<[f32; 6]>,
     pub histogram: Option<[f32; 16]>,
     pub zone_stats: Option<Vec<f32>>,
+    /// Zone grid dimensions `(rows, cols)` behind `zone_stats`.
+    pub zone_dims: Option<(usize, usize)>,
 }
 
 struct OutputTensors {
@@ -1014,6 +1016,7 @@ impl BurnPipeline {
             tone_stats,
             histogram,
             zone_stats: Some(zone_stats),
+            zone_dims: Some((rows, cols)),
         })
     }
 }

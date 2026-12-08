@@ -1,6 +1,6 @@
 //! Burn-backed ISP engine.
 
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Instant;
 
 use burn::prelude::Device;
@@ -14,7 +14,7 @@ use cam_types::FrameFormat;
 use crate::error::BurnEngineError;
 use crate::features::RectifierFeatures;
 use crate::model::{IspRectifier, RectifierConfig, RectifierOutput};
-use crate::pipeline::BurnPipeline;
+use crate::pipeline::{BurnPipeline, PipelineOutput};
 
 /// Selection priority when the Burn factories are registered.
 ///
@@ -54,9 +54,14 @@ impl BurnBackend {
 pub struct BurnEngine {
     backend: BurnBackend,
     pipeline: Option<BurnPipeline>,
-    controller: Mutex<IspController>,
+    controller: Arc<Mutex<IspController>>,
     model: Option<IspRectifier>,
     loaded: bool,
+    /// Whether this engine feeds the shared 3A controller.
+    ///
+    /// Two engines run ping-pong; only the measuring one updates the
+    /// controller, the other consumes its state. Mirrors `MnnEngine`.
+    stats_enabled: bool,
 }
 
 impl BurnEngine {
@@ -64,14 +69,25 @@ impl BurnEngine {
         Self {
             backend,
             pipeline: None,
-            controller: Mutex::new(IspController::new()),
+            controller: Arc::new(Mutex::new(IspController::new())),
             model: None,
             loaded: false,
+            stats_enabled: true,
         }
     }
 
     pub fn backend(&self) -> BurnBackend {
         self.backend
+    }
+
+    /// Use an externally owned 3A controller shared with the other worker.
+    pub fn share_controller(&mut self, controller: &Arc<Mutex<IspController>>) {
+        self.controller = Arc::clone(controller);
+    }
+
+    /// Whether this engine updates the shared controller from its stats.
+    pub fn set_stats_enabled(&mut self, enabled: bool) {
+        self.stats_enabled = enabled;
     }
 
     fn predict(&self, params: &ProcessParams<'_>) -> IspResult<RectifierOutput> {
@@ -182,24 +198,29 @@ impl BurnEngine {
         }
     }
 
-    fn update_controller(&self, frame: &IspFrame) -> IspResult<()> {
-        let Some(aux) = frame.aux.as_ref() else {
+    fn update_controller(&self, output: &PipelineOutput) -> IspResult<()> {
+        if !self.stats_enabled {
             return Ok(());
-        };
+        }
         let mut controller = self
             .controller
             .lock()
             .map_err(|_| IspError::Config("Burn controller mutex poisoned".into()))?;
-        if let Some(means) = aux.channel_means {
+        if let Some((rows, cols)) = output.zone_dims {
+            if rows > 0 && cols > 0 && !controller.zone_stats_enabled {
+                controller.init_zone_stats(rows, cols);
+            }
+        }
+        if let Some(means) = output.channel_means {
             controller.update_channel_stats(&means);
         }
-        if let Some(tone) = aux.tone_stats {
-            controller.update_tone_stats(&tone);
+        if let Some(tone) = output.tone_stats {
+            controller.update_tone_stats(&[tone[0], tone[1], tone[2]]);
         }
-        if let Some(histogram) = aux.histogram.as_ref() {
+        if let Some(histogram) = output.histogram.as_ref() {
             controller.update_histogram(histogram);
         }
-        if let Some(zone_stats) = aux.zone_stats.as_ref() {
+        if let Some(zone_stats) = output.zone_stats.as_ref() {
             controller.update_zone_stats(zone_stats);
         }
         controller.rotate_stats();
@@ -234,6 +255,7 @@ impl BurnEngine {
         let inference_ns = run_started.elapsed().as_nanos() as u64;
         let prep_ns = (run_started - started).as_nanos() as u64;
         let total_ns = started.elapsed().as_nanos() as u64;
+        self.update_controller(&output)?;
 
         let tone_stats = output.tone_stats.map(|stats| {
             let [mean, min, max, ..] = stats;
@@ -271,7 +293,6 @@ impl BurnEngine {
         frame.prep_duration_ns = prep_ns;
         frame.inference_duration_ns = inference_ns;
         frame.total_duration_ns = total_ns;
-        self.update_controller(&frame)?;
         Ok(frame)
     }
 }
@@ -332,7 +353,7 @@ impl IspEngine for BurnEngine {
     }
 
     fn controller(&self) -> &Mutex<IspController> {
-        &self.controller
+        self.controller.as_ref()
     }
 
     fn process(&self, params: &ProcessParams<'_>) -> IspResult<IspFrame> {
@@ -506,6 +527,17 @@ mod tests {
             let sum: f32 = guarded[row * 3..row * 3 + 3].iter().sum();
             assert!((sum - 1.0).abs() < 1e-5, "row {row} sums to {sum}");
         }
+    }
+
+    #[test]
+    fn shared_controller_is_the_same_instance() {
+        let shared = Arc::new(Mutex::new(IspController::new()));
+        let mut engine = BurnEngine::new(BurnBackend::Cpu);
+        engine.share_controller(&shared);
+        assert!(Arc::ptr_eq(&engine.controller, &shared));
+        assert!(engine.stats_enabled);
+        engine.set_stats_enabled(false);
+        assert!(!engine.stats_enabled);
     }
 
     #[test]
