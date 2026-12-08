@@ -1007,11 +1007,11 @@ pub(crate) fn raw_to_grayscale_bgra(frame: &RawFrame) -> Vec<u8> {
 
 /// ISP backend requested at build time.
 ///
-/// `mnn` builds name the Vulkan MNN engine, whose runtime libraries are bundled
-/// into the APK's `lib/arm64-v8a` by `runtime_libs`. The `burn` feature opts in
-/// to the neural rectifier engine and takes precedence so an explicit Burn
-/// build does not silently keep selecting MNN. Without either feature the CPU
-/// engine is the only choice.
+/// `burn` is the default and names the Burn engine, which executes the ISP
+/// graph as standard ONNX primitive ops. `mnn` builds name the Vulkan MNN
+/// engine, whose runtime libraries are bundled into the APK's
+/// `lib/arm64-v8a` by `runtime_libs`; Burn takes precedence when both are
+/// enabled. Without either feature the CPU engine is the only choice.
 #[cfg(feature = "burn")]
 const ENGINE_NAME: &str = "burn_cpu";
 #[cfg(all(feature = "direct_vulkan", not(feature = "burn")))]

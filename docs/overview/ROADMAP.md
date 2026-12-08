@@ -120,6 +120,22 @@
   blocked while the device is locked (`Background activity launch blocked`
   from Termux).
 
+## Status (2026-12-08) — Burn is the primary inference engine
+
+- **Default switched**: `softisp-anw` enables `burn` by default and selects
+  `burn_cpu`; `mnn` stays available as an opt-in feature. Burn factories take
+  priority 100 (MNN 99, CPU 70), so `select_engine()` returns Burn whenever the
+  factories are registered.
+- **Primitive opset enforced**: `BurnEngine::build` retargets the app's FUSED
+  chain (which requests fused `isp.*` ops) to `Primitive` before matching it
+  against the committed models.
+- **Orientation replay**: `RotateBlock`'s permutation is stripped from the
+  structural match and replayed on the host, since the committed models come
+  from rotate-free canonical chains.
+- **Verification**: 19 `cam-burn` tests, 862 `cam-isp` rectifier tests, and
+  `softisp-anw` checks for both `burn` (default) and `mnn`. See
+  `docs/isp/20261208-burn-primary-engine.md`.
+
 ## Status (2026-12-08) — MNN Vulkan session-create crash fixed
 
 - **Root cause**: the deployed Vulkan passthrough wrapper resolved device-level
@@ -155,9 +171,9 @@
   and fills aux/stats. The FUSED primitive head splits packed INT32 words into
   u16 lanes on host and uses the 2x1 CFA Conv, so it produces the same `W/2`
   RGB geometry as the other profiles instead of silently cropping to `W/4`.
-- **Opt-in app wiring**: `softisp-anw` has a `burn` feature that registers the
-  factory and selects `burn_cpu`. Burn factories have `priority() == 0`, so
-  `auto` selection and existing MNN/CPU builds are unchanged.
+- **App wiring** (superseded 2026-12-08): `softisp-anw` registers the Burn
+  factory and selects `burn_cpu`; Burn is now the default feature and its
+  factories take priority 100. See the 2026-12-08 Burn status above.
 - Hermetic coverage includes all four supported profile chains, all output
   formats, generated metadata, and explicit failures for unsupported chains,
   opsets, warp inputs, and malformed tensors. Latest verification on
@@ -201,9 +217,9 @@
   and fills aux/stats. The FUSED primitive head splits packed INT32 words into
   u16 lanes on host and uses the 2x1 CFA Conv, so it produces the same `W/2`
   RGB geometry as the other profiles instead of silently cropping to `W/4`.
-- **Opt-in app wiring**: `softisp-anw` has a `burn` feature that registers the
-  factory and selects `burn_cpu`. Burn factories have `priority() == 0`, so
-  `auto` selection and existing MNN/CPU builds are unchanged.
+- **App wiring** (superseded 2026-12-08): `softisp-anw` registers the Burn
+  factory and selects `burn_cpu`; Burn is now the default feature and its
+  factories take priority 100. See the 2026-12-08 Burn status above.
 - Hermetic coverage includes all four supported profile chains, all output
   formats, generated metadata, and explicit failures for unsupported chains,
   opsets, warp inputs, and malformed tensors. Latest verification on

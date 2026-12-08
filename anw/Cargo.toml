@@ -25,18 +25,21 @@ path = "src/lib.rs"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-default = ["mnn"]
-# Vulkan MNN inference. This is what the camera app wants on a phone: the
-# libMNN_Vulkan.so backend runs the ISP blocks on the GPU. The runtime libs are
-# copied into the APK via `runtime_libs`, so no network or device lookup is
-# needed at launch.
+# The Burn engine is the primary inference path: it executes the full ISP
+# graph as standard ONNX primitive ops, so the pipeline no longer depends on
+# MNN's fused isp.* ops. MNN stays available as an opt-in backend.
+default = ["burn"]
+
+# Vulkan MNN inference. The libMNN_Vulkan.so backend runs MNN's fused ISP ops
+# on the GPU. The runtime libs are copied into the APK via `runtime_libs`, so
+# no network or device lookup is needed at launch.
 mnn = ["cam-isp/mnn"]
 
 # Standalone Vulkan compute path. This bypasses MNN and runs a direct
 # RAW16-word -> packed BGRA compute shader over VkBuffer-backed AHBs.
 direct_vulkan = ["cam-isp/direct_vulkan"]
 
-# Burn neural-controller engine. Opt-in: the generated rectifier model is
+# Burn inference engine. The generated models and BurnPack weights are
 # committed in cam-burn, so this adds no ONNX importer or network dependency.
 burn = ["dep:cam-burn"]
 
