@@ -357,34 +357,62 @@ impl ShimLog {
         Ok(total)
     }
 
-    /// Replay the whole ring into the resolved log file.
-    fn flush(&self) {
+    /// Drain the ring into the resolved log file, returning bytes written and
+    /// logging the outcome. With `honour_sink` the write is skipped (`Ok(0)`)
+    /// while `log_off` has the file sink disabled.
+    fn flush_inner(&self, honour_sink: bool) -> std::io::Result<usize> {
+        if honour_sink && !self.file_enabled.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
         match OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
         {
             Ok(mut file) => match self.drain_into(&mut file) {
-                Ok(n) => self.line(
-                    "INFO",
-                    "shim",
-                    &format!(
-                        "flushed {n} bytes of in-memory log to {}",
-                        self.path.display()
-                    ),
-                ),
-                Err(err) => self.line(
+                Ok(n) => {
+                    self.line(
+                        "INFO",
+                        "shim",
+                        &format!(
+                            "flushed {n} bytes of in-memory log to {}",
+                            self.path.display()
+                        ),
+                    );
+                    Ok(n)
+                }
+                Err(err) => {
+                    self.line(
+                        "ERROR",
+                        "shim",
+                        &format!("cannot flush log to {}: {err}", self.path.display()),
+                    );
+                    Err(err)
+                }
+            },
+            Err(err) => {
+                self.line(
                     "ERROR",
                     "shim",
-                    &format!("cannot flush log to {}: {err}", self.path.display()),
-                ),
-            },
-            Err(err) => self.line(
-                "ERROR",
-                "shim",
-                &format!("cannot open {} for log flush: {err}", self.path.display()),
-            ),
+                    &format!("cannot open {} for log flush: {err}", self.path.display()),
+                );
+                Err(err)
+            }
         }
+    }
+
+    /// Replay the whole ring into the resolved log file (control intent
+    /// `log`): an explicit replay writes even after `log_off`.
+    fn flush(&self) {
+        let _ = self.flush_inner(false);
+    }
+
+    /// [`flush`] for the fatal early-exit paths of `android_rust_shim`:
+    /// writes only while the configured file sink is enabled, so an explicit
+    /// `log_off` is not overridden, and logs its own outcome because the
+    /// call sites discard the `Result`.
+    fn flush_to_configured(&self) -> std::io::Result<usize> {
+        self.flush_inner(true)
     }
 
     /// Drop every buffered line without writing it anywhere. Used before a
@@ -587,7 +615,10 @@ fn vulkan_wrapper_rank(family: VulkanFamily, name: &str) -> Option<u16> {
         },
         VulkanFamily::Unknown => specific.or(Some(90)),
     };
-    if name == VULKAN_LINK_NAME {
+    // The generic wrapper is the last resort for driver-specific families,
+    // but for the System family it is the preferred (and only) candidate —
+    // its rank from the match above stands.
+    if name == VULKAN_LINK_NAME && family != VulkanFamily::System {
         Some(200)
     } else {
         rank
@@ -1211,30 +1242,29 @@ pub fn android_rust_shim(app: AndroidApp) {
 
     // The selected Vulkan wrapper may depend on libc++_shared.so. Load it before
     // the wrapper so memfd-backed dlopen can resolve wrapper DT_NEEDED entries.
-    for name in ["libc++_shared.so"] {
-        let Some(path) = find_library(load_dir, name) else {
-            log.line(
-                "FATAL",
-                "shim",
-                &format!(
-                    "missing runtime dependency {name} next to {}",
-                    source.display()
-                ),
-            );
-            let _ = log.flush_to_configured();
-            return;
-        };
-        let identity = native_dir
-            .as_deref()
-            .map(|dir| dir.join(name))
-            .unwrap_or_else(|| path.clone());
-        let Some(library) = load_library(&path, &identity, &log) else {
-            let _ = log.flush_to_configured();
-            return;
-        };
-        log.line("INFO", "shim", &format!("loaded dependency {name}"));
-        loaded.push(library);
-    }
+    let name = "libc++_shared.so";
+    let Some(path) = find_library(load_dir, name) else {
+        log.line(
+            "FATAL",
+            "shim",
+            &format!(
+                "missing runtime dependency {name} next to {}",
+                source.display()
+            ),
+        );
+        let _ = log.flush_to_configured();
+        return;
+    };
+    let identity = native_dir
+        .as_deref()
+        .map(|dir| dir.join(name))
+        .unwrap_or_else(|| path.clone());
+    let Some(library) = load_library(&path, &identity, &log) else {
+        let _ = log.flush_to_configured();
+        return;
+    };
+    log.line("INFO", "shim", &format!("loaded dependency {name}"));
+    loaded.push(library);
 
     let family = detect_vulkan_family();
     log.line(
@@ -1495,5 +1525,57 @@ mod tests {
         assert!(log.file_enabled.load(Ordering::Relaxed));
         log.set_file_logging(false);
         assert!(!log.file_enabled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn flush_to_configured_honours_sink_state() {
+        use std::fs;
+        use std::sync::atomic::Ordering;
+
+        let path =
+            std::env::temp_dir().join(format!("softisp_shim_flush_{}.log", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let log = ShimLog::new(path.clone());
+        log.file_enabled.store(false, Ordering::Relaxed);
+
+        log.line("INFO", "shim", "ring-only line");
+        assert_eq!(
+            log.flush_to_configured().unwrap(),
+            0,
+            "sink off must not write"
+        );
+        assert!(!path.exists(), "sink off must not create the file");
+
+        log.file_enabled.store(true, Ordering::Relaxed);
+        assert!(
+            log.flush_to_configured().unwrap() > 0,
+            "enabled sink must flush the ring"
+        );
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("ring-only line"));
+        assert!(
+            !log.buffer
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("ring-only line")),
+            "flushed lines must leave the ring"
+        );
+
+        log.file_enabled.store(false, Ordering::Relaxed);
+        log.line("INFO", "shim", "after log_off");
+        assert_eq!(
+            log.flush_to_configured().unwrap(),
+            0,
+            "log_off must be honoured"
+        );
+        let _ = log.flush();
+        assert!(
+            fs::read_to_string(&path).unwrap().contains("after log_off"),
+            "explicit flush must write even with the sink off"
+        );
+
+        let _ = fs::remove_file(&path);
     }
 }
