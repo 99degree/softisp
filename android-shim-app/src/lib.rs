@@ -1376,6 +1376,22 @@ mod tests {
     };
     use std::path::PathBuf;
 
+    /// A ShimLog on a per-process temp file with the file sink off.
+    /// `ShimLog::default()` points at the live `PRIMARY_LOG`, and on an
+    /// Android host (Termux) `cfg!(target_os = "android")` is true, so the
+    /// sink starts enabled and tests would append into
+    /// /sdcard/download/softisp-app.log.
+    fn test_log() -> ShimLog {
+        use std::sync::atomic::Ordering;
+
+        let path =
+            std::env::temp_dir().join(format!("softisp_shim_test_{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let log = ShimLog::new(path);
+        log.file_enabled.store(false, Ordering::Relaxed);
+        log
+    }
+
     #[test]
     fn md5_matches_known_vectors() {
         assert_eq!(hex_of_bytes(b""), "d41d8cd98f00b204e9800998ecf8427e");
@@ -1502,7 +1518,7 @@ mod tests {
 
     #[test]
     fn log_ring_drops_oldest_on_overflow() {
-        let log = ShimLog::default();
+        let log = test_log();
         let long = "x".repeat(1000);
         // Fill past the cap with small lines.
         for _ in 0..1000 {
@@ -1518,7 +1534,7 @@ mod tests {
     fn file_logging_intent_toggles_sink() {
         use std::sync::atomic::Ordering;
 
-        let log = ShimLog::default();
+        let log = test_log();
         log.file_enabled.store(false, Ordering::Relaxed);
         assert!(!log.file_enabled.load(Ordering::Relaxed));
         log.set_file_logging(true);
