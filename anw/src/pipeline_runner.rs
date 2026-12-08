@@ -352,11 +352,12 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                     .is_none_or(|s| s.width() != w || s.height() != h);
                 if stale {
                     #[cfg(feature = "direct_vulkan")]
-                    let created = if direct_active && mnn.is_none() {
-                        AhbOutputSlot::new_graphics(w, h, 0)
-                    } else {
-                        AhbOutputSlot::new(w, h, 0)
-                    };
+                    let created =
+                        if direct_active && mnn.is_none() && crate::ahb_display::available() {
+                            AhbOutputSlot::new_graphics(w, h, 0)
+                        } else {
+                            AhbOutputSlot::new(w, h, 0)
+                        };
                     #[cfg(not(feature = "direct_vulkan"))]
                     let created = AhbOutputSlot::new(w, h, 0);
                     match created {

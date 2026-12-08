@@ -22,6 +22,7 @@
 
 use std::ffi::CString;
 use std::os::raw::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // ── Function pointer types ──────────────────────────────────────────────────
 
@@ -254,8 +255,20 @@ impl Drop for AhbDisplay {
 /// are already running leaves MNN writing into a buffer the screen never
 /// shows — indistinguishable from a black frame.
 pub fn probe() -> Result<(), String> {
-    unsafe { SurfaceControlLoader::open().map(|_| ()) }
+    let result = unsafe { SurfaceControlLoader::open().map(|_| ()) };
+    AVAILABLE.store(result.is_ok(), Ordering::Release);
+    result
 }
+
+/// Whether the last [`probe`] found a presenter that consumes AHBs directly.
+///
+/// The direct Vulkan engine cannot produce host pixels, so when this is false
+/// the AHB output has to stay enabled and the CPU blit reads its mapping.
+pub fn available() -> bool {
+    AVAILABLE.load(Ordering::Acquire)
+}
+
+static AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {

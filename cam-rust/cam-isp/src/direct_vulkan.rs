@@ -161,8 +161,16 @@ impl IspEngine for DirectVulkanEngine {
         let width = p.width.max(1);
         let height = p.height.max(1);
         let t0 = Instant::now();
-        let camera_fd = self.fd_input && ctx.supports_dma_buf() && p.input_buffer.is_none();
-        if self.image_output && camera_fd {
+        let camera_fd = self.fd_input && ctx.supports_dma_buf();
+        if camera_fd && !self.image_output {
+            // Import both AHBs through their gralloc fd. `vkGetAndroidHardwareBufferPropertiesANDROID`
+            // is unusable on the Mesa/freedreno build this device runs (it
+            // segfaults inside the driver), while the dma_buf import is sound.
+            ctx.run_fd(
+                input.ptr, input.len, output.ptr, output.len, width, height, self.mode,
+            )
+            .map_err(IspError::Pipeline)?;
+        } else if self.image_output && camera_fd {
             ctx.run_ahb_fd_image(input.ptr, input.len, output.ptr, width, height, self.mode)
                 .map_err(IspError::Pipeline)?;
         } else if self.image_output {

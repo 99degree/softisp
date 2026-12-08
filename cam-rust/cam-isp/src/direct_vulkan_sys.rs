@@ -21,6 +21,16 @@ extern "C" {
         mode: u32,
     ) -> c_int;
     fn dv_last_error() -> *const c_char;
+    fn dv_run_ahb_fd(
+        ctx: *mut c_void,
+        input_ahb: *mut c_void,
+        input_len: usize,
+        output_ahb: *mut c_void,
+        output_len: usize,
+        width: u32,
+        height: u32,
+        mode: u32,
+    ) -> c_int;
     fn dv_run_ahb_image(
         ctx: *mut c_void,
         input_ahb: *mut c_void,
@@ -223,6 +233,37 @@ impl DirectVulkanContext {
         }
         let rc =
             unsafe { dv_run_ahb_fd_image(self.ctx, input, input_len, output, width, height, mode) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(last_error())
+        }
+    }
+
+    /// Dispatch one raw-word → packed-BGRA pass between two dma_buf imports.
+    ///
+    /// Both buffers are imported through their gralloc file descriptor. This is
+    /// the zero-copy path for drivers where
+    /// `vkGetAndroidHardwareBufferPropertiesANDROID` is unusable (some
+    /// Mesa/freedreno builds segfault inside the driver).
+    pub fn run_fd(
+        &self,
+        input: *mut c_void,
+        input_len: usize,
+        output: *mut c_void,
+        output_len: usize,
+        width: u32,
+        height: u32,
+        mode: u32,
+    ) -> Result<(), String> {
+        if input.is_null() || output.is_null() {
+            return Err("null AHardwareBuffer in direct Vulkan fd run".to_string());
+        }
+        let rc = unsafe {
+            dv_run_ahb_fd(
+                self.ctx, input, input_len, output, output_len, width, height, mode,
+            )
+        };
         if rc == 0 {
             Ok(())
         } else {

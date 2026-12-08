@@ -239,8 +239,12 @@ void destroy_buffer(Context* ctx, Buffer* buf) {
 }
 
 bool create_ahb_buffer(Context* ctx, void* ahb, VkDeviceSize logical_size, Buffer* out) {
-    if (!ctx->ahb_supported || !ctx->get_ahb_properties) {
-        return fail("AHB external-memory Vulkan extensions unavailable");
+    if (!ctx->ahb_supported) {
+        return fail("AHB import is off: %s; use the dma_buf path (SOFTISP_DV_ALLOW_AHB_IMPORT=1 "
+                    "forces it)",
+                    ctx->get_ahb_properties != nullptr
+                        ? "vkGetAndroidHardwareBufferPropertiesANDROID crashes on this driver"
+                        : "the device has no AHB external-memory entry point");
     }
     if (!ahb || logical_size == 0) {
         return fail("invalid AHardwareBuffer or zero size");
@@ -468,7 +472,7 @@ void destroy_image(Context* ctx, Image* image) {
 
 bool create_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height, Image* out) {
     if (!ctx->ahb_supported || !ctx->get_ahb_properties || !ahb || width == 0 || height == 0) {
-        return fail("invalid AHardwareBuffer or zero image geometry");
+        return fail("AHB image import is off on this driver; use the dma_buf buffer path");
     }
 
     VkAndroidHardwareBufferFormatPropertiesANDROID format{};
@@ -1037,7 +1041,13 @@ void dv_context_destroy(void* handle) {
     }
     if (ctx->device != VK_NULL_HANDLE) {
         if (ctx->fence != VK_NULL_HANDLE) {
-            vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX);
+            // `submit*()` always waits before returning, and a context that
+            // never dispatched leaves the fence unsignaled — an unconditional
+            // `vkWaitForFences(UINT64_MAX)` would hang. Wait only when work is
+            // actually in flight.
+            if (vkGetFenceStatus(ctx->device, ctx->fence) == VK_NOT_READY) {
+                vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX);
+            }
         }
         for (auto& entry : ctx->ahb_cache) {
             destroy_buffer(ctx, &entry.buffer);
@@ -1214,7 +1224,14 @@ void* dv_context_create(void) {
 
     ctx->get_ahb_properties = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
         vkGetDeviceProcAddr(ctx->device, "vkGetAndroidHardwareBufferPropertiesANDROID"));
-    ctx->ahb_supported = ctx->get_ahb_properties != nullptr;
+    // AHB import is opt-in. This device's Mesa/freedreno build exposes
+    // `vkGetAndroidHardwareBufferPropertiesANDROID` but segfaults inside
+    // `vk_common_GetAndroidHardwareBufferPropertiesANDROID` (+0x98) for any
+    // buffer, so the dma_buf fd import is the working zero-copy path. Keeping
+    // the entry point behind a switch keeps `run_fd` crash-free and lets other
+    // drivers opt in.
+    ctx->ahb_supported = ctx->get_ahb_properties != nullptr &&
+                         getenv("SOFTISP_DV_ALLOW_AHB_IMPORT") != nullptr;
     ctx->get_fd_properties = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
         vkGetDeviceProcAddr(ctx->device, "vkGetMemoryFdPropertiesKHR"));
     ctx->get_buffer_requirements2 = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2KHR>(
@@ -1259,6 +1276,7 @@ void* dv_context_create(void) {
 
     VkFenceCreateInfo fence_info{};
     fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     if (vkCreateFence(ctx->device, &fence_info, nullptr, &ctx->fence) != VK_SUCCESS) {
         fail("vkCreateFence failed");
         dv_context_destroy(ctx);
@@ -1299,6 +1317,40 @@ int dv_run_ahb(void* handle, void* input_ahb, size_t input_len, void* output_ahb
     return 0;
 }
 
+int dv_run_ahb_fd(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
+                  size_t output_len, uint32_t width, uint32_t height, uint32_t mode) {
+    g_last_error.clear();
+    auto* ctx = static_cast<Context*>(handle);
+    if (!ctx || !ctx->device) {
+        fail("null direct Vulkan context");
+        return -1;
+    }
+    VkDeviceSize need_in = ((VkDeviceSize)width * height + 1u) / 2u * 4u;
+    VkDeviceSize need_out = (VkDeviceSize)width * height * 4u;
+    if (!input_ahb || !output_ahb || input_len < (size_t)need_in ||
+        output_len < (size_t)need_out) {
+        fail("AHB too small for fd run: in=%zu need=%llu out=%zu need=%llu", input_len,
+             (unsigned long long)need_in, output_len, (unsigned long long)need_out);
+        return -1;
+    }
+    if (!ctx->fd_supported) {
+        fail("dma_buf external memory unavailable");
+        return -1;
+    }
+    Buffer* input = get_fd_buffer(ctx, input_ahb, need_in);
+    if (input == nullptr) {
+        return -1;
+    }
+    Buffer* output = get_fd_buffer(ctx, output_ahb, need_out);
+    if (output == nullptr) {
+        return -1;
+    }
+    if (!submit(ctx, *input, *output, width, height, mode)) {
+        return -1;
+    }
+    return 0;
+}
+
 int dv_run_ahb_image(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
                      uint32_t width, uint32_t height, uint32_t mode) {
     g_last_error.clear();
@@ -1330,7 +1382,7 @@ int dv_run_ahb_image(void* handle, void* input_ahb, size_t input_len, void* outp
 
 int dv_supports_dma_buf_external_memory(void* handle) {
     auto* ctx = static_cast<Context*>(handle);
-    return ctx != nullptr && ctx->dma_buf_supported && ctx->get_ahb_properties != nullptr ? 1 : 0;
+    return ctx != nullptr && ctx->dma_buf_supported ? 1 : 0;
 }
 
 int dv_run_ahb_fd_image(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
@@ -1341,7 +1393,7 @@ int dv_run_ahb_fd_image(void* handle, void* input_ahb, size_t input_len, void* o
         fail("null direct Vulkan context");
         return -1;
     }
-    if (!ctx->dma_buf_supported || !ctx->fd_supported || !ctx->get_ahb_properties) {
+    if (!ctx->dma_buf_supported || !ctx->fd_supported || !ctx->ahb_supported) {
         fail("dma_buf external memory or AHB output import unavailable");
         return -1;
     }

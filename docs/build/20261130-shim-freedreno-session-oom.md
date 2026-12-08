@@ -565,3 +565,89 @@ The camera AHB input is now opt-in: `SOFTISP_INPUT_AHB=1` (or
 `_OFF` switch and file always win, and the default is the host upload that the
 fused test proves. `input_ahb_disabled()` carries the rule and
 `camera_ahb_input_is_opt_in` pins it.
+
+## The direct Vulkan path (2026-12-02)
+
+### 1. The loader crashed because it adopted a bogus instance
+
+`scripts/gen_vulkan_loader.py` emitted every wrapper with
+
+```cpp
+static Fn fn = resolve(reinterpret_cast<VkInstance>(<first Vk handle>), "<name>");
+```
+
+For `vkCreateInstance` that first handle is `pCreateInfo`, `resolve()` adopted it
+as the global instance, and the HAL GIPA was then called with that pointer. The
+freedreno GIPA dereferences the instance, so the process died *inside*
+`vkCreateInstance`, right after printing `adopted instance via vkCreateInstance`.
+
+The generator now resolves global commands (`vkCreateInstance`,
+`vkEnumerateInstance*`, `vkGetInstanceProcAddr`) with `VK_NULL_HANDLE` and never
+adopts their argument. Each wrapper also re-resolves a cached null entry point
+and reports `no entry point for <name>` instead of jumping to a null pointer.
+`SOFTISP_VK_TRACE=1` prints every resolution, which is how the crash was located.
+
+### 2. AHB import crashes the driver; dma_buf import works
+
+With the loader fixed, context creation, device creation and pipeline creation
+all succeed. The next crash is inside the driver:
+
+```
+[crash] libvulkan_freedreno.so +0xac027c
+```
+
+`0xac01e4 + 0x98` is `vk_common_GetAndroidHardwareBufferPropertiesANDROID`. This
+Mesa/freedreno build exposes the entry point but faults for any buffer, so
+neither `VkImportAndroidHardwareBufferInfoANDROID` nor the AHB image path can be
+used. The same import works through the gralloc fd:
+
+```
+cargo test -p cam-isp --test test_direct_vulkan_ahb --features direct_vulkan \
+  -- --ignored --nocapture raw16_words_to_bgra_ahb_via_dma_buf_import
+```
+
+(with `RUSTFLAGS="-L native=/system/lib64"`, `LD_LIBRARY_PATH=<loader dir>`,
+and `cam-isp`'s feature `direct_vulkan`, which the test name above selects as
+`cam-isp/direct_vulkan` when built through `softisp-anw`)
+
+produces non-black BGRA words on the device. `dv_run_ahb_fd` imports both
+buffers with `VK_EXT_external_memory_dma_buf` (`vkGetMemoryFdPropertiesKHR` +
+`VkImportMemoryFdInfoKHR`), and `DirectVulkanEngine::process` uses it whenever
+the device reports dma_buf support.
+
+AHB import is now opt-in (`SOFTISP_DV_ALLOW_AHB_IMPORT=1`). Without the switch
+`run_ahb`/`run_ahb_image` fail loudly with `AHB import is off` instead of taking
+the process down; `raw16_words_to_bgra_ahb_via_vulkan_buffer` asserts that
+refusal. `dv_supports_dma_buf_external_memory` no longer requires the AHB
+properties entry point, because the fd path never calls it.
+
+### 3. The direct path has to hand its AHB to the presenter
+
+Engine-level proof is not enough. On this device the probe in `app.rs` finds no
+`ASurfaceControl_*`, so `force_host_output()` runs; and `pipeline_runner`
+attaches the output slot to `Done::ahb`. With no output AHB the direct engine
+drops every frame; with the output AHB kept and `ahb: None` the presenter would
+blank-present an empty `data`. The direct arm of the worker already sends
+`Done::ahb`. Both halves are wired:
+
+- `disable_ahb_output_after_presenter_failure()` keeps AHB output on for a
+  direct-Vulkan build. `engine_needs_ahb_output()` is `cfg!(all(feature =
+  "direct_vulkan", not(feature = "burn")))`, matching `ENGINE_NAME`, because
+  the direct engine has no host-pixel path at all. The CPU blit then reads the
+  slot's mapping, which is already behind a waited Vulkan fence.
+- `ahb_display::available()` records whether `probe()` found a presenter, and
+  the direct slot is a graphics `R8G8B8A8_UNORM` slot only when it did; on the
+  CPU-blit path it is a linear BLOB slot, because tiling would corrupt the
+  mapping read.
+
+### Build for a device test
+
+```bash
+DIRECT_VULKAN=1 DIRECT_ONLY=1 ./build-test-libs.sh --core-only   # or with MNN
+./push-test-libs.sh
+# user force-stop + tap icon; then:
+./shim-debug.sh verify
+```
+
+`DIRECT_ONLY=1` builds without the `mnn` feature; `ENGINE_NAME` selects
+`direct_vulkan` because `direct_vulkan` wins over `mnn`.

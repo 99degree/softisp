@@ -143,6 +143,10 @@ fi
 EXTRA_FEATURES=()
 if [ "${DIRECT_VULKAN:-0}" = "1" ]; then
     EXTRA_FEATURES=(--features direct_vulkan)
+    if [ "${DIRECT_ONLY:-0}" = "1" ]; then
+        # No MNN at all: `ENGINE_NAME` = direct_vulkan and no libMNN is required.
+        EXTRA_FEATURES+=(--no-default-features)
+    fi
 fi
 
 cargo apk2 -- build -p softisp-anw "${EXTRA_FEATURES[@]}"

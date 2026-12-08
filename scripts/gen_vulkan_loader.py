@@ -428,6 +428,11 @@ static bool is_global_vulkan_name(const char* name) {
            std::strcmp(name, "vkGetInstanceProcAddr") == 0;
 }
 
+static bool trace_enabled() {
+    static const bool enabled = getenv("SOFTISP_VK_TRACE") != nullptr;
+    return enabled;
+}
+
 static void ensure_gdpa() {
     if (g_gdpa != nullptr || g_instance == VK_NULL_HANDLE) return;
     auto backend = backend_gipa();
@@ -442,6 +447,19 @@ static void ensure_gdpa() {
 static PFN_vkVoidFunction resolve_instance(VkInstance instance, const char* name) {
     auto backend = backend_gipa();
     if (backend == nullptr) return nullptr;
+    // Global commands are the only lookups valid before any instance exists, so
+    // they must never adopt the wrapper's first argument: `vkCreateInstance`
+    // passes `pCreateInfo`, the caller's first argument, and a HAL GIPA that
+    // dispatches through a bogus handle segfaults before the instance is
+    // ever created.
+    if (is_global_vulkan_name(name)) {
+        auto fn = backend(VK_NULL_HANDLE, name);
+        if (!fn) fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
+        if (trace_enabled()) {
+            fprintf(stderr, "[softisp-vulkan] resolve %s -> %p\n", name, reinterpret_cast<void*>(fn));
+        }
+        return fn;
+    }
     // MNN resolves its Vulkan imports through the platform loader first and
     // can reach our wrappers without ever calling vkCreateInstance. In that
     // case g_instance is still null and every non-global lookup would return
@@ -451,12 +469,15 @@ static PFN_vkVoidFunction resolve_instance(VkInstance instance, const char* name
         g_instance = instance;
         fprintf(stderr, "[softisp-vulkan] adopted instance via %s\n", name);
     }
-    if (g_instance == VK_NULL_HANDLE && !is_global_vulkan_name(name)) return nullptr;
+    if (g_instance == VK_NULL_HANDLE) return nullptr;
     auto fn = backend(g_instance, name);
     // A probe instance may already have been destroyed; most drivers still
     // return command trampolines from GIPA called with a null instance.
     if (!fn) fn = backend(VK_NULL_HANDLE, name);
     if (!fn) fprintf(stderr, "[softisp-vulkan] unresolved %s\n", name);
+    if (trace_enabled()) {
+        fprintf(stderr, "[softisp-vulkan] resolve %s -> %p\n", name, reinterpret_cast<void*>(fn));
+    }
     return fn;
 }
 
@@ -465,7 +486,13 @@ static PFN_vkVoidFunction resolve_device(VkDevice device, const char* name) {
     if (g_gdpa == nullptr) ensure_gdpa();
     if (g_gdpa != nullptr && dev != VK_NULL_HANDLE) {
         auto fn = g_gdpa(dev, name);
-        if (fn) return fn;
+        if (fn) {
+            if (trace_enabled()) {
+                fprintf(stderr, "[softisp-vulkan] resolve %s -> %p (gdpa)\n", name,
+                        reinterpret_cast<void*>(fn));
+            }
+            return fn;
+        }
         // Some drivers return core commands only via instance GIPA. Fall back to
         // instance dispatch when a real instance exists (never VK_NULL_HANDLE).
         if (g_instance != VK_NULL_HANDLE) {
@@ -546,7 +573,8 @@ for name in sorted(funcs):
     lines.append(f'extern "C" VKAPI_ATTR {ret} VKAPI_CALL {name}({params_s}) {{')
     lines.append(f'    using Fn = {ret} (VKAPI_CALL *)({params_s});')
     if is_global:
-        lines.append(f'    static Fn fn = reinterpret_cast<Fn>(resolve_instance(VK_NULL_HANDLE, "{name}"));')
+        resolve_expr = f'resolve_instance(VK_NULL_HANDLE, "{name}")'
+        lines.append(f'    static Fn fn = reinterpret_cast<Fn>({resolve_expr});')
     elif is_device:
         # device/queue/command-buffer commands must resolve via vkGetDeviceProcAddr.
         # Use the passed device when the first arg is VkDevice; otherwise use cached device.
@@ -554,17 +582,32 @@ for name in sorted(funcs):
             dev_expr = names[0]
         else:
             dev_expr = 'g_device'
-        lines.append(f'    auto fn = reinterpret_cast<Fn>(resolve_device(reinterpret_cast<VkDevice>({dev_expr}), "{name}"));')
+        resolve_expr = f'resolve_device(reinterpret_cast<VkDevice>({dev_expr}), "{name}")'
+        lines.append(f'    auto fn = reinterpret_cast<Fn>({resolve_expr});')
     else:
-        lines.append(f'    static Fn fn = reinterpret_cast<Fn>(resolve_instance({resolve_arg}, "{name}"));')
+        resolve_expr = f'resolve_instance({resolve_arg}, "{name}")'
+        lines.append(f'    static Fn fn = reinterpret_cast<Fn>({resolve_expr});')
+    if not is_device:
+        # A static lookup made before the instance existed would otherwise stay
+        # null forever; retry it on later calls (MNN probes instances first).
+        lines.append('    if (fn == nullptr) {')
+        lines.append(f'        fn = reinterpret_cast<Fn>({resolve_expr});')
+        lines.append('    }')
     # Never call a null resolved entry point: turn a missing proc into a clean
     # Vulkan error instead of a SIGSEGV at pc=0.
     lines.append('    if (fn == nullptr) {')
     lines.append(f'        fprintf(stderr, "[softisp-vulkan] null entry {name}\\n");')
-    if ret == 'void':
-        lines.append('        return;')
-    elif ret == 'VkResult':
-        lines.append('        return VK_ERROR_INITIALIZATION_FAILED;')
+    early = {
+        'void': 'return;',
+        'VkResult': 'return VK_ERROR_INITIALIZATION_FAILED;',
+        'PFN_vkVoidFunction': 'return nullptr;',
+        'uint32_t': 'return 0;',
+        'uint64_t': 'return 0;',
+        'VkDeviceSize': 'return 0;',
+        'VkDeviceAddress': 'return 0;',
+    }.get(ret)
+    if early is not None:
+        lines.append(f'        {early}')
     else:
         lines.append('        return {};')
     lines.append('    }')

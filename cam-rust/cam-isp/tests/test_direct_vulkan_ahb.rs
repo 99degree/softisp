@@ -96,7 +96,39 @@ impl Drop for TestAhb {
 }
 
 #[test]
-#[ignore = "requires an Android device with Vulkan and AHardwareBuffer support"]
+#[ignore = "requires an Android device with Vulkan dma_buf import support"]
+fn raw16_words_to_bgra_ahb_via_dma_buf_import() {
+    let pixels = (W as usize) * (H as usize);
+    let input = TestAhb::allocate(pixels * 2);
+    let output = TestAhb::allocate(pixels * 4);
+
+    let input_ptr = input.map(USAGE_CPU_RW);
+    let samples = unsafe { slice::from_raw_parts_mut(input_ptr as *mut u16, pixels) };
+    for (index, value) in samples.iter_mut().enumerate() {
+        *value = (index % 1024) as u16;
+    }
+    input.unmap();
+
+    let ctx =
+        DirectVulkanContext::new().expect("direct Vulkan context should be created on device");
+    assert!(
+        ctx.supports_dma_buf(),
+        "dma_buf external memory must be available for this test"
+    );
+    ctx.run_fd(input.0, pixels * 2, output.0, pixels * 4, W, H, 0)
+        .expect("AHB->AHB dma_buf Vulkan run should succeed");
+
+    let output_ptr = output.map(USAGE_CPU_READ);
+    let words = unsafe { slice::from_raw_parts(output_ptr as *const u32, pixels) };
+    assert!(
+        words.iter().any(|word| *word != 0 && *word != 0xff000000),
+        "output must contain non-black BGRA pixels"
+    );
+    output.unmap();
+}
+
+#[test]
+#[ignore = "requires an Android device that imports AHardwareBuffer as Vulkan memory"]
 fn raw16_words_to_bgra_ahb_via_vulkan_buffer() {
     let pixels = (W as usize) * (H as usize);
     let input = TestAhb::allocate(pixels * 2);
@@ -111,10 +143,21 @@ fn raw16_words_to_bgra_ahb_via_vulkan_buffer() {
 
     let ctx =
         DirectVulkanContext::new().expect("direct Vulkan context should be created on device");
-    for _ in 0..2 {
-        ctx.run_ahb(input.0, pixels * 2, output.0, pixels * 4, W, H, 0)
-            .expect("AHB->AHB Vulkan run should succeed");
+    let run = ctx.run_ahb(input.0, pixels * 2, output.0, pixels * 4, W, H, 0);
+    if std::env::var_os("SOFTISP_DV_ALLOW_AHB_IMPORT").is_none() {
+        // AHB import is opt-in: the entry point crashes on drivers where
+        // `vkGetAndroidHardwareBufferPropertiesANDROID` is broken. The engine
+        // must refuse it loudly instead of taking the process down.
+        let error = run.expect_err("AHB import must be refused while the switch is off");
+        assert!(
+            error.contains("AHB import is off"),
+            "unexpected refusal: {error}"
+        );
+        return;
     }
+    run.expect("AHB->AHB Vulkan run should succeed");
+    ctx.run_ahb(input.0, pixels * 2, output.0, pixels * 4, W, H, 0)
+        .expect("a cached AHB import must survive a second run");
 
     let output_ptr = output.map(USAGE_CPU_READ);
     let words = unsafe { slice::from_raw_parts(output_ptr as *const u32, pixels) };
