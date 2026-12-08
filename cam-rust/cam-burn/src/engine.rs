@@ -1,6 +1,6 @@
 //! Burn-backed ISP engine.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::time::Instant;
 
 use burn::prelude::Device;
@@ -107,6 +107,13 @@ impl BurnEngine {
         tuned_isp.tone = predicted.to_isp_tone_params(&isp_params.tone);
         tuned_isp.saturation.factor = process_tone.saturation;
         tuned_isp.sharpen.amount = process_tone.sharpness;
+        let controller_ccm = self
+            .controller
+            .lock()
+            .map(|controller| controller.get_ccm())
+            .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let ccm = guard_ccm(&predicted.ccm, &controller_ccm);
+        let wb = normalize_wb(predicted.wb);
         ProcessParams {
             width: params.width,
             height: params.height,
@@ -115,15 +122,10 @@ impl BurnEngine {
             sensor_max: params.sensor_max,
             target_width: params.target_width,
             target_height: params.target_height,
-            ccm_matrix: Some(predicted.ccm),
+            ccm_matrix: Some(ccm),
             tone_params: process_tone,
-            bayer_gains: Some([
-                predicted.wb[0],
-                predicted.wb[1],
-                predicted.wb[1],
-                predicted.wb[2],
-            ]),
-            awb_gains: Some(predicted.wb),
+            bayer_gains: Some([wb[0], wb[1], wb[1], wb[2]]),
+            awb_gains: Some(wb),
             bayer_pattern: params.bayer_pattern,
             analog_gain: params.analog_gain,
             scene_change: params.scene_change,
@@ -303,6 +305,50 @@ fn to_isp_error(error: BurnEngineError) -> IspError {
     IspError::Unsupported(format!("burn engine: {error}"))
 }
 
+/// Whether the predicted 3x3 is a usable colour-correction matrix.
+///
+/// A CCM preserves neutral, so each row sums to one and its coefficients stay
+/// small. The committed rectifier currently violates both: its green row sums
+/// to ~0, which turns the whole frame solid magenta when applied.
+fn is_usable_ccm(ccm: &[f32; 9]) -> bool {
+    ccm.iter()
+        .all(|value| value.is_finite() && value.abs() <= 2.0)
+        && (0..3).all(|row| {
+            let sum: f32 = ccm[row * 3..row * 3 + 3].iter().sum();
+            (0.5..=1.5).contains(&sum)
+        })
+}
+
+/// Accept a neutral-preserving CCM, normalised per row; otherwise fall back.
+fn guard_ccm(predicted: &[f32; 9], fallback: &[f32; 9]) -> [f32; 9] {
+    if !is_usable_ccm(predicted) {
+        static WARNED: Once = Once::new();
+        WARNED.call_once(|| {
+            log::warn!(
+                "neural CCM {predicted:?} is not neutral-preserving; using the controller CCM"
+            );
+        });
+        return *fallback;
+    }
+    let mut ccm = *predicted;
+    for row in 0..3 {
+        let sum: f32 = ccm[row * 3..row * 3 + 3].iter().sum();
+        for column in 0..3 {
+            ccm[row * 3 + column] /= sum;
+        }
+    }
+    ccm
+}
+
+/// The rectifier's WB head is specified with green as the reference channel.
+fn normalize_wb(wb: [f32; 3]) -> [f32; 3] {
+    let green = wb[1];
+    if !green.is_finite() || green <= 0.05 || !wb.iter().all(|value| value.is_finite()) {
+        return [1.0, 1.0, 1.0];
+    }
+    [wb[0] / green, 1.0, wb[2] / green]
+}
+
 /// Register Burn engine factories.
 ///
 /// Registration is opt-in through the caller's feature gate, but once
@@ -405,5 +451,35 @@ mod tests {
         let engine = select_engine_by_name("burn_cpu").expect("burn_cpu factory");
         assert_eq!(engine.backend_name(), "burn_cpu");
         assert_eq!(engine.priority(), BURN_PRIORITY);
+    }
+
+    #[test]
+    fn neural_ccm_guard_rejects_non_neutral_matrix() {
+        let fallback = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        // The committed rectifier's current output: rows sum to far from one.
+        let predicted = [
+            0.037, -0.290, -0.352, //
+            -0.093, -0.230, 0.263, //
+            -0.614, 0.479, -0.149,
+        ];
+        assert_eq!(guard_ccm(&predicted, &fallback), fallback);
+
+        let valid = [
+            1.2, -0.2, 0.0, //
+            -0.1, 1.1, 0.0, //
+            0.0, -0.3, 1.3,
+        ];
+        let guarded = guard_ccm(&valid, &fallback);
+        for row in 0..3 {
+            let sum: f32 = guarded[row * 3..row * 3 + 3].iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "row {row} sums to {sum}");
+        }
+    }
+
+    #[test]
+    fn wb_is_normalized_to_the_green_reference() {
+        assert_eq!(normalize_wb([0.5, 0.25, 0.75]), [2.0, 1.0, 3.0]);
+        assert_eq!(normalize_wb([f32::NAN, 1.0, 2.0]), [1.0, 1.0, 1.0]);
+        assert_eq!(normalize_wb([1.0, 0.0, 1.0]), [1.0, 1.0, 1.0]);
     }
 }

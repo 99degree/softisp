@@ -1363,8 +1363,18 @@ fn apply_runtime_inputs(inputs: &mut Inputs, context: &RuntimeContext) {
     }
     inputs.set_f32("NormalizeBlock/max_val", &[context.sensor_max.max(1.0)]);
     if let Some(blc) = context.blc_values {
+        // The primitive graph divides the frame by `max_val` before subtracting
+        // BLC, so the sensor-count offsets must be normalized by the same
+        // white level. Subtracting raw counts from a [0,1] tensor clamps the
+        // whole frame to zero (or, through a non-neutral CCM, to magenta).
+        let scale = if context.sensor_max > 0.0 {
+            1.0 / context.sensor_max
+        } else {
+            0.0
+        };
+        let normalized = blc.map(|value| value * scale);
         for name in BLC_VALS_ALIASES {
-            inputs.set_f32(name, &blc);
+            inputs.set_f32(name, &normalized);
         }
     }
 
@@ -1484,6 +1494,34 @@ mod tests {
         params.output_format = format;
         let controller = Mutex::new(IspController::new());
         pipeline.run(&params, &IspParams::identity(), &controller)
+    }
+
+    #[test]
+    fn normalizes_black_level_to_the_graph_scale() {
+        // The primitive graph divides the frame by `max_val` before it
+        // subtracts BLC. Feeding raw sensor counts (64 on this 10-bit sensor)
+        // into the [0,1] tensor pushed every pixel negative: the frame came out
+        // black, or magenta through a non-neutral CCM.
+        let pipeline = build_pipeline(PipelineKind::Fused);
+        let raw: Vec<u8> = (0..64 * 64)
+            .flat_map(|index| (300 + (index % 500) as u16).to_le_bytes())
+            .collect();
+        let mut params = ProcessParams::new(64, 64, &raw);
+        params.sensor_max = 1023.0;
+        params.blc_values = Some([64.0; 4]);
+        params.ccm_matrix = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        params.awb_gains = Some([1.0, 1.0, 1.0]);
+        params.bayer_gains = Some([1.0, 1.0, 1.0, 1.0]);
+        params.output_format = OutputFormat::FloatRgb;
+        let controller = Mutex::new(IspController::new());
+        let output = pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("run");
+        let floats = output.float_data.expect("float output");
+        assert!(
+            floats.iter().any(|value| *value > 0.2),
+            "normalised BLC must not zero the frame"
+        );
     }
 
     #[test]

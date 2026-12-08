@@ -95,46 +95,44 @@ fused shader writes the words directly. The generic engine path now forwards
 Remaining: `burn_cpu` runs at roughly one frame per second at 1600x1200
 (NdArray CPU); the Vulkan Burn backend is the follow-up for real-time rates.
 
-## Colour analysis: neural controller outputs
+## Colour analysis: black level units and the neural CCM
 
 With the BGRA fix deployed, presentation succeeds and the frame log reports
-Burn inference (`mnn_inference` ~510-690 ms). The preview statistics are still
-solid magenta: `rgb mean [255.0,0.0,255.0]`.
+Burn inference (`mnn_inference` ~510-690 ms). The preview statistics were
+still solid magenta: `rgb mean [255.0,0.0,255.0]`.
 
-Reproduced in a probe running the app-shaped FUSED chain at 1600x1200 with the
-same PredictedParams path:
+Reproduced in a probe running the app-shaped FUSED chain at 1600x1200: the
+green plane was exactly zero and R/B were ~1.07 at every resolution.
 
-| resolution | R mean | G mean | B mean |
-|---|---|---|---|
-| 64x64 | 1.147 | 0.000 | 1.147 |
-| 320x240 | 1.082 | 0.000 | 1.082 |
-| 640x480 | 1.074 | 0.000 | 1.074 |
-| 1600x1200 | 1.069 | 0.000 | 1.069 |
+Two independent defects were found by bisecting the pipeline parameters:
 
-The green plane is exactly zero at every pixel. The rectifier predicts
+1. **Black level was not normalised.** The primitive graph computes
+   `raw / max_val` and only then subtracts `blc_vals`, but the engine wrote the
+   sensor's raw counts (64 on this 10-bit sensor) into the tensor. Every pixel
+   went negative and clamped to zero; a non-neutral CCM then turned the clipped
+   values into solid magenta. The app always passes `black_level`, so every
+   real run was affected. `apply_runtime_inputs` now scales BLC by
+   `1 / sensor_max`, matching the graph's normalisation. With the fix the
+   probe produces a full-range image (RGB means ~[156, 170, 202] at
+   1600x1200) instead of a flat colour.
+2. **The neural CCM is not a valid colour matrix.** The rectifier predicts
 
-```
-CCM rows: [ 0.037, -0.290, -0.352]  sum -0.605
-          [-0.093, -0.230,  0.263]  sum -0.060
-          [-0.614,  0.479, -0.149]  sum -0.284
-WB:       [ 0.666,  0.755,  1.160]
-```
+   ```
+   CCM rows: [ 0.037, -0.290, -0.352]  sum -0.605
+             [-0.093, -0.230,  0.263]  sum -0.060
+             [-0.614,  0.479, -0.149]  sum -0.284
+   WB:       [ 0.666,  0.755,  1.160]
+   ```
 
-A colour-correction matrix must preserve neutral (rows summing to ~1), and
-`MODEL_SPECIFICATION.md` says the WB green channel is the reference (≈1.0).
-Neither holds, so `BurnEngine::tuned_params` feeds an unusable CCM into
-`demosaicccmblock_w`. Forcing a `CcmGuard`-normalised CCM in the probe gave an
-all-black frame instead, so the numeric path still needs a side-by-side
-comparison with the MNN output on the same frame.
+   A CCM preserves neutral (rows sum to ~1), and `MODEL_SPECIFICATION.md` says
+   the WB green channel is the reference (≈1.0). Neither holds. `tuned_params`
+   now normalises WB by its green channel and rejects a CCM whose rows do not
+   sum into [0.5, 1.5] or whose entries exceed ±2, falling back to the
+   controller's guarded CCM with a one-time warning. With the committed model
+   the guard always falls back; the neural CCM stays disabled until the model
+   is validated against the training feature encoding.
 
-Candidate follow-ups:
-
-- Guard the neural outputs the way `CcmGuard` guards the classical CCM:
-  reject non-finite or non-neutral-preserving matrices and normalise WB by its
-  green channel, falling back to the controller's CCM.
-- Or gate the neural CCM/WB override until the committed model is validated
-  against the training feature encoding (`features.rs` builds 256 histogram +
-  52 metadata values by hand).
+## Verification
 
 ## Verification
 
