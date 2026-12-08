@@ -68,22 +68,21 @@ retune_mnn_libs() {
         [ -f "$so" ] || continue
         patchelf --set-rpath '$ORIGIN' "$so"
     done
-    # Any DT_NEEDED on the platform loader name (fresh MNN builds carry
-    # libvulkan.so.1, older retunes libvulkan.so) must point at the project
-    # loader, otherwise the device resolves it to /system/lib64/libvulkan.so
-    # and the bundled loader is bypassed. Idempotent: nothing to do once the
-    # entry reads libsoftisp_vulkan.so.
+    # Any DT_NEEDED on a loader name other than the deployed wrapper must be
+    # retuned: fresh MNN builds carry libvulkan.so.1, older retunes
+    # libvulkan.so or libsoftisp_vulkan.so, and on the device every entry
+    # must read vulkan.system.so — the shared SONAME of the vulkan.*.so
+    # wrappers the shim preselects — or the platform /system/lib64/libvulkan.so
+    # (or a stale pre-GDPA copy) would serve the calls instead.
+    # Idempotent: nothing to do once the entry reads vulkan.system.so.
     for so in "$MNN_DIR"/libMNN*.so; do
         [ -f "$so" ] || continue
-        if readelf -d "$so" | grep -q 'NEEDED.*\[libvulkan\.so'; then
-            if readelf -d "$so" | grep -q '\[libvulkan\.so\.1\]'; then
-                patchelf --replace-needed libvulkan.so.1 libsoftisp_vulkan.so "$so"
+        for old in libvulkan.so.1 libvulkan.so libsoftisp_vulkan.so; do
+            if readelf -d "$so" | grep -F "NEEDED" | grep -qF "[$old]"; then
+                patchelf --replace-needed "$old" vulkan.system.so "$so"
+                echo "  patchelf: $so NEEDED $old -> vulkan.system.so"
             fi
-            if readelf -d "$so" | grep -q '\[libvulkan\.so\]'; then
-                patchelf --replace-needed libvulkan.so libsoftisp_vulkan.so "$so"
-            fi
-            echo "  patchelf: $so NEEDED libvulkan.so* -> libsoftisp_vulkan.so"
-        fi
+        done
     done
     if [ -f "$MNN_DIR/libMNNConvertDeps.so" ] \
         && ! readelf -d "$MNN_DIR/libMNNConvertDeps.so" | grep -Fq 'Library runpath: [$ORIGIN]'; then
@@ -106,6 +105,7 @@ build_vulkan_loaders() {
     local spec name variant soname
     for spec in \
         "libvulkan.so:0:libvulkan.so" \
+        "libsoftisp_vulkan.so:0:vulkan.system.so" \
         "vulkan.system.so:0:vulkan.system.so" \
         "vulkan.turnip.so:1:vulkan.system.so" \
         "vulkan.freedreno.so:2:vulkan.system.so" \
@@ -155,7 +155,7 @@ sync
 
 # cam-isp's build script may have refreshed MNN libs from the MNN build tree
 # during the cargo build above (copy_if_newer), so retune AFTER it: $ORIGIN
-# RUNPATH plus the libsoftisp_vulkan.so NEEDED retune.
+# RUNPATH plus the vulkan.system.so NEEDED retune.
 retune_mnn_libs
 
 if [ ! -f "$CORE_LIB" ]; then

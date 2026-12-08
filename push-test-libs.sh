@@ -52,15 +52,21 @@ if ! readelf -d "$MNN_DIR/libMNNConvertDeps.so" | grep -Fq 'Library runpath: [$O
     exit 1
 fi
 
-# Nothing staged may DT_NEED the platform loader name: on-device that entry
-# resolves to /system/lib64/libvulkan.so, bypassing the project loader.
-# (Enforced for the core too, so a direct_vulkan build linking the NDK stub
-# cannot slip through unnoticed.)
+# Nothing staged may DT_NEED a loader name that is not the deployed wrapper:
+# on-device libvulkan.so resolves to /system/lib64/libvulkan.so (bypassing the
+# project loader) and libsoftisp_vulkan.so is only a link-time alias that is
+# never pushed. (Enforced for the core too, so a direct_vulkan build linking
+# the NDK stub cannot slip through unnoticed.)
 for so in "$CORE" "$MNN_DIR"/lib*.so; do
     [ -f "$so" ] || continue
     if readelf -d "$so" 2>/dev/null | grep -q 'NEEDED.*\[libvulkan\.so'; then
         echo "ERROR: $so NEEDs the platform libvulkan.so" >&2
         echo "       rebuild with: ./build-test-libs.sh (retune_mnn_libs retunes NEEDED)" >&2
+        exit 1
+    fi
+    if readelf -d "$so" 2>/dev/null | grep -q 'NEEDED.*\[libsoftisp_vulkan\.so\]'; then
+        echo "ERROR: $so NEEDs the link-time alias libsoftisp_vulkan.so (never deployed)" >&2
+        echo "       rebuild with: ./build-test-libs.sh (retune targets vulkan.system.so)" >&2
         exit 1
     fi
 done

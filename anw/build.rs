@@ -18,8 +18,8 @@ fn main() {
     println!("cargo:rustc-link-arg=-Wl,-rpath,/data/data/com.termux/files/home/softisp/cam-rust/lib/aarch64-v8a");
     // Android platform fallbacks: system/vendor for liblog/libandroid and
     // the bionic APEX for libc/libdl/libm on newer releases. (The Vulkan
-    // loader is not resolved from here — the project loader
-    // libsoftisp_vulkan.so is bundled.)
+    // loader is not resolved from here — the project loader deploys as
+    // vulkan.system.so and is bundled.)
     println!("cargo:rustc-link-arg=-Wl,-rpath,/system/lib64");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/vendor/lib64");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/apex/com.android.runtime/lib64/bionic");
@@ -42,7 +42,7 @@ fn main() {
     // Also the alternate arm64-v8a name that build-apk.sh copies to.
     println!("cargo:rustc-link-arg=-Wl,-rpath,/data/data/com.termux/files/home/softisp/cam-rust/lib/arm64-v8a");
     // Device system libraries (/system/lib64/libvulkan.so lives here, but the
-    // project loader libsoftisp_vulkan.so is bundled and must win).
+    // project loader deploys as vulkan.system.so and must win).
     println!("cargo:rustc-link-arg=-Wl,-rpath,/system/lib64");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/apex/com.android.runtime/lib64/bionic");
     // The prebuilt MNN shared objects reference versioned platform symbols
@@ -88,6 +88,11 @@ fn build_vulkan_loader() {
     let compiler = find_clangpp().expect("NDK clang++ is required to build the Vulkan loader");
     let variants = [
         ("libvulkan.so", 0, "libvulkan.so"),
+        // Link-time alias for cam-isp's `-lsoftisp_vulkan`: same bytes as the
+        // system wrapper but named for the linker, and its SONAME is
+        // vulkan.system.so so DT_NEEDED never mentions this file (it is not
+        // deployed — push-test-libs.sh skips it).
+        ("libsoftisp_vulkan.so", 0, "vulkan.system.so"),
         ("vulkan.system.so", 0, "vulkan.system.so"),
         ("vulkan.turnip.so", 1, "vulkan.system.so"),
         ("vulkan.freedreno.so", 2, "vulkan.system.so"),

@@ -2,7 +2,7 @@
 //!
 //! MNN's Vulkan backend is **compute-only** — it never calls
 //! `vkQueuePresentKHR`, so it cannot present to a screen. This module fills
-//! that gap: it dlsyms the Vulkan loader (`libsoftisp_vulkan.so`, with the
+//! that gap: it dlsyms the Vulkan loader (`vulkan.system.so`, with the
 //! platform `libvulkan.so` as fallback) and sets up an `ANativeWindow*` →
 //! `VkSurfaceKHR` → swapchain pipeline so the ISP-processed RGBA output can
 //! be drawn directly to the display.
@@ -144,7 +144,7 @@ unsafe impl Sync for VkLoader {}
 
 impl VkLoader {
     /// Load the Vulkan loader, preferring the bundled project loader
-    /// (`libsoftisp_vulkan.so`) and falling back to the platform loader
+    /// (`vulkan.system.so`) and falling back to the platform loader
     /// (`libvulkan.so`) for plain dev builds.
     ///
     /// Only `vkCreateInstance` and `vkGetInstanceProcAddr` are direct
@@ -155,7 +155,7 @@ impl VkLoader {
     /// Must be called on Android where one of the loaders is present.
     pub unsafe fn open() -> Result<Self, String> {
         let mut handle = std::ptr::null_mut();
-        for name in ["libsoftisp_vulkan.so", "libvulkan.so"] {
+        for name in ["vulkan.system.so", "libvulkan.so"] {
             let c_name = std::ffi::CString::new(name).unwrap();
             handle = libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW);
             if !handle.is_null() {
@@ -163,7 +163,7 @@ impl VkLoader {
             }
         }
         if handle.is_null() {
-            return Err("dlopen libsoftisp_vulkan.so/libvulkan.so failed".to_string());
+            return Err("dlopen vulkan.system.so/libvulkan.so failed".to_string());
         }
         let sym = |s: &str| -> *const c_void {
             let c = std::ffi::CString::new(s).unwrap();

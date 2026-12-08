@@ -40,11 +40,11 @@ type VkEnumeratePhysicalDevices =
 type VkDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void);
 
 /// Loader sonames to try, in order. The project loader
-/// (`libsoftisp_vulkan.so`, bundled with the app) is preferred so probes use
+/// (`vulkan.system.so`, bundled with the app) is preferred so probes use
 /// the same loader as the runtime; the platform names follow for plain dev
 /// builds (Android ships `libvulkan.so`, desktop Linux `libvulkan.so.1`).
 const LOADER_SONAMES: [&[u8]; 3] = [
-    b"libsoftisp_vulkan.so\0",
+    b"vulkan.system.so\0",
     b"libvulkan.so\0",
     b"libvulkan.so.1\0",
 ];

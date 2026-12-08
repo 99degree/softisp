@@ -357,12 +357,13 @@ fn link_direct_vulkan() {
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "android" {
-        // Bind the final cdylib to the project loader (SONAME
-        // libsoftisp_vulkan.so, built by anw/build.rs into cam-rust/lib/<abi>)
-        // instead of the NDK's libvulkan.so stub. The APK must never DT_NEED
-        // the platform loader's name: a bundled libvulkan.so would shadow
-        // /system/lib64/libvulkan.so for the whole process, and the project
-        // loader is what hands off to the Adreno HAL.
+        // Bind the final cdylib to the project loader. The link-time name is
+        // libsoftisp_vulkan.so (built by anw/build.rs into cam-rust/lib/<abi>)
+        // but its SONAME is vulkan.system.so, so DT_NEEDED records
+        // vulkan.system.so and resolves to the wrapper the shim preselected.
+        // The APK must never DT_NEED the platform loader's name: a bundled
+        // libvulkan.so would shadow /system/lib64/libvulkan.so for the whole
+        // process, and the project loader is what hands off to the Adreno HAL.
         println!("cargo:rustc-link-search=native={}", abi_dir().display());
         println!("cargo:rustc-link-lib=softisp_vulkan");
         println!("cargo:rustc-link-lib=c++_shared");
