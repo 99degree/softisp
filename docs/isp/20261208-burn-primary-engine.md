@@ -95,6 +95,47 @@ fused shader writes the words directly. The generic engine path now forwards
 Remaining: `burn_cpu` runs at roughly one frame per second at 1600x1200
 (NdArray CPU); the Vulkan Burn backend is the follow-up for real-time rates.
 
+## Colour analysis: neural controller outputs
+
+With the BGRA fix deployed, presentation succeeds and the frame log reports
+Burn inference (`mnn_inference` ~510-690 ms). The preview statistics are still
+solid magenta: `rgb mean [255.0,0.0,255.0]`.
+
+Reproduced in a probe running the app-shaped FUSED chain at 1600x1200 with the
+same PredictedParams path:
+
+| resolution | R mean | G mean | B mean |
+|---|---|---|---|
+| 64x64 | 1.147 | 0.000 | 1.147 |
+| 320x240 | 1.082 | 0.000 | 1.082 |
+| 640x480 | 1.074 | 0.000 | 1.074 |
+| 1600x1200 | 1.069 | 0.000 | 1.069 |
+
+The green plane is exactly zero at every pixel. The rectifier predicts
+
+```
+CCM rows: [ 0.037, -0.290, -0.352]  sum -0.605
+          [-0.093, -0.230,  0.263]  sum -0.060
+          [-0.614,  0.479, -0.149]  sum -0.284
+WB:       [ 0.666,  0.755,  1.160]
+```
+
+A colour-correction matrix must preserve neutral (rows summing to ~1), and
+`MODEL_SPECIFICATION.md` says the WB green channel is the reference (≈1.0).
+Neither holds, so `BurnEngine::tuned_params` feeds an unusable CCM into
+`demosaicccmblock_w`. Forcing a `CcmGuard`-normalised CCM in the probe gave an
+all-black frame instead, so the numeric path still needs a side-by-side
+comparison with the MNN output on the same frame.
+
+Candidate follow-ups:
+
+- Guard the neural outputs the way `CcmGuard` guards the classical CCM:
+  reject non-finite or non-neutral-preserving matrices and normalise WB by its
+  green channel, falling back to the controller's CCM.
+- Or gate the neural CCM/WB override until the committed model is validated
+  against the training feature encoding (`features.rs` builds 256 histogram +
+  52 metadata values by hand).
+
 ## Verification
 
 - `cargo fmt --all -- --check`
