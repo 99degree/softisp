@@ -132,6 +132,12 @@ Two independent defects were found by bisecting the pipeline parameters:
    the guard always falls back; the neural CCM stays disabled until the model
    is validated against the training feature encoding.
 
+After redeploying, the on-device run (16:59) shows one guard warning and no
+magenta: `rgb mean` moves from `[0,0,0]` to `[10.6, 57.6, 60.4]` over 105
+frames as AWB converges (CCT 4722), `non-black` rises to 80.7%, and there are
+no `ERROR`/`FATAL` lines. The frame is still dim and slow (~1.8 s/frame at
+1600x1200 on `burn_cpu`), which are the remaining quality follow-ups.
+
 ## Verification
 
 ## Verification
