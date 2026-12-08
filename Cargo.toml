@@ -55,6 +55,12 @@ debug = 1
 overflow-checks = false
 opt-level = 2
 
+# Test binaries are short-lived, while their dependency graph (Burn, wgpu,
+# tract, ...) dominates the build time - hours on the phone. Compile only the
+# dependencies unoptimized and keep workspace crates at the dev opt-level.
+[profile.test.package."*"]
+opt-level = 0
+
 # APK release profile — tuned for low-RAM devices (Termux/Android).
 # debug = 1 keeps line-number tables without full DWARF, cutting peak RSS
 # during codegen and linking by roughly half. overflow-checks off reduces
