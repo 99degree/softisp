@@ -83,6 +83,45 @@ uses FMA with a different summation grouping than scalar (≤1 ULP), and the
 fp16/dotprod display paths have their own rounding — none affect
 `test_cpu_engine_process`.
 
+## Class 5 — CI built MNN in image mode, the device uses buffer mode
+
+Symptom (runs `48358922856`): `rust-lld: error: undefined symbol:
+MNNVulkanFuseRegister` in both with-MNN jobs, even though the MNN build ran
+fresh at the new pin.
+
+Root cause: the CI cmake line only set `-DMNN_VULKAN=ON`, leaving
+`MNN_VULKAN_IMAGE` at its default `ON`. The vulkan `CMakeLists.txt` globs
+**either** `image/*` **or** `buffer/*` (never both), and
+`VulkanFuse.cpp` — the only definition of `MNNVulkanFuseRegister` — lives in
+`buffer/execution/`. The device build (`build_vulkan_android.sh`) passes
+`-DMNN_VULKAN_IMAGE=OFF` and even `nm -D`-verifies the symbol afterwards;
+CI never did. Fix: pass `-DMNN_VULKAN_IMAGE=OFF` at all three cmake sites so
+CI links the same Vulkan backend variant the phone runs.
+
+Also hardened the MNN cache: the `restore-keys` prefix
+(`mnn-libs-`) could restore a cache built from a *different* pin, and the
+build step then skips whenever any `libMNN*.so` is present — silently
+linking stale libraries. The prefix keys were removed; the exact key is
+`hashFiles(ci.yml)`, which contains the pin.
+
+## Class 6 — the no-MNN job's doc step enabled mnn anyway
+
+Symptom (run `48358922856`, `Rust Tests (no MNN)`): the lib tests all
+passed (`862 passed` — class 4 verified fixed), then the `Run doc tests`
+step died with `mnn_sys/mnn_wrapper.cpp:15: fatal error: MNN_generated.h:
+No such file or directory`.
+
+Root cause: that step ran `cargo test --workspace --doc --all-features`.
+`--all-features` turns on cam-isp's `mnn`, and `softisp-anw` *defaults* to
+`mnn`, so build.rs compiles `mnn_wrapper.cpp` against the MNN tree — which
+this job deliberately does not have. This only became possible when
+`mnn_wrapper.cpp` landed (2026-11-28) and started needing MNN's generated
+schema header (2026-11-30, `3ea9d05e`); before that the wrapper did not
+exist and the step passed vacuously. Fix: the no-MNN job runs
+`--no-default-features` (the only non-empty defaults in the workspace are
+`softisp-anw = ["mnn"]` and `isp-rectifier = ["onnx-runtime"]`); the
+with-MNN job keeps `--all-features` and covers those doctests.
+
 ## Verification
 
 * Local (aarch64): `cargo fmt --all -- --check`; `cargo clippy -p cam-isp

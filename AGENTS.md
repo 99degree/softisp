@@ -194,6 +194,10 @@ for crate in cam-types cam-hal cam-core cam-onnx cam-motion cam-native-android; 
   cargo test -p "$crate" --lib --no-fail-fast 2>&1
 done
 cargo test -p cam-isp --lib --features "rectifier" --no-fail-fast
+# Doc tests: --all-features enables mnn, which compiles mnn_wrapper.cpp
+# against a full MNN tree — only usable where MNN is built (the with-MNN CI
+# job). Without MNN use --no-default-features (softisp-anw defaults to mnn).
+cargo test --workspace --doc --no-default-features --no-fail-fast
 cargo test --workspace --doc --all-features --no-fail-fast
 
 # Full integration tests with the real MNN backend (needs external MNN libs)
