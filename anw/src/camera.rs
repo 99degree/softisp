@@ -10,6 +10,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use ndk_sys as sys;
 
@@ -634,7 +635,18 @@ impl CameraSession {
         // `acquireLatestImage` drops everything but the newest queued frame, so
         // a stalled consumer resumes on the current scene rather than working
         // through a backlog of stale ones.
+        let acquire_t0 = Instant::now();
         let status = unsafe { sys::AImageReader_acquireLatestImage(self.reader, &mut image) };
+        // The reader locks the buffer for CPU read while acquiring it, so this
+        // call waits on the HAL's acquire fence. Anything above the frame
+        // budget means the capture path — not the ISP — is what is stuck.
+        let acquire_ms = acquire_t0.elapsed().as_millis();
+        if acquire_ms >= 250 {
+            log::warn!(
+                "AImageReader_acquireLatestImage took {acquire_ms}ms (status {})",
+                status.0
+            );
+        }
         if status != sys::media_status_t::AMEDIA_OK {
             // A non-OK status can still hand back an image; deleting it here is
             // what keeps the reader's buffer count from draining.
@@ -1188,6 +1200,14 @@ unsafe extern "C" fn on_device_error(
         crate::crashlog::now_millis().saturating_sub(last)
     );
     FATAL_CAMERA_ERROR.store(true, Ordering::Release);
+    crate::crashlog::write_line(
+        "ERROR",
+        "camera",
+        &format!(
+            "on_device_error received error={error} ({}); FATAL_CAMERA_ERROR set",
+            camera_error_name(error)
+        ),
+    );
 }
 
 unsafe extern "C" fn on_session_closed(_ctx: *mut c_void, _s: *mut sys::ACameraCaptureSession) {

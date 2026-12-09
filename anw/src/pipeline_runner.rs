@@ -312,6 +312,12 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
     // packed-int32 MNN input, so the MNN worker must not offer one. Direct
     // Vulkan has its own RAW16 shader and keeps the AHB.
     let mut mnn_input_ahb_ok = true;
+    // Capture diagnostics: both the empty and the error arm of the capture
+    // match swallow their outcome, so a frame source that dies would
+    // otherwise leave no trace in the log at all.
+    let mut frames_captured: u64 = 0;
+    let mut empty_polls: u64 = 0;
+    let mut capture_errors: u64 = 0;
 
     while !stop.load(Ordering::Acquire) {
         // The AHB output only pays off when the presenter hands the buffer to
@@ -428,20 +434,45 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                 None => Ok(None),
             }
         };
+        // The camera mutex is held for the whole capture, including the pixel
+        // copy, so this is the one measurement that says whether the render
+        // loop is waiting behind it.
+        let capture_ms = capture_t0.elapsed().as_millis();
+        if capture_ms >= 250 {
+            log::warn!("worker {worker}: capture held the camera lock for {capture_ms}ms");
+        }
         if stop.load(Ordering::Acquire) {
             break;
         }
 
         let frame: RawFrame = match captured {
-            Ok(Some(frame)) => frame,
+            Ok(Some(frame)) => {
+                frames_captured += 1;
+                if frames_captured == 1 || frames_captured.is_multiple_of(100) {
+                    log::info!(
+                        "worker {worker}: captured frame {frames_captured} ({}x{})",
+                        frame.width,
+                        frame.height
+                    );
+                }
+                frame
+            }
             Ok(None) => {
+                empty_polls += 1;
+                if empty_polls.is_multiple_of(1000) {
+                    log::info!("worker {worker}: {empty_polls} polls with no frame");
+                }
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(2));
                 continue;
             }
-            Err(_) => {
+            Err(e) => {
+                capture_errors += 1;
+                if capture_errors <= 3 || capture_errors.is_multiple_of(1000) {
+                    log::warn!("worker {worker}: next_frame error x{capture_errors}: {e}");
+                }
                 if stop.load(Ordering::Acquire) {
                     break;
                 }

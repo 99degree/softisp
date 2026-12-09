@@ -11,7 +11,7 @@
 
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -636,7 +636,20 @@ impl Preview {
     /// open failure (e.g. sensor still initializing) doesn't leave the
     /// preview blank forever.
     fn ensure_camera(&mut self) {
-        if self.runner.has_camera() {
+        // `has_camera()` takes the session mutex that `next_frame()` holds for
+        // the whole capture, so a slow capture stalls the render loop right
+        // here. Time it: this is the one place in the loop that can block.
+        let lock_t0 = Instant::now();
+        let has_camera = self.runner.has_camera();
+        let waited = lock_t0.elapsed();
+        if waited >= Duration::from_millis(250) {
+            write_line(
+                "WARN",
+                "camera",
+                &format!("camera lock held for {}ms by a capture", waited.as_millis()),
+            );
+        }
+        if has_camera {
             return;
         }
         match CameraSession::open_default() {
@@ -690,9 +703,37 @@ impl Preview {
     /// method never blocks on the camera and never touches the surface from a
     /// worker thread.
     fn render_once(&mut self, target: &WindowTarget<'_>) {
+        // Diagnostic heartbeat: proves the render path is being reached and how
+        // far the result queue has drained, which is what starves the camera
+        // reader when presentation stops.
+        {
+            static RENDER_TICK: AtomicU64 = AtomicU64::new(0);
+            let tick = RENDER_TICK.fetch_add(1, Ordering::Relaxed);
+            if tick.is_multiple_of(200) {
+                write_line(
+                    "INFO",
+                    "camera",
+                    &format!(
+                        "render_once #{tick} pending={} frames={}",
+                        self.runner.pending_len(),
+                        self.frames
+                    ),
+                );
+            }
+        }
         // `ERROR_CAMERA_DEVICE` and disconnects arrive on a binder thread. They
         // cannot close the session there; dropping it here makes `ensure_camera`
         // open a fresh device on the next call instead of polling a dead one.
+        {
+            static PRINTED: AtomicBool = AtomicBool::new(false);
+            if !PRINTED.swap(true, Ordering::Relaxed) {
+                write_line(
+                    "INFO",
+                    "camera",
+                    "render_once first call (fatal-camera checking live)",
+                );
+            }
+        }
         if take_fatal_camera_error() {
             write_line(
                 "ERROR",
@@ -1171,6 +1212,25 @@ fn android_main(app: AndroidApp) {
             }
         });
 
+        // Diagnostic heartbeat: when frames stop, this line separates a stalled
+        // event loop from one that is alive but skipping the render path.
+        {
+            static LOOP_TICK: AtomicU64 = AtomicU64::new(0);
+            let tick = LOOP_TICK.fetch_add(1, Ordering::Relaxed);
+            if tick.is_multiple_of(200) {
+                write_line(
+                    "INFO",
+                    "loop",
+                    &format!(
+                        "loop tick {tick} window={} preview={} target={}",
+                        window.is_some(),
+                        preview.is_some(),
+                        target.is_some()
+                    ),
+                );
+            }
+        }
+
         if crate::pipeline_cancel_requested() {
             write_line(
                 "INFO",
@@ -1215,6 +1275,15 @@ fn android_main(app: AndroidApp) {
         // out. Sizing a block chain to zero pixels divides by zero inside the
         // profile builder, so wait for a real geometry instead.
         if w == 0 || h == 0 {
+            static ZERO_GEOMETRY_TICKS: AtomicU64 = AtomicU64::new(0);
+            let ticks = ZERO_GEOMETRY_TICKS.fetch_add(1, Ordering::Relaxed);
+            if ticks.is_multiple_of(200) {
+                write_line(
+                    "WARN",
+                    "window",
+                    &format!("window geometry {w}x{h}; render_once is being skipped"),
+                );
+            }
             continue;
         }
         if preview.is_none() {
@@ -1280,7 +1349,17 @@ fn android_main(app: AndroidApp) {
                         target.insert(t)
                     }
                     Err(e) => {
-                        log::trace!("window target not ready: {e}");
+                        static TARGET_FAILS: AtomicU64 = AtomicU64::new(0);
+                        let fails = TARGET_FAILS.fetch_add(1, Ordering::Relaxed);
+                        if fails.is_multiple_of(200) {
+                            write_line(
+                                "WARN",
+                                "window",
+                                &format!(
+                                    "window target not ready: {e}; render_once is being skipped"
+                                ),
+                            );
+                        }
                         continue;
                     }
                 }
