@@ -1200,14 +1200,6 @@ unsafe extern "C" fn on_device_error(
         crate::crashlog::now_millis().saturating_sub(last)
     );
     FATAL_CAMERA_ERROR.store(true, Ordering::Release);
-    crate::crashlog::write_line(
-        "ERROR",
-        "camera",
-        &format!(
-            "on_device_error received error={error} ({}); FATAL_CAMERA_ERROR set",
-            camera_error_name(error)
-        ),
-    );
 }
 
 unsafe extern "C" fn on_session_closed(_ctx: *mut c_void, _s: *mut sys::ACameraCaptureSession) {

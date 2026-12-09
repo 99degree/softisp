@@ -724,16 +724,6 @@ impl Preview {
         // `ERROR_CAMERA_DEVICE` and disconnects arrive on a binder thread. They
         // cannot close the session there; dropping it here makes `ensure_camera`
         // open a fresh device on the next call instead of polling a dead one.
-        {
-            static PRINTED: AtomicBool = AtomicBool::new(false);
-            if !PRINTED.swap(true, Ordering::Relaxed) {
-                write_line(
-                    "INFO",
-                    "camera",
-                    "render_once first call (fatal-camera checking live)",
-                );
-            }
-        }
         if take_fatal_camera_error() {
             write_line(
                 "ERROR",
