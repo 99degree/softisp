@@ -1,9 +1,12 @@
 # 2026-12-10 — CI gate repair: every failure class since 2026-11-28
 
-Status: all known classes fixed; each root cause below was diagnosed from
-downloaded run logs (`scripts/get_ci_logs.py`) and verified locally where the
-host allows it (aarch64 Termux — the x86_64 backends are compile-checked and
-tested only by CI).
+Status: classes 1–6 fixed; class 7 (C++ stdlib ABI mismatch at the MNN FFI
+boundary) is diagnosed but its repair is **deferred as a TODO** (user
+decision, 2026-12-10 — the device/local android path is unaffected and
+works). Each root cause below was diagnosed from downloaded run logs
+(`scripts/get_ci_logs.py`) and verified locally where the host allows it
+(aarch64 Termux — the x86_64 backends are compile-checked and tested only
+by CI).
 
 Background: the canonical gate (`.github/workflows/ci.yml`) had been red
 continuously since `8d58df29` (2026-11-28) because each repair exposed the
@@ -182,6 +185,79 @@ closure — verified with `cargo tree -i cam-isp -e features` to leave zero
 mnn activators); the with-MNN job keeps `--all-features` and covers their
 doctests. cam-ipa is already absent from this job's clippy and lib-test
 loops, so the doc step was the only place it leaked in.
+
+## Class 7 — C++ stdlib ABI mismatch across the MNN FFI boundary (open, fix deferred)
+
+Symptom (run `48388739831`, `dadc98d4`): `Rust Lint (with MNN)` passed —
+the host stubs from class 5 cleared the bionic symbols — but both link
+jobs died at the final link:
+
+```
+rust-lld: error: undefined symbol: MNN::Interpreter::getSessionInputAll[abi:cxx11](MNN::Session const*) const
+rust-lld: error: undefined symbol: MNN::Interpreter::getSessionOutputAll[abi:cxx11](MNN::Session const*) const
+```
+
+(plus `createSession`, `createRuntime`, `Tensor::create`, `resizeTensor`).
+The recorded link command shows the shape of the problem in one line:
+`-lMNN -lMNN_Vulkan -lstdc++`.
+
+Root cause: **one FFI boundary, two C++ standard libraries.**
+
+* CI's `libMNN*.so` are built with clang + `-stdlib=libc++` — that was the
+  class-5 chrono fix — so they export mangled names in libc++'s inline
+  namespace (`NSt3__1…` on Ubuntu's libc++; the same pin built under
+  Termux shows `NSt6__ndk1…`, verified with `nm -D` locally).
+* The Rust-side C++ (`mnn_wrapper.cpp`, `mnn_vulkan_stubs.cpp`,
+  `mnn_vulkan_init.cpp`, `mnn_convert_api.cpp`) is compiled by the `cc`
+  crate with the host default — g++/libstdc++ on the runner (plain
+  `clang++` would also default to libstdc++ on Linux) — so every
+  reference to an MNN API whose signature involves `std::string` /
+  `std::vector` is mangled with libstdc++'s `[abi:cxx11]` / `St6vector…`,
+  and `cam-isp/build.rs` links `-lstdc++`. lld reports exactly those
+  wrapper-side references as undefined: the two ABIs can never agree on a
+  name once compiled.
+* Why it never surfaced earlier: the mismatch was *introduced* by the
+  class-5 chrono fix (MNN moved gcc/libstdc++ → clang/libc++ while the
+  Rust side stayed gcc), but run `48381658220` died one layer earlier at
+  the bionic-symbol check; the host stubs cleared that and exposed this.
+* Why device and local builds never see it: on the android target (and
+  the Termux host, whose rustc targets android) `setup_cc_for_android`
+  compiles the wrapper with NDK/Termux clang++ — libc++ on both sides —
+  and links `c++_shared`. Only the linux-gnu host branch
+  (`build.rs` → `-lstdc++`) diverges.
+* Why `Rust Lint (with MNN)` is green: clippy compiles but does not
+  final-link, so undefined native symbols only appear when a test or bin
+  executable is linked — which is why the two link jobs fail and lint
+  passes.
+
+There is no perfect fix: C++ name mangling is bound to the standard
+library each TU was compiled against, and no flag reconciles two ABIs
+after the fact. The enforceable invariant is **one C++ runtime per link,
+chosen from what `libMNN.so` was actually built with**, plus CI coverage
+of every supported OS × toolchain combo so a divergence fails in CI
+instead of on device.
+
+Planned fix (**TODO, deferred 2026-12-10 by user decision**):
+
+1. New build-support crate `cam-rust/cam-isp-cpp` (workspace member,
+   `[build-dependencies]` of cam-isp) that owns the entire C++ span:
+   stdlib auto-detection from the actual `libMNN.so` (dynamic `NEEDED`
+   `libc++.so.1`/`libc++_shared.so` vs `libstdc++.so.6`, falling back to
+   mangling markers), compiler selection (`clang++ -stdlib=libc++` vs
+   g++), the four wrapper compile units, the NDK/Termux `cc` setup, and
+   the C++ runtime `-l` emission. `cam-isp/build.rs` keeps `main()`,
+   feature gates, rpath/link-arg emission (cargo only honors
+   `rustc-link-arg` from the package that owns the final link —
+   `anw/build.rs` documents the same constraint) and path/env policy.
+   Unit tests: detection fixtures for both ABIs.
+2. CI: the with-MNN jobs then match automatically (clang +
+   `libc++-dev` are already installed there); add android-target
+   coverage (NDK cross build of cam-isp — note `cam-rust/lib/` is
+   gitignored, so either compile-only coverage or committed android
+   libs for a full link) alongside the existing linux gcc path (the
+   no-MNN jobs), covering {android, linux} × {clang, gcc}.
+3. Register `cam-isp-cpp` in the ci.yml clippy/test loops and the
+   AGENTS.md §3 crate list.
 
 ## Verification
 
