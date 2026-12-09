@@ -1,9 +1,9 @@
 # 2026-12-09 — Camera presents zero frames, then `ERROR_CAMERA_DEVICE` (error 4)
 
-Status: **root cause not yet identified; instrumented and awaiting an on-device
-run.** This doc collects the evidence so far, what was instrumented to
-disambiguate the remaining hypotheses, and the device-side constraints that
-shape the investigation.
+Status: **zero-frames root cause identified and fixed** (see "Root cause"
+below); the instrumented run that proved it is in "Evidence". The residual
+`ERROR_CAMERA_DEVICE` (error 4) after 16–30 s is a separate, older behaviour
+(also observed on 2026-11-25 when frames *did* flow) and is not yet fixed.
 
 ## Symptom
 
@@ -42,15 +42,39 @@ Reproduced on two runs with the same staged core (`b7e59474…`):
   48160 ms although `POLL_TIMEOUT = 10 ms`), but the session was already dead
   by then — the delay is a consequence, not the first failure.
 
-## Remaining hypotheses (what the instrumentation must separate)
+## Root cause (established by the instrumented run below)
 
-1. **HAL never queues a buffer** — `AImageReader_acquireLatestImage` always
-   returns `AMEDIA_IMAGE_READER_NO_BUFFER_AVAILABLE`. Then the workers are
-   healthy and the capture side never delivers.
-2. **Acquire fails or blocks** — a non-`NO_BUFFER_AVAILABLE` status, or the
-   acquire call waiting on an acquire fence for seconds.
-3. **Frame is acquired but the pipeline/presenter stalls** — worker or main
-   loop backpressure (`tx` send, camera-mutex contention, presenter flood).
+`anw/src/pipeline_runner.rs` had two interacting states:
+
+1. Commit `9e9f67ba` (Dec 2, "upload the frame instead of importing the
+   camera AHB") made the camera AHB input **opt-in** —
+   `input_ahb_disabled(opt_in, opt_out) = opt_out || !opt_in` returns `true`
+   by default, so `input_ahb_off` is `true` on a device with neither the
+   `SOFTISP_INPUT_AHB` env var nor the `softisp-input-ahb-on` flag file.
+   The rationale was MNN-specific (MNN skips the host upload when the input
+   tensor is AHB-backed and inferred on a buffer whose fence had not been
+   waited).
+2. The earlier direct-Vulkan warmup guard (`de8d42b0`) drops a captured frame
+   while `input_ahb_slot.is_none() || ahb_slot.is_none()`, logging only at
+   `debug` level — invisible, because the file logger runs at `Info` unless
+   `SOFTISP_VERBOSE` is set.
+
+With the input import off, the input-slot creation block is skipped entirely
+(it is gated on `input_ahb_ok`), so `input_ahb_slot` stays `None` forever —
+silently, because the only warning fires on *creation failure*, not on
+*skipping*. The warmup guard therefore evaluated true on **every iteration
+and dropped every frame** at `pipeline_runner.rs:510`.
+
+This also explains the timeline: frames worked on 2026-11-25 (before
+`9e9f67ba`), and every run since Dec 2 shows capture healthy at ~8 fps per
+worker with zero `Done`s ever reaching `poll()`.
+
+The fix: the direct Vulkan engine has **no host input path at all** —
+`DirectVulkanEngine::process` requires `(p.input_ahb, p.output_ahb)` and
+returns an error otherwise ("no host upload and no device→host copy"). The
+MNN-oriented opt-out must therefore not apply to the direct worker; both
+`input_ahb_ok` computations (slot creation and the camera-fd binding) now
+stay enabled when `direct_active`, while MNN keeps the opt-in default.
 
 ## Instrumentation added (working tree, this change)
 
@@ -72,6 +96,33 @@ Denial for uid 10037 — so the in-app file log is the only channel).
   1000th), `next_frame error xN: e` (first 3 + every 1000th) — the capture
   arms of the match used to swallow `Ok(None)`/`Err` without a trace.
 
+## Evidence: instrumented run (2026-12-09 20:41, pid 29699, core `44e92b7b`)
+
+```
+12:41:45.524 capture started: RAW16 2592x1940
+12:41:45.540 ACameraCaptureSession: active
+12:41:45.792 worker 1: captured frame 1 (2592x1940)
+12:41:45.869 worker 0: captured frame 1 (2592x1940)
+12:41:48.407 render_once #200 pending=0 frames=0
+12:41:57.625 worker 0: captured frame 100 (2592x1940)
+12:41:58.164 worker 1: captured frame 100 (2592x1940)
+12:42:01.532 loop tick 1200 window=false preview=true target=false
+12:42:04.716 ACameraDevice: error 4 (ERROR_CAMERA_DEVICE), last frame presented …000 ms ago
+```
+
+* Both workers acquired frames at ~8 fps for the whole run — capture and the
+  reader are healthy (hypotheses 1 and 2 ruled out).
+* `pending=0 frames=0` at every heartbeat — no `Done` ever reached `poll()`,
+  so frames died between acquisition and `tx.send` (hypothesis 3, narrowed to
+  the warmup drop).
+* No `acquireLatestImage took …`, no `capture held the camera lock`, no
+  `next_frame error`, no slot-unavailable warnings — the only drop path with
+  no warning is the `debug`-level warmup guard.
+* The main loop ran the whole time (`loop tick` steady at ~74/s); the window
+  went away at ~16 s (device screen state), which is why the fatal-camera
+  reopen never fired in this run — a foreground/background artifact, not the
+  capture bug.
+
 ## Device-side constraints on this investigation
 
 * No `logcat -b main`, no `dumpsys`, no `input` (INJECT_EVENTS denied), no
@@ -89,9 +140,10 @@ Denial for uid 10037 — so the in-app file log is the only channel).
 
 ## Next steps
 
-1. User wakes/unlocks the device with Termux visible; deliver the shim
-   `quit` control intent (or have the user force-stop) so the stale process
-   exits, then `am start` onto the staged core.
-2. Read the heartbeat lines: they decide between hypotheses 1–3 above.
-3. Fix the root cause, then re-verify the direct Vulkan path end to end
-   (frames presented, no error 4) before moving on to the MNN path.
+1. Land the `input_ahb_ok` fix for the direct worker, rebuild + push the
+   core, relaunch, and verify frames end to end: `render_once … frames>0`,
+   `pending` draining, pixels on screen.
+2. Assess the residual error 4 (known since 2026-11-25, happens even with
+   flowing frames) — in particular whether the session reopen recovers it
+   when the app stays in the foreground.
+3. Only then move on to verifying the MNN path.

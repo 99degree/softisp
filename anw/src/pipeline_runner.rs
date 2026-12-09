@@ -380,7 +380,15 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         // MNN caches the imported AHB for a tensor/geometry, so the input slot
         // must stay stable until the geometry changes. A new slot invalidates
         // the prepared session; the binding is reinstalled before its resize.
-        let input_ahb_ok = !input_ahb_off && (mnn.is_none() || mnn_input_ahb_ok);
+        //
+        // The camera AHB import is opt-in for MNN because its acquire fence is
+        // not waited and MNN skips the host upload when the input tensor is
+        // AHB-backed (9e9f67ba), inferring on zeros. The direct Vulkan worker
+        // is exempt: its engine has no host input path at all — `process`
+        // requires `input_ahb` — so gating it on the MNN switch left
+        // `input_ahb_slot` permanently None and the warmup guard below
+        // dropped every captured frame at debug level.
+        let input_ahb_ok = (!input_ahb_off || direct_active) && (mnn.is_none() || mnn_input_ahb_ok);
         if uses_ahb && input_ahb_ok {
             if let Some((w, h)) = geometry {
                 let stale = input_ahb_slot
@@ -499,7 +507,11 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                 }
             }
         }
-        let input_ahb_ok = !input_ahb_off && (mnn.is_none() || mnn_input_ahb_ok);
+        // Re-evaluated: this frame's AHB may have latched `mnn_input_ahb_ok`
+        // above. Direct stays exempt from the MNN-oriented opt-out for the
+        // same reason as the slot creation — the camera fd binding is the
+        // only input `DirectVulkanEngine::process` accepts.
+        let input_ahb_ok = (!input_ahb_off || direct_active) && (mnn.is_none() || mnn_input_ahb_ok);
 
         #[cfg(feature = "direct_vulkan")]
         if direct_active && mnn.is_none() && (input_ahb_slot.is_none() || ahb_slot.is_none()) {
