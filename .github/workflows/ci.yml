@@ -126,13 +126,16 @@ jobs:
             exit 0
           fi
           cd /tmp
-          # Pinned to the revision the device build uses (3.6.1-275-g3ee10d52c):
-          # Interpreter::tryResizeSession (mnn_wrapper.cpp) is master-only and
-          # in no release tag, so the old 3.6.0 pin cannot compile the wrapper.
+          # Pinned within [40a93fd33, 0bf1af8d0): Interpreter::tryResizeSession
+          # (mnn_wrapper.cpp) landed 2026-08-07 and is in no release tag, while
+          # 0bf1af8d0 (2026-10-24) added an unguarded
+          # `#include <android/hardware_buffer.h>` to VulkanBuffer.cpp that
+          # breaks MNN_VULKAN=ON on a linux host. This is the last revision
+          # with the wrapper's API and without the android-only include.
           git init -q MNN
           cd MNN
           git remote add origin https://github.com/alibaba/MNN.git
-          git fetch -q --depth 1 origin 3ee10d52cd996e9e38f24bf007b217e8040f51a4
+          git fetch -q --depth 1 origin 91de780ededafd9212cd333da1bacf9aa45e6adb
           git checkout -q FETCH_HEAD
           mkdir build_isp && cd build_isp
           cmake .. -G Ninja \
@@ -316,13 +319,16 @@ jobs:
             exit 0
           fi
           cd /tmp
-          # Pinned to the revision the device build uses (3.6.1-275-g3ee10d52c):
-          # Interpreter::tryResizeSession (mnn_wrapper.cpp) is master-only and
-          # in no release tag, so the old 3.6.0 pin cannot compile the wrapper.
+          # Pinned within [40a93fd33, 0bf1af8d0): Interpreter::tryResizeSession
+          # (mnn_wrapper.cpp) landed 2026-08-07 and is in no release tag, while
+          # 0bf1af8d0 (2026-10-24) added an unguarded
+          # `#include <android/hardware_buffer.h>` to VulkanBuffer.cpp that
+          # breaks MNN_VULKAN=ON on a linux host. This is the last revision
+          # with the wrapper's API and without the android-only include.
           git init -q MNN
           cd MNN
           git remote add origin https://github.com/alibaba/MNN.git
-          git fetch -q --depth 1 origin 3ee10d52cd996e9e38f24bf007b217e8040f51a4
+          git fetch -q --depth 1 origin 91de780ededafd9212cd333da1bacf9aa45e6adb
           git checkout -q FETCH_HEAD
           mkdir build_isp && cd build_isp
           cmake .. -G Ninja \
@@ -562,13 +568,16 @@ jobs:
             exit 0
           fi
           cd /tmp
-          # Pinned to the revision the device build uses (3.6.1-275-g3ee10d52c):
-          # Interpreter::tryResizeSession (mnn_wrapper.cpp) is master-only and
-          # in no release tag, so the old 3.6.0 pin cannot compile the wrapper.
+          # Pinned within [40a93fd33, 0bf1af8d0): Interpreter::tryResizeSession
+          # (mnn_wrapper.cpp) landed 2026-08-07 and is in no release tag, while
+          # 0bf1af8d0 (2026-10-24) added an unguarded
+          # `#include <android/hardware_buffer.h>` to VulkanBuffer.cpp that
+          # breaks MNN_VULKAN=ON on a linux host. This is the last revision
+          # with the wrapper's API and without the android-only include.
           git init -q MNN
           cd MNN
           git remote add origin https://github.com/alibaba/MNN.git
-          git fetch -q --depth 1 origin 3ee10d52cd996e9e38f24bf007b217e8040f51a4
+          git fetch -q --depth 1 origin 91de780ededafd9212cd333da1bacf9aa45e6adb
           git checkout -q FETCH_HEAD
           mkdir build_isp && cd build_isp
           cmake .. -G Ninja \
