@@ -145,10 +145,15 @@ jobs:
           # wrapper links — are globbed only when IMAGE is OFF. The ON
           # default excludes them and the link fails with
           # `undefined symbol: MNNVulkanFuseRegister`.
+          # MNN_GPU_TIME_PROFILE=ON also matches the device: without it
+          # ENABLE_VULKAN_TIME_PROFILE is unset and buffer/
+          # VulkanBasicExecution.cpp fails to compile (its trace block calls
+          # the guarded getName()).
           cmake .. -G Ninja \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
             -DMNN_VULKAN_IMAGE=OFF \
+            -DMNN_GPU_TIME_PROFILE=ON \
             -DMNN_OPENCL=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -272,11 +277,12 @@ jobs:
 
       - name: Run doc tests
         working-directory: ./cam-rust
-        # No external deps in this job: softisp-anw defaults to mnn (and
-        # isp-rectifier to onnx-runtime), and the mnn feature compiles
-        # mnn_wrapper.cpp against the MNN tree, which only the with-MNN jobs
-        # have. The with-MNN job runs the --all-features variant.
-        run: cargo test --jobs $CARGO_TEST_JOBS --workspace --doc --no-default-features --no-fail-fast
+        # No external deps in this job. The mnn feature compiles
+        # mnn_wrapper.cpp against an MNN tree only the with-MNN jobs have,
+        # and cam-ipa hardwires cam-isp's mnn feature; softisp-anw,
+        # libcamera-ipa and cam-ipa-sk all depend on cam-ipa, so their
+        # doctests belong to the with-MNN job (which runs --all-features).
+        run: cargo test --jobs $CARGO_TEST_JOBS --workspace --doc --no-default-features --exclude cam-ipa --exclude softisp-anw --exclude libcamera-ipa --exclude cam-ipa-sk --no-fail-fast
 
   # Rust tests with MNN (full integration)
   # Builds MNN from source (cached across runs)
@@ -350,10 +356,15 @@ jobs:
           # wrapper links — are globbed only when IMAGE is OFF. The ON
           # default excludes them and the link fails with
           # `undefined symbol: MNNVulkanFuseRegister`.
+          # MNN_GPU_TIME_PROFILE=ON also matches the device: without it
+          # ENABLE_VULKAN_TIME_PROFILE is unset and buffer/
+          # VulkanBasicExecution.cpp fails to compile (its trace block calls
+          # the guarded getName()).
           cmake .. -G Ninja \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
             -DMNN_VULKAN_IMAGE=OFF \
+            -DMNN_GPU_TIME_PROFILE=ON \
             -DMNN_OPENCL=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -607,10 +618,15 @@ jobs:
           # wrapper links — are globbed only when IMAGE is OFF. The ON
           # default excludes them and the link fails with
           # `undefined symbol: MNNVulkanFuseRegister`.
+          # MNN_GPU_TIME_PROFILE=ON also matches the device: without it
+          # ENABLE_VULKAN_TIME_PROFILE is unset and buffer/
+          # VulkanBasicExecution.cpp fails to compile (its trace block calls
+          # the guarded getName()).
           cmake .. -G Ninja \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
             -DMNN_VULKAN_IMAGE=OFF \
+            -DMNN_GPU_TIME_PROFILE=ON \
             -DMNN_OPENCL=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local
