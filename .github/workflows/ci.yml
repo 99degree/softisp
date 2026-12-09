@@ -112,9 +112,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /usr/local/lib/libMNN*.so
+          # No restore-keys: the build step skips whenever any libMNN*.so is
+          # present, so a prefix-restored cache from a different MNN pin would
+          # silently link stale libraries (missing symbols).
           key: ${{ runner.os }}-mnn-libs-v2-${{ hashFiles('.github/workflows/ci.yml') }}
-          restore-keys: |
-            ${{ runner.os }}-mnn-libs-
 
       - name: Build MNN from source
         run: |
@@ -138,9 +139,16 @@ jobs:
           git fetch -q --depth 1 origin 91de780ededafd9212cd333da1bacf9aa45e6adb
           git checkout -q FETCH_HEAD
           mkdir build_isp && cd build_isp
+          # MNN_VULKAN_IMAGE=OFF matches the device build
+          # (build_vulkan_android.sh): the buffer/ sources — including
+          # VulkanFuse.cpp, the only definition of MNNVulkanFuseRegister the
+          # wrapper links — are globbed only when IMAGE is OFF. The ON
+          # default excludes them and the link fails with
+          # `undefined symbol: MNNVulkanFuseRegister`.
           cmake .. -G Ninja \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
+            -DMNN_VULKAN_IMAGE=OFF \
             -DMNN_OPENCL=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -264,7 +272,11 @@ jobs:
 
       - name: Run doc tests
         working-directory: ./cam-rust
-        run: cargo test --jobs $CARGO_TEST_JOBS --workspace --doc --all-features --no-fail-fast
+        # No external deps in this job: softisp-anw defaults to mnn (and
+        # isp-rectifier to onnx-runtime), and the mnn feature compiles
+        # mnn_wrapper.cpp against the MNN tree, which only the with-MNN jobs
+        # have. The with-MNN job runs the --all-features variant.
+        run: cargo test --jobs $CARGO_TEST_JOBS --workspace --doc --no-default-features --no-fail-fast
 
   # Rust tests with MNN (full integration)
   # Builds MNN from source (cached across runs)
@@ -306,9 +318,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /usr/local/lib/libMNN*.so
+          # No restore-keys: the build step skips whenever any libMNN*.so is
+          # present, so a prefix-restored cache from a different MNN pin would
+          # silently link stale libraries (missing symbols).
           key: ${{ runner.os }}-mnn-libs-v2-${{ hashFiles('.github/workflows/ci.yml') }}
-          restore-keys: |
-            ${{ runner.os }}-mnn-libs-
 
       - name: Build MNN from source
         run: |
@@ -331,9 +344,16 @@ jobs:
           git fetch -q --depth 1 origin 91de780ededafd9212cd333da1bacf9aa45e6adb
           git checkout -q FETCH_HEAD
           mkdir build_isp && cd build_isp
+          # MNN_VULKAN_IMAGE=OFF matches the device build
+          # (build_vulkan_android.sh): the buffer/ sources — including
+          # VulkanFuse.cpp, the only definition of MNNVulkanFuseRegister the
+          # wrapper links — are globbed only when IMAGE is OFF. The ON
+          # default excludes them and the link fails with
+          # `undefined symbol: MNNVulkanFuseRegister`.
           cmake .. -G Ninja \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
+            -DMNN_VULKAN_IMAGE=OFF \
             -DMNN_OPENCL=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -555,9 +575,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /usr/local/lib/libMNN*.so
+          # No restore-keys: the build step skips whenever any libMNN*.so is
+          # present, so a prefix-restored cache from a different MNN pin would
+          # silently link stale libraries (missing symbols).
           key: ${{ runner.os }}-mnn-libs-v2-${{ hashFiles('.github/workflows/ci.yml') }}
-          restore-keys: |
-            ${{ runner.os }}-mnn-libs-
 
       - name: Build MNN from source
         run: |
@@ -580,9 +601,16 @@ jobs:
           git fetch -q --depth 1 origin 91de780ededafd9212cd333da1bacf9aa45e6adb
           git checkout -q FETCH_HEAD
           mkdir build_isp && cd build_isp
+          # MNN_VULKAN_IMAGE=OFF matches the device build
+          # (build_vulkan_android.sh): the buffer/ sources — including
+          # VulkanFuse.cpp, the only definition of MNNVulkanFuseRegister the
+          # wrapper links — are globbed only when IMAGE is OFF. The ON
+          # default excludes them and the link fails with
+          # `undefined symbol: MNNVulkanFuseRegister`.
           cmake .. -G Ninja \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
+            -DMNN_VULKAN_IMAGE=OFF \
             -DMNN_OPENCL=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local
