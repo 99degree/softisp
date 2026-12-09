@@ -65,6 +65,9 @@ extern "C" {
     fn dv_probe_dmabuf_ahb_global(ahb: *mut c_void, out: *mut c_char, out_len: usize) -> c_int;
     fn dv_probe_opaque_fd_ahb_global(ahb: *mut c_void, out: *mut c_char, out_len: usize) -> c_int;
     fn dv_supports_dma_buf_external_memory(ctx: *mut c_void) -> c_int;
+    fn dv_ahb_import_probe(ctx: *mut c_void, ahb: *mut c_void) -> c_int;
+    fn dv_ahb_is_image_kind(ahb: *mut c_void) -> c_int;
+    fn dv_profile_summary(ctx: *mut c_void) -> *const c_char;
     fn dv_run_ahb_fd_image(
         ctx: *mut c_void,
         input_ahb: *mut c_void,
@@ -119,6 +122,9 @@ pub fn probe_opaque_fd_ahb(ahb: *mut c_void) -> (bool, String) {
 /// One Vulkan device/pipeline owned by a single ISP worker.
 pub struct DirectVulkanContext {
     ctx: *mut c_void,
+    dma_buf: bool,
+    ahb_import: bool,
+    summary: String,
 }
 
 // The context is touched only by the worker that created it. The marker is
@@ -136,7 +142,50 @@ impl DirectVulkanContext {
                 last_error()
             ));
         }
-        Ok(Self { ctx })
+        let mut this = Self {
+            ctx,
+            dma_buf: unsafe { dv_supports_dma_buf_external_memory(ctx) != 0 },
+            ahb_import: false,
+            summary: String::new(),
+        };
+        // Judge AHB import early with a guarded driver probe instead of an
+        // env switch: allocate a stand-in AHB shaped like the camera input
+        // slot and let the C++ crash guard catch drivers that segfault in
+        // `vkGetAndroidHardwareBufferPropertiesANDROID`.
+        match cam_native_android::ahb::Ahb::probe_input_slot() {
+            Ok(probe) => {
+                let rc = unsafe { dv_ahb_import_probe(ctx, probe.as_void_ptr()) };
+                this.ahb_import = rc == 1;
+            }
+            Err(e) => {
+                log::warn!("direct Vulkan AHB probe buffer unavailable: {e}");
+            }
+        }
+        this.summary = unsafe {
+            let ptr = dv_profile_summary(ctx);
+            if ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        Ok(this)
+    }
+
+    /// The `dv_profile_summary` capability line captured after the probe.
+    pub fn profile_summary(&self) -> &str {
+        &self.summary
+    }
+
+    /// Whether the guarded driver probe approved the AHB import path.
+    pub fn ahb_import_supported(&self) -> bool {
+        self.ahb_import
+    }
+
+    /// Whether this AHB is an image slot (graphics/linear formats) rather
+    /// than a raw byte BLOB container.
+    pub fn output_is_image(&self, ahb: *mut c_void) -> bool {
+        unsafe { dv_ahb_is_image_kind(ahb) != 0 }
     }
 
     /// Dispatch one RAW16 word pass into an AHB-backed storage `VkImage`.
@@ -212,7 +261,7 @@ impl DirectVulkanContext {
 
     /// Whether this Vulkan device can import camera AHB dma_buf fds directly.
     pub fn supports_dma_buf(&self) -> bool {
-        unsafe { dv_supports_dma_buf_external_memory(self.ctx) != 0 }
+        self.dma_buf
     }
 
     /// Dispatch a strided RAW16 dma_buf fd into an AHB-backed storage `VkImage`.

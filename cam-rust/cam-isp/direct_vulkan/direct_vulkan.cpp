@@ -17,6 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <string>
 #include <vector>
 
@@ -129,6 +132,16 @@ struct Context {
     bool ahb_supported = false;
     bool fd_supported = false;
     bool dma_buf_supported = false;
+    // dma_buf component breakdown for `dv_profile_summary`: which piece of
+    // the capability chain is missing when the combined flag is off.
+    bool dma_ext = false;
+    bool dma_fd_props = false;
+    bool dma_req2 = false;
+    // Active-config log data: Vulkan driver name, why AHB import is on/off
+    // after the guarded probe, and the cached one-line summary.
+    char driver[64] = {};
+    char ahb_reason[32] = {};
+    char profile[328] = {};
     VkExternalMemoryHandleTypeFlagBits fd_handle_type =
         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR;
 
@@ -240,11 +253,8 @@ void destroy_buffer(Context* ctx, Buffer* buf) {
 
 bool create_ahb_buffer(Context* ctx, void* ahb, VkDeviceSize logical_size, Buffer* out) {
     if (!ctx->ahb_supported) {
-        return fail("AHB import is off: %s; use the dma_buf path (SOFTISP_DV_ALLOW_AHB_IMPORT=1 "
-                    "forces it)",
-                    ctx->get_ahb_properties != nullptr
-                        ? "vkGetAndroidHardwareBufferPropertiesANDROID crashes on this driver"
-                        : "the device has no AHB external-memory entry point");
+        return fail("AHB import is off: %s",
+                    ctx->ahb_reason[0] ? ctx->ahb_reason : "driver probe did not run");
     }
     if (!ahb || logical_size == 0) {
         return fail("invalid AHardwareBuffer or zero size");
@@ -1026,6 +1036,98 @@ bool create_strided_image_pipeline(Context* ctx) {
     return true;
 }
 
+// ── Guarded AHB import probe ─────────────────────────────────────────────
+// `vkGetAndroidHardwareBufferPropertiesANDROID` segfaults inside some
+// drivers (Mesa/freedreno: `vk_common_GetAndroidHardwareBufferPropertiesANDROID`
+// (+0x98) for any buffer). The probe runs that exact query once with a
+// crash guard installed: a synchronous SIGSEGV/SIGBUS raised on the probing
+// thread inside the window is converted into a siglongjmp back to the probe
+// site, and the guard is torn down afterwards. Faults on other threads — or
+// outside the window — chain to the disposition that was installed before
+// the probe, so unrelated crashes keep their normal behaviour.
+
+struct ProbeGuard {
+    sigjmp_buf jump;
+    volatile sig_atomic_t active = 0;
+    pthread_t owner{};
+    struct sigaction old_segv {};
+    struct sigaction old_bus {};
+    stack_t old_stack {};
+    bool had_stack = false;
+    // SIGSTKSZ is not a compile-time constant on glibc >= 2.34.
+    char stack[64 * 1024];
+};
+
+ProbeGuard g_probe;
+
+void probe_signal_handler(int sig, siginfo_t* info, void* uctx) {
+    if (g_probe.active && pthread_equal(pthread_self(), g_probe.owner)) {
+        siglongjmp(g_probe.jump, 1);
+    }
+    // Not the probing thread: hand the fault back to whatever handled it
+    // before the probe window opened.
+    const struct sigaction& old = (sig == SIGSEGV) ? g_probe.old_segv : g_probe.old_bus;
+    if ((old.sa_flags & SA_SIGINFO) != 0 && old.sa_sigaction != nullptr) {
+        old.sa_sigaction(sig, info, uctx);
+        return;
+    }
+    if (old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN) {
+        old.sa_handler(sig);
+        return;
+    }
+    sigaction(sig, &old, nullptr);
+    raise(sig);
+}
+
+// Installs the crash guard for the lifetime of one probe.
+class ProbeScope {
+public:
+    ProbeScope() {
+        if (g_probe.active != 0) {
+            return;
+        }
+        g_probe.owner = pthread_self();
+        struct sigaction sa {};
+        sa.sa_sigaction = probe_signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        if (sigaction(SIGSEGV, &sa, &g_probe.old_segv) != 0) {
+            return;
+        }
+        if (sigaction(SIGBUS, &sa, &g_probe.old_bus) != 0) {
+            sigaction(SIGSEGV, &g_probe.old_segv, nullptr);
+            return;
+        }
+        stack_t ss {};
+        ss.ss_sp = g_probe.stack;
+        ss.ss_size = sizeof(g_probe.stack);
+        g_probe.had_stack = sigaltstack(&ss, &g_probe.old_stack) == 0;
+        g_probe.active = 1;
+        ok_ = true;
+    }
+    ~ProbeScope() {
+        if (!ok_) {
+            return;
+        }
+        g_probe.active = 0;
+        sigaction(SIGSEGV, &g_probe.old_segv, nullptr);
+        sigaction(SIGBUS, &g_probe.old_bus, nullptr);
+        if (g_probe.had_stack) {
+            sigaltstack(&g_probe.old_stack, nullptr);
+        } else {
+            stack_t disable {};
+            disable.ss_flags = SS_DISABLE;
+            sigaltstack(&disable, nullptr);
+        }
+    }
+    ProbeScope(const ProbeScope&) = delete;
+    ProbeScope& operator=(const ProbeScope&) = delete;
+    bool ok() const { return ok_; }
+
+private:
+    bool ok_ = false;
+};
+
 } // namespace
 
 extern "C" {
@@ -1181,6 +1283,9 @@ void* dv_context_create(void) {
         return nullptr;
     }
     ctx->queue_family = compute_queue_family(ctx->physical);
+    VkPhysicalDeviceProperties physical_props{};
+    vkGetPhysicalDeviceProperties(ctx->physical, &physical_props);
+    snprintf(ctx->driver, sizeof(ctx->driver), "%s", physical_props.deviceName);
     ctx->ahb_supported = true;
 
     std::vector<const char*> enabled;
@@ -1224,22 +1329,25 @@ void* dv_context_create(void) {
 
     ctx->get_ahb_properties = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
         vkGetDeviceProcAddr(ctx->device, "vkGetAndroidHardwareBufferPropertiesANDROID"));
-    // AHB import is opt-in. This device's Mesa/freedreno build exposes
-    // `vkGetAndroidHardwareBufferPropertiesANDROID` but segfaults inside
-    // `vk_common_GetAndroidHardwareBufferPropertiesANDROID` (+0x98) for any
-    // buffer, so the dma_buf fd import is the working zero-copy path. Keeping
-    // the entry point behind a switch keeps `run_fd` crash-free and lets other
-    // drivers opt in.
-    ctx->ahb_supported = ctx->get_ahb_properties != nullptr &&
-                         getenv("SOFTISP_DV_ALLOW_AHB_IMPORT") != nullptr;
+    // AHB import is decided by a guarded runtime probe
+    // (dv_ahb_import_probe), not by a switch: this device's Mesa/freedreno
+    // build exposes `vkGetAndroidHardwareBufferPropertiesANDROID` but
+    // segfaults inside `vk_common_GetAndroidHardwareBufferPropertiesANDROID`
+    // (+0x98) for any buffer, so the entry point alone must not enable the
+    // path. Until the probe runs, the reason below stays visible in the
+    // profile summary.
+    ctx->ahb_supported = ctx->get_ahb_properties != nullptr;
+    snprintf(ctx->ahb_reason, sizeof(ctx->ahb_reason), "%s",
+             ctx->ahb_supported ? "probe not run" : "no AHB entry point");
     ctx->get_fd_properties = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
         vkGetDeviceProcAddr(ctx->device, "vkGetMemoryFdPropertiesKHR"));
     ctx->get_buffer_requirements2 = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2KHR>(
         vkGetDeviceProcAddr(ctx->device, "vkGetBufferMemoryRequirements2KHR"));
-    ctx->dma_buf_supported = has_device_extension(ctx->physical,
-                                                  VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
-                             ctx->get_fd_properties != nullptr &&
-                             ctx->get_buffer_requirements2 != nullptr;
+    ctx->dma_ext = has_device_extension(ctx->physical,
+                                        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    ctx->dma_fd_props = ctx->get_fd_properties != nullptr;
+    ctx->dma_req2 = ctx->get_buffer_requirements2 != nullptr;
+    ctx->dma_buf_supported = ctx->dma_ext && ctx->dma_fd_props && ctx->dma_req2;
     ctx->fd_supported = ctx->dma_buf_supported;
     ctx->fd_handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     ctx->get_image_memory_requirements2 = reinterpret_cast<PFN_vkGetImageMemoryRequirements2KHR>(
@@ -1383,6 +1491,75 @@ int dv_run_ahb_image(void* handle, void* input_ahb, size_t input_len, void* outp
 int dv_supports_dma_buf_external_memory(void* handle) {
     auto* ctx = static_cast<Context*>(handle);
     return ctx != nullptr && ctx->dma_buf_supported ? 1 : 0;
+}
+
+// Runs the guarded AHB property probe against `ahb` and records the answer
+// in the context. Returns 1 when the driver survived the query, 0 when the
+// import must stay off (or the probe could not run), -1 on bad arguments.
+int dv_ahb_import_probe(void* handle, void* ahb) {
+    g_last_error.clear();
+    auto* ctx = static_cast<Context*>(handle);
+    if (!ctx || !ctx->device) {
+        fail("null direct Vulkan context");
+        return -1;
+    }
+    if (!ahb) {
+        fail("null probe AHardwareBuffer");
+        return -1;
+    }
+    if (ctx->get_ahb_properties == nullptr) {
+        ctx->ahb_supported = false;
+        snprintf(ctx->ahb_reason, sizeof(ctx->ahb_reason), "no AHB entry point");
+        return 0;
+    }
+    ProbeScope scope;
+    if (!scope.ok()) {
+        ctx->ahb_supported = false;
+        snprintf(ctx->ahb_reason, sizeof(ctx->ahb_reason), "probe already running");
+        return 0;
+    }
+    VkAndroidHardwareBufferPropertiesANDROID props{};
+    props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+    // -1: the driver crashed (siglongjmp landed here before the assignment),
+    // 0: the query returned an error, 1: the query succeeded.
+    int outcome = -1;
+    if (sigsetjmp(g_probe.jump, 1) == 0) {
+        outcome = ctx->get_ahb_properties(ctx->device,
+                                          static_cast<const AHardwareBuffer*>(ahb),
+                                          &props) == VK_SUCCESS
+                      ? 1
+                      : 0;
+    }
+    ctx->ahb_supported = outcome == 1;
+    snprintf(ctx->ahb_reason, sizeof(ctx->ahb_reason), "%s",
+             outcome == 1 ? "property query ok"
+                          : (outcome == 0 ? "property query failed"
+                                          : "property query crashed in driver"));
+    return ctx->ahb_supported ? 1 : 0;
+}
+
+// 1 when the AHB is an image slot (graphics/linear formats) rather than a
+// raw byte BLOB container — selects the image vs buffer output import.
+int dv_ahb_is_image_kind(void* ahb) {
+    AhbLayout layout{};
+    if (!ahb_layout(ahb, &layout)) {
+        return 0;
+    }
+    return layout.format != AHARDWAREBUFFER_FORMAT_BLOB ? 1 : 0;
+}
+
+// One-line capability profile of the live context for the active-config log.
+const char* dv_profile_summary(void* handle) {
+    auto* ctx = static_cast<Context*>(handle);
+    if (!ctx) {
+        return "";
+    }
+    snprintf(ctx->profile, sizeof(ctx->profile),
+             "driver=%s dma_buf=%d(ext=%d fd_props=%d req2=%d) ahb_import=%d(%s)",
+             ctx->driver[0] ? ctx->driver : "unknown", ctx->dma_buf_supported ? 1 : 0,
+             ctx->dma_ext ? 1 : 0, ctx->dma_fd_props ? 1 : 0, ctx->dma_req2 ? 1 : 0,
+             ctx->ahb_supported ? 1 : 0, ctx->ahb_reason[0] ? ctx->ahb_reason : "unset");
+    return ctx->profile;
 }
 
 int dv_run_ahb_fd_image(void* handle, void* input_ahb, size_t input_len, void* output_ahb,

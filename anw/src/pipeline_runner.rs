@@ -287,10 +287,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
     #[cfg(not(feature = "direct_vulkan"))]
     let direct_active = false;
     #[cfg(feature = "direct_vulkan")]
-    let direct_fd_input = direct.is_some_and(|engine| engine.supports_dma_buf())
-        && std::env::var("SOFTISP_DIRECT_VULKAN_FD_INPUT")
-            .ok()
-            .is_none_or(|v| v != "0" && v != "false");
+    let direct_fd_input = direct.is_some_and(|engine| engine.supports_dma_buf());
     #[cfg(not(feature = "direct_vulkan"))]
     let direct_fd_input = false;
     #[cfg(feature = "direct_vulkan")]
@@ -302,6 +299,15 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
             || std::path::Path::new("/sdcard/download/softisp-input-ahb-on").exists(),
         std::env::var_os("SOFTISP_INPUT_AHB_OFF").is_some()
             || std::path::Path::new("/sdcard/download/softisp-input-ahb-off").exists(),
+    );
+    // Active input configuration for this worker, logged once up front: every
+    // frame in the loop below is gated on these flags.
+    log::info!(
+        "worker {worker}: config input_ahb={} dma_buf={} direct={} mnn={}",
+        !input_ahb_off || direct_active,
+        direct_fd_input,
+        direct_active,
+        mnn.is_some()
     );
     let mut geometry: Option<(u32, u32)> = None;
     let mut prepared: Option<PreparedFrame<'_>> = None;

@@ -4,6 +4,8 @@ Status: **zero-frames root cause identified and fixed** (see "Root cause"
 below); the instrumented run that proved it is in "Evidence". The residual
 `ERROR_CAMERA_DEVICE` (error 4) after 16–30 s is a separate, older behaviour
 (also observed on 2026-11-25 when frames *did* flow) and is not yet fixed.
+The second gate ("AHB import is off") was removed on 2026-12-10 by replacing
+the env switches with guarded runtime detection — see "Third gate removed".
 
 ## Symptom
 
@@ -113,6 +115,50 @@ then fails at *runtime* with `cannot locate symbol __emutls_get_address`
 in `.cargo/config.toml`). Neither affects the CI gate (§3), which never enables
 `direct_vulkan` for tests.
 
+## Third gate removed: getenv → guarded runtime detection (2026-12-10)
+
+The second gate above was fixed *with more env switches*
+(`SOFTISP_DV_ALLOW_AHB_IMPORT` etc.), which left three problems: `run_fd`
+unreachable unless an env was understood, the AHB path permanently off by
+default, and no way to see from the log which configuration was actually
+active. Replaced with early runtime judgement:
+
+* **Env switches removed**: `SOFTISP_DIRECT_VULKAN_FD_INPUT`,
+  `SOFTISP_DIRECT_VULKAN_IMAGE_OUTPUT`, `SOFTISP_DV_ALLOW_AHB_IMPORT`.
+  `SOFTISP_DIRECT_VULKAN_MODE` stays (tuning knob, logged);
+  `SOFTISP_INPUT_AHB`/`SOFTISP_INPUT_AHB_OFF` stay (MNN opt-in knobs).
+* **Guarded AHB probe** (`dv_ahb_import_probe`): `DirectVulkanContext::new`
+  allocates a stand-in AHB shaped like the camera input slot
+  (`cam_native_android::ahb::Ahb::probe_input_slot`, BLOB 4096x1) and runs
+  the exact `vkGetAndroidHardwareBufferPropertiesANDROID` query under a
+  crash guard (sigaltstack + `sigsetjmp(savemask=1)`; non-owner threads
+  chain to the pre-probe disposition). Drivers that segfault inside the
+  query — the Mesa/freedreno `vk_common_GetAndroidHardwareBufferProperties
+  ANDROID (+0x98)` crash this device's earlier shim hit — get
+  `ahb_import=0 reason="property query crashed in driver"` instead of a
+  dead process.
+* **Runtime profile struct**: `DirectVulkanProfile { mode, dma_buf,
+  ahb_import, summary }` decides the dispatch (`ahb_import && output is
+  image → dma_buf ? run_ahb_fd_image : run_ahb_image; else dma_buf →
+  run_fd; else ahb_import → run_ahb; else loud error`) and is logged once
+  as `DirectVulkanEngine ready — direct vulkan profile: driver=…
+  dma_buf=…(ext=… fd_props=… req2=…) ahb_import=…(reason) mode=…`;
+  each worker logs `worker N: config input_ahb=… dma_buf=… direct=… mnn=…`
+  before its loop.
+
+**Host-test evidence (2026-12-10, this host, driver
+`libsoftisp_vulkan_adreno.so` built-in Adreno app-private):**
+
+* `raw16_words_to_bgra_ahb_via_vulkan_buffer` **passes** — the probe
+  *approves* the Adreno driver and the full AHB→BGRA run produces non-black
+  pixels. The driver is Adreno, not Mesa/freedreno (the freedreno crash
+  comment documents the earlier shim configuration).
+* `dma_buf=0` on this driver (no `VK_EXT_external_memory_dma_buf` chain) —
+  the dma_buf test now skips with a log line instead of asserting. This
+  matches the device's `dma_buf=false`, i.e. the previously-spammed
+  `AHB import is off` path was reachable *only* because the env gate kept
+  `ahb_supported=false` while the probe would have approved it.
+
 ## Instrumentation added (working tree, this change)
 
 All lines go to `/sdcard/download/softisp-app.log`, which is readable from
@@ -177,9 +223,10 @@ Denial for uid 10037 — so the in-app file log is the only channel).
 
 ## Next steps
 
-1. Land the `input_ahb_ok` fix for the direct worker, rebuild + push the
-   core, relaunch, and verify frames end to end: `render_once … frames>0`,
-   `pending` draining, pixels on screen.
+1. Rebuild + push the core with the runtime-profile refactor, relaunch, and
+   verify frames end to end: the `direct vulkan profile:` line shows
+   `ahb_import=1` (probe-approved), `render_once … frames>0`, `pending`
+   draining, pixels on screen, no `AHB import is off` spam.
 2. Assess the residual error 4 (known since 2026-11-25, happens even with
    flowing frames) — in particular whether the session reopen recovers it
    when the app stays in the foreground.

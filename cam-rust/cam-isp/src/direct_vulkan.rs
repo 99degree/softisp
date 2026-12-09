@@ -18,14 +18,30 @@ use crate::error::{IspError, IspResult};
 use crate::pipeline::types::IspFrame;
 use crate::pipeline::IspBlock;
 
+/// Runtime capability profile of the direct Vulkan context.
+///
+/// Decided once at build time by probing the driver — not by environment
+/// switches — and logged as the active configuration.
+#[derive(Debug, Clone)]
+pub struct DirectVulkanProfile {
+    /// `SOFTISP_DIRECT_VULKAN_MODE` tuning value: selects shader variants,
+    /// not capabilities, so it stays the one env-tunable knob.
+    pub mode: u32,
+    /// The dma_buf fd import is available for input and output.
+    pub dma_buf: bool,
+    /// The guarded driver probe approved the AHB import path.
+    pub ahb_import: bool,
+    /// The `dv_profile_summary` capability line (driver, components, probe
+    /// reason).
+    pub summary: String,
+}
+
 /// A Vulkan compute engine with no neural model and no MNN session.
 pub struct DirectVulkanEngine {
     context: Option<DirectVulkanContext>,
     controller: Arc<Mutex<IspController>>,
     loaded: bool,
-    mode: u32,
-    image_output: bool,
-    fd_input: bool,
+    profile: DirectVulkanProfile,
 }
 
 impl DirectVulkanEngine {
@@ -34,19 +50,30 @@ impl DirectVulkanEngine {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(0);
-        let image_output = std::env::var("SOFTISP_DIRECT_VULKAN_IMAGE_OUTPUT")
-            .ok()
-            .is_none_or(|v| v != "0" && v != "false");
-        let fd_input = std::env::var("SOFTISP_DIRECT_VULKAN_FD_INPUT")
-            .ok()
-            .is_none_or(|v| v != "0" && v != "false");
+        let context = DirectVulkanContext::new().ok();
+        let profile = Self::profile_of(&context, mode);
         Self {
-            context: DirectVulkanContext::new().ok(),
+            context,
             controller: Arc::new(Mutex::new(IspController::new())),
             loaded: false,
-            mode,
-            image_output,
-            fd_input,
+            profile,
+        }
+    }
+
+    fn profile_of(context: &Option<DirectVulkanContext>, mode: u32) -> DirectVulkanProfile {
+        match context {
+            Some(ctx) => DirectVulkanProfile {
+                mode,
+                dma_buf: ctx.supports_dma_buf(),
+                ahb_import: ctx.ahb_import_supported(),
+                summary: ctx.profile_summary().to_string(),
+            },
+            None => DirectVulkanProfile {
+                mode,
+                dma_buf: false,
+                ahb_import: false,
+                summary: "no Vulkan context".to_string(),
+            },
         }
     }
 
@@ -134,14 +161,11 @@ impl IspEngine for DirectVulkanEngine {
         if self.context.is_none() {
             self.context = Some(DirectVulkanContext::new().map_err(IspError::Pipeline)?);
         }
+        self.profile = Self::profile_of(&self.context, self.profile.mode);
         self.loaded = true;
-        let dma_buf = self
-            .context
-            .as_ref()
-            .is_some_and(|ctx| ctx.supports_dma_buf());
         info!(
-            "DirectVulkanEngine ready (mode={}, fd_input={}, dma_buf={})",
-            self.mode, self.fd_input, dma_buf
+            "DirectVulkanEngine ready — direct vulkan profile: {} mode={}",
+            self.profile.summary, self.profile.mode
         );
         Ok(())
     }
@@ -165,33 +189,61 @@ impl IspEngine for DirectVulkanEngine {
         let width = p.width.max(1);
         let height = p.height.max(1);
         let t0 = Instant::now();
-        let camera_fd = self.fd_input && ctx.supports_dma_buf();
-        // The dma_buf fd import is the only path that works on drivers where
-        // `vkGetAndroidHardwareBufferPropertiesANDROID` segfaults, so it wins
-        // whenever it is available. `image_output` only selects the import for
-        // the AHB path, which the C++ gate keeps behind
-        // `SOFTISP_DV_ALLOW_AHB_IMPORT` — the same switch reads as the force
-        // here, so setting it restores the AHB-image dispatch.
-        let force_ahb = std::env::var_os("SOFTISP_DV_ALLOW_AHB_IMPORT").is_some();
-        if camera_fd && !force_ahb {
-            // Import both AHBs through their gralloc fd. `vkGetAndroidHardwareBufferPropertiesANDROID`
-            // is unusable on the Mesa/freedreno build this device runs (it
-            // segfaults inside the driver), while the dma_buf import is sound.
+        let dma = self.profile.dma_buf;
+        let ahb_in = self.profile.ahb_import;
+        // Input side: the dma_buf fd whenever the device exposes it (the only
+        // path that works where the AHB property query segfaults), otherwise
+        // the AHB import the guarded probe approved. Output side: the slot's
+        // own format decides image vs raw-byte import.
+        if ahb_in && ctx.output_is_image(output.ptr) {
+            if dma {
+                ctx.run_ahb_fd_image(
+                    input.ptr,
+                    input.len,
+                    output.ptr,
+                    width,
+                    height,
+                    self.profile.mode,
+                )
+                .map_err(IspError::Pipeline)?;
+            } else {
+                ctx.run_ahb_image(
+                    input.ptr,
+                    input.len,
+                    output.ptr,
+                    width,
+                    height,
+                    self.profile.mode,
+                )
+                .map_err(IspError::Pipeline)?;
+            }
+        } else if dma {
             ctx.run_fd(
-                input.ptr, input.len, output.ptr, output.len, width, height, self.mode,
+                input.ptr,
+                input.len,
+                output.ptr,
+                output.len,
+                width,
+                height,
+                self.profile.mode,
             )
             .map_err(IspError::Pipeline)?;
-        } else if self.image_output && camera_fd {
-            ctx.run_ahb_fd_image(input.ptr, input.len, output.ptr, width, height, self.mode)
-                .map_err(IspError::Pipeline)?;
-        } else if self.image_output {
-            ctx.run_ahb_image(input.ptr, input.len, output.ptr, width, height, self.mode)
-                .map_err(IspError::Pipeline)?;
-        } else {
+        } else if ahb_in {
             ctx.run_ahb(
-                input.ptr, input.len, output.ptr, output.len, width, height, self.mode,
+                input.ptr,
+                input.len,
+                output.ptr,
+                output.len,
+                width,
+                height,
+                self.profile.mode,
             )
             .map_err(IspError::Pipeline)?;
+        } else {
+            return Err(IspError::Pipeline(format!(
+                "no usable direct Vulkan AHB import path (dma_buf=0, ahb_import=0): {}",
+                self.profile.summary
+            )));
         }
 
         let mut frame =

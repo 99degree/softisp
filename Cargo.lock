@@ -1410,6 +1410,7 @@ name = "cam-isp"
 version = "0.1.0"
 dependencies = [
  "cam-disp",
+ "cam-native-android",
  "cam-types",
  "cc",
  "clap",
