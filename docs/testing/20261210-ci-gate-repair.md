@@ -107,6 +107,32 @@ passes `MNN_GPU_TIME_PROFILE=ON` too. Verified locally by building
 `MNN_Vulkan` at the pin with the exact CI flags: 562/562 targets,
 `nm -D` shows `T MNNVulkanFuseRegister`.
 
+That fix then hit run `48374224100`: `VulkanBackend.cpp:448` failed to
+compile because `high_resolution_clock` is passed to `_logElapsed`, which
+takes a `steady_clock::time_point`. libstdc++ (the runner's gcc) aliases
+`high_resolution_clock` to `system_clock`, so the conversion is invalid;
+libc++ — which the NDK and Termux clang use — aliases it to `steady_clock`,
+which is why the device never saw the bug. The chrono bug exists at fork
+HEAD too (`3ee10d52c` line 524), so no in-window pin fixes it. Fix: build
+MNN with `clang` + `-stdlib=libc++` at all three cmake sites — the same
+compiler/stdlib family as the device — which also removes the whole class
+of libstdc++/libc++ divergence for future pins.
+
+Run `48377842452` then failed with `VulkanFuse.cpp:10: fatal error:
+'android/log.h' file not found`: `VulkanFuse.cpp:10-11` includes
+`<android/log.h>` and `<sys/system_properties.h>` unguarded (its header
+guards the same include behind `MNN_BUILD_FOR_ANDROID`), and Ubuntu has
+neither — the Termux prefix ships them, which is why device and local
+builds pass. Nothing in `source/backend/vulkan/` calls any android API
+(`ISP_VLOG` is `fprintf`; zero `__android_log*`/`__system_property*`
+uses), so headers alone suffice. Fix: append the preinstalled NDK sysroot
+to the compile flags with `-idirafter ${ANDROID_NDK}/.../sysroot/usr/include`
+— `-idirafter` (not `-isystem`) puts it last in the search order, so
+glibc/libc++ keep winning every header they provide and only the
+bionic-only ones fall through; verified locally with a poisoned
+`stdio.h`: `-idirafter` passes, `-isystem` shadows glibc (and is why it
+was not used).
+
 Also hardened the MNN cache: the `restore-keys` prefix
 (`mnn-libs-`) could restore a cache built from a *different* pin, and the
 build step then skips whenever any `libMNN*.so` is present — silently
