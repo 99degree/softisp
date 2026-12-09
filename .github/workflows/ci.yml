@@ -58,7 +58,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
             echo "=== clippy lib: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               cargo clippy -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier" -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
@@ -126,8 +126,14 @@ jobs:
             exit 0
           fi
           cd /tmp
-          git clone --depth 1 --branch 3.6.0 https://github.com/alibaba/MNN.git
+          # Pinned to the revision the device build uses (3.6.1-275-g3ee10d52c):
+          # Interpreter::tryResizeSession (mnn_wrapper.cpp) is master-only and
+          # in no release tag, so the old 3.6.0 pin cannot compile the wrapper.
+          git init -q MNN
           cd MNN
+          git remote add origin https://github.com/alibaba/MNN.git
+          git fetch -q --depth 1 origin 3ee10d52cd996e9e38f24bf007b217e8040f51a4
+          git checkout -q FETCH_HEAD
           mkdir build_isp && cd build_isp
           cmake .. -G Ninja \
             -DMNN_BUILD_CONVERTER=ON \
@@ -178,7 +184,7 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
             echo "=== clippy lib: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               cargo clippy -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier mnn" -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
@@ -239,7 +245,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-core cam-onnx cam-motion; do
+          for crate in cam-types cam-hal cam-core cam-onnx cam-motion cam-native-android; do
             echo "=== test: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --lib --no-fail-fast 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
@@ -310,8 +316,14 @@ jobs:
             exit 0
           fi
           cd /tmp
-          git clone --depth 1 --branch 3.6.0 https://github.com/alibaba/MNN.git
+          # Pinned to the revision the device build uses (3.6.1-275-g3ee10d52c):
+          # Interpreter::tryResizeSession (mnn_wrapper.cpp) is master-only and
+          # in no release tag, so the old 3.6.0 pin cannot compile the wrapper.
+          git init -q MNN
           cd MNN
+          git remote add origin https://github.com/alibaba/MNN.git
+          git fetch -q --depth 1 origin 3ee10d52cd996e9e38f24bf007b217e8040f51a4
+          git checkout -q FETCH_HEAD
           mkdir build_isp && cd build_isp
           cmake .. -G Ninja \
             -DMNN_BUILD_CONVERTER=ON \
@@ -351,7 +363,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-core cam-onnx cam-motion; do
+          for crate in cam-types cam-hal cam-core cam-onnx cam-motion cam-native-android; do
             echo "=== test: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --lib --no-fail-fast 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
@@ -438,7 +450,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
             echo "=== build lib debug: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               cargo build -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier" 2>&1 || ERRORS=$((ERRORS+1))
@@ -456,7 +468,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
             echo "=== build tests: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --no-run --lib 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
@@ -473,7 +485,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
             echo "=== build lib release: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               cargo build -p "$crate" --jobs $CARGO_BUILD_JOBS --release --lib --features "rectifier" 2>&1 || ERRORS=$((ERRORS+1))
@@ -550,8 +562,14 @@ jobs:
             exit 0
           fi
           cd /tmp
-          git clone --depth 1 --branch 3.6.0 https://github.com/alibaba/MNN.git
+          # Pinned to the revision the device build uses (3.6.1-275-g3ee10d52c):
+          # Interpreter::tryResizeSession (mnn_wrapper.cpp) is master-only and
+          # in no release tag, so the old 3.6.0 pin cannot compile the wrapper.
+          git init -q MNN
           cd MNN
+          git remote add origin https://github.com/alibaba/MNN.git
+          git fetch -q --depth 1 origin 3ee10d52cd996e9e38f24bf007b217e8040f51a4
+          git checkout -q FETCH_HEAD
           mkdir build_isp && cd build_isp
           cmake .. -G Ninja \
             -DMNN_BUILD_CONVERTER=ON \
@@ -600,7 +618,7 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
             echo "=== build lib debug: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               cargo build -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier mnn" 2>&1 || ERRORS=$((ERRORS+1))
@@ -624,7 +642,7 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
             echo "=== build tests: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --no-run --lib 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
@@ -647,7 +665,7 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
             echo "=== build lib release: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               cargo build -p "$crate" --jobs $CARGO_BUILD_JOBS --release --lib --features "rectifier mnn" 2>&1 || ERRORS=$((ERRORS+1))
