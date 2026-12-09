@@ -120,6 +120,29 @@ extern "C" {
     fn ANativeWindow_release(window: *mut c_void);
 }
 
+// Off Android there is no ANativeWindow to manage (linux CI compiles this
+// crate too); the no-op helpers keep `set_native_window` /
+// `release_native_window` portable without cfg-gating every call site.
+#[cfg(target_os = "android")]
+#[inline]
+unsafe fn window_acquire(window: *mut c_void) {
+    ANativeWindow_acquire(window);
+}
+
+#[cfg(target_os = "android")]
+#[inline]
+unsafe fn window_release(window: *mut c_void) {
+    ANativeWindow_release(window);
+}
+
+#[cfg(not(target_os = "android"))]
+#[inline]
+unsafe fn window_acquire(_window: *mut c_void) {}
+
+#[cfg(not(target_os = "android"))]
+#[inline]
+unsafe fn window_release(_window: *mut c_void) {}
+
 /// Initialize the ISP library — registers all built-in engines.
 /// Safe to call multiple times.
 ///
@@ -166,11 +189,11 @@ pub unsafe fn set_native_window(window: *mut c_void) {
     let old = WINDOW.swap(window as usize, Ordering::AcqRel);
     if old != 0 {
         // Release the old window if it was set.
-        ANativeWindow_release(old as *mut c_void);
+        window_release(old as *mut c_void);
     }
     if window as usize != 0 {
         // Acquire the new window if it is not null.
-        ANativeWindow_acquire(window);
+        window_acquire(window);
     }
 }
 
@@ -187,7 +210,7 @@ pub fn release_native_window() {
     if old != 0 {
         // Release the window if it was set.
         unsafe {
-            ANativeWindow_release(old as *mut c_void);
+            window_release(old as *mut c_void);
         }
     }
 }

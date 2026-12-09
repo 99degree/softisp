@@ -32,7 +32,27 @@
 #include <fcntl.h>
 #include <mutex>
 #include <unistd.h>
+#ifdef __ANDROID__
 #include <android/hardware_buffer.h>
+#else
+// Host (linux CI) builds never call AHardwareBuffer entry points directly —
+// the symbols are resolved with dlsym at runtime — so only the opaque type,
+// the AHardwareBuffer_Desc layout, and the format constants are needed here.
+struct AHardwareBuffer;
+typedef struct AHardwareBuffer_Desc {
+    uint32_t width;
+    uint32_t height;
+    uint32_t layers;
+    uint32_t format;
+    uint64_t usage;
+    uint32_t stride;
+    uint32_t rfu0;
+    uint64_t rfu1;
+} AHardwareBuffer_Desc;
+#define AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM 0x2
+#define AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT 0x16
+#define AHARDWAREBUFFER_FORMAT_BLOB 0x21
+#endif
 
 typedef int (*pfnAHardwareBuffer_getFd)(AHardwareBuffer* buffer, int* fd);
 typedef void (*pfnAHardwareBuffer_describe)(const AHardwareBuffer* buffer, AHardwareBuffer_Desc* outDesc);
