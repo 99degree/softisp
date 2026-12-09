@@ -157,10 +157,19 @@ jobs:
           # the steady_clock _logElapsed in VulkanBackend.cpp does not
           # compile; libc++ aliases it to steady_clock (as the NDK/Termux
           # clang do), under which the whole pin builds — verified locally.
+          # -idirafter (NOT -isystem) appends the NDK sysroot as a
+          # last-resort search dir: buffer/execution/VulkanFuse.cpp:10-11
+          # includes <android/log.h> and <sys/system_properties.h>
+          # unguarded, and Ubuntu has neither (the Termux prefix ships
+          # them, which is why device/local builds pass). Nothing in
+          # source/backend/vulkan/ calls any android API — ISP_VLOG is
+          # fprintf — so headers alone suffice; -idirafter keeps
+          # glibc/libc++ winning every header they do provide, only the
+          # bionic-only ones fall through to the NDK.
           cmake .. -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++ -idirafter ${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include" \
             -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++" \
             -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++" \
             -DMNN_BUILD_CONVERTER=ON \
@@ -381,10 +390,19 @@ jobs:
           # the steady_clock _logElapsed in VulkanBackend.cpp does not
           # compile; libc++ aliases it to steady_clock (as the NDK/Termux
           # clang do), under which the whole pin builds — verified locally.
+          # -idirafter (NOT -isystem) appends the NDK sysroot as a
+          # last-resort search dir: buffer/execution/VulkanFuse.cpp:10-11
+          # includes <android/log.h> and <sys/system_properties.h>
+          # unguarded, and Ubuntu has neither (the Termux prefix ships
+          # them, which is why device/local builds pass). Nothing in
+          # source/backend/vulkan/ calls any android API — ISP_VLOG is
+          # fprintf — so headers alone suffice; -idirafter keeps
+          # glibc/libc++ winning every header they do provide, only the
+          # bionic-only ones fall through to the NDK.
           cmake .. -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++ -idirafter ${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include" \
             -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++" \
             -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++" \
             -DMNN_BUILD_CONVERTER=ON \
@@ -656,10 +674,19 @@ jobs:
           # the steady_clock _logElapsed in VulkanBackend.cpp does not
           # compile; libc++ aliases it to steady_clock (as the NDK/Termux
           # clang do), under which the whole pin builds — verified locally.
+          # -idirafter (NOT -isystem) appends the NDK sysroot as a
+          # last-resort search dir: buffer/execution/VulkanFuse.cpp:10-11
+          # includes <android/log.h> and <sys/system_properties.h>
+          # unguarded, and Ubuntu has neither (the Termux prefix ships
+          # them, which is why device/local builds pass). Nothing in
+          # source/backend/vulkan/ calls any android API — ISP_VLOG is
+          # fprintf — so headers alone suffice; -idirafter keeps
+          # glibc/libc++ winning every header they do provide, only the
+          # bionic-only ones fall through to the NDK.
           cmake .. -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++ -idirafter ${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include" \
             -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++" \
             -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++" \
             -DMNN_BUILD_CONVERTER=ON \
