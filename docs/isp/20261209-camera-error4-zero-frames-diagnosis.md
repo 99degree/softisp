@@ -76,6 +76,43 @@ MNN-oriented opt-out must therefore not apply to the direct worker; both
 `input_ahb_ok` computations (slot creation and the camera-fd binding) now
 stay enabled when `direct_active`, while MNN keeps the opt-in default.
 
+## Second gate (surfaced by the first fix, same run)
+
+With frames finally reaching `DirectVulkanEngine::process`, every call failed
+with `AHB import is off: vkGetAndroidHardwareBufferPropertiesANDROID crashes
+on this driver; use the dma_buf path (SOFTISP_DV_ALLOW_AHB_IMPORT=1 forces
+it)`:
+
+1. `16814b2e` made AHB import opt-in in C++
+   (`ahb_supported = get_ahb_properties && getenv("SOFTISP_DV_ALLOW_AHB_IMPORT")`)
+   — correct, that entry point segfaults on this Mesa/freedreno build.
+2. The working path is `ctx.run_fd` (both AHBs imported as dma_buf), but
+   `process()` only reached it under `camera_fd && !self.image_output`, and
+   `image_output` **defaults to true** (`SOFTISP_DIRECT_VULKAN_IMAGE_OUTPUT`
+   unset) → `run_fd` was unreachable by default and every frame died in the
+   gated AHB path. The commit message of `16814b2e` claims "*process prefers
+   run_fd whenever dma_buf is supported*" — the code contradicted its own
+   commit message; the device test it cites calls `dv_run_fd` directly and
+   never goes through `process()`.
+
+Fix: `process()` now takes `run_fd` whenever `dma_buf` is supported, unless
+`SOFTISP_DV_ALLOW_AHB_IMPORT` is set (the same switch the C++ gate reads, so
+forcing AHB import restores the AHB-image dispatch). The `DirectVulkanEngine
+ready` line now also prints `dma_buf=<bool>`.
+
+### Host test-link gap (pre-existing, documented here)
+
+`cargo test -p cam-isp --lib --features direct_vulkan` cannot link on this
+host: `ndk_api_level()` defaults to 24, but `AHardwareBuffer_getNativeHandle`
+(added by `16814b2e`) only exists in the API-26 `libandroid.so` stub. Running
+with `ANDROID_API_LEVEL=26` (after `touch build.rs` — cargo caches the build
+script's env reads) links and runs the integration target
+(`test_direct_vulkan_ahb`, device tests `#[ignore]`d), but the `--lib` binary
+then fails at *runtime* with `cannot locate symbol __emutls_get_address`
+(Termux `cc` driver vs NDK compiler-rt — the same family of issue documented
+in `.cargo/config.toml`). Neither affects the CI gate (§3), which never enables
+`direct_vulkan` for tests.
+
 ## Instrumentation added (working tree, this change)
 
 All lines go to `/sdcard/download/softisp-app.log`, which is readable from

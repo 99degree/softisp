@@ -135,9 +135,13 @@ impl IspEngine for DirectVulkanEngine {
             self.context = Some(DirectVulkanContext::new().map_err(IspError::Pipeline)?);
         }
         self.loaded = true;
+        let dma_buf = self
+            .context
+            .as_ref()
+            .is_some_and(|ctx| ctx.supports_dma_buf());
         info!(
-            "DirectVulkanEngine ready (mode={}, fd_input={})",
-            self.mode, self.fd_input
+            "DirectVulkanEngine ready (mode={}, fd_input={}, dma_buf={})",
+            self.mode, self.fd_input, dma_buf
         );
         Ok(())
     }
@@ -162,7 +166,14 @@ impl IspEngine for DirectVulkanEngine {
         let height = p.height.max(1);
         let t0 = Instant::now();
         let camera_fd = self.fd_input && ctx.supports_dma_buf();
-        if camera_fd && !self.image_output {
+        // The dma_buf fd import is the only path that works on drivers where
+        // `vkGetAndroidHardwareBufferPropertiesANDROID` segfaults, so it wins
+        // whenever it is available. `image_output` only selects the import for
+        // the AHB path, which the C++ gate keeps behind
+        // `SOFTISP_DV_ALLOW_AHB_IMPORT` — the same switch reads as the force
+        // here, so setting it restores the AHB-image dispatch.
+        let force_ahb = std::env::var_os("SOFTISP_DV_ALLOW_AHB_IMPORT").is_some();
+        if camera_fd && !force_ahb {
             // Import both AHBs through their gralloc fd. `vkGetAndroidHardwareBufferPropertiesANDROID`
             // is unusable on the Mesa/freedreno build this device runs (it
             // segfaults inside the driver), while the dma_buf import is sound.
