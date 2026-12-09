@@ -24,10 +24,8 @@ impl Sse2 {
 }
 
 unsafe fn normalize_u16_to_f32_sse2(input: &[u16], output: &mut [f32], max_val: f32) {
-    let inv_max = 1.0 / max_val;
-    let v_inv = _mm_set1_ps(inv_max);
-    let v_max = _mm_set1_ps(1.0);
-    let v_zero = _mm_setzero_ps();
+    let recip = 1.0 / max_val;
+    let v_inv = _mm_set1_ps(recip);
 
     let chunks = input.len() / 4;
     for i in 0..chunks {
@@ -35,14 +33,15 @@ unsafe fn normalize_u16_to_f32_sse2(input: &[u16], output: &mut [f32], max_val: 
         let raw = _mm_loadl_epi64(input[base..].as_ptr() as *const __m128i);
         let i32_4 = _mm_cvtepu16_epi32(raw);
         let f32_4 = _mm_cvtepi32_ps(i32_4);
+        // No clamp: the scalar and NEON backends leave values above 1.0
+        // (RAW16 data routinely exceeds `sensor_max`), and the contract is
+        // bit-identical output across backends.
         let normalized = _mm_mul_ps(f32_4, v_inv);
-        let clamped = _mm_min_ps(_mm_max_ps(normalized, v_zero), v_max);
-        _mm_storeu_ps(output[base..].as_mut_ptr(), clamped);
+        _mm_storeu_ps(output[base..].as_mut_ptr(), normalized);
     }
 
     for i in (chunks * 4)..input.len() {
-        let v = input[i] as f32 * inv_max;
-        output[i] = v.clamp(0.0, 1.0);
+        output[i] = input[i] as f32 * recip;
     }
 }
 
@@ -122,6 +121,9 @@ unsafe fn apply_ccm_sse2(rgb: &[f32], matrix: &[f32; 9]) -> Vec<f32> {
 }
 
 unsafe fn apply_ae_gain_sse2(rgb: &[f32], gain: f32) -> Vec<f32> {
+    if (gain - 1.0).abs() < 0.001 {
+        return rgb.to_vec();
+    }
     let v_gain = _mm_set1_ps(gain);
     let v_max = _mm_set1_ps(1.0);
     let v_zero = _mm_setzero_ps();
@@ -148,37 +150,52 @@ unsafe fn apply_ae_gain_sse2(rgb: &[f32], gain: f32) -> Vec<f32> {
 }
 
 unsafe fn display_output_sse2(rgb: &[f32], src_w: usize, src_h: usize, target_w: usize) -> Vec<u8> {
-    let scale_x = src_w as f32 / target_w as f32;
-    let mut out = Vec::with_capacity(target_w * src_h * 4);
+    if rgb.len() < 3 {
+        return Vec::new();
+    }
+    // Mirror the scalar backend exactly: output height only shrinks with a
+    // narrower target, and source coordinates use integer mapping.
+    let target_h = if target_w < src_w {
+        (src_h as f32 * target_w as f32 / src_w as f32) as usize
+    } else {
+        src_h
+    };
+    let mut out = vec![0u8; target_w * target_h * 4];
     let v_255 = _mm_set1_ps(255.0);
     let v_zero = _mm_setzero_ps();
 
-    for y in 0..src_h {
+    for y in 0..target_h {
+        let sy = y * src_h / target_h;
         for x_chunk in (0..target_w).step_by(4) {
             let count = (target_w - x_chunk).min(4);
             let mut r = [0.0f32; 4];
             let mut g = [0.0f32; 4];
             let mut b = [0.0f32; 4];
+            let mut valid = [false; 4];
             for p in 0..count {
-                let sx = ((x_chunk + p) as f32 * scale_x) as usize;
-                let sx = sx.min(src_w - 1);
-                let si = (y * src_w + sx) * 3;
-                r[p] = rgb[si];
-                g[p] = rgb[si + 1];
-                b[p] = rgb[si + 2];
+                let sx = (x_chunk + p) * src_w / target_w;
+                let si = (sy * src_w + sx) * 3;
+                if si + 2 < rgb.len() {
+                    r[p] = rgb[si];
+                    g[p] = rgb[si + 1];
+                    b[p] = rgb[si + 2];
+                    valid[p] = true;
+                }
             }
             let v_r = _mm_loadu_ps(r.as_ptr());
             let v_g = _mm_loadu_ps(g.as_ptr());
             let v_b = _mm_loadu_ps(b.as_ptr());
-            let rb = _mm_cvtps_epi32(_mm_min_ps(
+            // Truncate toward zero like the scalar backend's `as u8` cast
+            // (`cvtps_epi32` rounds to nearest and would differ by one).
+            let rb = _mm_cvttps_epi32(_mm_min_ps(
                 _mm_max_ps(_mm_mul_ps(v_r, v_255), v_zero),
                 v_255,
             ));
-            let gb = _mm_cvtps_epi32(_mm_min_ps(
+            let gb = _mm_cvttps_epi32(_mm_min_ps(
                 _mm_max_ps(_mm_mul_ps(v_g, v_255), v_zero),
                 v_255,
             ));
-            let bb = _mm_cvtps_epi32(_mm_min_ps(
+            let bb = _mm_cvttps_epi32(_mm_min_ps(
                 _mm_max_ps(_mm_mul_ps(v_b, v_255), v_zero),
                 v_255,
             ));
@@ -191,10 +208,14 @@ unsafe fn display_output_sse2(rgb: &[f32], src_w: usize, src_h: usize, target_w:
             _mm_storeu_si128(bb_i.as_mut_ptr() as *mut __m128i, bb);
 
             for p in 0..count {
-                out.push(bb_i[p] as u8);
-                out.push(gb_i[p] as u8);
-                out.push(rb_i[p] as u8);
-                out.push(255);
+                if !valid[p] {
+                    continue;
+                }
+                let dst = (y * target_w + x_chunk + p) * 4;
+                out[dst] = bb_i[p] as u8;
+                out[dst + 1] = gb_i[p] as u8;
+                out[dst + 2] = rb_i[p] as u8;
+                out[dst + 3] = 255;
             }
         }
     }
