@@ -376,7 +376,9 @@ impl DrmDisplay {
     // ------------------------------------------------------------------
 
     fn drm_ioctl_obj<T>(fd: RawFd, req: u64, obj: &mut T) -> Result<()> {
-        let ret = unsafe { libc::ioctl(fd, req as i32, obj as *mut T as *mut libc::c_void) };
+        // `libc::ioctl` takes `c_int` on Android but `c_ulong` on Linux, so
+        // the request is cast to whatever the platform signature expects.
+        let ret = unsafe { libc::ioctl(fd, req as _, obj as *mut T as *mut libc::c_void) };
         if ret < 0 {
             Err(io::Error::last_os_error())
         } else {
