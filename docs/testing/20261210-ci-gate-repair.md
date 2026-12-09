@@ -123,15 +123,33 @@ Run `48377842452` then failed with `VulkanFuse.cpp:10: fatal error:
 `<android/log.h>` and `<sys/system_properties.h>` unguarded (its header
 guards the same include behind `MNN_BUILD_FOR_ANDROID`), and Ubuntu has
 neither — the Termux prefix ships them, which is why device and local
-builds pass. Nothing in `source/backend/vulkan/` calls any android API
-(`ISP_VLOG` is `fprintf`; zero `__android_log*`/`__system_property*`
-uses), so headers alone suffice. Fix: append the preinstalled NDK sysroot
-to the compile flags with `-idirafter ${ANDROID_NDK}/.../sysroot/usr/include`
-— `-idirafter` (not `-isystem`) puts it last in the search order, so
+builds pass. Fix: append the preinstalled NDK sysroot to the compile
+flags with `-idirafter ${ANDROID_NDK}/.../sysroot/usr/include` —
+`-idirafter` (not `-isystem`) puts it last in the search order, so
 glibc/libc++ keep winning every header they provide and only the
 bionic-only ones fall through; verified locally with a poisoned
 `stdio.h`: `-idirafter` passes, `-isystem` shadows glibc (and is why it
 was not used).
+
+Headers alone were not enough, though — run `48381658220` compiled
+clean and then failed at link:
+`libMNN_Vulkan.so: undefined reference to __android_log_print /
+__system_property_get / __system_property_set`. The sources call them
+for real: `VulkanFuse.cpp:64/65/81/91` (`ispSetVlog` / `ispVlog` /
+the `ISP_VLOG` logcat twin — an earlier "zero uses" grep of mine was
+silently broken by a trailing-slash pathspec that matched nothing), and
+when cmake targets Android (the Termux host — Termux cmake reports
+`CMAKE_SYSTEM_NAME=Android`) `MNN_USE_LOGCAT` additionally maps every
+`MNN_PRINT`/`MNN_ERROR` to `__android_log_print`. On the device they
+resolve via liblog/libc; a Linux host has neither. Fix:
+`scripts/mnn_host_stubs.c` provides host implementations (empty
+property → `ispVlog()` false, so ISP tracing stays off unless
+`ISP_DEBUG_VLOG`/`ispSetVlog()` asks for it, and its stderr twin
+fprintf's anyway; the log stub is a no-op), compiled in the build step
+and linked into every MNN shared lib via
+`CMAKE_SHARED_LINKER_FLAGS`. Verified locally with `nm -D`: the three
+symbols defined (`T`), `MNNVulkanFuseRegister` still exported, zero
+undefined bionic symbols left.
 
 Also hardened the MNN cache: the `restore-keys` prefix
 (`mnn-libs-`) could restore a cache built from a *different* pin, and the
