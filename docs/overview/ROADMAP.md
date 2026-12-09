@@ -1,6 +1,34 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-12-09. See [`AGENTS.md`](../../AGENTS.md) §14 for the canonical pointer.
+> Last updated: 2026-12-10. See [`AGENTS.md`](../../AGENTS.md) §14 for the canonical pointer.
+
+## Status (2026-12-10) — Runtime profile auto-detection; CI gate at class 7 (fix deferred)
+
+- **Runtime profile refactor (`ce97c322`)**: getenv config switches replaced
+  by early runtime auto-detection (driver probing, AHB import, engine
+  choice); settings live in a runtime profile config struct and startup
+  logs which config is active (`direct vulkan profile: driver=… dma_buf=…
+  mode=0`). AHB low-level code moved into `cam-rust/cam-native-android`.
+  Device verified: 270 frames non-black 100%, frame presented, zero
+  "AHB import is off" spam.
+- **CI gate repair classes 1–6 landed** (avx2 SIMD, MNN pin, buffer mode +
+  `MNN_GPU_TIME_PROFILE`, clang+libc++, NDK `-idirafter` headers, bionic
+  host stubs, no-MNN doc excludes): all no-MNN jobs green since run
+  `48374224100`, `Rust Lint (with MNN)` green since `48388739831`. Full
+  per-class log: `docs/testing/20261210-ci-gate-repair.md`.
+- **TODO (CI) — class 7: C++ stdlib ABI mismatch at the MNN FFI boundary**:
+  both with-MNN link jobs still fail (`undefined symbol:
+  MNN::Interpreter::getSessionInputAll[abi:cxx11]…`) because the MNN libs
+  are clang+libc++ (the chrono fix) while the Rust-side wrapper compiles
+  with host g++/libstdc++ and links `-lstdc++`. No flag reconciles two
+  compiled ABIs, so the fix is structural: a new build-support crate
+  `cam-rust/cam-isp-cpp` owning the whole C++ span (stdlib auto-detect
+  from `libMNN.so`, compiler selection, the wrapper units, NDK setup, the
+  runtime `-l`), plus CI coverage of the {android, linux} × {clang, gcc}
+  combos (android cross build; `cam-rust/lib/` is gitignored, so
+  compile-only unless android libs get committed). Deferred 2026-12-10 by
+  decision — device/local android path is unaffected; diagnosis and plan
+  in `docs/testing/20261210-ci-gate-repair.md` (class 7).
 
 ## Status (2026-12-09) — Loader naming reconciled; shim build repaired
 
