@@ -1,0 +1,9 @@
+[package]
+name = "cam-native-android"
+version = "0.1.0"
+edition = "2021"
+description = "Low-level Android native bindings (AHardwareBuffer) shared by the softisp crates"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+thiserror = { workspace = true }

@@ -14,6 +14,7 @@ members = [
     "cam-rust/cam-disp",
     "cam-rust/cam-ipa",
     "cam-rust/cam-burn",
+    "cam-rust/cam-native-android",
     "libcamera-ipa",
     "anw",
     "android-shim-app",
