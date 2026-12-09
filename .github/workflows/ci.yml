@@ -161,17 +161,28 @@ jobs:
           # last-resort search dir: buffer/execution/VulkanFuse.cpp:10-11
           # includes <android/log.h> and <sys/system_properties.h>
           # unguarded, and Ubuntu has neither (the Termux prefix ships
-          # them, which is why device/local builds pass). Nothing in
-          # source/backend/vulkan/ calls any android API — ISP_VLOG is
-          # fprintf — so headers alone suffice; -idirafter keeps
-          # glibc/libc++ winning every header they do provide, only the
-          # bionic-only ones fall through to the NDK.
+          # them, which is why device/local builds pass). -idirafter
+          # keeps glibc/libc++ winning every header they do provide;
+          # only the bionic-only ones fall through to the NDK.
+          # Headers alone are not enough: VulkanFuse.cpp:64/65/81/91
+          # calls __system_property_set/get and __android_log_print for
+          # real (ispSetVlog / ispVlog / ISP_VLOG), and when cmake
+          # targets Android (the Termux host) MNN_USE_LOGCAT makes
+          # every MNN_PRINT/MNN_ERROR call it too — on the device
+          # these resolve to liblog/libc, a Linux host has neither.
+          # Link host stubs into the MNN shared libs instead: an empty
+          # property keeps ispVlog() false (ISP tracing off unless
+          # ISP_DEBUG_VLOG asks for it — its stderr twin fprintf's
+          # anyway) and the log stub is a no-op. Verified locally with
+          # nm -D: the three symbols defined, MNNVulkanFuseRegister
+          # still exported, zero undefined bionic symbols left.
+          clang -c "$GITHUB_WORKSPACE/scripts/mnn_host_stubs.c" -o mnn_host_stubs.o
           cmake .. -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_CXX_FLAGS="-stdlib=libc++ -idirafter ${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include" \
             -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++ $PWD/mnn_host_stubs.o" \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
             -DMNN_VULKAN_IMAGE=OFF \
@@ -394,17 +405,28 @@ jobs:
           # last-resort search dir: buffer/execution/VulkanFuse.cpp:10-11
           # includes <android/log.h> and <sys/system_properties.h>
           # unguarded, and Ubuntu has neither (the Termux prefix ships
-          # them, which is why device/local builds pass). Nothing in
-          # source/backend/vulkan/ calls any android API — ISP_VLOG is
-          # fprintf — so headers alone suffice; -idirafter keeps
-          # glibc/libc++ winning every header they do provide, only the
-          # bionic-only ones fall through to the NDK.
+          # them, which is why device/local builds pass). -idirafter
+          # keeps glibc/libc++ winning every header they do provide;
+          # only the bionic-only ones fall through to the NDK.
+          # Headers alone are not enough: VulkanFuse.cpp:64/65/81/91
+          # calls __system_property_set/get and __android_log_print for
+          # real (ispSetVlog / ispVlog / ISP_VLOG), and when cmake
+          # targets Android (the Termux host) MNN_USE_LOGCAT makes
+          # every MNN_PRINT/MNN_ERROR call it too — on the device
+          # these resolve to liblog/libc, a Linux host has neither.
+          # Link host stubs into the MNN shared libs instead: an empty
+          # property keeps ispVlog() false (ISP tracing off unless
+          # ISP_DEBUG_VLOG asks for it — its stderr twin fprintf's
+          # anyway) and the log stub is a no-op. Verified locally with
+          # nm -D: the three symbols defined, MNNVulkanFuseRegister
+          # still exported, zero undefined bionic symbols left.
+          clang -c "$GITHUB_WORKSPACE/scripts/mnn_host_stubs.c" -o mnn_host_stubs.o
           cmake .. -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_CXX_FLAGS="-stdlib=libc++ -idirafter ${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include" \
             -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++ $PWD/mnn_host_stubs.o" \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
             -DMNN_VULKAN_IMAGE=OFF \
@@ -678,17 +700,28 @@ jobs:
           # last-resort search dir: buffer/execution/VulkanFuse.cpp:10-11
           # includes <android/log.h> and <sys/system_properties.h>
           # unguarded, and Ubuntu has neither (the Termux prefix ships
-          # them, which is why device/local builds pass). Nothing in
-          # source/backend/vulkan/ calls any android API — ISP_VLOG is
-          # fprintf — so headers alone suffice; -idirafter keeps
-          # glibc/libc++ winning every header they do provide, only the
-          # bionic-only ones fall through to the NDK.
+          # them, which is why device/local builds pass). -idirafter
+          # keeps glibc/libc++ winning every header they do provide;
+          # only the bionic-only ones fall through to the NDK.
+          # Headers alone are not enough: VulkanFuse.cpp:64/65/81/91
+          # calls __system_property_set/get and __android_log_print for
+          # real (ispSetVlog / ispVlog / ISP_VLOG), and when cmake
+          # targets Android (the Termux host) MNN_USE_LOGCAT makes
+          # every MNN_PRINT/MNN_ERROR call it too — on the device
+          # these resolve to liblog/libc, a Linux host has neither.
+          # Link host stubs into the MNN shared libs instead: an empty
+          # property keeps ispVlog() false (ISP tracing off unless
+          # ISP_DEBUG_VLOG asks for it — its stderr twin fprintf's
+          # anyway) and the log stub is a no-op. Verified locally with
+          # nm -D: the three symbols defined, MNNVulkanFuseRegister
+          # still exported, zero undefined bionic symbols left.
+          clang -c "$GITHUB_WORKSPACE/scripts/mnn_host_stubs.c" -o mnn_host_stubs.o
           cmake .. -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_CXX_FLAGS="-stdlib=libc++ -idirafter ${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include" \
             -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++ $PWD/mnn_host_stubs.o" \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
             -DMNN_VULKAN_IMAGE=OFF \
