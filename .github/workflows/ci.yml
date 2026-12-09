@@ -106,7 +106,9 @@ jobs:
             libv4l-dev \
             cmake ninja-build \
             libvulkan-dev \
-            libprotobuf-dev protobuf-compiler
+            libprotobuf-dev protobuf-compiler \
+            clang libc++-dev libc++abi-dev
+          # clang + libc++ for the MNN build — rationale at the cmake step.
 
       - name: Cache MNN build
         uses: actions/cache@v4
@@ -149,7 +151,18 @@ jobs:
           # ENABLE_VULKAN_TIME_PROFILE is unset and buffer/
           # VulkanBasicExecution.cpp fails to compile (its trace block calls
           # the guarded getName()).
+          # clang + libc++ instead of the runner's gcc/libstdc++ matches the
+          # device too: libstdc++ aliases high_resolution_clock to
+          # system_clock, so the pin's high_resolution-clock value passed to
+          # the steady_clock _logElapsed in VulkanBackend.cpp does not
+          # compile; libc++ aliases it to steady_clock (as the NDK/Termux
+          # clang do), under which the whole pin builds — verified locally.
           cmake .. -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++" \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
             -DMNN_VULKAN_IMAGE=OFF \
@@ -318,7 +331,9 @@ jobs:
             libv4l-dev \
             cmake ninja-build \
             libvulkan-dev \
-            libprotobuf-dev protobuf-compiler
+            libprotobuf-dev protobuf-compiler \
+            clang libc++-dev libc++abi-dev
+          # clang + libc++ for the MNN build — rationale at the cmake step.
 
       - name: Cache MNN build
         uses: actions/cache@v4
@@ -360,7 +375,18 @@ jobs:
           # ENABLE_VULKAN_TIME_PROFILE is unset and buffer/
           # VulkanBasicExecution.cpp fails to compile (its trace block calls
           # the guarded getName()).
+          # clang + libc++ instead of the runner's gcc/libstdc++ matches the
+          # device too: libstdc++ aliases high_resolution_clock to
+          # system_clock, so the pin's high_resolution-clock value passed to
+          # the steady_clock _logElapsed in VulkanBackend.cpp does not
+          # compile; libc++ aliases it to steady_clock (as the NDK/Termux
+          # clang do), under which the whole pin builds — verified locally.
           cmake .. -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++" \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
             -DMNN_VULKAN_IMAGE=OFF \
@@ -580,7 +606,9 @@ jobs:
             libv4l-dev \
             cmake ninja-build \
             libvulkan-dev \
-            libprotobuf-dev protobuf-compiler
+            libprotobuf-dev protobuf-compiler \
+            clang libc++-dev libc++abi-dev
+          # clang + libc++ for the MNN build — rationale at the cmake step.
 
       - name: Cache MNN build
         uses: actions/cache@v4
@@ -622,7 +650,18 @@ jobs:
           # ENABLE_VULKAN_TIME_PROFILE is unset and buffer/
           # VulkanBasicExecution.cpp fails to compile (its trace block calls
           # the guarded getName()).
+          # clang + libc++ instead of the runner's gcc/libstdc++ matches the
+          # device too: libstdc++ aliases high_resolution_clock to
+          # system_clock, so the pin's high_resolution-clock value passed to
+          # the steady_clock _logElapsed in VulkanBackend.cpp does not
+          # compile; libc++ aliases it to steady_clock (as the NDK/Termux
+          # clang do), under which the whole pin builds — verified locally.
           cmake .. -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++" \
             -DMNN_BUILD_CONVERTER=ON \
             -DMNN_VULKAN=ON \
             -DMNN_VULKAN_IMAGE=OFF \
