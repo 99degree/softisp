@@ -3177,7 +3177,13 @@ impl MnnEngine {
             return Err(crate::error::IspError::Mnn(reason));
         }
         if !STAGE_PROBE_REPORTED.swap(true, Ordering::Relaxed) {
-            let need = meta.layout.pixels.saturating_mul(3).max(1);
+            // Stage tensors live at the pipeline (input) resolution, which can
+            // be far larger than the output layout — a layout-sized buffer makes
+            // MNN return -5 (buffer too small) and hides where zeros appear.
+            let need = (w as usize)
+                .saturating_mul(h as usize)
+                .saturating_mul(4)
+                .max(1);
             let mut probe = vec![0f32; need];
             for name in [
                 "NormalizeBlcUnpack32Cfa/frame",
