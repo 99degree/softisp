@@ -135,6 +135,17 @@ build_and_copy() {
                         echo "  patchelf: $target libc++_shared.so -> libsoftisp_cpp_shared.so"
                     fi
                 done
+
+                # The converter CLI is a separate binary linking the same
+                # libc++; patch it too (tests spawn it on-device).
+                for target in "$MNN_ROOT/$build_dir/tools/converter/MNNConvert" \
+                              "$SOFTISP_ROOT/cam-rust/tools/MNNConvert"; do
+                    [ -f "$target" ] || continue
+                    if readelf -d "$target" 2>/dev/null | grep -Fq "[libc++_shared.so]"; then
+                        patchelf --replace-needed libc++_shared.so libsoftisp_cpp_shared.so "$target"
+                        echo "  patchelf: $target libc++_shared.so -> libsoftisp_cpp_shared.so"
+                    fi
+                done
             else
                 echo "  WARN: Termux libc++_shared.so not found at $termux_libcpp; APK may fail to load libMNN.so"
             fi

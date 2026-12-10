@@ -86,6 +86,22 @@ if [ -z "$LIBCPP_SOURCE" ]; then
     exit 1
 fi
 
+# ── Verify the libc++ workaround the MNN libs depend on ──
+# The device's /vendor/lib64/libc++_shared.so is stale and lacks symbols the
+# prebuilt MNN libs reference, so build_mnn_libs.sh retunes their NEEDED entry
+# to libsoftisp_cpp_shared.so (SONAME-renamed Termux libc++). Ship it
+# unconditionally — without it libMNN.so fails to dlopen on-device.
+CPP_WORKAROUND="$MNN_DIR/libsoftisp_cpp_shared.so"
+if [ ! -f "$CPP_WORKAROUND" ]; then
+    echo "ERROR: missing $CPP_WORKAROUND (MNN libs need the SONAME-retuned libc++ workaround); rebuild with ./build-test-libs.sh" >&2
+    exit 1
+fi
+if ! readelf -d "$CPP_WORKAROUND" | grep -Fq 'Library soname: [libsoftisp_cpp_shared.so]'; then
+    echo "ERROR: $CPP_WORKAROUND SONAME is not libsoftisp_cpp_shared.so" >&2
+    exit 1
+fi
+echo "  libc++ workaround verified: $CPP_WORKAROUND (SONAME libsoftisp_cpp_shared.so)"
+
 # ── Push the app core ──
 cp -f "$CORE" "$DEST/libsoftisp.so"
 
