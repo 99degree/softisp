@@ -52,6 +52,7 @@ lines.append('#define VK_ENABLE_BETA_EXTENSIONS')
 lines.append('#include <vulkan/vulkan.h>')
 lines.append('#include <sys/system_properties.h>')
 lines.append('#include <dlfcn.h>')
+lines.append('#include <dirent.h>')
 lines.append('#include <cctype>')
 lines.append('#include <cstdint>')
 lines.append('#include <cstdio>')
@@ -154,6 +155,151 @@ lines.append(r'''static void init_fallback_loader() {
     fprintf(stderr, "[softisp-vulkan] system loader ready (last resort)\n");
 }''')
 lines.append('')
+lines.append(r'''// Tier 1 support: Mesa hwvulkan (Turnip/Panvk) via its Khronos loader and
+// ICD json. The builtin vendor HAL modules advertise shader capabilities
+// they cannot honour (the Adreno HAL rejects cubecl's SPIR-V 1.4 module
+// with VK_ERROR_UNKNOWN while Mesa compiles the identical bytes), so Mesa
+// runs first and the vendor driver remains the fallback tier.
+static std::string scan_mesa_icd_dir() {
+    const char* prefix = getenv("PREFIX");
+    if (prefix == nullptr || prefix[0] == '\0') return std::string();
+    std::string dir = std::string(prefix) + "/share/vulkan/icd.d";
+    DIR* handle = opendir(dir.c_str());
+    if (handle == nullptr) return std::string();
+    std::string preferred;
+    std::string others;
+    while (struct dirent* entry = readdir(handle)) {
+        std::string name = entry->d_name;
+        if (name.size() <= 5 || name.compare(name.size() - 5, 5, ".json") != 0) continue;
+        std::string lowered = lower_copy(name.c_str());
+        bool hw_driver = lowered.find("freedreno") != std::string::npos ||
+                         lowered.find("turnip") != std::string::npos ||
+                         lowered.find("panvk") != std::string::npos ||
+                         lowered.find("panfork") != std::string::npos;
+        std::string& bucket = hw_driver ? preferred : others;
+        if (!bucket.empty()) bucket += ':';
+        bucket += dir + "/" + name;
+    }
+    closedir(handle);
+    if (preferred.empty()) return others;
+    if (others.empty()) return preferred;
+    return preferred + ":" + others;
+}
+
+// Commit a backend only after it proves it can produce a physical device:
+// a loader that starts but sees no ICD would strand every later call with
+// no way to fall back mid-run.
+static bool backend_yields_device(PFN_vkGetInstanceProcAddr gipa, const char* label) {
+    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "softisp-backend-probe";
+    app.apiVersion = VK_API_VERSION_1_0;
+    VkInstanceCreateInfo info = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    info.pApplicationInfo = &app;
+    auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (create == nullptr) {
+        fprintf(stderr, "[softisp-vulkan] %s probe: no vkCreateInstance\n", label);
+        return false;
+    }
+    VkInstance instance = VK_NULL_HANDLE;
+    VkResult result = create(&info, nullptr, &instance);
+    if (result != VK_SUCCESS || instance == VK_NULL_HANDLE) {
+        fprintf(stderr, "[softisp-vulkan] %s probe: vkCreateInstance -> %d\n", label, result);
+        return false;
+    }
+    uint32_t count = 0;
+    auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        gipa(instance, "vkEnumeratePhysicalDevices"));
+    bool ok =
+        enumerate != nullptr && enumerate(instance, &count, nullptr) == VK_SUCCESS && count > 0;
+    auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"));
+    if (destroy != nullptr) destroy(instance, nullptr);
+    fprintf(stderr, "[softisp-vulkan] %s probe: physical devices=%u\n", label, count);
+    return ok;
+}
+
+static bool probe_mesa_loader() {
+    const char* ours = getenv("SOFTISP_VULKAN_ICD");
+    const char* files = getenv("VK_DRIVER_FILES");
+    if (files == nullptr || files[0] == '\0') files = getenv("VK_ICD_FILENAMES");
+    std::string icds;
+    bool set_env = false;
+    if (ours != nullptr && ours[0] != '\0') {
+        icds = ours;
+        set_env = true;
+    } else if (files != nullptr && files[0] != '\0') {
+        icds = files;
+    } else {
+        icds = scan_mesa_icd_dir();
+        if (icds.empty()) {
+            fprintf(stderr, "[softisp-vulkan] mesa tier: no ICD json found\n");
+            return false;
+        }
+        set_env = true;
+    }
+    if (set_env) {
+        setenv("VK_DRIVER_FILES", icds.c_str(), 1);
+        setenv("VK_ICD_FILENAMES", icds.c_str(), 1);
+    }
+
+    const char* prefix = getenv("PREFIX");
+    std::string prefixed_soname;
+    std::string prefixed_plain;
+    if (prefix != nullptr && prefix[0] != '\0') {
+        prefixed_soname = std::string(prefix) + "/lib/libvulkan.so.1";
+        prefixed_plain = std::string(prefix) + "/lib/libvulkan.so";
+    }
+    const char* override_loader = getenv("SOFTISP_VULKAN_LOADER");
+    struct MesaLoader {
+        const char* path;
+        const char* label;
+    };
+    MesaLoader candidates[4];
+    int count = 0;
+    if (override_loader != nullptr && override_loader[0] != '\0') {
+        candidates[count++] = {override_loader, "override loader"};
+    }
+    if (!prefixed_soname.empty()) candidates[count++] = {prefixed_soname.c_str(), "prefix loader"};
+    if (!prefixed_plain.empty()) candidates[count++] = {prefixed_plain.c_str(), "prefix loader"};
+    candidates[count++] = {"libvulkan.so.1", "loader by name"};
+
+    for (int i = 0; i < count; ++i) {
+        void* handle = dlopen(candidates[i].path, RTLD_NOW | RTLD_LOCAL);
+        if (handle == nullptr) {
+            fprintf(stderr, "[softisp-vulkan] mesa tier: dlopen %s failed: %s\n",
+                    candidates[i].path, dlerror());
+            continue;
+        }
+        auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+            dlsym(handle, "vkGetInstanceProcAddr"));
+        if (gipa == nullptr) {
+            fprintf(stderr, "[softisp-vulkan] mesa tier: %s has no vkGetInstanceProcAddr\n",
+                    candidates[i].path);
+            dlclose(handle);
+            continue;
+        }
+        if (reinterpret_cast<void*>(gipa) == reinterpret_cast<void*>(&vkGetInstanceProcAddr)) {
+            fprintf(stderr, "[softisp-vulkan] mesa tier: %s resolved back to this wrapper, skipping\n",
+                    candidates[i].path);
+            dlclose(handle);
+            continue;
+        }
+        if (!backend_yields_device(gipa, "mesa")) {
+            dlclose(handle);
+            continue;
+        }
+        g_hal_handle = handle;
+        g_hal_gipa = gipa;
+        fprintf(stderr, "[softisp-vulkan] mesa tier ready: %s (ICDs=%s)\n", candidates[i].path,
+                icds.c_str());
+        return true;
+    }
+    if (set_env) {
+        unsetenv("VK_DRIVER_FILES");
+        unsetenv("VK_ICD_FILENAMES");
+    }
+    return false;
+}''')
+lines.append('')
 lines.append(r'''struct HalCandidate {
     const char* path;
     const char* label;
@@ -241,6 +387,10 @@ lines.append(r'''static void init_backend() {
 
     const char* override = getenv("SOFTISP_VULKAN_DRIVER");
     if (override != nullptr && override[0] != '\0' && probe_hal(override, "override")) return;
+
+    // Tier 1: Mesa hwvulkan; tier 2 below is the builtin hwvulkan vendor
+    // driver (HMI HAL modules), tier 3 the framework loader.
+    if (probe_mesa_loader()) return;
 
 #if SOFTISP_VULKAN_VARIANT != SOFTISP_VARIANT_AUTO
 #if SOFTISP_VULKAN_VARIANT == SOFTISP_VARIANT_TURNIP
@@ -486,6 +636,23 @@ static PFN_vkVoidFunction resolve_device(VkDevice device, const char* name) {
     if (g_gdpa == nullptr) ensure_gdpa();
     if (g_gdpa != nullptr && dev != VK_NULL_HANDLE) {
         auto fn = g_gdpa(dev, name);
+        // A device whose apiVersion predates a promoted command's core
+        // version gets a null GDPA answer for the core name even when the
+        // promoting extension is enabled (Adreno reports 1.1 here;
+        // vkGetBufferDeviceAddress is 1.2 core). The loader dispatches the
+        // KHR alias correctly, while the instance-GIPA fallback below hands
+        // back a core-name trampoline whose device dispatch slot was never
+        // populated — calling it branches to 0x0. Only GDPA can validate
+        // the alias, so a disabled extension still resolves to null.
+        if (fn == nullptr && std::strstr(name, "KHR") == nullptr) {
+            std::string alias(name);
+            alias += "KHR";
+            fn = g_gdpa(dev, alias.c_str());
+            if (fn != nullptr && trace_enabled()) {
+                fprintf(stderr, "[softisp-vulkan] resolve %s via %s (gdpa)\n", name,
+                        alias.c_str());
+            }
+        }
         if (fn) {
             if (trace_enabled()) {
                 fprintf(stderr, "[softisp-vulkan] resolve %s -> %p (gdpa)\n", name,
@@ -624,6 +791,14 @@ for name in sorted(funcs):
         # device commands unresolvable (vkCreateFence -> null -> SIGSEGV).
         lines.append('    unregister_instance(instance);')
     elif name == 'vkCreateDevice':
+        lines.append('    if (trace_enabled() && pCreateInfo != nullptr) {')
+        lines.append('        fprintf(stderr, "[softisp-vulkan] vkCreateDevice exts=%u:", pCreateInfo->enabledExtensionCount);')
+        lines.append('        for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) fprintf(stderr, " %s", pCreateInfo->ppEnabledExtensionNames[i]);')
+        lines.append('        fprintf(stderr, "\\n");')
+        lines.append('        for (const VkBaseInStructure* b = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext); b != nullptr; b = b->pNext) {')
+        lines.append('            fprintf(stderr, "[softisp-vulkan] vkCreateDevice pNext sType=%d\\n", (int)b->sType);')
+        lines.append('        }')
+        lines.append('    }')
         lines.append(f'    VkResult rc = fn({call_args});')
         lines.append('    if (rc == VK_SUCCESS && pDevice != nullptr) {')
         lines.append('        register_device(*pDevice);')
@@ -638,6 +813,37 @@ for name in sorted(funcs):
         lines.append(f'    fn({call_args});')
         # Retain g_gdpa for the same reason as vkDestroyInstance.
         lines.append('    unregister_device(device);')
+    elif name == 'vkCreateShaderModule':
+        # Surface the module header under SOFTISP_VK_TRACE (the version word
+        # decides driver acceptance on pre-1.2 devices) and dump the full
+        # module for offline validation when SOFTISP_VK_DUMP_SPV=<dir>.
+        lines.append(f'    VkResult rc = fn({call_args});')
+        lines.append('    if (trace_enabled() && pCreateInfo != nullptr && pCreateInfo->pCode != nullptr && pCreateInfo->codeSize >= 24) {')
+        lines.append('        const uint32_t* hdr = pCreateInfo->pCode;')
+        lines.append('        fprintf(stderr, "[softisp-vulkan] vkCreateShaderModule size=%zu hdr=%08x %08x %08x %08x %08x %08x -> %d\\n",')
+        lines.append('                pCreateInfo->codeSize, hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], rc);')
+        lines.append('        const char* dir = getenv("SOFTISP_VK_DUMP_SPV");')
+        lines.append('        if (dir != nullptr) {')
+        lines.append('            char path[600];')
+        lines.append('            snprintf(path, sizeof(path), "%s/mod_%08x_%zu.spv", dir, hdr[3], pCreateInfo->codeSize);')
+        lines.append('            FILE* f = fopen(path, "wb");')
+        lines.append('            if (f != nullptr) {')
+        lines.append('                fwrite(hdr, 1, pCreateInfo->codeSize, f);')
+        lines.append('                fclose(f);')
+        lines.append('                fprintf(stderr, "[softisp-vulkan] dumped %s\\n", path);')
+        lines.append('            }')
+        lines.append('        }')
+        lines.append('    }')
+        lines.append('    return rc;')
+    elif ret == 'VkResult':
+        # Surface the driver's failure code under SOFTISP_VK_TRACE: wgpu maps
+        # a non-OOM, non-DEVICE_LOST result to a generic "Unexpected error"
+        # that hides which call failed and why.
+        lines.append(f'    VkResult rc = fn({call_args});')
+        lines.append('    if (rc != VK_SUCCESS && trace_enabled()) {')
+        lines.append(f'        fprintf(stderr, "[softisp-vulkan] {name} -> %d\\n", rc);')
+        lines.append('    }')
+        lines.append('    return rc;')
     else:
         lines.append(f'    return fn({call_args});')
     lines.append('}')
