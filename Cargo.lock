@@ -6741,6 +6741,7 @@ dependencies = [
  "cam-ipa",
  "cam-isp",
  "cam-types",
+ "env_logger 0.10.2",
  "libc",
  "log",
  "ndk-sys",

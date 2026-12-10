@@ -40,7 +40,15 @@ direct_vulkan = ["cam-isp/direct_vulkan"]
 # committed in cam-burn, so this adds no ONNX importer or network dependency.
 burn = ["dep:cam-burn"]
 
+# Burn Vulkan backend (cubecl/wgpu over the device's libvulkan). Kept separate
+# from `burn` so the APK does not pull the wgpu stack unless asked; used by the
+# on-device backend benchmark (`tests/bench_engine_backends.rs`).
+burn-vulkan = ["burn", "cam-burn/vulkan"]
+
 # ── APK packaging (cargo-apk2) ───────────────────────────────────────────
+
+[dev-dependencies]
+env_logger = { workspace = true }
 
 [package.metadata.android]
 apk_name = "softisp-camera"
