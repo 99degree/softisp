@@ -214,7 +214,7 @@ Status: `todo` · `doing` · `done` · `dropped`. Update on every boundary chang
 | M17 | Typed ONNX node IR (`Op` enum) instead of `nodes(): Vec<Vec<u8>>` | todo | blocks never touch protobuf bytes |
 | M18 | Consolidate identity-like blocks (`Identity`, `BridgeIdentity`, `Passthrough`, `Stage`) into one block with a role | doing | dead `Passthrough`/`Stage` removed; `BridgeIdentity` still separate |
 | M19 | Collapse the unpack/normalize/CFA head family (7 files) into one parameterised head with a strategy | todo | one head type; bit depth/packing are parameters |
-| M20 | Split `blocks/stats.rs` (6 block types, 1000+ lines) into a `stats/` module | todo | one file per stats block |
+| M20 | Split `blocks/stats.rs` (6 block types, 1000+ lines) into a `stats/` module | done | one file per stats block |
 | M21 | Group `blocks/mod.rs` re-exports by family | done | readable module map; no API break |
 | M22 | Declarative stage catalog keyed by `BlockKind` (C1-C7 in `BLOCK_CATALOG.md`) | todo | catalog chain equals the imperative builder before each cutover |
 
