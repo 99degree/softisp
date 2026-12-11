@@ -96,6 +96,20 @@ tries `vulkan` then `vk0` (some Turnip builds expose only `vk0`). Any failed
 probe closes that HAL and moves to the next candidate; the loader never aborts
 because one driver is unusable.
 
+`SOFTISP_VULKAN_PROBE=1` makes the selected HAL print its Vulkan capabilities
+before the loader commits to it:
+
+```
+[softisp-vulkan] built-in Adreno (app-private) device 0: Adreno (TM) 618
+  api=1.1.128 vendor=0x5143 device=0x6010800 driver=2149539840 buffer_device_address=yes
+```
+
+`api` is the physical device's `apiVersion` (a driver may be Vulkan 1.1 yet
+still advertise `VK_KHR_buffer_device_address`, as the Adreno 618 does), and
+`buffer_device_address` reports that extension. The probe creates and destroys
+a temporary instance, so it is opt-in and off the default path. It is the first
+thing to run when a Vulkan backend fails during device or buffer setup.
+
 ## Scope
 
 This loader implements the full Vulkan 1.0/1.1 core and Android entry-point set
