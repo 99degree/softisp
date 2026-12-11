@@ -58,6 +58,7 @@ lines.append('#include <cstdint>')
 lines.append('#include <cstdio>')
 lines.append('#include <cstdlib>')
 lines.append('#include <cstring>')
+lines.append('#include <vector>')
 lines.append('#include <string>')
 lines.append('#include <mutex>')
 lines.append('')
@@ -186,6 +187,53 @@ static std::string scan_mesa_icd_dir() {
     return preferred + ":" + others;
 }
 
+// Report what a driver actually is before anything commits to it: API
+// version, vendor and whether the storage-buffer extension CubeCL's native
+// Vulkan path needs is present. Version mismatches here are the difference
+// between a clear "unsupported" and a segfault inside ash.
+static void report_physical_devices(PFN_vkGetInstanceProcAddr gipa, VkInstance instance,
+                                    const char* label) {
+    auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        gipa(instance, "vkEnumeratePhysicalDevices"));
+    auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        gipa(instance, "vkGetPhysicalDeviceProperties"));
+    auto enum_ext = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+        gipa(instance, "vkEnumerateDeviceExtensionProperties"));
+    uint32_t count = 0;
+    if (enumerate == nullptr || get_props == nullptr ||
+        enumerate(instance, &count, nullptr) != VK_SUCCESS || count == 0) {
+        return;
+    }
+    VkPhysicalDevice devices[8] = {};
+    uint32_t found = count < 8 ? count : 8;
+    if (enumerate(instance, &found, devices) != VK_SUCCESS) return;
+    for (uint32_t i = 0; i < found; ++i) {
+        VkPhysicalDeviceProperties props;
+        get_props(devices[i], &props);
+        bool has_bda = false;
+        if (enum_ext != nullptr) {
+            uint32_t ext_count = 0;
+            if (enum_ext(devices[i], nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
+                std::vector<VkExtensionProperties> exts(ext_count);
+                if (enum_ext(devices[i], nullptr, &ext_count, exts.data()) == VK_SUCCESS) {
+                    for (const auto& ext : exts) {
+                        if (std::strcmp(ext.extensionName,
+                                        VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0) {
+                            has_bda = true;
+                        }
+                    }
+                }
+            }
+        }
+        fprintf(stderr,
+                "[softisp-vulkan] %s device %u: %s api=%u.%u.%u vendor=0x%04x device=0x%04x "
+                "driver=%u buffer_device_address=%s\n",
+                label, i, props.deviceName, VK_VERSION_MAJOR(props.apiVersion),
+                VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion),
+                props.vendorID, props.deviceID, props.driverVersion, has_bda ? "yes" : "no");
+    }
+}
+
 // Commit a backend only after it proves it can produce a physical device:
 // a loader that starts but sees no ICD would strand every later call with
 // no way to fall back mid-run.
@@ -211,6 +259,7 @@ static bool backend_yields_device(PFN_vkGetInstanceProcAddr gipa, const char* la
         gipa(instance, "vkEnumeratePhysicalDevices"));
     bool ok =
         enumerate != nullptr && enumerate(instance, &count, nullptr) == VK_SUCCESS && count > 0;
+    if (ok) report_physical_devices(gipa, instance, label);
     auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"));
     if (destroy != nullptr) destroy(instance, nullptr);
     fprintf(stderr, "[softisp-vulkan] %s probe: physical devices=%u\n", label, count);
@@ -305,6 +354,23 @@ lines.append(r'''struct HalCandidate {
     const char* label;
 };
 
+// Opt-in (SOFTISP_VULKAN_PROBE=1) capability report for the selected HAL.
+// Kept off the default path so a probe instance cannot disturb startup.
+static void probe_device_capabilities(PFN_vkGetInstanceProcAddr gipa, const char* label) {
+    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "softisp-capability-probe";
+    app.apiVersion = VK_API_VERSION_1_0;
+    VkInstanceCreateInfo info = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    info.pApplicationInfo = &app;
+    auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (create == nullptr) return;
+    VkInstance instance = VK_NULL_HANDLE;
+    if (create(&info, nullptr, &instance) != VK_SUCCESS || instance == VK_NULL_HANDLE) return;
+    report_physical_devices(gipa, instance, label);
+    auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"));
+    if (destroy != nullptr) destroy(instance, nullptr);
+}
+
 static bool probe_hal(const char* path, const char* label) {
     if (path == nullptr || path[0] == '\0') return false;
     void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -363,6 +429,7 @@ static bool probe_hal(const char* path, const char* label) {
         dlclose(handle);
         return false;
     }
+    if (getenv("SOFTISP_VULKAN_PROBE") != nullptr) probe_device_capabilities(gipa, label);
     g_hal_handle = handle;
     g_hal_gipa = gipa;
     fprintf(stderr, "[softisp-vulkan] HAL ready: %s (%s) id=%s\n", path, label, chosen_id);
