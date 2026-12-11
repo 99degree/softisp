@@ -671,6 +671,11 @@ impl PipelineProfile {
         // position (`id_{prev}_{next}`) so a graph dump is readable. That is
         // worth it while building a pipeline and not worth 58% of the node count
         // while running one, so it is a switch rather than a constant.
+        // Interface aliases (`demosaic/frame`, `ccm/frame`, ...) resolve to the
+        // concrete producer, so a fused block can substitute for a primitive
+        // sequence without repointing every downstream consumer by hand.
+        crate::pipeline::GraphComposer::resolve_aliases(&mut blocks);
+
         let staged = blocks.len();
         let blocks = if crate::profile::BRIDGE_IDENTITIES {
             // Debugging aid: keep every position addressable in a graph dump.
