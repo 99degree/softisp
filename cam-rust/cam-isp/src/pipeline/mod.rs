@@ -16,6 +16,7 @@ pub mod fusion_patterns;
 pub mod snapshot;
 pub mod traits;
 pub mod types;
+pub mod validation;
 
 pub use block_kind::BlockKind;
 pub use build::*;
@@ -25,3 +26,4 @@ pub use fusion_patterns::IspFusionPatterns;
 pub use snapshot::PipelineSnapshot;
 pub use traits::*;
 pub use types::*;
+pub use validation::{validate_chain, ChainIssue, ChainIssueKind};

@@ -4,7 +4,7 @@
 //! naming for multiple CCM stages (LSC, CCM, LDCI placeholders).
 
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 use crate::tensor_names;
 
 /// CcmBlock — Color Correction Matrix via per-channel Conv(1×1).
@@ -94,6 +94,9 @@ impl CcmBlock {
 }
 
 impl IspBlock for CcmBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Ccm]
+    }
     fn id(&self) -> &str {
         &self.id
     }

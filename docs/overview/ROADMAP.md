@@ -240,6 +240,31 @@
   blocked while the device is locked (`Background activity launch blocked`
   from Termux).
 
+## Status (2026-12-11) - Block types, chain validation, shared builds
+
+- **`BlockKind` stage tags (cam-isp)**: non-exhaustive enum with
+  `parent()`/`is_a()`, `name()` and `tensor_alias()`; `IspBlock::kinds()`
+  reports every stage a block provides (fused RAW heads, demosaic+ccm,
+  tone+gamma, EE, stats, calibration, ...). Metadata only - behaviour stays on
+  the trait. See `docs/architecture/BLOCK_TYPE_MODEL.md`.
+- **Chain validation safety net**: `pipeline::validate_chain` reports tensors
+  that nothing produces, are not the head input and are not declared runtime
+  inputs, naming the offending block and its kinds; `GraphComposer` logs the
+  report. Burn's input builder also lists graph inputs with no block default.
+- **Shared builds**: `build.sh` + `scripts/build-env.sh` align every local
+  cargo invocation with cargo-apk2 (same triple, target dir, rustflags, NDK
+  env), and `./build.sh test` runs one feature set with `cam-isp/rectifier`.
+  See `docs/build/UNIFIED_BUILD.md`.
+- **Test tiers**: benchmark and 4K tests are ignored by default; the
+  isp-rectifier ONNX targets require `--features onnx-runtime`. Light tier:
+  896 passed, 0 failed, 6 ignored.
+- **Plans**: `BLOCK_TYPE_MODEL.md` (B1-B11), `BLOCK_CATALOG.md` (C1-C7),
+  `MODULARIZATION_PLAN.md` (M1-M22), `PLATFORM_ISOLATION.md`.
+- **Pending**: validate `IspFusionPatterns` against kinds (B7), exhaustive block
+  coverage (B8), catalog implementation (C1-C7), block simplifications
+  (M18-M21), and the `burn_vulkan` runtime test (core builds keep being
+  interrupted by restarts).
+
 ## Status (2026-12-08) — Burn is the primary inference engine
 
 - **Default switched**: `softisp-anw` enables `burn` by default and selects

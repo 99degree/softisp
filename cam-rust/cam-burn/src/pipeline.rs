@@ -153,6 +153,7 @@ impl Inputs {
         }
 
         let mut specs = HashMap::new();
+        let mut unbound = Vec::new();
         for name in input_names {
             if *name == kind.frame_input() {
                 continue;
@@ -164,9 +165,22 @@ impl Inputs {
                     kind.label()
                 ))
             })?;
+            if !defaults.contains_key(&key) {
+                unbound.push(*name);
+            }
             specs.insert(
                 (*name).to_string(),
                 decode_spec(elem_type, &dims, defaults.get(&key))?,
+            );
+        }
+        if !unbound.is_empty() {
+            // Not fatal: the engine binds these per frame. Naming them at build
+            // time is the safety net that turns a later "tensor has no runtime
+            // value" into an actionable list.
+            log::warn!(
+                "Burn {} graph inputs without a block default (must be bound at runtime): {}",
+                kind.label(),
+                unbound.join(", ")
             );
         }
 
