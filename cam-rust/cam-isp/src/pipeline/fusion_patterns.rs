@@ -36,85 +36,100 @@ impl IspFusionPatterns {
     /// Match a sequence of block IDs to a fused block kind.
     /// Returns the fused block's `IspBlock::id()` value (e.g. "isp.unpack_blc")
     /// on exact match, or `None` if no pattern matches.
+    /// Primitive id sequence -> fused MNN op name.
+    ///
+    /// One table instead of a 70-arm `match`: it can be iterated for
+    /// validation and documentation, and there is a single place to add a
+    /// pattern.
+    pub const PATTERNS: &'static [(&'static [&'static str], &'static str)] = &[
+        (&["normalize", "blc50", "unpack_cfa"], "isp.unpack_blc"),
+        (
+            &["normalize", "blc", "unpack_cfa", "cfa"],
+            "isp.unpack_packed",
+        ),
+        (&["normalize", "blc", "unpack_cfa"], "isp.unpack_blc"),
+        (
+            &["normalize", "blc", "cfa", "demosaic_ccm"],
+            "isp.unpack_packed",
+        ),
+        (&["normalize", "blc", "cfa"], "isp.unpack_packed"),
+        (&["normalize", "blc"], "isp.unpack_blc"),
+        (&["normalize", "unpack_cfa"], "isp.unpack_packed"),
+        (&["normalize", "blc50"], "isp.unpack_blc"),
+        (&["blc50", "unpack_cfa"], "isp.unpack_blc"),
+        (&["unpack_cfa", "cfa", "demosaic_ccm"], "isp.unpack_packed"),
+        (&["unpack_cfa", "cfa"], "isp.unpack_packed"),
+        (&["unpack_cfa", "demosaic_ccm"], "isp.unpack_packed"),
+        (&["cfa", "demosaic_ccm"], "isp.demosaic_ccm"),
+        (&["cfa", "demosaic"], "isp.demosaic_a"),
+        (&["cfa", "bilateral"], "isp.demosaic_edge"),
+        (&["bilateral", "ee"], "isp.ee"),
+        (&["sharpen", "bilateral"], "isp.ee"),
+        (&["fcs", "ee"], "isp.ee"),
+        (&["ldci", "ee"], "isp.ee"),
+        (&["ee", "fcs"], "isp.ee"),
+        (&["ee", "ldci"], "isp.ee"),
+        (&["awb", "wb"], "isp.awb"),
+        (&["ae", "wb"], "isp.ae"),
+        (&["ae", "awb"], "isp.ae"),
+        (&["fcs", "tone"], "isp.tone"),
+        (&["ldci", "tone"], "isp.tone"),
+        (&["ee", "tone"], "isp.tone"),
+        (&["vignetting", "lsc"], "isp.lsc"),
+        (&["lsc", "colorspace"], "isp.colorspace"),
+        (&["warp", "gamma"], "isp.gamma"),
+        (&["display", "cfa"], "isp.display"),
+        (&["fcs", "ldci"], "isp.ldci"),
+        (&["fcs", "ldci", "ee"], "isp.ee"),
+        (&["normalize"], "isp.normalize"),
+        (&["blc50"], "isp.unpack_blc"),
+        (&["blc"], "isp.unpack_blc"),
+        (&["unpack_cfa"], "isp.unpack_packed"),
+        (&["cfa"], "isp.pyramid"),
+        (&["cfa", "bayer_wb"], "isp.fcs"),
+        (&["bayer_wb"], "isp.awb"),
+        (&["ccm"], "isp.fcs"),
+        (&["demosaic_ccm"], "isp.demosaic_ccm"),
+        (&["demosaic"], "isp.demosaic_debayer"),
+        (&["demosaic_interp"], "isp.demosaic_interp"),
+        (&["fcs"], "isp.fcs"),
+        (&["ee"], "isp.ee"),
+        (&["ldci"], "isp.ldci"),
+        (&["ldci_a"], "isp.ldci_a"),
+        (&["lsc"], "isp.lsc"),
+        (&["tone"], "isp.tone"),
+        (&["gamma"], "isp.gamma"),
+        (&["vignetting"], "isp.vignetting"),
+        (&["auto_contrast"], "isp.auto_contrast"),
+        (&["bilateral"], "isp.bilateral"),
+        (&["warp"], "isp.warp"),
+        (&["display"], "isp.display"),
+        (&["colorspace"], "isp.colorspace"),
+        (&["saturation"], "isp.fcs"),
+        (&["sharpen"], "isp.ee"),
+        (&["wavelet_denoise"], "isp.demosaic_edge"),
+        (&["pyramid"], "isp.pyramid"),
+        (&["resize"], "isp.interp"),
+        (&["adaptive_downscale"], "isp.interp"),
+        (&["temporal_denoise"], "isp.fcs"),
+        (&["hdr_tone"], "isp.tone"),
+        (&["wb"], "isp.awb"),
+        (&["ae"], "isp.ae"),
+        (&["af_focus"], "isp.af_focus"),
+        (&["calibration"], "isp.calibration"),
+        (&["histogram"], "isp.histogram"),
+        (&["tone_stats"], "isp.tone_stats"),
+        (&["cal_stats"], "isp.calib_stats"),
+    ];
+
+    /// Match a sequence of block IDs to a fused block kind.
+    /// Returns the fused block's `IspBlock::id()` value (e.g. "isp.unpack_blc")
+    /// on exact match, or `None` if no pattern matches.
     pub fn match_fused(block_ids: &[&str]) -> Option<&'static str> {
-        match block_ids {
-            ["normalize", "blc50", "unpack_cfa"] => Some("isp.unpack_blc"),
-            ["normalize", "blc50", "unpack_cfa", "cfa", "demosaic_ccm"] => {
-                Some("isp.unpack_packed")
-            }
-            ["normalize", "blc", "unpack_cfa", "cfa"] => Some("isp.unpack_packed"),
-            ["normalize", "blc", "unpack_cfa"] => Some("isp.unpack_blc"),
-            ["normalize", "blc", "cfa", "demosaic_ccm"] => Some("isp.unpack_packed"),
-            ["normalize", "blc", "cfa"] => Some("isp.unpack_packed"),
-            ["normalize", "blc"] => Some("isp.unpack_blc"),
-            ["normalize", "unpack_cfa"] => Some("isp.unpack_packed"),
-            ["normalize", "blc50"] => Some("isp.unpack_blc"),
-            ["blc50", "unpack_cfa"] => Some("isp.unpack_blc"),
-            ["unpack_cfa", "cfa", "demosaic_ccm"] => Some("isp.unpack_packed"),
-            ["unpack_cfa", "cfa"] => Some("isp.unpack_packed"),
-            ["unpack_cfa", "demosaic_ccm"] => Some("isp.unpack_packed"),
-            ["cfa", "demosaic_ccm"] => Some("isp.demosaic_ccm"),
-            ["cfa", "demosaic"] => Some("isp.demosaic_a"),
-            ["cfa", "bilateral"] => Some("isp.demosaic_edge"),
-            ["bilateral", "ee"] => Some("isp.ee"),
-            ["sharpen", "bilateral"] => Some("isp.ee"),
-            ["fcs", "ee"] => Some("isp.ee"),
-            ["ldci", "ee"] => Some("isp.ee"),
-            ["ee", "fcs"] => Some("isp.ee"),
-            ["ee", "ldci"] => Some("isp.ee"),
-            ["awb", "wb"] => Some("isp.awb"),
-            ["ae", "wb"] => Some("isp.ae"),
-            ["ae", "awb"] => Some("isp.ae"),
-            ["fcs", "tone"] => Some("isp.tone"),
-            ["ldci", "tone"] => Some("isp.tone"),
-            ["ee", "tone"] => Some("isp.tone"),
-            ["vignetting", "lsc"] => Some("isp.lsc"),
-            ["lsc", "colorspace"] => Some("isp.colorspace"),
-            ["warp", "gamma"] => Some("isp.gamma"),
-            ["display", "cfa"] => Some("isp.display"),
-            ["fcs", "ldci"] => Some("isp.ldci"),
-            ["fcs", "ldci", "ee"] => Some("isp.ee"),
-            ["normalize"] => Some("isp.normalize"),
-            ["blc50"] => Some("isp.unpack_blc"),
-            ["blc"] => Some("isp.unpack_blc"),
-            ["unpack_cfa"] => Some("isp.unpack_packed"),
-            ["cfa"] => Some("isp.pyramid"),
-            ["cfa", "bayer_wb"] => Some("isp.fcs"),
-            ["bayer_wb"] => Some("isp.awb"),
-            ["ccm"] => Some("isp.fcs"),
-            ["demosaic_ccm"] => Some("isp.demosaic_ccm"),
-            ["demosaic"] => Some("isp.demosaic_debayer"),
-            ["demosaic_interp"] => Some("isp.demosaic_interp"),
-            ["fcs"] => Some("isp.fcs"),
-            ["ee"] => Some("isp.ee"),
-            ["ldci"] => Some("isp.ldci"),
-            ["ldci_a"] => Some("isp.ldci_a"),
-            ["lsc"] => Some("isp.lsc"),
-            ["tone"] => Some("isp.tone"),
-            ["gamma"] => Some("isp.gamma"),
-            ["vignetting"] => Some("isp.vignetting"),
-            ["auto_contrast"] => Some("isp.auto_contrast"),
-            ["bilateral"] => Some("isp.bilateral"),
-            ["warp"] => Some("isp.warp"),
-            ["display"] => Some("isp.display"),
-            ["colorspace"] => Some("isp.colorspace"),
-            ["saturation"] => Some("isp.fcs"),
-            ["sharpen"] => Some("isp.ee"),
-            ["wavelet_denoise"] => Some("isp.demosaic_edge"),
-            ["pyramid"] => Some("isp.pyramid"),
-            ["resize"] => Some("isp.interp"),
-            ["adaptive_downscale"] => Some("isp.interp"),
-            ["temporal_denoise"] => Some("isp.fcs"),
-            ["hdr_tone"] => Some("isp.tone"),
-            ["wb"] => Some("isp.awb"),
-            ["ae"] => Some("isp.ae"),
-            ["af_focus"] => Some("isp.af_focus"),
-            ["calibration"] => Some("isp.calibration"),
-            ["histogram"] => Some("isp.histogram"),
-            ["tone_stats"] => Some("isp.tone_stats"),
-            ["cal_stats"] => Some("isp.calib_stats"),
-            _ => None,
-        }
+        Self::PATTERNS
+            .iter()
+            .find(|(pattern, _)| *pattern == block_ids)
+            .map(|(_, fused)| *fused)
     }
 
     /// Check if a sequence of block IDs matches any fused pattern.
@@ -122,5 +137,31 @@ impl IspFusionPatterns {
     /// Delegates to `match_fused`.
     pub fn check_fused(block_ids: &[&str]) -> Option<&'static str> {
         Self::match_fused(block_ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns_are_unique_and_non_empty() {
+        let mut seen = std::collections::HashSet::new();
+        for (pattern, fused) in IspFusionPatterns::PATTERNS {
+            assert!(!pattern.is_empty(), "empty pattern for {fused}");
+            assert!(seen.insert(*pattern), "duplicate pattern {pattern:?}");
+            assert!(fused.starts_with("isp."), "unexpected fused op {fused}");
+        }
+    }
+
+    #[test]
+    fn match_fused_agrees_with_the_table() {
+        for (pattern, fused) in IspFusionPatterns::PATTERNS {
+            assert_eq!(IspFusionPatterns::match_fused(pattern), Some(*fused));
+        }
+        assert_eq!(
+            IspFusionPatterns::match_fused(&["not", "a", "pattern"]),
+            None
+        );
     }
 }
