@@ -166,6 +166,22 @@
   next inference even if it is m frames old (n−m, bounded by an
   age/timestamp so guards can reject overly stale values); processing can
   then happen off the inference critical path. Follow up later.
+- **TODO — initial metadata converges too slowly over the first few
+  frames (2026-12-12)**: the startup segment outputs near-black or
+  heavily cast content until the 3A/controller stack settles — device
+  stats show frame 1 at `non-black 0.3–3.3 %` (max already 255),
+  frames ~5 at 48–60 %, and only frames 25–30 reaching 72–82 % with
+  rgb means climbing `[18,26,26]` → `[65,84,80]`; CCT estimates also
+  wander for tens of frames (5478 → 4974 → 4885 in one session). At
+  ~1.1 s/frame (burn_cpu) that is ~30 s of visibly wrong output.
+  First attribute the ramp: **camera-side AE/AWB convergence** vs
+  **controller warm-up** (the burn path starts from
+  `extract_metadata`'s hardcoded `wb=[1,1,1]`, `exposure=0.033`,
+  identity-CCM fallback — see the `extract_metadata` TODO above).
+  Directions once split: seed the running-contract fields from frame
+  1's stats immediately instead of waiting for the EMA/guard loop,
+  and/or run a fast warm-up pass over frame 1's stats before the
+  first presentation; target ≤5 frames to a fit value.
 - **TODO — burn_vulkan performance (wgpu/cubecl)**: `burn_vulkan` is
   the priority perf concern (not `burn_cpu`). Bench on Mesa Turnip
   (direct-harness recipe, see findings doc): **167–178 ms avg** per
