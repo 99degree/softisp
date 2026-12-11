@@ -63,17 +63,26 @@
   94 % of frames + neural WB `[1.09,1,0.83]` vs controller's red
   shaping), camera `ERROR_CAMERA_DEVICE(4)` ~26 s in when the app
   backgrounded → fatal latch → **no recovery** (16 min zombie polling).
-- **TODO — camera fatal-latch recovery**: after `ERROR_CAMERA_DEVICE`
-  the flag latches, the reopened "ready" session never restarts capture,
-  and workers poll forever; test whether surface re-attach (resume)
-  recovers or a restart is required — the WIP diagnostics in
-  `anw/src/app.rs` / `anw/src/camera.rs` target exactly this.
-  **Confirmed recurring (2026-12-11/12)**: error-4 fired in 4 sessions
-  at 13.9 s / 24.1 s / 26.7 s / 33.9 s, always after healthy frames
-  (`last frame presented 5114 ms ago`), each caught by the WIP
-  `on_device_error received error=4` line; every session then zombie-polls
-  (`NNNNN polls with no frame`). It now blocks any long-run observation
-  (see the darken-to-black retest below) — fix this first.
+- **✅ fatal-latch recovery RESOLVED (2026-12-12) — surface re-attach
+  recovers, no restart needed**: error-4 is *background eviction*
+  (screen off → `TerminateWindow` → `render_once` gated off → HAL evicts
+  the camera ~5 s later → latch armed but unconsumed while windowless).
+  On resume the existing path recovers in <200 ms: `InitWindow` →
+  consume latch → `clear_camera` → `ensure_camera` reopen → frames
+  resume (verified on device 16:52:23 UTC: `Opened camera 1 (RAW16)`
+  186 ms after `InitWindow`, non-black 96.5 % at the next stats). The
+  "zombie polling" is simply the screen-off idle state. Full forensics:
+  `docs/build/20261212-camera-error4-recovery.md`. One unexplained
+  observation there: session-2 process died silently 16:27→16:38 (no
+  exit log) — watch for recurrence (cf. SIGBUS-flake TODO below).
+- **TODO — release the camera on `TerminateWindow` (lifecycle hygiene)**:
+  every backgrounding still produces an `ERROR_CAMERA_DEVICE(4)` +
+  `FATAL_CAMERA_ERROR` churn (recovery works, but it is loud and leaves
+  a dead session installed while screen-off). Closing the session in the
+  `TerminateWindow` handler — before the HAL evicts it — would remove
+  the error/latch entirely; on resume `ensure_camera` alone reopens.
+  Needs care: `TerminateWindow` can fire on surface re-creation
+  sequences, so measure the reopen churn on resize/rotation first.
 - **TODO — `sanitize_ccm` guard defects (shared code)**: (a) step 3/4
   can turn a healthy row into the diagonal-only row `[0,0.5,0]` which
   step 6 skips — rowsum-1 invariant lost; `validated_ccm` repairs it for
@@ -103,8 +112,12 @@
   86.4 % and rgb mean rose to `[87,109,96]` through frame 50 (27.7 s),
   but the fatal latch killed the session at 33.9 s (error-4) at ~55
   frames, short of the ~75-frame point where the old session collapsed.
-  **Inconclusive**: re-run once fatal-latch recovery exists; if it
-  reproduces, bisect stats batching vs the u8 decode change.
+  **Inconclusive**: fatal-latch recovery is now proven (see above —
+  resume restores frames in <200 ms), so the only remaining blocker is
+  screen-on time: every session so far dies at ~60–75 frames to the
+  screen timeout, short of the ~75-frame collapse point. Re-run with
+  the screen kept on; if it reproduces, bisect stats batching vs the
+  u8 decode change.
 - **TODO — validate model chroma on real camera frames (device numbers
   2026-12-11)**: on device the neural path (identity CCM + WB
   `[1.09,1,0.83]`) leaves red ~4× deficient (R58 vs G214) while mnn
