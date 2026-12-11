@@ -131,6 +131,36 @@ Rules:
 4. **Subtypes are still metadata.** Dispatch stays on `IspBlock`; the tag set
    never becomes a match that decides behaviour.
 
+## Better way: separate metadata from behaviour
+
+The subtype hierarchy is good for *describing* a block, but it is the wrong
+mechanism for *implementing* algorithm variation. Considered options:
+
+| option | use for | assessment |
+|---|---|---|
+| Tag hierarchy (`BlockKind` + `parent`) | interface metadata | best fit: cheap, serialisable, no behaviour, matches the C-enum intuition |
+| Trait hierarchy (`DemosaicMalvar: Demosaic`) | behaviour | compiler-checked shared code, but 70 traits and `dyn` upcasting make the engine side awkward |
+| Strategy object (`DemosaicBlock { algo: Box<dyn DemosaicAlgo> }`) | behaviour | good when algorithms differ in graph structure; one vtable hop |
+| Algorithm enum parameter (`DemosaicBlock { algo: DemosaicAlgo }`) | behaviour | simplest when algorithms differ only in kernels/params; no vtable |
+| Generic block (`DemosaicBlock<A: DemosaicAlgo>`) | behaviour | zero-cost but a new monomorphised type per algorithm; awkward behind `dyn IspBlock` |
+
+Recommendation:
+
+1. **Keep the tag hierarchy for metadata only** - `kinds()`, tensor aliases,
+   fusion-pattern validation, diagnostics. A block reports the interface and
+   optional specialisation; nothing dispatches on it.
+2. **Use a strategy (trait object or enum) for the algorithm**, owned by the
+   general block. Shared Bayer/CFA/parameter/metadata handling stays in the
+   `Demosaic` block; the strategy supplies the kernel and algorithm-specific
+   nodes.
+3. **Represent the hierarchy as a bitmask** when the tag list grows:
+   `BlockKind` carries a `u64` mask including its ancestors, so
+   `is_a(other)` is `self.mask & other.bit != 0` with no parent-table walk.
+
+That gives the user's model its descriptive power (a demosaic chain "looks
+like" a general demosaic block plus a subfunction) without turning the enum
+into a behavioural god type or multiplying block types per algorithm.
+
 ## How it connects the existing pieces
 
 ```
@@ -178,7 +208,8 @@ primitive pattern's kinds. That turns an ad-hoc table into a checked invariant.
 | B7 | Validate `IspFusionPatterns` against `kinds()` | todo | invariant 1; invalid pattern fails a test |
 | B8 | Tag remaining blocks; make the list exhaustive via a test | todo | every block either tagged or explicitly exempt |
 | B9 | Optional `BlockKindSet` bitset if set operations become hot | todo | profile first |
-| B10 | Move shared demosaic param/metadata handling onto the `Demosaic` interface, algorithm specifics onto subtypes | todo | no duplicated bayer/CFA handling across demosaic blocks |
+| B10 | Extract shared demosaic param/metadata handling into the general block; algorithm specifics into a strategy | todo | no duplicated bayer/CFA handling across demosaic blocks |
+| B11 | Evaluate the algorithm strategy as a trait object vs an enum for each family (demosaic, tone, ee) | todo | one documented choice per family |
 
 All of B1-B8 are metadata additions: the ONNX graph and runtime behaviour must
 not change. Verify with `./build.sh test` plus the graph-composition tests.
