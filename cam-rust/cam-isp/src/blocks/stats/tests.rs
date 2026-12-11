@@ -1,0 +1,128 @@
+use super::*;
+use crate::blocks::DemosaicCcmBlock;
+use crate::pipeline::GraphComposer;
+
+// ── ZoneStatsBlock ──
+#[test]
+fn test_zone_kernels_exact() {
+    // 1920×1080, 6×8 zones → divides evenly
+    let b = ZoneStatsBlock::new(6, 8).with_concrete_dims(1080, 1920);
+    assert_eq!(b.kernel_h(), 180, "1080/6 = 180");
+    assert_eq!(b.kernel_w(), 240, "1920/8 = 240");
+}
+
+#[test]
+fn test_zone_kernels_remainder() {
+    // 1900×1088, 6×8 zones → non-divisible, tests ceil
+    let b = ZoneStatsBlock::new(6, 8).with_concrete_dims(1088, 1900);
+    assert_eq!(b.kernel_h(), 182, "ceil(1088/6) = ceil(181.3) = 182");
+    assert_eq!(b.kernel_w(), 238, "ceil(1900/8) = ceil(237.5) = 238");
+}
+
+#[test]
+fn test_zone_kernels_portrait() {
+    // Portrait 1080×1920, 6×8 zones
+    let b = ZoneStatsBlock::new(6, 8).with_concrete_dims(1920, 1080);
+    assert_eq!(b.kernel_h(), 320, "ceil(1920/6) = 320");
+    assert_eq!(b.kernel_w(), 135, "ceil(1080/8) = 135");
+}
+
+#[test]
+fn test_zone_kernels_odd() {
+    // Unusual 1001×1001, 4×4 zones
+    let b = ZoneStatsBlock::new(4, 4).with_concrete_dims(1001, 1001);
+    assert_eq!(b.kernel_h(), 251, "ceil(1001/4) = 251");
+    assert_eq!(b.kernel_w(), 251, "ceil(1001/4) = 251");
+}
+
+#[test]
+fn test_zone_stats_pipeline() {
+    let mut blocks: Vec<Box<dyn IspBlock>> = vec![
+        Box::new(crate::blocks::RawInputBlock::new().with_concrete_dims(48, 64)),
+        Box::new(crate::blocks::NormalizeBlock::new()),
+        Box::new(crate::blocks::CfaBlock::new().with_concrete_dims(48, 64)),
+        Box::new(crate::blocks::BlcBlock::new()),
+        Box::new(crate::blocks::BayerWbBlock::new()),
+        Box::new(DemosaicCcmBlock::new(2).with_concrete_dims(24, 32)),
+        Box::new(ZoneStatsBlock::new(2, 2).with_concrete_dims(24, 32)),
+    ];
+    GraphComposer::wire_blocks(&mut blocks);
+    let refs: Vec<&dyn IspBlock> = blocks.iter().map(|b| b.as_ref()).collect();
+    assert!(GraphComposer::compose_from_vec(&refs, &[], 16).is_ok());
+}
+
+// ── ChannelMeansBlock ──
+#[test]
+fn test_channel_means_nodes() {
+    assert_eq!(ChannelMeansBlock::new().nodes().len(), 1);
+}
+
+#[test]
+fn test_channel_means_pipeline() {
+    let mut blocks: Vec<Box<dyn IspBlock>> = vec![
+        Box::new(crate::blocks::RawInputBlock::new().with_concrete_dims(48, 64)),
+        Box::new(crate::blocks::NormalizeBlock::new()),
+        Box::new(crate::blocks::CfaBlock::new().with_concrete_dims(48, 64)),
+        Box::new(crate::blocks::BlcBlock::new()),
+        Box::new(crate::blocks::DemosaicCcmBlock::new(2).with_concrete_dims(24, 32)),
+        Box::new(ChannelMeansBlock::new()),
+    ];
+    GraphComposer::wire_blocks(&mut blocks);
+    let refs: Vec<&dyn IspBlock> = blocks.iter().map(|b| b.as_ref()).collect();
+    assert!(GraphComposer::compose_from_vec(&refs, &[], 16).is_ok());
+}
+
+// ── ToneStatsBlock ──
+#[test]
+fn test_tone_stats_nodes() {
+    let nodes = ToneStatsBlock::new().nodes();
+    assert_eq!(
+        nodes.len(),
+        10,
+        "ToneStats: luma+mean+min+max+clip+shadow+px+concat=10"
+    );
+}
+
+#[test]
+fn test_tone_stats_pipeline() {
+    let mut blocks: Vec<Box<dyn IspBlock>> = vec![
+        Box::new(crate::blocks::RawInputBlock::new().with_concrete_dims(48, 64)),
+        Box::new(crate::blocks::NormalizeBlock::new()),
+        Box::new(crate::blocks::DemosaicCcmBlock::new(2).with_concrete_dims(24, 32)),
+        Box::new(ToneStatsBlock::new()),
+    ];
+    GraphComposer::wire_blocks(&mut blocks);
+    let refs: Vec<&dyn IspBlock> = blocks.iter().map(|b| b.as_ref()).collect();
+    assert!(GraphComposer::compose_from_vec(&refs, &[], 16).is_ok());
+}
+
+// ── CoarseHistogramBlock ──
+#[test]
+fn test_histogram_nodes() {
+    let b = CoarseHistogramBlock::new(8);
+    // 1 (luma) + 2 (first+last bins) + 3*(n-2) (inner) + n (reduce) + 1 (concat) = 4n - 2
+    assert_eq!(b.nodes().len(), (4 * b.num_bins - 2) as usize);
+}
+
+#[test]
+fn test_histogram_initializers() {
+    let b = CoarseHistogramBlock::new(16);
+    // luma_w + luma_b + (num_bins+1) edges + axis = 4 + 16
+    assert_eq!(
+        b.extra_input_defaults().len(),
+        2 + (b.num_bins + 1) as usize + 1
+    );
+}
+
+#[test]
+fn test_histogram_pipeline() {
+    let mut blocks: Vec<Box<dyn IspBlock>> = vec![
+        Box::new(crate::blocks::RawInputBlock::new().with_concrete_dims(8, 8)),
+        Box::new(crate::blocks::NormalizeBlock::new()),
+        Box::new(crate::blocks::DemosaicCcmBlock::new(2).with_concrete_dims(4, 4)),
+        Box::new(CoarseHistogramBlock::new(4)),
+    ];
+    GraphComposer::wire_blocks(&mut blocks);
+    let refs: Vec<&dyn IspBlock> = blocks.iter().map(|b| b.as_ref()).collect();
+    assert!(GraphComposer::compose_from_vec(&refs, &[], 16).is_ok());
+}
