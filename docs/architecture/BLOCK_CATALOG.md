@@ -113,6 +113,38 @@ are *not* selected are intentional:
 The catalog makes these choices explicit data instead of comments, and a test
 can assert the gap set so an accidental regression is visible.
 
+## Fused statistics
+
+The MNN opset already names fused statistics ops (`source/core/IspOpsetValidate.hpp`):
+
+| op | shader status | contract |
+|---|---|---|
+| `isp.histogram` | real | planar RGB in, `uint[]` out, `nBins` uniform, atomic accumulation |
+| `isp.calib_stats` | real | 1-plane in, scalar out, op = SUM/MEAN/MAX/MIN |
+| `isp.zone_stats` | placeholder (copies planes) | not usable yet |
+| `isp.tone_stats` | placeholder (copies planes) | not usable yet |
+| `isp.stats` | placeholder (copies planes) | not usable yet |
+
+Our individual blocks have different contracts: `CoarseHistogramBlock` emits
+16 float bins (the controller consumes 16), the MNN shader accumulates into
+`nBins` integer bins; `CalibrationBlock` returns several quad statistics, the
+shader returns one scalar. So a fused stats block cannot simply swap the
+primitive nodes for fused ops.
+
+Plan:
+
+- **S1** Keep the individual blocks as the reference path and the CPU
+  behaviour (done: `blocks/stats/` module).
+- **S2** Add a `FusedStatsBlock` that owns the stats sub-blocks and, in
+  `Primitive` mode, emits exactly their nodes (graph-identical wrapper).
+- **S3** In `MnnIspMin` mode, emit the MNN fused ops only where the shader
+  contract matches after alignment: `isp.histogram` once the controller
+  accepts its bin count/type, `isp.calib_stats` for the reduction outputs.
+- **S4** Leave `zone_stats`, `tone_stats` and `stats` primitive until the MNN
+  shaders implement them.
+- **S5** Verify each fused op against the primitive output on device before
+  enabling it in a profile.
+
 ## Plan
 
 | ID | Item | Status | Acceptance |
