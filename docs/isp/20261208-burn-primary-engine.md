@@ -185,8 +185,6 @@ Still different from MNN:
 
 ## Verification
 
-## Verification
-
 - `cargo fmt --all -- --check`
 - `cargo clippy -p cam-burn --lib -- -D warnings`
 - `cargo clippy -p cam-isp --lib --features rectifier -- -D warnings`
