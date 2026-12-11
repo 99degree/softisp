@@ -1,6 +1,6 @@
 //! Burn-backed ISP engine.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Instant;
 
@@ -23,6 +23,16 @@ use crate::pipeline::{BurnPipeline, PipelineOutput};
 /// opts into Burn wants the Burn path to be the one auto-selection returns.
 /// Registration stays feature-gated, so MNN-only builds are unaffected.
 const BURN_PRIORITY: i32 = 100;
+
+/// `SOFTISP_BURN_RECTIFIER_STRIDE` — frame cadence for the neural rectifier
+/// (`predict`'s `features + infer`). Values `< 1` fall back to 1 (every frame).
+fn rectifier_stride_from_env() -> usize {
+    std::env::var("SOFTISP_BURN_RECTIFIER_STRIDE")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BurnBackend {
@@ -82,6 +92,13 @@ pub struct BurnEngine {
     /// and rectifier inference (GPU dispatch + synchronous readbacks).
     predict_features_ns: AtomicU64,
     predict_infer_ns: AtomicU64,
+    /// Run the full `features + infer` only every `rectifier_stride`-th
+    /// frame (see `predict`); the cached raw output is reused in between.
+    rectifier_stride: AtomicUsize,
+    /// Monotonic frame counter driving the stride cadence.
+    rectifier_frame: AtomicUsize,
+    /// Raw (pre-gatekeeper) rectifier output from the last actual inference.
+    cached_rectifier: Mutex<Option<RectifierOutput>>,
 }
 
 impl BurnEngine {
@@ -95,11 +112,22 @@ impl BurnEngine {
             stats_enabled: true,
             predict_features_ns: AtomicU64::new(0),
             predict_infer_ns: AtomicU64::new(0),
+            rectifier_stride: AtomicUsize::new(rectifier_stride_from_env()),
+            rectifier_frame: AtomicUsize::new(0),
+            cached_rectifier: Mutex::new(None),
         }
     }
 
     pub fn backend(&self) -> BurnBackend {
         self.backend
+    }
+
+    /// Run the expensive `features + infer` only every `n`-th frame,
+    /// reusing the cached rectifier output in between (the per-frame
+    /// `sanitize_ccm`/`guard_awb_gains` gatekeepers still run every frame).
+    /// `n = 1` (default) runs it every frame.
+    pub fn set_rectifier_stride(&self, n: usize) {
+        self.rectifier_stride.store(n.max(1), Ordering::Relaxed);
     }
 
     /// Use an externally owned 3A controller shared with the other worker.
@@ -113,26 +141,55 @@ impl BurnEngine {
     }
 
     fn predict(&self, params: &ProcessParams<'_>) -> IspResult<RectifierOutput> {
-        let model = self
-            .model
-            .as_ref()
-            .ok_or_else(|| IspError::Config("Burn model is not built".into()))?;
         let controller = self
             .controller
             .lock()
             .map_err(|_| IspError::Config("Burn controller mutex poisoned".into()))?;
-        let features_started = Instant::now();
-        let features = RectifierFeatures::from_frame(params, &controller);
-        self.predict_features_ns.store(
-            features_started.elapsed().as_nanos() as u64,
-            Ordering::Relaxed,
-        );
-        let infer_started = Instant::now();
-        let mut output = model.infer(&features).map_err(to_isp_error)?;
-        self.predict_infer_ns
-            .store(infer_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        // Last gatekeeper: the neural CCM must pass sanitize_ccm — the same
-        // goalkeeper the IspController path applies — before it becomes params.
+
+        // Cadence: run the expensive features+infer only every stride-th
+        // frame (and always the first), reusing the cached raw output in
+        // between. The gatekeepers at the bottom still run every frame.
+        let stride = self.rectifier_stride.load(Ordering::Relaxed).max(1);
+        let frame_idx = self.rectifier_frame.fetch_add(1, Ordering::Relaxed);
+        let cached = *self
+            .cached_rectifier
+            .lock()
+            .map_err(|_| IspError::Config("Burn rectifier cache poisoned".into()))?;
+        let run_infer = stride == 1 || frame_idx.is_multiple_of(stride) || cached.is_none();
+
+        let raw = if run_infer {
+            let model = self
+                .model
+                .as_ref()
+                .ok_or_else(|| IspError::Config("Burn model is not built".into()))?;
+            let features_started = Instant::now();
+            let features = RectifierFeatures::from_frame(params, &controller);
+            self.predict_features_ns.store(
+                features_started.elapsed().as_nanos() as u64,
+                Ordering::Relaxed,
+            );
+            let infer_started = Instant::now();
+            let output = model.infer(&features).map_err(to_isp_error)?;
+            self.predict_infer_ns
+                .store(infer_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            *self
+                .cached_rectifier
+                .lock()
+                .map_err(|_| IspError::Config("Burn rectifier cache poisoned".into()))? =
+                Some(output);
+            output
+        } else {
+            // Non-infer frame: skip both feature extraction and the GPU
+            // rectifier; reuse the last raw prediction.
+            self.predict_features_ns.store(0, Ordering::Relaxed);
+            self.predict_infer_ns.store(0, Ordering::Relaxed);
+            cached.expect("rectifier cadence cache present when run_infer is false")
+        };
+
+        // Last gatekeeper (every frame, fresh CCT): the neural CCM must pass
+        // sanitize_ccm — the same goalkeeper the IspController path applies —
+        // before it becomes params.
+        let mut output = raw;
         cam_isp::ccm_engine::sanitize_ccm(
             &mut output.ccm,
             controller.estimated_cct.unwrap_or(5500),
@@ -422,6 +479,12 @@ impl IspEngine for BurnEngine {
         };
         self.pipeline = Some(pipeline);
         self.model = Some(IspRectifier::new(config));
+        // A rebuilt model invalidates any cached rectifier prediction.
+        *self
+            .cached_rectifier
+            .lock()
+            .map_err(|_| IspError::Config("Burn rectifier cache poisoned".into()))? = None;
+        self.rectifier_frame.store(0, Ordering::Relaxed);
         self.loaded = true;
         Ok(())
     }

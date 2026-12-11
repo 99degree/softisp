@@ -889,6 +889,69 @@ finding is *why* the 4× payload cut only bought ~5 ms:
   ROADMAP TODO), as does keeping the payload small for 4K (99.5 →
   24.9 MB), which is why the fix stays.
 
+### Seventh round: rectifier cadence (skip the per-frame neural predict)
+
+**Where the rectifier's ~40 ms goes on Vulkan** (from the `burn phases`
+`up/fwd/first/rest` breakdown in `.tmp/bench_vulkan_gpuquant.log`,
+steady-state lines):
+
+| sub-phase | ms | meaning |
+|---|---|---|
+| `up` (upload) | 0.4 | histogram `[1,256]` + metadata `[1,52]` → device |
+| `fwd` (enqueue) | **27.4** | lazy graph build + wgpu dispatch (`model.forward`) |
+| `first` (readback) | **12.5** | GPU executes the graph + the single sync round trip |
+| **total** | **~40** | plus `features` **12.3** (CPU) ⇒ `predict` ≈ **52 ms** |
+
+Two structural facts drive the lever:
+
+1. **The predict is inherently on the critical path in a sequential
+   loop.** `features_N` needs `params_N`, which does not exist until frame
+   N arrives; `run_N` needs `predicted_N`. So the ~52 ms cannot be
+   prefetched behind the previous frame's `run`/`update` — there is no
+   overlap window (this is why the "metadata n−m off critical path" lever
+   is an *app-level lock-contention* fix, not a bench win: in the bench
+   the stats are always ready and the gap is pure work, not waiting).
+2. **The neural rectifier output (wb/ccm/tone/zoom) varies slowly** —
+   the per-frame gatekeepers (`sanitize_ccm`, `guard_awb_gains`) and the
+   controller's running-contract already smooth it. Running the full
+   `features + infer` on only every `K`-th frame and reusing the cached
+   `RectifierOutput` in between removes `52·(1 − 1/K)` ms from every
+   non-infer frame while re-applying the cheap guards each frame.
+
+**Implementation** (`cam-burn/src/engine.rs`): `rectifier_stride`
+(env `SOFTISP_BURN_RECTIFIER_STRIDE`, default 1 = current behaviour)
+gates `predict()`; frame 0 and every `K`-th frame run `features + infer`
+and store the raw `RectifierOutput` (a `Copy` type) in `cached_rectifier`;
+the other frames return the cache immediately (features + infer both
+skipped, `predict_features_ns`/`predict_infer_ns` logged as 0). The
+`sanitize_ccm` + `guard_awb_gains` tail runs **every** frame with the
+fresh `estimated_cct`, so the gatekeepers stay per-frame; only the
+expensive GPU rectifier is amortised. The cache is cleared in `build()`
+when the model is rebuilt.
+
+Expected win at `K=2`: predict 52 → ~26 ms avg ⇒ `burn_vulkan` 167.75 →
+~141 ms; at `K=4` ⇒ ~128 ms.
+
+**Measured** (`.tmp/bench_stride{1,2,4}.log`, exit 0, non-black; within-run
+delta vs the stride-independent `mnn_vulkan` row, which normalises the
+run-to-run/thermal noise — absolute ms ran high this session, mnn 107–126
+vs the earlier 91, because mnn is untouched by this change):
+
+| stride | burn_vulkan avg | mnn avg | delta | ratio |
+|---|---|---|---|---|
+| 1 (baseline) | 224.36 | 126.23 | **+98** | 1.78× |
+| **2** | **177.07** | 106.89 | **+70** | 1.66× |
+| 4 | 188.72 | 112.19 | +77 | 1.68× |
+
+The phase logs confirm the mechanism: skip frames log
+`predict 0.1 ms [features 0.0 + rectifier 0.0]` while run frames do the
+full work. Stride 2 closes ~28 ms of the gap (matching the ~52 ms predict
+skipped every other frame) and is the measured optimum — stride 4 is
+within noise of stride 2 but costs more quality. **Stride 2 is the
+recommended default**; the shipped default stays 1 (bit-identical to
+before) with `SOFTISP_BURN_RECTIFIER_STRIDE=2` opting in, so flipping the
+default is a deliberate, separately-tested decision.
+
 ## Verdict
 
 1. **Does `burn_vulkan` build and run on the device?** Yes — after the
