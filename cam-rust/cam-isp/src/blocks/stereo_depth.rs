@@ -18,6 +18,7 @@
 //! For real-time performance, this should be replaced with a GPU shader.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// StereoDepthBlock — SAD block-matching stereo disparity.
@@ -70,6 +71,9 @@ impl StereoDepthBlock {
 }
 
 impl IspBlock for StereoDepthBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Depth]
+    }
     fn id(&self) -> &str {
         &self.id
     }

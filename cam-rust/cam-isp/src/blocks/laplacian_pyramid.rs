@@ -18,6 +18,7 @@
 //!   - Level N (residual): low-frequency Gaussian at smallest resolution
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// LaplacianPyramidBlock — multi-scale Laplacian pyramid decomposition.
@@ -59,6 +60,9 @@ impl LaplacianPyramidBlock {
 }
 
 impl IspBlock for LaplacianPyramidBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Pyramid]
+    }
     fn id(&self) -> &str {
         &self.id
     }

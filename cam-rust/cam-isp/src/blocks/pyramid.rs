@@ -9,6 +9,7 @@
 //! in the DeshakeEngine, enabling faster motion estimation.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 #[derive(Debug)]
@@ -39,6 +40,9 @@ impl PyramidBlock {
 }
 
 impl IspBlock for PyramidBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Pyramid]
+    }
     fn id(&self) -> &str {
         &self.id
     }

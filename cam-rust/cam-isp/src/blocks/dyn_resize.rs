@@ -11,6 +11,7 @@
 //! MNN's hot_swap_const_buffer() API.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// DynResizeBlock — dynamic resolution scaling with hot-swappable params.
@@ -67,6 +68,9 @@ impl DynResizeBlock {
 }
 
 impl IspBlock for DynResizeBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Resize]
+    }
     fn id(&self) -> &str {
         &self.id
     }

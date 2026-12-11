@@ -11,6 +11,7 @@
 //! A full Bayer unpack would produce 4 channels (R, Gr, Gb, B) with proper rearrangement.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 #[derive(Debug)]
@@ -37,6 +38,9 @@ impl UnpackBayerToFp16Block {
 }
 
 impl IspBlock for UnpackBayerToFp16Block {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Unpack]
+    }
     fn id(&self) -> &str {
         &self.id
     }

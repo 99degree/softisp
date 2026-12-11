@@ -14,6 +14,7 @@
 //! relative to G (reference channel).
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// ChromaticAberrationBlock — corrects lateral chromatic aberration.
@@ -109,6 +110,9 @@ impl ChromaticAberrationBlock {
 }
 
 impl IspBlock for ChromaticAberrationBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::ChromaticAberration]
+    }
     fn id(&self) -> &str {
         &self.id
     }

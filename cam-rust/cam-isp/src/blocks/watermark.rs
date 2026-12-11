@@ -13,6 +13,7 @@
 //! For image watermarks, a PNG is loaded and resized to fit.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// WatermarkBlock — overlay text or image watermark.
@@ -60,6 +61,9 @@ impl WatermarkBlock {
 }
 
 impl IspBlock for WatermarkBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Watermark]
+    }
     fn id(&self) -> &str {
         &self.id
     }

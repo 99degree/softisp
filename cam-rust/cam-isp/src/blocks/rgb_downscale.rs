@@ -14,7 +14,7 @@
 //! stay on the primitive form. `with_aspect_mode` enforces that.
 
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 
 /// RGB downscale, fused as `isp.downscale`.
 #[derive(Debug)]
@@ -73,6 +73,9 @@ impl RgbDownscaleBlock {
 }
 
 impl IspBlock for RgbDownscaleBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Downscale]
+    }
     fn id(&self) -> &str {
         &self.id
     }

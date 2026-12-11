@@ -23,6 +23,7 @@
 //! ```
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Generates a YUV input block variant.
@@ -80,6 +81,9 @@ macro_rules! impl_yuv_input_block {
         }
 
         impl IspBlock for $struct {
+            fn kinds(&self) -> &'static [BlockKind] {
+                &[BlockKind::YuvInput]
+            }
             #[inline]
             fn id(&self) -> &str {
                 &self.id

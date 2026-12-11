@@ -17,6 +17,7 @@
 //!   - Be in NCHW format: `[1, C, H, W]`
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 use std::path::{Path, PathBuf};
 
@@ -80,6 +81,9 @@ impl PluginBlock {
 }
 
 impl IspBlock for PluginBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Plugin]
+    }
     fn id(&self) -> &str {
         &self.id
     }

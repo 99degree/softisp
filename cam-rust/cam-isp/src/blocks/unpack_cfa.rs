@@ -18,6 +18,7 @@
 //! into a single ONNX graph / MNN session. Avoids full-resolution interleave.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +150,9 @@ impl UnpackCfaBlock {
 }
 
 impl IspBlock for UnpackCfaBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Unpack, BlockKind::Cfa]
+    }
     fn id(&self) -> &str {
         &self.id
     }

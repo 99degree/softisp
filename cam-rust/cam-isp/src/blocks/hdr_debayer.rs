@@ -14,6 +14,7 @@
 //! short and long exposures (e.g., 4.0 means 2 stops difference).
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// HdrDebayerBlock — multi-exposure HDR Bayer merge.
@@ -63,6 +64,9 @@ impl HdrDebayerBlock {
 }
 
 impl IspBlock for HdrDebayerBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Demosaic]
+    }
     fn id(&self) -> &str {
         &self.id
     }
