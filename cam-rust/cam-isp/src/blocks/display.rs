@@ -714,12 +714,30 @@ impl IspBlock for DisplayBlock {
                     (255.0f32).to_ne_bytes().to_vec(),
                 ));
                 if self.can_pack_two_pixels() && self.in_h.is_some() && self.in_w.is_some() {
+                    // Two pixels per INT32 word, laid out the way the fused
+                    // `isp.display_uint32_bgra` shader and burn's `decode_rgb`
+                    // lay out BGRA: `word = R0<<16 | G0<<8 | B1` with the
+                    // [0,1] planes scaled to bytes (255×). R0/G0 come from the
+                    // even column, B1 from the odd one — the conv's 1×2 kernel
+                    // with stride 2 reads exactly those taps. Byte 3 stays 0:
+                    // the graph casts f32→INT32, so an alpha of 255 at bits
+                    // 31:24 would push every word past i32::MAX and the cast
+                    // is undefined there.
                     defaults.push((
                         format!("{}/pack_pair_w", ns).to_string(),
-                        [256.0f32, 0.0, 1.0, 0.0, 0.0, 16777216.0, 0.0, 16777216.0]
-                            .iter()
-                            .flat_map(|v| v.to_ne_bytes())
-                            .collect::<Vec<u8>>(),
+                        [
+                            255.0f32 * 65_536.0,
+                            0.0,
+                            255.0 * 256.0,
+                            0.0,
+                            0.0,
+                            255.0,
+                            0.0,
+                            0.0,
+                        ]
+                        .iter()
+                        .flat_map(|v| v.to_ne_bytes())
+                        .collect::<Vec<u8>>(),
                     ));
                     defaults.push((
                         format!("{}/pack_pair_b", ns).to_string(),

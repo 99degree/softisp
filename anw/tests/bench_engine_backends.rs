@@ -125,6 +125,43 @@ fn bench(
         panic!("{backend}: engine returned neither host nor float pixels");
     };
     let sum: u64 = pixels.iter().map(|&v| u64::from(v)).sum();
+    if pixels.len() >= 32 {
+        let hex: Vec<String> = pixels[..16].iter().map(|b| format!("{b:02x}")).collect();
+        println!(
+            "[bench] {backend}: {} bytes, first bytes {}",
+            pixels.len(),
+            hex.join(" ")
+        );
+    }
+    println!(
+        "[bench] {backend}: frame {}x{}, aux={}, float_data={}",
+        last.width,
+        last.height,
+        last.aux.is_some(),
+        last.float_data
+            .as_ref()
+            .map(|f| f.len())
+            .unwrap_or_default()
+    );
+    if let Some(tone) = last.aux.as_ref().and_then(|a| a.tone_stats) {
+        println!(
+            "[bench] {backend}: tone stats [mean, min, max] = [{:.4}, {:.4}, {:.4}]",
+            tone[0], tone[1], tone[2]
+        );
+    } else {
+        println!("[bench] {backend}: tone stats unavailable");
+    }
+    if let Some(means) = last.aux.as_ref().and_then(|a| a.channel_means) {
+        println!(
+            "[bench] {backend}: channel means [{:.4}, {:.4}, {:.4}]",
+            means[0], means[1], means[2]
+        );
+    }
+    if std::env::var_os("SOFTISP_BENCH_DUMP").is_some() {
+        let path = format!(".tmp/bench_{backend}.packed");
+        std::fs::write(&path, pixels).expect("dump packed output");
+        println!("[bench] {backend}: dumped {} bytes to {path}", pixels.len());
+    }
     Row {
         backend,
         build_ms,
@@ -171,7 +208,12 @@ fn bench_backends() {
 
     println!("[bench] synthesizing {WIDTH}x{HEIGHT} RAW16 frame...");
     let raw = synth_raw16();
-    let params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+    let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+    // `ProcessParams::new` defaults to `Bgra`, but the LITE profile builds its
+    // DisplayBlock as `PackedRgb` — burn decodes with `params.output_format`
+    // while mnn follows the graph, so leaving the default makes the two rows
+    // different byte layouts that cannot be compared by `mean`.
+    params.output_format = cam_isp::engine::OutputFormat::PackedRgb;
     println!("[bench] frame ready, starting backends");
     let mut rows: Vec<Row> = Vec::new();
 

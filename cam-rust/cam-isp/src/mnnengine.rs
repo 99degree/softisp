@@ -193,6 +193,14 @@ static CCM_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
 /// blaming the display shader for every upstream loss.
 static STAGE_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the first frame's display words are decoded.
+///
+/// A non-black guard only proves the output is not all zero. The pack Conv
+/// writes INT32 words whose byte layout encodes the pixel channels, so
+/// printing the first few decoded words distinguishes a correct pack from a
+/// merely non-zero one — and from a buffer that holds some other tensor.
+static OUTPUT_WORDS_REPORTED: AtomicBool = AtomicBool::new(false);
+
 /// Set once the frame input's device-memory binding is reported.
 ///
 /// The run helpers skip the host upload when the input tensor is
@@ -2020,7 +2028,7 @@ impl IspEngine for MnnEngine {
             use crate::mnn_converter::{convert_onnx_buffer, MnnConvertOptions};
             use std::path::Path;
 
-            let mut fused_requires_fp32 = false;
+            let mut fp32_required = false;
             #[allow(clippy::type_complexity)]
             let mnn_result: (Vec<u8>, Option<Vec<(String, Vec<u8>)>>) = match &self.model_path {
                 Some(p) => {
@@ -2100,7 +2108,7 @@ impl IspEngine for MnnEngine {
                             );
                             self.fp16_storage = false;
                         }
-                        fused_requires_fp32 = true;
+                        fp32_required = true;
                     }
 
                     // Record whether the chain has fused display ops for output decoding.
@@ -2113,6 +2121,53 @@ impl IspEngine for MnnEngine {
                     let mut block_defaults: Vec<(String, Vec<u8>)> = Vec::new();
                     for b in &all {
                         block_defaults.extend(b.extra_input_defaults());
+                    }
+
+                    // ── fp16 cannot hold every graph input ──
+                    //
+                    // The primitive PackedRgb pack Conv carries `255×2^16`
+                    // weights (`DisplayBlock/pack_pair_w` = 16711680) and the
+                    // legacy per-pixel pack `2^16` (65536) — both above the
+                    // fp16 maximum of 65504. `VulkanBackend::getTensorSize`
+                    // stores every float tensor at two bytes per element when
+                    // `mUseFP16`, so those weights and the conv's ~1.6e7
+                    // output become `+Inf`, and `Cast(INT32)` maps Inf to 0:
+                    // the frame comes out black on every driver. The
+                    // upstream convs are unaffected because their weights are
+                    // O(1), which is why only DisplayBlock dies.
+                    //
+                    // This is the same correctness constraint as the fused-op
+                    // rule above, not a quality knob: fp16 is only sound while
+                    // every float graph input stays inside that range.
+                    // Non-float inputs (shapes, sizes, axes) are skipped — an
+                    // INT32 payload decoded as f32 is meaningless.
+                    const FP16_MAX: f32 = 65504.0;
+                    let non_float: std::collections::HashSet<String> = all
+                        .iter()
+                        .flat_map(|b| b.extra_inputs())
+                        .filter(|(_, elem, _)| *elem != 1)
+                        .map(|(name, _, _)| name)
+                        .collect();
+                    let wide_float = block_defaults.iter().any(|(name, bytes)| {
+                        if non_float.contains(name) {
+                            return false;
+                        }
+                        bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|b| f32::from_le_bytes(*b).abs() > FP16_MAX)
+                    });
+                    if wide_float {
+                        if self.fp16_storage {
+                            warn!(
+                                "graph input exceeds the fp16 range (|v| > {FP16_MAX}) — forcing \
+                                 fp32 tensor storage (fp16 would round it to +Inf and the pack \
+                                 Conv's Cast would emit 0)"
+                            );
+                            self.fp16_storage = false;
+                        }
+                        fp32_required = true;
                     }
 
                     // Save ONNX for inspection (debug only)
@@ -2144,14 +2199,15 @@ impl IspEngine for MnnEngine {
             };
 
             let requested_pool_size = self.pool_size.max(1);
-            let pool_size = if fused_requires_fp32 {
+            let pool_size = if fp32_required {
                 1
             } else {
                 requested_pool_size
             };
             if pool_size != requested_pool_size {
                 info!(
-                    "fused fp32 chain — capping MNN session pool from {} to 1",
+                    "fp32 chain — capping MNN session pool from {} to 1 (fp32 doubles \
+                     per-session memory)",
                     requested_pool_size
                 );
             }
@@ -3190,6 +3246,7 @@ impl MnnEngine {
                 "DEMOSAICCCMBLOCK/W",
                 "DemosaicCcmBlock/frame",
                 "ToneBlock/frame",
+                "aux_hook_out/out",
                 "RotateBlock/frame",
             ] {
                 match interp.read_output_floats(sess, name, &mut probe) {
@@ -3211,6 +3268,11 @@ impl MnnEngine {
                              nonfinite={bad}",
                             sum / n.max(1) as f64
                         );
+                        if name == "ToneBlock/frame" || name == "aux_hook_out/out" {
+                            let head: Vec<String> =
+                                s.iter().take(8).map(|v| format!("{v:.4}")).collect();
+                            info!("stage probe {name} head: [{}]", head.join(", "));
+                        }
                     }
                     None => info!("stage probe {name}: not readable"),
                 }
@@ -3269,6 +3331,40 @@ impl MnnEngine {
             }
         };
         let t_output_copy = Instant::now();
+
+        if !OUTPUT_WORDS_REPORTED.swap(true, Ordering::Relaxed) && !narrow && data_out.len() >= 32 {
+            let words: Vec<i32> = data_out[..32]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| i32::from_le_bytes(*b))
+                .collect();
+            let mut probe = vec![0f32; (ow * oh * graph_channels).max(8)];
+            let n = interp.read_output_floats(sess, "DisplayBlock/frame", &mut probe);
+            let direct: Vec<i32> = probe.iter().take(8).map(|v| v.to_bits() as i32).collect();
+            info!(
+                "output words: data_out[0..8]={:?} tensor[0..8]={:?} (read n={:?}, {} words)",
+                &words[..8],
+                direct,
+                n,
+                data_out.len() / 4
+            );
+            for iname in ["DisplayBlock/pack_pair_w", "DisplayBlock/pack_pair_b"] {
+                if let Some(t) = interp.get_input(sess, iname) {
+                    let p = unsafe { crate::mnn_sys::mnn_tensor_get_host_data(t.handle()) };
+                    if !p.is_null() {
+                        let vals: Vec<String> = (0..8)
+                            .map(|i| format!("{:.0}", unsafe { *p.add(i) }))
+                            .collect();
+                        info!("input {iname} host[0..8]: [{}]", vals.join(", "));
+                    } else {
+                        info!("input {iname}: host data null");
+                    }
+                } else {
+                    info!("input {iname}: not found");
+                }
+            }
+        }
 
         if !data_out.is_empty() {
             let step = (data_out.len() / 128).max(1) | 1;
