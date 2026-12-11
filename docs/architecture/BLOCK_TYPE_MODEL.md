@@ -204,10 +204,11 @@ primitive pattern's kinds. That turns an ad-hoc table into a checked invariant.
 | B3 | Tag tone/gamma, EE, saturation, display | done | `ToneBlock` = `[Tone, Gamma]`; EE, saturation, display tagged |
 | B4 | Tag the RAW head family and primitives (unpack/normalize/cfa/blc) | done | fused head ⊇ primitives (tested) |
 | B5 | Tag stats blocks and calibration | done | stats + calibration tagged |
-| B6 | Add `tensor_alias()` and the alias-uniqueness test | done | invariant 3; `GraphComposer::resolve_aliases` rewrites alias inputs to the concrete producer during profile wiring |
+| B6 | Add `tensor_alias()` and the alias-uniqueness test | done | invariant 3; `GraphComposer::resolve_aliases` rewrites alias inputs to the concrete producer (see B12 for making it survive wiring) |
 | B7 | Validate `IspFusionPatterns` against `kinds()` | todo | invariant 1; invalid pattern fails a test |
 | B8 | Tag remaining blocks; make the list exhaustive via a test | done | every block in the LITE/MED/HEAVY/FUSED profile chains is classified (tested) |
 | B9 | Optional `BlockKindSet` bitset if set operations become hot | todo | profile first |
+| B12 | Resolve aliases inside `wire_blocks` (not before it) | todo | a consumer wired to `ccm/frame` follows the earlier fused producer, not its immediate predecessor |
 | B10 | Extract shared demosaic param/metadata handling into the general block; algorithm specifics into a strategy | todo | no duplicated bayer/CFA handling across demosaic blocks |
 | B11 | Evaluate the algorithm strategy as a trait object vs an enum for each family (demosaic, tone, ee) | todo | one documented choice per family |
 
