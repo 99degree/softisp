@@ -235,8 +235,9 @@
 - **Test tiers**: benchmark and 4K tests are ignored by default; the
   isp-rectifier ONNX targets require `--features onnx-runtime`. Light tier:
   896 passed, 0 failed, 6 ignored.
-- **Plans**: `BLOCK_TYPE_MODEL.md` (B1-B11), `BLOCK_CATALOG.md` (C1-C7),
-  `MODULARIZATION_PLAN.md` (M1-M22), `PLATFORM_ISOLATION.md`.
+- **Plans**: `BLOCK_TYPE_MODEL.md` (B1-B12), `BLOCK_CATALOG.md` (C1-C7),
+  `MODULARIZATION_PLAN.md` (M1-M22), `PLATFORM_ISOLATION.md`,
+  `BACKEND_EXTRACTION_PLAN.md` (cam-mnn / cam-onnx sequencing).
 - **Pending**: validate `IspFusionPatterns` against kinds (B7), catalog
   implementation (C1-C7), block simplifications (M18-M21, M19 still open), and
   the `burn_vulkan` runtime test (core builds keep being interrupted by

@@ -37,7 +37,7 @@ Runs only fast unit tests (no CPU pipeline execution):
 cargo test --lib -p cam-isp
 ```
 
-**Result:** 862 tests pass in ~3s (2026-12-08, `--features rectifier`)
+**Result:** 864 tests pass in ~2s (2026-12-11, `--features rectifier`)
 
 ## Extended Test (includes CPU pipeline)
 Runs all unit tests plus CPU pipeline integration tests (slow!):
