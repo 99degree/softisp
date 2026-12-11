@@ -216,6 +216,7 @@ Status: `todo` · `doing` · `done` · `dropped`. Update on every boundary chang
 | M19 | Collapse the unpack/normalize/CFA head family (7 files) into one parameterised head with a strategy | todo | one head type; bit depth/packing are parameters |
 | M20 | Split `blocks/stats.rs` (6 block types, 1000+ lines) into a `stats/` module | todo | one file per stats block |
 | M21 | Group `blocks/mod.rs` re-exports by family | todo | readable module map; no API break |
+| M22 | Declarative stage catalog keyed by `BlockKind` (C1-C7 in `BLOCK_CATALOG.md`) | todo | catalog chain equals the imperative builder before each cutover |
 
 ## 7. Verification per step
 
@@ -231,4 +232,5 @@ Status: `todo` · `doing` · `done` · `dropped`. Update on every boundary chang
 |---|---|
 | 2026-12-11 | Plan created from the path review; units and backlog defined. |
 | 2026-12-11 | Added the tagged-block-type analysis (M15-M17). |
+| 2026-12-11 | Catalog investigation `BLOCK_CATALOG.md` added (M22). |
 | 2026-12-11 | `BlockKind` shipped for the demosaic family, tone/gamma, EE, the RAW head and the unpack/normalize/cfa/blc primitives; added simplification items M18-M21. |
