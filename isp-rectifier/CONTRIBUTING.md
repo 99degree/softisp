@@ -209,7 +209,7 @@ cargo test test_feature_vector -- --nocapture
 
 ## Getting Help
 
-- 📖 Check the [documentation](docs/)
+- 📖 Check the [documentation](../docs/)
 - 💬 Join our [Discord/Slack] (link TBD)
 - 🐛 Open an [issue](https://github.com/your-org/softisp/issues)
 - 📧 Email: team@example.com

@@ -244,7 +244,7 @@ tests/
 |-----|------|
 | Runtime Parameters API | [`docs/api/RUNTIME_PARAMS.md`](../docs/api/RUNTIME_PARAMS.md) |
 | Controller API | [`docs/api/CONTROLLER_API.md`](../docs/api/CONTROLLER_API.md) |
-| Pipeline Blocks I/O | [`cam-isp/docs/PIPELINE_BLOCKS.md`](cam-isp/docs/PIPELINE_BLOCKS.md) |
+| Pipeline Blocks I/O | [`docs/architecture/PIPELINE_BLOCKS.md`](../docs/architecture/PIPELINE_BLOCKS.md) |
 | Architecture Overview | [`docs/architecture/ARCHITECTURE.md`](../docs/architecture/ARCHITECTURE.md) |
 
 ## Build Requirements
