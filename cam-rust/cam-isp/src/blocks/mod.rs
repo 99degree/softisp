@@ -67,7 +67,6 @@ mod normalize;
 mod normalize_blc_unpack16_cfa;
 mod normalize_blc_unpack32_cfa;
 mod normalize_blc_unpack_cfa;
-mod passthrough;
 mod pipeline_all;
 mod plugin;
 mod pyramid;
@@ -78,7 +77,6 @@ mod rotate;
 pub mod runtime_warp;
 pub mod saturation;
 mod sharpen;
-mod stage;
 mod stats;
 mod stereo_depth;
 mod super_res;
@@ -130,7 +128,6 @@ pub use normalize::NormalizeBlock;
 pub use normalize_blc_unpack16_cfa::NormalizeBlcUnpack16Cfa;
 pub use normalize_blc_unpack32_cfa::NormalizeBlcUnpack32Cfa;
 pub use normalize_blc_unpack_cfa::NormalizeBlcUnpackCfa;
-pub use passthrough::PassthroughBlock;
 pub use pipeline_all::{PipelineAllBlock, PipelineStages};
 pub use plugin::PluginBlock;
 pub use pyramid::PyramidBlock;
@@ -141,7 +138,6 @@ pub use rotate::RotateBlock;
 pub use runtime_warp::RuntimeWarpBlock;
 pub use saturation::SaturationBlock;
 pub use sharpen::SharpenBlock;
-pub use stage::StageBlock;
 pub use stats::{
     CalibrationBlock, ChannelMeansBlock, CoarseHistogramBlock, StatsDownscaleBlock, ToneStatsBlock,
     ZoneStatsBlock,
