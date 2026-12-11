@@ -779,6 +779,34 @@ impl BurnPipeline {
         let bayer = params
             .bayer_gains
             .unwrap_or_else(|| gains_by_plane(&awb, params.bayer_pattern));
+        let ccm = params.ccm_matrix.unwrap_or(ctrl_ccm);
+        use log::debug;
+        debug!(
+            "burn context: exposure={:.4} tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
+             {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}] rowsums=[{:.3},{:.3},{:.3}] \
+             bayer=[{:.3},{:.3},{:.3},{:.3}] sensor_max={:.1}",
+            exposure,
+            isp_params.tone.contrast,
+            isp_params.tone.brightness,
+            isp_params.tone.gamma,
+            ccm[0],
+            ccm[1],
+            ccm[2],
+            ccm[3],
+            ccm[4],
+            ccm[5],
+            ccm[6],
+            ccm[7],
+            ccm[8],
+            ccm[0] + ccm[1] + ccm[2],
+            ccm[3] + ccm[4] + ccm[5],
+            ccm[6] + ccm[7] + ccm[8],
+            params.bayer_gains.unwrap_or([1.0; 4])[0],
+            params.bayer_gains.unwrap_or([1.0; 4])[1],
+            params.bayer_gains.unwrap_or([1.0; 4])[2],
+            params.bayer_gains.unwrap_or([1.0; 4])[3],
+            params.sensor_max,
+        );
         Ok(RuntimeContext {
             bayer_pattern: params.bayer_pattern,
             sensor_max: params.sensor_max,

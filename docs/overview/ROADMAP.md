@@ -1,6 +1,57 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-12-10. See [`AGENTS.md`](../../AGENTS.md) §14 for the canonical pointer.
+> Last updated: 2026-12-11. See [`AGENTS.md`](../../AGENTS.md) §14 for the canonical pointer.
+
+## Status (2026-12-11) — mnn black-frame fix + burn/mnn CCM parity
+
+- **mnn_vulkan black frame fixed (root cause, verified on Turnip and
+  Adreno)**: the primitive PackedRgb pack Conv carries `2^24`/`65536`
+  graph-input weights, above the fp16 maximum of 65504; fp16 tensor
+  storage rounds them to `+Inf` and `Cast(INT32)` maps Inf → 0, so the
+  display words come out zero on every driver. The build path now scans
+  graph-input f32 defaults against `FP16_MAX` and forces fp32 tensor
+  storage (session pool capped 4→1) when any exceed it. PackedRgb pack
+  weights canonicalized to `R0<<16 | G0<<8 | B1` (BGRA, matching the
+  fused `isp.display_uint32_bgra` shader and burn's `decode_rgb`).
+  Bench: both backends emit 1036800 B, words decode exactly, 0 black
+  frames.
+- **burn/mnn brightness divergence fixed**: burn applied the rectifier
+  model's raw CCM — degenerate (rowsums negative) → mean 3.5 — while the
+  mnn path only ever sees controller CCMs passed through
+  `ccm_engine::sanitize_ccm`. Both summarize points (cam-burn
+  `predict()`, `NeuralController::params_from_optimized`) now run that
+  same goalkeeper: `burn_cpu` mean 3.5 → **175.3** vs `mnn_vulkan`
+  **180.1**. Findings: `docs/isp/20261210-burn-vulkan-vs-mnn.md`
+  (Diagnosis 4).
+- **Tests**: cam-isp lib 862 passed, `test_rectifier_integration` 9
+  passed, cam-burn 17 passed; `cargo fmt --check` and clippy
+  `-D warnings` (cam-isp `rectifier mnn`, cam-burn, softisp-anw `burn`)
+  clean.
+- **TODO — align burn's rectifier feature vector with the training
+  layout**: `cam-burn/src/features.rs::from_frame` diverges from
+  `isp-rectifier/src/types.rs::to_feature_vector` — `metadata[7]` is
+  contrast (training: AF sharpness), `metadata[10]` is
+  `exposure_gain/4` (training: `noise_level/0.3`), `metadata[4]` uses
+  `exposure_ns/1e8` (training: seconds), and the fallback histogram is
+  chunk means instead of luminance counts. The model therefore predicts
+  a degenerate CCM every frame and the guard neutralizes it to identity
+  — burn keeps running without color correction until the features
+  match. Findings doc, Diagnosis 4 follow-up.
+- **TODO — clamp-flag plumbing for the hybrid controller**: the neural
+  `sanitize_ccm` call passes `flags=None` because
+  `isp_controller::IspController` (the `NeuralController` fallback) has
+  no `clamp_flags`/`clamp_cct_ref`; wiring them would feed the AWB clamp
+  reaction in `controller_awb.rs`.
+- **TODO — flaky SIGBUS in `test_rectifier_integration`**: one on-device
+  parallel run died with SIGBUS while loading real ONNX models
+  concurrently; passes single-threaded and on re-run. Serialize the
+  real-model tests or share one loaded model if it recurs.
+- **TODO — LITE explicit downscale block**: LITE's undeclared 480×540
+  graph output at 1920×1080 input is an artifact of `CfaBlockPacked`
+  stride-2 quads plus 4→3 demosaic at the same grid
+  (`profile_builder.rs`, `demosaic.rs`); make the reduction an explicit
+  downscale block instead (direction agreed, not yet implemented).
+  Findings doc, "Geometry finding".
 
 ## Status (2026-12-10) — Runtime profile auto-detection; CI gate at class 7 (fix deferred)
 

@@ -423,6 +423,10 @@ impl NeuralController {
             }
             m
         };
+        // Last gatekeeper: the neural CCM passes sanitize_ccm (the same
+        // goalkeeper the rule-based path uses) before these params are
+        // summarized and fed to the engine.
+        crate::ccm_engine::sanitize_ccm(&mut params.ccm.matrix, 5500, "neural", None, None);
 
         params.tone.contrast = 1.0;
         params.tone.brightness = 0.0;

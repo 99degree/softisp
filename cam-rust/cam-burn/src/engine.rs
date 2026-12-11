@@ -76,7 +76,17 @@ impl BurnEngine {
             .lock()
             .map_err(|_| IspError::Config("Burn controller mutex poisoned".into()))?;
         let features = RectifierFeatures::from_frame(params, &controller);
-        model.infer(&features).map_err(to_isp_error)
+        let mut output = model.infer(&features).map_err(to_isp_error)?;
+        // Last gatekeeper: the neural CCM must pass sanitize_ccm — the same
+        // goalkeeper the IspController path applies — before it becomes params.
+        cam_isp::ccm_engine::sanitize_ccm(
+            &mut output.ccm,
+            controller.estimated_cct.unwrap_or(5500),
+            "burn",
+            None,
+            None,
+        );
+        Ok(output)
     }
 
     fn tuned_params<'a>(
