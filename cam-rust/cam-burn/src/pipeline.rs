@@ -826,33 +826,67 @@ impl BurnPipeline {
             .bayer_gains
             .unwrap_or_else(|| gains_by_plane(&awb, params.bayer_pattern));
         let ccm = params.ccm_matrix.unwrap_or(ctrl_ccm);
-        use log::debug;
-        debug!(
-            "burn context: exposure={:.4} tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
-             {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}] rowsums=[{:.3},{:.3},{:.3}] \
-             bayer=[{:.3},{:.3},{:.3},{:.3}] sensor_max={:.1}",
-            exposure,
-            isp_params.tone.contrast,
-            isp_params.tone.brightness,
-            isp_params.tone.gamma,
-            ccm[0],
-            ccm[1],
-            ccm[2],
-            ccm[3],
-            ccm[4],
-            ccm[5],
-            ccm[6],
-            ccm[7],
-            ccm[8],
-            ccm[0] + ccm[1] + ccm[2],
-            ccm[3] + ccm[4] + ccm[5],
-            ccm[6] + ccm[7] + ccm[8],
-            params.bayer_gains.unwrap_or([1.0; 4])[0],
-            params.bayer_gains.unwrap_or([1.0; 4])[1],
-            params.bayer_gains.unwrap_or([1.0; 4])[2],
-            params.bayer_gains.unwrap_or([1.0; 4])[3],
-            params.sensor_max,
-        );
+        // Applied per-frame parameters (exposure/tone/CCM/WB) are the
+        // diagnosis channel for colour divergence on device, where debug
+        // logging is off: emit them at info for the first frames and then
+        // every 10th, keep the full cadence at debug.
+        static CONTEXT_LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = CONTEXT_LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if seq < 3 || seq.is_multiple_of(10) {
+            log::info!(
+                "burn context: exposure={:.4} tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
+                 {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}] rowsums=[{:.3},{:.3},{:.3}] \
+                 bayer=[{:.3},{:.3},{:.3},{:.3}] sensor_max={:.1}",
+                exposure,
+                isp_params.tone.contrast,
+                isp_params.tone.brightness,
+                isp_params.tone.gamma,
+                ccm[0],
+                ccm[1],
+                ccm[2],
+                ccm[3],
+                ccm[4],
+                ccm[5],
+                ccm[6],
+                ccm[7],
+                ccm[8],
+                ccm[0] + ccm[1] + ccm[2],
+                ccm[3] + ccm[4] + ccm[5],
+                ccm[6] + ccm[7] + ccm[8],
+                params.bayer_gains.unwrap_or([1.0; 4])[0],
+                params.bayer_gains.unwrap_or([1.0; 4])[1],
+                params.bayer_gains.unwrap_or([1.0; 4])[2],
+                params.bayer_gains.unwrap_or([1.0; 4])[3],
+                params.sensor_max,
+            );
+        } else {
+            log::debug!(
+                "burn context: exposure={:.4} tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
+                 {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}] rowsums=[{:.3},{:.3},{:.3}] \
+                 bayer=[{:.3},{:.3},{:.3},{:.3}] sensor_max={:.1}",
+                exposure,
+                isp_params.tone.contrast,
+                isp_params.tone.brightness,
+                isp_params.tone.gamma,
+                ccm[0],
+                ccm[1],
+                ccm[2],
+                ccm[3],
+                ccm[4],
+                ccm[5],
+                ccm[6],
+                ccm[7],
+                ccm[8],
+                ccm[0] + ccm[1] + ccm[2],
+                ccm[3] + ccm[4] + ccm[5],
+                ccm[6] + ccm[7] + ccm[8],
+                params.bayer_gains.unwrap_or([1.0; 4])[0],
+                params.bayer_gains.unwrap_or([1.0; 4])[1],
+                params.bayer_gains.unwrap_or([1.0; 4])[2],
+                params.bayer_gains.unwrap_or([1.0; 4])[3],
+                params.sensor_max,
+            );
+        }
         Ok(RuntimeContext {
             bayer_pattern: params.bayer_pattern,
             sensor_max: params.sensor_max,
@@ -863,7 +897,7 @@ impl BurnPipeline {
             isp_saturation: isp_params.saturation.factor,
             isp_sharpen: isp_params.sharpen.amount,
             bayer,
-            ccm: params.ccm_matrix.unwrap_or(ctrl_ccm),
+            ccm,
             exposure,
             lsc_strength,
             ldci_strength: isp_params.sharpen.radius.max(0.1),
