@@ -18,6 +18,8 @@ use log::{info, warn};
 use std::collections::{HashMap, HashSet};
 
 use crate::isp_params::IspParams;
+
+use super::BlockKind;
 use crate::onnx::proto::Proto;
 
 /// Fine-grained engine phase durations (nanoseconds) for one frame.
@@ -413,6 +415,16 @@ pub trait IspBlock: Send + std::fmt::Debug {
     /// rejecting the app's chain. Default `None`: not an orientation stage.
     fn rotate_mode(&self) -> Option<i32> {
         None
+    }
+
+    /// Stage interfaces this block provides.
+    ///
+    /// A single-function block reports one tag; a fused block reports every
+    /// stage it replaces (`ToneBlock` is `[Tone, Gamma]`). A specialised stage
+    /// reports its general interface and its subtype (`[Demosaic,
+    /// DemosaicBilinear]`). Metadata only - behaviour stays in `nodes()`.
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[]
     }
 
     /// True for input-shape-dependent preprocessing of the statistics branch.

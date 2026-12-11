@@ -1,4 +1,5 @@
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Demosaic interpolation block — full-resolution bilinear demosaicing.
@@ -47,6 +48,9 @@ impl DemosaicInterpBlock {
 }
 
 impl IspBlock for DemosaicInterpBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Demosaic, BlockKind::DemosaicBilinear]
+    }
     fn id(&self) -> &str {
         &self.id
     }

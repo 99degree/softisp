@@ -3,6 +3,7 @@
 //! and ONNX runtime without expensive ISP computation.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Identity block — just passes input to output.
@@ -292,6 +293,9 @@ impl FastDemosaicBlock {
 }
 
 impl IspBlock for FastDemosaicBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Demosaic, BlockKind::DemosaicFast]
+    }
     fn id(&self) -> &str {
         &self.id
     }

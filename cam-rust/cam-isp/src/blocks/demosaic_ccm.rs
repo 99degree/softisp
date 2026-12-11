@@ -1,5 +1,5 @@
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 use crate::tensor_names;
 
 /// Fused Demosaic + CCM block — single Conv1×1 with runtime‑fused weights.
@@ -166,6 +166,9 @@ impl DemosaicCcmBlock {
 }
 
 impl IspBlock for DemosaicCcmBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Demosaic, BlockKind::DemosaicConv, BlockKind::Ccm]
+    }
     fn id(&self) -> &str {
         &self.id
     }

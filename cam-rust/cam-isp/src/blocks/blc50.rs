@@ -13,6 +13,7 @@
 //! initializer tensor. The subtraction is per-pixel, per-channel.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Blc50Block — 50Hz FPN subtraction via dark frame.
@@ -52,6 +53,9 @@ impl Blc50Block {
 }
 
 impl IspBlock for Blc50Block {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Blc]
+    }
     fn id(&self) -> &str {
         &self.id
     }

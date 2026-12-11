@@ -23,7 +23,7 @@
 //!   binding 7 = CFA phase
 
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 
 #[derive(Debug)]
 pub struct NormalizeBlcUnpack32Cfa {
@@ -165,6 +165,14 @@ impl NormalizeBlcUnpack32Cfa {
 }
 
 impl IspBlock for NormalizeBlcUnpack32Cfa {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[
+            BlockKind::Unpack,
+            BlockKind::Normalize,
+            BlockKind::Cfa,
+            BlockKind::Blc,
+        ]
+    }
     fn id(&self) -> &str {
         "isp_unpack32_blc"
     }

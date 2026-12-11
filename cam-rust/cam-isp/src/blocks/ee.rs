@@ -28,7 +28,7 @@
 //! through MNN's session input API (not currently implemented).
 
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 
 /// EeBlock — Edge Enhancement via separable 3×3 convolution.
 ///
@@ -70,6 +70,9 @@ impl EeBlock {
     }
 }
 impl IspBlock for EeBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Ee]
+    }
     fn id(&self) -> &str {
         &self.id
     }

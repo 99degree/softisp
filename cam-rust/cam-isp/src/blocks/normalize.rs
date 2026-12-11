@@ -1,5 +1,6 @@
 //! NormalizeBlock — Cast INT32→FLOAT, Div by sensor_max.
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// NormalizeBlock — Cast INT32→FLOAT + divide by sensor max.
@@ -34,6 +35,9 @@ impl NormalizeBlock {
 }
 
 impl IspBlock for NormalizeBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Normalize]
+    }
     fn id(&self) -> &str {
         &self.id
     }

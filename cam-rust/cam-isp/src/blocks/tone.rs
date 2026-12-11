@@ -1,5 +1,5 @@
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 
 /// ToneBlock — exposure × contrast + brightness, clip, then gamma encode.
 ///
@@ -92,6 +92,9 @@ impl ToneBlock {
     }
 }
 impl IspBlock for ToneBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Tone, BlockKind::Gamma]
+    }
     fn id(&self) -> &str {
         &self.id
     }

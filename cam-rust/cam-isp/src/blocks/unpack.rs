@@ -10,6 +10,7 @@
 //! is impossible on GPU. Splitting on the host is exact and signedness-free.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// UnpackBlock — engine-split even/odd Bayer lanes, INT32 → FLOAT32.
@@ -57,6 +58,9 @@ impl UnpackBlock {
 }
 
 impl IspBlock for UnpackBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Unpack]
+    }
     fn id(&self) -> &str {
         &self.id
     }
