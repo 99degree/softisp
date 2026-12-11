@@ -39,6 +39,8 @@ pub enum BurnBackend {
     Cpu,
     #[cfg(feature = "vulkan")]
     Vulkan,
+    #[cfg(feature = "wgpu")]
+    Wgpu,
 }
 
 impl BurnBackend {
@@ -47,6 +49,8 @@ impl BurnBackend {
             Self::Cpu => "burn_cpu",
             #[cfg(feature = "vulkan")]
             Self::Vulkan => "burn_vulkan",
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu => "burn_wgpu",
         }
     }
 
@@ -54,14 +58,14 @@ impl BurnBackend {
     /// backend benefits: NdArray computes on the host, where the f32 -> u8
     /// conversion is already part of the decode loop.
     fn quantize_on_gpu(self) -> bool {
-        #[cfg(feature = "vulkan")]
-        {
-            matches!(self, Self::Vulkan)
-        }
-        #[cfg(not(feature = "vulkan"))]
-        {
-            let _ = self;
-            false
+        match self {
+            Self::Cpu => false,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan => true,
+            // The WGSL backend cannot store `u8` tensors (`array<u8>` is not
+            // valid WGSL), so the u8 quantize handoff stays on the host here.
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu => false,
         }
     }
 
@@ -73,6 +77,8 @@ impl BurnBackend {
             Self::Cpu => Device::ndarray(),
             #[cfg(feature = "vulkan")]
             Self::Vulkan => Device::vulkan(burn::prelude::DeviceKind::default()),
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu => Device::wgpu(burn::prelude::DeviceKind::default()),
         }
     }
 }
@@ -553,13 +559,27 @@ pub fn register_factories() {
     };
     register_engine(factory);
 
-    #[cfg(feature = "vulkan")]
+    // When both GPU paths are compiled, prefer the portable wgpu/WGSL one:
+    // it needs no native Vulkan storage-buffer extensions.
+    #[cfg(all(feature = "vulkan", not(feature = "wgpu")))]
     {
         let factory = EngineFactory {
             name: BurnBackend::Vulkan.id(),
             priority: BURN_PRIORITY,
             create_fn: Box::new(|| {
                 Box::new(BurnEngine::new(BurnBackend::Vulkan)) as Box<dyn IspEngine>
+            }),
+        };
+        register_engine(factory);
+    }
+
+    #[cfg(feature = "wgpu")]
+    {
+        let factory = EngineFactory {
+            name: BurnBackend::Wgpu.id(),
+            priority: BURN_PRIORITY,
+            create_fn: Box::new(|| {
+                Box::new(BurnEngine::new(BurnBackend::Wgpu)) as Box<dyn IspEngine>
             }),
         };
         register_engine(factory);
@@ -590,6 +610,18 @@ mod tests {
         engine
     }
 
+    /// RAW16 Bayer frame with a deterministic, non-flat gradient.
+    fn test_raw_frame(width: u32, height: u32) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let value: u16 = 2000 + (x * 37 + y * 11) as u16;
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        raw
+    }
+
     #[test]
     fn burn_engine_processes_raw_frame() {
         let engine = build_engine();
@@ -599,13 +631,7 @@ mod tests {
 
         let width = 8u32;
         let height = 8u32;
-        let mut raw = Vec::new();
-        for y in 0..height {
-            for x in 0..width {
-                let value: u16 = 2000 + (x * 37 + y * 11) as u16;
-                raw.extend_from_slice(&value.to_le_bytes());
-            }
-        }
+        let raw = test_raw_frame(width, height);
         let frame = engine
             .process(&ProcessParams::new(width, height, &raw))
             .expect("burn engine should process a frame");
@@ -614,6 +640,46 @@ mod tests {
         assert!(!frame.data.is_empty());
         assert!(frame.params.wb.r.is_finite());
         assert!((1.0..=4.0).contains(&frame.params.zoom));
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires a Vulkan 1.2 device with buffer device address"]
+    fn burn_vulkan_processes_raw_frame() {
+        let mut engine = BurnEngine::new(BurnBackend::Vulkan);
+        let (head, tail) = primitive_chain(PipelineProfile::LITE);
+        engine.build(head, tail, None, 21).expect("vulkan build");
+        assert_eq!(engine.backend_name(), "burn_vulkan");
+
+        let width = 32u32;
+        let height = 32u32;
+        let raw = test_raw_frame(width, height);
+        let frame = engine
+            .process(&ProcessParams::new(width, height, &raw))
+            .expect("vulkan engine should process a frame");
+        assert_eq!(frame.width, width / 2);
+        assert_eq!(frame.height, height / 2);
+        assert!(!frame.data.is_empty());
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    #[ignore = "requires a wgpu device"]
+    fn burn_wgpu_processes_raw_frame() {
+        let mut engine = BurnEngine::new(BurnBackend::Wgpu);
+        let (head, tail) = primitive_chain(PipelineProfile::LITE);
+        engine.build(head, tail, None, 21).expect("wgpu build");
+        assert_eq!(engine.backend_name(), "burn_wgpu");
+
+        let width = 32u32;
+        let height = 32u32;
+        let raw = test_raw_frame(width, height);
+        let frame = engine
+            .process(&ProcessParams::new(width, height, &raw))
+            .expect("wgpu engine should process a frame");
+        assert_eq!(frame.width, width / 2);
+        assert_eq!(frame.height, height / 2);
+        assert!(!frame.data.is_empty());
     }
 
     #[test]

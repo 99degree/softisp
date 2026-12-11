@@ -23,4 +23,11 @@ cam-isp = { path = "../cam-isp", optional = true }
 [features]
 default = []
 onnx-import = ["dep:burn-onnx", "dep:cam-isp"]
+# Native Vulkan/SPIR-V path. Needs a Vulkan 1.2 device with buffer device
+# address; the Adreno ICD on the target device is Vulkan 1.1.
 vulkan = ["burn/vulkan"]
+# Portable wgpu/WGSL path: same GPU through wgpu without the native Vulkan
+# storage-buffer requirements. `burn/webgpu` pulls the wgpu runtime; the
+# device is created with `Device::wgpu` so wgpu picks the platform API
+# (Vulkan on Android) instead of the browser-only WebGPU pin.
+wgpu = ["burn/webgpu"]
