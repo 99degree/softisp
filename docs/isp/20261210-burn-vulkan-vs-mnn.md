@@ -815,6 +815,80 @@ Notes for the gap accounting after this fix:
   `opt-level = 0` by `[profile.test.package."*"]` (the APK builds at
   opt 2), so those columns understate the shipped binary.
 
+### Fifth round: rectifier up/fwd split (`.tmp/bench_vulkan_upfwd.log`, exit 0, non-black)
+
+The rectifier's enqueue phase splits into `up` (feature-vector input
+tensor) and `fwd` (lazy graph build + dispatch), separating the input
+handoff from per-op host cost:
+
+| backend | avg | setup | upload | forward | decode → stats/frame |
+|---|---|---|---|---|---|
+| `burn_vulkan` | **177.43** | 48.10 | 13.17 | 12.40 | 103.27 → 78.48 / 24.80 |
+| `mnn_vulkan`  | 94.91 | 0.00 | 7.18 | 79.91 | 2.98 → 2.02 / 0.96 |
+| `burn_cpu`    | 3591.06 | 240.12 | 61.57 | 3282.86 | 6.17 → 0.12 / 6.06 |
+
+`burn phases:` — `predict 30.4–41.1 [features 6.5–12.8 + rectifier
+23.8–28.2 (up 0.2 + fwd 15.1–18.5 + first 8.5–9.4 + rest 0.0) + guard
+0.1]`:
+
+* **`up` ≈ 0.2 ms — the feature-vector upload is free.** The entire
+  rectifier input handoff costs nothing; the cost is graph-side.
+* **`fwd` ≈ 15.1–18.5 ms — lazy graph build + dispatch ≈ 0.4–0.6 ms per
+  lazy op** at test `opt-level = 0`, the same rate as the main graph's
+  `forward` enqueue (8.5–19.3 ms). Host enqueue overhead, not GPU work;
+  at APK `opt-level = 2` this shrinks substantially.
+* **`first` ≈ 8.5–9.4 ms** — rectifier GPU execution + the first sync
+  round trip.
+* **`rest` = 0** — the batching fix holds: all four rectifier outputs
+  return in that one transfer.
+
+Where the +82.5 ms gap (177.43 vs 94.91) sits on this run: rectifier
+~26 + features ~7–13 (both **burn-only** — the bench's mnn row runs no
+rectifier, see asymmetry note above), frame readback delta ~24 (24.80 vs
+0.96), stats delta ~76 vs 2.02 of which ~67 is the main graph's GPU
+execution finally surfacing at the first sync (mnn's `forward` 79.91 is
+the same work — main-GPU-exec parity holds), plus ~10 of host
+enqueue/upload delta. Run-to-run noise between rounds is ±8 ms
+(167.75–191.64 across runs); the stable residual after batching is the
+frame readback (17.4–40.8 ms across runs, f32 24.9 MB vs mnn's u8
+handoff) — addressed by the next fix.
+
+### Sixth round: GPU-side u8 quantize before the frame readback (`.tmp/bench_vulkan_gpuquant.log`, exit 0, non-black)
+
+Fix: `decode_rgb` now quantizes on the GPU (`mul_scalar(255) → clamp →
+floor → cast(U8)`) for the seven u8 output formats, so the readback
+carries **6.2 MB instead of 24.9 MB f32** (mirroring MNN's in-graph u8
+handoff), then packs bytes from u8 planes. `floor()` before the cast
+pins truncation to exactly Rust's `as u8`; `pack_u8` is now the single
+packing implementation for both paths, and `decodes_every_output_format`
+asserts **byte-identical output** between the f32 and u8 paths for every
+u8 format plus all three rotation modes (quantization is elementwise,
+rotation is a permutation — they commute). The bench output bytes are
+unchanged (`64 21 00 00 …`, non-black, mean 139.6 = burn_cpu parity).
+
+| backend | avg | setup | upload | forward | decode → stats/frame |
+|---|---|---|---|---|---|
+| `burn_vulkan` | 178.20 | 54.44 | 14.08 | 11.87 | 97.05 → 77.16 / **19.90** |
+| `mnn_vulkan`  | 91.41 | 0.00 | 5.28 | 78.74 | 2.36 → 1.43 / 0.93 |
+
+**Honest result: `frame` 24.80 → 19.90 (−4.9 ms), avg flat
+(177.43 → 178.20) because run-to-run `predict` noise (rectifier `fwd`
+15–18 → 27, `first` 8.5–9.4 → 12.5–14) swallowed it.** The important
+finding is *why* the 4× payload cut only bought ~5 ms:
+
+* **The readback was never payload-bound.** This SoC is unified memory
+  (UMA): 24.9 MB over the bus is ~2–3 ms, not 20. What costs ~4.5 ms is
+  the *fixed* wgpu round trip (staging reserve + queue flush +
+  `map_async` + wait), and `mnn`'s 0.93 ms is not a faster transfer —
+  it is **zero copy** (pre-allocated AHB, `zero_copy =
+  p.output_buffer.is_some()`, no round trip at all).
+* Residual `frame` ≈ 17–23 ms ≈ fixed sync + the u8 pack/rotate/memcpy
+  host loop (opt-0) + any GPU tail surfaced by the sync.
+* The lever ranking changes accordingly: **cutting bytes does not close
+  this gap — eliminating the round trip does** (zero-copy output,
+  ROADMAP TODO), as does keeping the payload small for 4K (99.5 →
+  24.9 MB), which is why the fix stays.
+
 ## Verdict
 
 1. **Does `burn_vulkan` build and run on the device?** Yes — after the
@@ -823,10 +897,15 @@ Notes for the gap accounting after this fix:
    it cannot**: the driver rejects the module's *content* with
    `VK_ERROR_UNKNOWN` (Diagnosis 3), poisons the device and the process
    dies. So `burn_vulkan` is usable only where Mesa hwvulkan is.
-2. **Can it out-perform `mnn_vulkan`?** No. 187.94 vs 90.98 ms per
-   1920x1080 LITE frame on the same stack — **MNN is 2.07× faster**, and
-   it is faster still on the Adreno HAL (74.36 ms). `burn_vulkan` beats
-   only the burn CPU baseline (1.25×).
+2. **Can it out-perform `mnn_vulkan`?** Not yet. Baseline was 187.94
+   vs 90.98 ms per 1920x1080 LITE frame (2.07×); after the batched
+   readbacks (−24) and GPU-side u8 quantize (frame −4.9) it is
+   **167.75–178.20 vs 87.37–94.91 (~1.85×)** on the same stack, and MNN
+   is faster still on the Adreno HAL (74.36 ms). `burn_vulkan` beats
+   only the burn CPU baseline (1.25×). The residual is structural:
+   zero-copy output (MNN writes straight into the AHB), burn-only
+   rectifier+features work in this bench, and host enqueue at test
+   `opt-level = 0` — ranked in `docs/overview/ROADMAP.md`.
 3. **Known issue (mnn_vulkan black frame)** — *not* driver-specific:
    it reproduces identically on Mesa Turnip and the Adreno HAL, with a
    healthy input and a healthy `ToneBlock` feeding an all-zero

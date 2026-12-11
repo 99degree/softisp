@@ -123,20 +123,25 @@
   then happen off the inference critical path. Follow up later.
 - **TODO — burn_vulkan performance (wgpu/cubecl)**: `burn_vulkan` is
   the priority perf concern (not `burn_cpu`). Bench on Mesa Turnip
-  (direct-harness recipe, see findings doc): **167–177 ms avg** per
+  (direct-harness recipe, see findings doc): **167–178 ms avg** per
   1920×1080 LITE frame vs `mnn_vulkan` **87–95 ms** on the same stack —
   MNN is ~1.85× faster; cold first frame 5.5–7 s (shader compile).
   Phase attribution (2026-12-11, `FramePhaseTimings` + `burn phases:`
   log lines): main GPU execution is **at par** (~67 vs 76 ms); done —
   **batched readbacks (rectifier 4→1, decode stats 5→1) saved −24 ms**
-  (191.64 → 167.75). Remaining gap ~80 ms: rectifier predict ~40
-  (burn-only — the bench's mnn row runs no rectifier; ~0.5 ms/lazy-op
-  host enqueue at test `opt-level = 0`, GPU exec+sync ~9),
-  `decode_rgb` frame readback 17–41 ms (f32 24.9 MB vs mnn's in-graph
-  u8 handoff), host upload/enqueue (partly opt-0-inflated — APK builds
-  at opt 2). Levers: GPU-side u8 quantize before readback, zero-copy
-  output (below), rectifier off critical path (metadata n−m), cadence.
-  Findings: `docs/isp/20261210-burn-vulkan-vs-mnn.md` (Diagnosis 6).
+  (191.64 → 167.75) and **GPU-side u8 quantize cut the frame readback
+  24.9 → 6.2 MB (frame 24.8 → 19.9)**, but the u8 round proved the
+  readback is **not payload-bound on UMA** — the fixed ~4.5 ms wgpu
+  round trip dominates and mnn's 0.9 ms is zero copy, not a faster
+  transfer. Remaining gap ~80 ms: rectifier predict ~40 (burn-only —
+  the bench's mnn row runs no rectifier; ~0.5 ms/lazy-op host enqueue
+  at test `opt-level = 0`, GPU exec+sync ~9), frame sync+pack ~20,
+  host upload/enqueue (partly opt-0-inflated — APK builds at opt 2).
+  Levers in order: **zero-copy output** (below — eliminates the round
+  trip; cutting bytes further does not), rectifier off critical path
+  (metadata n−m), rectifier cadence, opt-level measurement at APK
+  settings. Findings: `docs/isp/20261210-burn-vulkan-vs-mnn.md`
+  (Diagnosis 6).
 - **TODO — burn zero-copy output (pre-allocated AHB, like MNN)**: the
   MNN path runs `zero_copy = p.output_buffer.is_some()` — the GPU
   writes straight into the pre-allocated AHardwareBuffer and the frame
