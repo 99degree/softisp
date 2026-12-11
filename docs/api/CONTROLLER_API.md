@@ -33,6 +33,63 @@ The Controller API provides a unified interface for ISP parameter prediction. It
     └───────────────┘               └───────────────┘
 ```
 
+## Canonical Parameter & Metadata Flow
+
+Model (training) parameters are **never used directly**. They are read,
+processed, and sanitized first, then written into the frame struct as
+metadata. The canonical flow — shared by the `mnn_vulkan` and `burn_cpu`
+engines — is:
+
+```
+frame N inference ──► per-frame metadata (IspFrame.aux)
+                      channel_means, tone_stats, histogram, zone_stats, wb
+        │
+        ▼
+IspController (base) + NeuralController (addition)
+        │  running contract — running average / EMA over frames:
+        │    avg_r/avg_b (AWB), smoothed_ccm, ae_state.smoothed_*,
+        │    tone EMAs. WB/AWB/CCM and possibly many more algos are
+        │    kept here — simple running avg or a better algo.
+        ▼
+guard layer — applied AFTER the running contract:
+        │    ccm_engine::sanitize_ccm     CCM invariants (row sums,
+        │                                  off-diagonal/diagonal bounds)
+        │    controller::guard_awb_gains  register range [0.1,5.0],
+        │                                  CCT-capped B, reference G=1
+        │    sanitize_tone                tone bounds
+        │  — limits invariant violations AND rapid value changes
+        ▼
+stored in TWO places:
+  1. per-frame metadata — the frame struct plus the triple-buffered
+     RollingStats ready slot: the current frame's tensor input
+  2. running-analysis state — the controller's smoothed fields,
+     referenced by the pipeline manager summarize for subsequent frames
+        ▼
+engines adapt the same metadata → set tensor input the same way:
+     mnn_vulkan — ProcessParams (ccm_matrix / awb / bayer / tone) or the
+                  ControllerState snapshot (mnnengine.rs)
+     burn_cpu   — features.rs reads the same ready slot + controller
+                  state; its predictions pass the SAME guards again
+                  before becoming params
+```
+
+Guard entry points — every summarize point that turns a model
+prediction into params goes through one of these:
+
+| Guard | Callers |
+|-------|---------|
+| `ccm_engine::sanitize_ccm` | `IspController::update_from_hardware`, AWB CCT path (`controller_awb.rs`), `NeuralController::params_from_optimized`, cam-burn `predict()` |
+| `controller::guard_awb_gains` | `IspController::set_onnx_awb_gains` (then EMA-smoothed), `NeuralController::params_from_optimized`, cam-burn `predict()` |
+| `sanitize_tone` | controller tone update (`controller_tone.rs`) |
+
+Consequently both engines only ever see guarded parameters: raw model
+head outputs (WB / CCM / tone / zoom) are clamped to the same
+invariants the rule-based path maintains (`IspParams.wb.g = 1.0`,
+row-sum-1 CCM, bounded tone), and the controller's running-contract
+layer smooths them over time. Findings and verification:
+[`docs/isp/20261210-burn-vulkan-vs-mnn.md`](../isp/20261210-burn-vulkan-vs-mnn.md)
+(Diagnoses 4–5).
+
 ## Usage Examples
 
 ### Basic Usage

@@ -490,6 +490,97 @@ chunk means rather than luminance counts. The same ONNX through
 Aligning the feature contract is the follow-up so the guard passes real
 corrections instead of neutralizing every frame to identity.
 
+## Diagnosis 5: burn's rectifier feature vector diverges from training (2026-12-11)
+
+Diagnosis 4's follow-up: *why* does the model predict a degenerate CCM?
+Because `cam-burn/src/features.rs::from_frame` feeds the model an input
+vector that does not match the contract the model was trained on. The
+authoritative contract is `isp-rectifier/MODEL_SPECIFICATION.md` (input
+table), mirrored by `isp-rectifier/src/types.rs::to_feature_vector` and
+the dataset builder `collect_teacher_dataset_production.py
+::build_feature_vector`.
+
+Divergences found (burn → training value):
+
+| Dim | burn (before) | training contract | Effect |
+|-----|---------------|-------------------|--------|
+| `[4]` | `exposure_ns / 1e8` (33 ms → 0.333) | exposure time in **seconds** (33 ms → 0.033) | 10× off; ≥1 s exposure saturates to 1.0 |
+| `[5]` | `log2(smoothed_iso)/14`, absolute ISO | `log2(iso)/14`, ISO ∈ [50,12800] | **already correct** |
+| `[7]` | contrast (max−min of tone range) | AF **sharpness** metric (Laplacian var) | wrong quantity; training default 0.5 |
+| `[8]` | tone mean | luma mean 0–1 | equivalent |
+| `[9]` | contrast = `tone[2]−tone[1]` (range) | contrast = **luma std dev** 0–1 | range ≫ std, wrong scale |
+| `[10]` | `exposure_gain/4` | `noise_level / 0.3` | wrong quantity |
+| histogram fallback | chunk means of the raw byte buffer | 256-bin **luminance counts**, sum 10000 | not a luminance histogram at all |
+| first frame | `tone[0]=0` → brightness 0.0 | default 0.5 | invalid stats not detected (`total_px` at `tone[5]` is 0) |
+
+The 16-bin coarse histogram path is fine: it is a real luminance
+histogram (`CoarseHistogramBlock`, fractions of pixels) expanded
+piecewise into 256 bins and normalized to 10000 — same shape contract as
+training.
+
+**Fix** (in `cam-burn/src/features.rs`):
+
+1. `[4]` = `exposure_ns / 1e9` (seconds), clamped `[0,1]`.
+2. `[7]` = 0.5 constant — no AF sharpness metric exists on
+   `IspController`; 0.5 is the training default and the value
+   `NeuralController::extract_metadata` already uses.
+3. `[9]` = luma std dev computed from the normalized histogram
+   (`sqrt(var)/255`), the same estimator `NeuralController` uses and
+   the same quantity as training's `std(raw)/white_level`.
+4. `[10]` = histogram adjacent-bin noise estimator `/0.3`
+   (`NeuralController::extract_metadata`'s estimator, shared logic),
+   default 0.1 (training default).
+5. Histogram fallback = real RAW16 luminance histogram (u16 words,
+   normalized by frame max, binned to 256) — mirrors training's
+   `_compute_histogram` (max-normalized luminance counts).
+6. Brightness/contrast validity gated on `tone[5]` (total_px) instead of
+   assuming valid; fallbacks 0.5/0.5.
+
+**Expected result**: the model sees in-distribution inputs, predicts a
+plausible CCM that passes `sanitize_ccm` with its real values (instead
+of every row being replaced by identity), and burn gains actual color
+correction.
+
+**WB gate (same contract class, found during verification)**: after the
+feature fix the model predicted a real CCM — but its WB head output
+went out raw too: `bayer = [0.2, 0.334, 0.334, 2.681]`, violating the
+spec's reference-channel contract (G ∈ [1.0, 1.1], rule path forces
+`IspParams.wb.g = 1.0`). The G=0.334 gain crushed every frame and
+halved the bench mean (175.3 → 91.5). The invariant part of the
+existing ONNX gate `IspController::set_onnx_awb_gains` (clamp R/B to
+[0.1, 5.0], CCT-cap B to 1.4–2.8, force G=1) was extracted into the
+shared pure fn `controller::guard_awb_gains(gains, cct)` and is now
+applied at **every** summarize point that turns model WB into params:
+
+* cam-burn `predict()` — covers `bayer_gains`, `awb_gains` and
+  `aux.wb_gains` in one choke point;
+* `NeuralController::params_from_optimized` (was raw
+  `optimized.wb_*` → `params.wb`);
+* `IspController::set_onnx_awb_gains` — refactored to call the same
+  fn, then EMA-smooth (`avg_r`/`avg_b`), so the guard and the running
+  contract stay one mechanism.
+
+**Verified** (`.tmp/bench_wbgate.log`, both rows non-black, exit 0):
+
+* the model now predicts a **real, guard-passing CCM**
+  `ccm=[1.5500,0.0000,-0.5500 | 0,1,0 | 0,0,1]`, rowsums `[1,1,1]`
+  (previously identity-by-guard) — the feature contract fix worked;
+* WB is gated: `bayer=[0.200, 1.000, 1.000, 1.475]` — G forced to the
+  reference 1.0, B CCT-capped from 2.681;
+* `burn_cpu` mean 91.5 → **122.1** vs `mnn_vulkan` **180.1**.
+
+The residual delta is model-vs-rule divergence on the bench's
+**synthetic** scene (the model was trained on real DNG photos; its
+chroma decisions — e.g. R gain at the 0.2 floor — can only be judged
+on real camera frames, not the synthetic pattern). The contract and
+both guard layers are now enforced either way.
+
+**Sibling note (not in this change)**: `NeuralController::extract_metadata`
+(cam-isp) hardcodes `wb_gains=[1,1,1]`, `exposure_time=0.033`,
+`iso_gain=1.0`, `focus=0.5`, `sharpness=0.5` and derives CCT from the
+histogram instead of the controller's `estimated_cct` — same contract
+class, tracked as a follow-up in `docs/overview/ROADMAP.md`.
+
 ## Verdict
 
 1. **Does `burn_vulkan` build and run on the device?** Yes — after the

@@ -23,20 +23,43 @@
   same goalkeeper: `burn_cpu` mean 3.5 → **175.3** vs `mnn_vulkan`
   **180.1**. Findings: `docs/isp/20261210-burn-vulkan-vs-mnn.md`
   (Diagnosis 4).
-- **Tests**: cam-isp lib 862 passed, `test_rectifier_integration` 9
-  passed, cam-burn 17 passed; `cargo fmt --check` and clippy
+- **Tests**: cam-isp lib 863 passed, `test_rectifier_integration` 9
+  passed, cam-burn 19 passed; `cargo fmt --check` and clippy
   `-D warnings` (cam-isp `rectifier mnn`, cam-burn, softisp-anw `burn`)
   clean.
-- **TODO — align burn's rectifier feature vector with the training
-  layout**: `cam-burn/src/features.rs::from_frame` diverges from
-  `isp-rectifier/src/types.rs::to_feature_vector` — `metadata[7]` is
-  contrast (training: AF sharpness), `metadata[10]` is
-  `exposure_gain/4` (training: `noise_level/0.3`), `metadata[4]` uses
-  `exposure_ns/1e8` (training: seconds), and the fallback histogram is
-  chunk means instead of luminance counts. The model therefore predicts
-  a degenerate CCM every frame and the guard neutralizes it to identity
-  — burn keeps running without color correction until the features
-  match. Findings doc, Diagnosis 4 follow-up.
+- **Rectifier feature contract aligned + WB gate (done)**: `features.rs`
+  now follows the training contract (`MODEL_SPECIFICATION.md` /
+  `types.rs::to_feature_vector`) — exposure in seconds (`[4]`), AF
+  sharpness default (`[7]`), luma-std contrast (`[9]`), histogram noise
+  estimator (`[10]`), RAW16 luminance-count histogram fallback, tone
+  validity via `total_px`. Model WB now passes the shared gatekeeper
+  `controller::guard_awb_gains` (extracted from `set_onnx_awb_gains`:
+  register range, CCT-capped B, reference G=1) at **every** summarize
+  point — cam-burn `predict()`, `NeuralController::params_from_optimized`,
+  and the ONNX override path itself (EMA). Result: the model predicts a
+  real guard-passing CCM (`[1.55,0,-0.55|…]`, rowsums 1 — previously
+  identity-by-guard), gated WB (`bayer=[0.2,1,1,1.475]`), `burn_cpu`
+  mean 91.5 → **122.1** vs `mnn_vulkan` **180.1** on the synthetic
+  bench. Design: `docs/api/CONTROLLER_API.md` → "Canonical Parameter &
+  Metadata Flow" (running contract + guard layer, two storage places,
+  shared engine adaptation). Findings: `docs/isp/20261210-burn-vulkan-vs-mnn.md`
+  (Diagnosis 5).
+- **TODO — validate model chroma on real camera frames**: on the
+  synthetic bench scene the model pins R gain at the 0.2 clamp floor
+  and burn sits at 122 vs mnn 180; the model was trained on real DNG
+  photos, so its chroma/tone decisions must be judged on device frames
+  (shim reload → `/sdcard/download/softisp-app.log`), not the
+  synthetic pattern.
+- **TODO — temporal smoothing for burn's instant predictions**: the
+  guard layer bounds magnitude, but cam-burn applies predicted
+  WB/CCM/tone to a frame instantly; wire them through the controller's
+  running-contract EMA fields (as `set_onnx_awb_gains` does for the
+  ONNX path) so rapid frame-to-frame changes are limited too.
+- **TODO — align `NeuralController::extract_metadata` (same contract
+  class)**: it hardcodes `wb_gains=[1,1,1]`, `exposure_time=0.033`,
+  `iso_gain=1.0`, `focus/sharpness=0.5` and derives CCT from the
+  histogram instead of the controller's `estimated_cct`; feed it the
+  same sanitized per-frame metadata `features.rs` now uses.
 - **TODO — clamp-flag plumbing for the hybrid controller**: the neural
   `sanitize_ccm` call passes `flags=None` because
   `isp_controller::IspController` (the `NeuralController` fallback) has
