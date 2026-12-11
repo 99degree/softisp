@@ -112,12 +112,19 @@
   86.4 % and rgb mean rose to `[87,109,96]` through frame 50 (27.7 s),
   but the fatal latch killed the session at 33.9 s (error-4) at ~55
   frames, short of the ~75-frame point where the old session collapsed.
-  **Inconclusive**: fatal-latch recovery is now proven (see above —
-  resume restores frames in <200 ms), so the only remaining blocker is
-  screen-on time: every session so far dies at ~60–75 frames to the
-  screen timeout, short of the ~75-frame collapse point. Re-run with
-  the screen kept on; if it reproduces, bisect stats batching vs the
-  u8 decode change.
+  **Long-run retest PASSED (2026-12-12, same process 16:38:55, resumed
+  through two screen-off/error-4 cycles)**: **155 frames, no collapse** —
+  non-black 76.5 % → 99.1 % at frames 100–155 with rgb means rising to
+  `[116,185,157]`; the only dips (44–56 % at frames 65–90) track
+  scene/lighting variance (channels move together), not darkening.
+  The blackout was only ever seen on the **pre-sync** build (15:51
+  session, collapsed 91.8 % → 0–13 % at frames 75–120); likely fixed by
+  the upstream sync (stats-module split / alias resolution) or
+  scene-dependent — attribution unprovable post hoc. **Not reproduced on
+  the synced build; downgrade to watch-for-recurrence.** If it ever
+  recurs, bisect stats batching vs the u8 decode change (bench
+  LITE/no-rotate stays non-black, so the app-specific factors are
+  FUSED + rotate mode 3 + closed-loop 3A).
 - **TODO — validate model chroma on real camera frames (device numbers
   2026-12-11)**: on device the neural path (identity CCM + WB
   `[1.09,1,0.83]`) leaves red ~4× deficient (R58 vs G214) while mnn

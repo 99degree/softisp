@@ -79,9 +79,11 @@ after the launch, starting the next cycle. The loop is benign:
   camera in the `TerminateWindow` handler (before the HAL evicts it),
   which would eliminate the error/latch entirely — improvement, not a
   fix (see ROADMAP).
-- **Darken-to-black retest still blocked**: every session dies at
-  ~60–75 frames to the screen timeout, short of the ~75-frame collapse
-  point; needs a long screen-on run.
+- **Darken-to-black retest: PASSED after this doc's resume
+  verification** — the same process ran to 155 frames (through two
+  screen-off/error-4 cycles) with non-black 76–99 %, no collapse; see
+  ROADMAP for the full record. The blackout remains seen only on the
+  pre-sync build.
 
 ## Impact
 
