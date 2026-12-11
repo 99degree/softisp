@@ -4,7 +4,7 @@ The Burn engine is the app's default inference path. It runs the neural ISP
 controller (a Burn model imported from ONNX once, then committed as Rust +
 BurnPack weights) and the pixel pipeline on Burn tensors.
 
-Crate: `cam-rust/cam-burn` · feature flags: `vulkan`, `onnx-import` ·
+Crate: `cam-rust/cam-burn` · feature flags: `vulkan`, `wgpu`, `onnx-import` ·
 backend priority: 100 (higher than MNN's 99 and the CPU engine's 70).
 
 ## Public surface
@@ -31,10 +31,23 @@ the tensor bookkeeping are an implementation detail behind `BurnEngine`.
 |---|---|---|---|
 | `Cpu` | `burn_cpu` | `Device::ndarray()` | always |
 | `Vulkan` | `burn_vulkan` | `Device::vulkan(...)` | `vulkan` |
+| `Wgpu` | `burn_wgpu` | `Device::wgpu(...)` | `wgpu` |
 
-`Cpu` is the portable host fallback used on the Termux/Android host. The
-Vulkan variant is registered only when the `vulkan` feature is enabled, and it
-needs a real Vulkan device at runtime.
+`Cpu` is the portable host fallback used on the Termux/Android host.
+
+`Vulkan` is the native SPIR-V path. It requires a Vulkan 1.2 device with
+buffer device address; the Adreno 618 on the target device is Vulkan 1.1 (it
+advertises the `VK_KHR_buffer_device_address` extension, but the native
+storage path still crashes), see
+[`../isp/20261212-burn-vulkan-device-test.md`](../isp/20261212-burn-vulkan-device-test.md).
+
+`Wgpu` is the portable wgpu/WGSL path. The `wgpu` feature enables the
+`burn/webgpu` runtime, but the device is created with `Device::wgpu` so wgpu
+selects the platform API (Vulkan on Android) instead of the browser-only
+WebGPU pin. It works on the Adreno 618. WGSL has no `u8` storage type, so GPU
+quantization is disabled for this backend.
+
+When both GPU features are compiled, only `burn_wgpu` is registered.
 
 ## `BurnEngine`
 
@@ -65,9 +78,9 @@ Two engines run ping-pong in the app: only the measuring one calls
 `set_stats_enabled(true)`; the other consumes the controller state without
 updating it. `share_controller` gives both engines the same controller.
 
-`register_factories()` registers `burn_cpu` (and `burn_vulkan` with the
-`vulkan` feature) in the global engine registry. Registration is opt-in; once
-registered, `select_engine()` prefers Burn.
+`register_factories()` registers `burn_cpu` plus the compiled GPU backend
+(`burn_vulkan` or `burn_wgpu`) in the global engine registry. Registration is
+opt-in; once registered, `select_engine()` prefers Burn.
 
 ## Feature vector and model
 
@@ -125,5 +138,6 @@ selection.
 
 ```bash
 cargo test -p cam-burn --lib
-cargo test -p cam-burn --features vulkan --lib   # needs a Vulkan device
+cargo test -p cam-burn --features wgpu --lib      # ignored GPU test: -- --ignored
+cargo test -p cam-burn --features vulkan --lib    # needs Vulkan 1.2 + BDA
 ```

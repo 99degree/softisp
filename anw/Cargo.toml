@@ -48,6 +48,10 @@ burn = ["dep:cam-burn"]
 # on-device backend benchmark (`tests/bench_engine_backends.rs`).
 burn-vulkan = ["burn", "cam-burn/vulkan"]
 
+# Burn wgpu/WGSL backend. Unlike `burn-vulkan` it does not need the native
+# Vulkan storage-buffer extensions, so it works on the Adreno 618.
+burn-wgpu = ["burn", "cam-burn/wgpu"]
+
 # ── APK packaging (cargo-apk2) ───────────────────────────────────────────
 
 [dev-dependencies]
