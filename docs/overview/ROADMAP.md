@@ -106,6 +106,21 @@
   parallel run died with SIGBUS while loading real ONNX models
   concurrently; passes single-threaded and on re-run. Serialize the
   real-model tests or share one loaded model if it recurs.
+- **TODO — metadata freshness must not gate inference (accept n−m, not
+  n−1)**: today the per-frame metadata path is synchronous under the
+  shared controller lock — `BurnEngine::update_controller`
+  (`cam-burn/src/engine.rs`, `update_channel_stats`/`tone`/`histogram`/
+  `zone` + `rotate_stats`) and MNN's equivalent stats block
+  (`mnnengine.rs` ~3606-3650) run while the other worker's `predict()`
+  (`cam-burn/src/engine.rs`) blocks on the same mutex and
+  `features.rs` reads `ready_stats()`. If summarizing/processing the
+  metadata ever takes longer than the interframe interval, the next
+  inference stalls waiting for frame n−1's metadata to become ready.
+  Desired design: **never wait** — take a snapshot of the last available
+  (`ready_from_predict`) metadata, release the lock, and feed that to the
+  next inference even if it is m frames old (n−m, bounded by an
+  age/timestamp so guards can reject overly stale values); processing can
+  then happen off the inference critical path. Follow up later.
 - **TODO — LITE explicit downscale block**: LITE's undeclared 480×540
   graph output at 1920×1080 input is an artifact of `CfaBlockPacked`
   stride-2 quads plus 4→3 demosaic at the same grid
