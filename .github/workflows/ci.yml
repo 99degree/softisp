@@ -317,6 +317,55 @@ jobs:
         # doctests belong to the with-MNN job (which runs --all-features).
         run: cargo test --jobs $CARGO_TEST_JOBS --workspace --doc --no-default-features --exclude cam-ipa --exclude softisp-anw --exclude libcamera-ipa --exclude cam-ipa-sk --no-fail-fast
 
+  # Burn engine: the app's default inference path.
+  # Only the portable CPU (ndarray) backend is built here; the Vulkan backend
+  # needs a GPU and is built and tested on-device.
+  rust-test-burn:
+    name: Rust Tests (Burn)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          submodules: false
+
+      - name: Git config safe directory
+        run: git config --global --add safe.directory '*'
+
+      - name: Setup Rust toolchain
+        uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: stable
+          override: true
+          components: clippy
+      - name: Set cargo job count
+        run: |
+          echo "CARGO_BUILD_JOBS=4" >> $GITHUB_ENV
+          echo "CARGO_TEST_JOBS=4" >> $GITHUB_ENV
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ${{ runner.os }}-cargo-burn-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run clippy
+        working-directory: ./cam-rust
+        run: cargo clippy -p cam-burn --jobs $CARGO_BUILD_JOBS --lib -- -D warnings
+
+      - name: Run cam-burn tests
+        working-directory: ./cam-rust
+        run: cargo test -p cam-burn --jobs $CARGO_TEST_JOBS --lib --no-fail-fast
+
   # Rust tests with MNN (full integration)
   # Builds MNN from source (cached across runs)
   rust-test-mnn:
