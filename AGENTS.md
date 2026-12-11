@@ -168,7 +168,7 @@ softisp/
 The `.github/workflows/ci.yml` file is the **canonical gate**. Run the exact commands in §3 locally before pushing.
 
 Supporting docs you should read before a non-trivial change:
-`README.md`, `docs/ROADMAP.md`, `docs/architecture/`, `docs/architecture/PIPELINE_BLOCKS.md`, `cam-rust/cam-isp/src/controller_api.rs`, `docs/guides/MNN_VULKAN_GUIDE.md`, `docs/testing/TESTING.md`.
+`README.md`, `docs/overview/ROADMAP.md`, `docs/architecture/`, `docs/architecture/PIPELINE_BLOCKS.md`, `cam-rust/cam-isp/src/controller_api.rs`, `docs/guides/MNN_VULKAN_GUIDE.md`, `docs/testing/TESTING.md`.
 
 ---
 
@@ -618,9 +618,9 @@ Test Commands:          docs/testing/TESTING.md
 ## 11. PROJECT ROADMAP / OUTSTANDING WORK (TODO)
 
 The live, prioritized list of remaining work (status, P1/P2/P3, build/test
-commands, key files) lives in **[`docs/ROADMAP.md`](docs/ROADMAP.md)**.
+commands, key files) lives in **[`docs/overview/ROADMAP.md`](docs/overview/ROADMAP.md)**.
 
-When starting a new task, consult `docs/ROADMAP.md` first and keep it in sync:
+When starting a new task, consult `docs/overview/ROADMAP.md` first and keep it in sync:
 - Mark items `done` as they land; append new findings under the relevant priority.
 - After each completed work item, update the "Status" block with the current
   test count and any behavioral change.
@@ -644,7 +644,7 @@ When starting a new task, consult `docs/ROADMAP.md` first and keep it in sync:
 - HAL integration (Android / V4L2 / binder) → `cam-rust/cam-hal-*`, `cam-rust/cam-binder/`
 - Performance → `docs/performance/PERFORMANCE_BENCHMARK.md`, `docs/performance/SIMD_PERF.md`
 - Testing → `docs/testing/TESTING.md`
-- Roadmap / what's planned → `docs/ROADMAP.md`
+- Roadmap / what's planned → `docs/overview/ROADMAP.md`
 - CI failures → `scripts/get_ci_logs.py` (see §9)
 
 If a doc disagrees with the code, trust the code and file an issue to update the doc.

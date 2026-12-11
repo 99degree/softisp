@@ -425,7 +425,7 @@ the full workflow, including §9 on debugging the MNN Vulkan backend
 ## Documentation
 
 - **[Architecture](docs/architecture/ARCHITECTURE.md)** — system design
-- **[Summary](docs/SUMMARY.md)** — detailed overview
+- **[Summary](docs/overview/SUMMARY.md)** — detailed overview
 - **[Pipeline Blocks](docs/architecture/PIPELINE_BLOCKS.md)** — block reference
 - **[Runtime Params](docs/api/RUNTIME_PARAMS.md)** — per-frame parameter API
 - **[MNN/Vulkan Guide](docs/guides/MNN_VULKAN_GUIDE.md)** — GPU setup
