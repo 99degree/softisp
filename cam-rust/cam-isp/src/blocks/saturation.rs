@@ -3,6 +3,7 @@
 //! Modifies color saturation while preserving luminance.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Saturation control block.
@@ -52,6 +53,9 @@ impl SaturationBlock {
 }
 
 impl IspBlock for SaturationBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Saturation]
+    }
     fn id(&self) -> &str {
         "saturation"
     }

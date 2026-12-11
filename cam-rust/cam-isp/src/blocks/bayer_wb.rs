@@ -4,6 +4,7 @@
 //! 4-channel multiplication (RGGB pattern order).
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 use crate::tensor_names;
 
@@ -62,6 +63,9 @@ impl BayerWbBlock {
     }
 }
 impl IspBlock for BayerWbBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::BayerWb]
+    }
     fn id(&self) -> &str {
         &self.id
     }

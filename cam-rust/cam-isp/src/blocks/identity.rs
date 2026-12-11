@@ -57,6 +57,9 @@ impl IdentityBlock {
 }
 
 impl IspBlock for IdentityBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Identity]
+    }
     /// Pass-through: elide it from the graph rather than emit a node that
     /// copies the whole frame — unless something else reads from here, in which
     /// case the node is the only thing producing that tensor.
@@ -174,6 +177,9 @@ impl BridgeIdentityBlock {
 }
 
 impl IspBlock for BridgeIdentityBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Identity]
+    }
     /// Pass-through: elide it from the graph rather than emit a node that
     /// copies the whole frame.
     fn is_noop(&self) -> bool {

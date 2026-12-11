@@ -8,6 +8,7 @@
 //! are explicitly out of scope here and belong in a later GPU warp stage.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +91,9 @@ impl RotateBlock {
 }
 
 impl IspBlock for RotateBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Rotate]
+    }
     fn id(&self) -> &str {
         &self.id
     }

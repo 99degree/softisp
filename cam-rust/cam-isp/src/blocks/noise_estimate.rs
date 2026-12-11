@@ -16,6 +16,7 @@
 //!   - High (2.0): only strong edges → low output
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// NoiseEstimateBlock — Laplacian-based per-pixel noise level estimation.
@@ -65,6 +66,9 @@ impl NoiseEstimateBlock {
 }
 
 impl IspBlock for NoiseEstimateBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::NoiseEstimate]
+    }
     fn id(&self) -> &str {
         &self.id
     }

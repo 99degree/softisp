@@ -43,6 +43,7 @@
 //! | Rotation/Flip | Yes | No | No |
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// GpuWarpBlock — fully GPU-accelerated grid computation + warp.
@@ -262,6 +263,9 @@ impl GpuWarpBlock {
 }
 
 impl IspBlock for GpuWarpBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Warp]
+    }
     fn id(&self) -> &str {
         &self.id
     }

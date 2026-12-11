@@ -12,6 +12,7 @@
 //! The contrast factor (1.0 = no change, 2.0 = strong) can be tuned per-scene.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// AutoContrastBlock — parametric S-curve contrast enhancement.
@@ -61,6 +62,9 @@ impl AutoContrastBlock {
 }
 
 impl IspBlock for AutoContrastBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::AutoContrast]
+    }
     fn id(&self) -> &str {
         &self.id
     }

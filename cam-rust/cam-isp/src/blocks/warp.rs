@@ -57,6 +57,7 @@
 //! Where k1<0 = barrel distortion, k1>0 = pincushion distortion.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// # WarpGridBlock — Unified Geometric Correction Block
@@ -313,6 +314,9 @@ impl WarpGridBlock {
 }
 
 impl IspBlock for WarpGridBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Warp]
+    }
     fn id(&self) -> &str {
         &self.id
     }

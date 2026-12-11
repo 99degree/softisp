@@ -21,7 +21,7 @@
 
 use crate::engine::OutputFormat;
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 
 /// DisplayBlock — final format conversion.
 ///
@@ -335,6 +335,9 @@ impl DisplayBlock {
 }
 
 impl IspBlock for DisplayBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Display]
+    }
     fn id(&self) -> &str {
         &self.id
     }

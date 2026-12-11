@@ -11,6 +11,7 @@
 //! - `CoarseHistogramBlock` — 16-bin luminance histogram `[16]`
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 // ═══════════════════════════════════════════════════════════════════
@@ -72,6 +73,9 @@ impl StatsDownscaleBlock {
 }
 
 impl IspBlock for StatsDownscaleBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::StatsDownscale]
+    }
     fn id(&self) -> &str {
         &self.id
     }
@@ -239,6 +243,9 @@ impl ZoneStatsBlock {
 }
 
 impl IspBlock for ZoneStatsBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::ZoneStats]
+    }
     fn declared_extents(&self) -> Option<((i64, i64), (i64, i64))> {
         let (h, w) = (self.concrete_h?, self.concrete_w?);
         Some(((h, w), (self.zone_rows, self.zone_cols)))
@@ -386,6 +393,9 @@ impl ChannelMeansBlock {
 }
 
 impl IspBlock for ChannelMeansBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::ChannelMeans]
+    }
     fn declared_extents(&self) -> Option<((i64, i64), (i64, i64))> {
         let (h, w) = (self.concrete_h?, self.concrete_w?);
         // Its output is `[1, 3]` — a reduction, so it shrinks to 1x1 spatially.
@@ -553,6 +563,9 @@ impl ToneStatsBlock {
 }
 
 impl IspBlock for ToneStatsBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::ToneStats]
+    }
     fn declared_extents(&self) -> Option<((i64, i64), (i64, i64))> {
         let (h, w) = (self.concrete_h?, self.concrete_w?);
         Some(((h, w), (1, 1)))
@@ -827,6 +840,9 @@ impl CoarseHistogramBlock {
 }
 
 impl IspBlock for CoarseHistogramBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Histogram]
+    }
     fn id(&self) -> &str {
         &self.id
     }
@@ -1086,6 +1102,9 @@ impl CalibrationBlock {
 }
 
 impl IspBlock for CalibrationBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Calibration]
+    }
     fn declared_extents(&self) -> Option<((i64, i64), (i64, i64))> {
         let (h, w) = (self.concrete_h?, self.concrete_w?);
         Some(((h, w), (1, 1)))

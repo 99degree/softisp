@@ -53,6 +53,7 @@
 //! - **GDC caching**: Avoids recomputing grid when k1,k2,k3 unchanged
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// RuntimeWarpBlock — CPU grid + GPU warp.
@@ -165,6 +166,9 @@ impl RuntimeWarpBlock {
 }
 
 impl IspBlock for RuntimeWarpBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Warp]
+    }
     fn id(&self) -> &str {
         &self.id
     }

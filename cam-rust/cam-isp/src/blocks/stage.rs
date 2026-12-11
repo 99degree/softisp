@@ -5,6 +5,7 @@
 //! Unlike PassthroughBlock, StageBlock carries a stage index for ordering.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// StageBlock — marks a named pipeline stage.
@@ -32,6 +33,9 @@ impl StageBlock {
 }
 
 impl IspBlock for StageBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Identity]
+    }
     fn id(&self) -> &str {
         &self.id
     }

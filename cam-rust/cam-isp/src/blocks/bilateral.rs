@@ -3,6 +3,7 @@
 //! Smooths images while preserving edges, ideal for low-light denoising.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Bilateral filter block — edge-preserving smoothing.
@@ -46,6 +47,9 @@ impl BilateralBlock {
 }
 
 impl IspBlock for BilateralBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Bilateral]
+    }
     fn id(&self) -> &str {
         "bilateral"
     }
