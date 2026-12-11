@@ -330,11 +330,74 @@ locates the boundary:
 
 So the frame is valid right up to the last block: `DisplayBlock` reads a
 healthy `[1,3,540,960]` RGB tensor (mean 0.9523) and writes zeros, on
-both drivers. In the LITE/primitive graph `DisplayBlock` is a Conv with
-*runtime* weights (`DisplayBlock/pack_pair_w` `[1,4,1,2]`,
-`pack_pair_b`, `scale_255` are graph inputs, not initializers), so the
-prime suspect is the weight/bias feed for that final Conv rather than any
-sampling or layout step.
+both drivers.
+
+### Root cause: fp16 storage overflows the pack Conv's 2^24 weights
+
+The full DisplayBlock tail (from `.tmp/onnx_dump.txt`, the composed
+graph: 38 nodes, 0 initializers, 24 graph inputs):
+
+```
+ToneBlock/frame → Identity → aux_hook_out/out
+  → Conv(aux_hook_out/out, pack_pair_w[1,4,1,2], pack_pair_b[1],
+         kernel 1x2, stride 2)        → DisplayBlock/pack_conv_out
+  → Cast(to=6, INT32)                 → DisplayBlock/cast
+  → Identity                           → DisplayBlock/frame [1,1,540,480]
+```
+
+`pack_pair_w` / `pack_pair_b` are **graph inputs** (`extra_inputs()`,
+`display.rs:667`), not ONNX initializers — `initializers()` only emits
+`conv_w`/`conv_b` for non-packed formats because `conv_weights()`
+returns `None` for `PackedRgb`. Their defaults
+(`extra_input_defaults()`, `display.rs:716`) are
+
+```
+pack_pair_w = [256, 0, 1, 0, 0, 16777216, 0, 16777216]   # [1,4,1,2]
+pack_pair_b = [0.0]
+```
+
+The conv therefore computes, per output pixel,
+
+```
+out = 256·in[0][2x] + 1·in[1][2x] + 16777216·in[2][2x+1] + 16777216·in[3][2x+1]
+```
+
+— the `2^24` term shifts the green/blue bytes into the high byte of the
+packed INT32 word (2 px/word, `ISP_DISPLAY_OUTPUT_FORMAT_DESIGN.md`).
+
+**16777216 = 2^24 exceeds the fp16 maximum of 65504.** The session is
+created with `Precision_Normal` → `VulkanBackend::mUseFP16 = true` →
+`getTensorSize` halves the bytes for *every* float tensor
+(`mnn_wrapper.cpp:467-478`), and `VulkanConvolutionSlideWindows`
+converts the weights with `convertVectorToHalf` when `useFP16`
+(`VulkanConvolutionImpl.cpp:53-55`). So:
+
+1. `mKernel` gets `16777216 → +Inf`.
+2. Every output pixel sums a `16777216·in` term with `in ≈ 0.95`
+   (`ToneBlock/frame` mean), so the true value is ~1.6e7 — also
+   `+Inf` when written to an fp16 output tensor.
+3. `Cast(fp32→int32)` runs `glsl_cast_float_int_FP16_comp`
+   (`VulkanUnary.cpp:160-178`) on `+Inf` → **0** (GLSL UB).
+4. `DisplayBlock/frame` = all zeros.
+
+Why each observation fits:
+
+| observation | explanation |
+|---|---|
+| all zeros, not partial | every pixel sums a `2^24·in` term → every element Inf |
+| driver-independent (Turnip + Adreno) | both implement IEEE fp16 → Inf; no driver bug |
+| `ToneBlock/frame` healthy (mean 0.9523) | values ≈ 1 are well inside fp16 range |
+| only DisplayBlock fails | only the pack Conv has 2^24 weights |
+| no MNN/converter errors anywhere | Inf is a value, not an error |
+| CPU baseline works | fp32 storage, no overflow |
+
+The fp16→fp32 force-down that already exists only fires for **fused**
+`isp.*` chains (`chain_has_fused_op`, `mnnengine.rs:2096`), because
+fused shaders declare `float[]` buffers. The primitive PackedRgb path
+emits no fused op (`isp Extra ops=0`), so `fp16_storage` stays `true`
+and nothing guards these weights. `MNN_VULKAN_FORCE_FP32_CONV=1` fixes
+only the *weight* conversion — the output tensor is still fp16 — so it
+is expected to be insufficient; fp32 **tensor storage** is required.
 
 ### Geometry finding: the LITE output is half-resolution, undeclared
 
@@ -356,6 +419,77 @@ E: bilinear, full resolution). Direction agreed: make the reduction an
 — implementation direction pending (full-res demosaic + declared block,
 vs. declaring the current half-res working size).
 
+## Diagnosis 4: burn near-black vs mnn bright (2026-12-11)
+
+With the fp16 fix both rows are non-black, but the backends disagree on
+brightness: `burn_cpu` mean **3.5** vs `mnn_vulkan` mean **180.1**
+(`.tmp/bench_tonecmp.log`, 1920x1080 LITE).
+
+Evidence:
+
+* burn's input is healthy — channel means `[0.9086, 0.9088, 0.9086]`,
+  sane tone (`burn context: tone=[c=1.0159 b=-0.0541 g=1.0791]`), bayer
+  `[0.666,0.755,0.755,1.160]`, exposure 1.5.
+* The same `burn context:` log shows the rectifier model's CCM:
+  `[0.0367,-0.2890,-0.3517 | -0.0941,-0.2297,0.2636 | -0.6143,0.4790,-0.1493]`
+  with rowsums `[-0.604,-0.060,-0.285]` — **every row sums negative**, so a
+  neutral input maps to negative output, clipped to 0 → black frame.
+* The mnn path never sees that matrix: `MnnEngine` sources
+  `CCMBLOCK/CCM_MATRIX` from `p.ccm_matrix` or the rule-based
+  `IspController` snapshot (`mnnengine.rs:2386`, `ControllerState`), and
+  every CCM entering the controller passes the goalkeeper
+  `ccm_engine::sanitize_ccm` (`select_ccm`, `update_from_hardware`).
+  Trace: `[1.5500,-0.3916,-0.1584 | -0.1926,1.4194,-0.2268 | -0.0499,-0.2480,1.2979]`,
+  rowsums 1.
+* burn bypassed the guard: `tuned_params` set `ccm_matrix:
+  Some(predicted.ccm)` raw (`cam-burn/src/engine.rs:101`).
+
+**Causal proof**: forcing `ccm_matrix: None` (the pipeline then falls
+back to the controller CCM, `cam-burn/src/pipeline.rs:782`) lifts
+`burn_cpu` mean 3.5 → **165.3** with everything else unchanged
+(`.tmp/bench_ccmnone.log`). The degenerate CCM is the sole cause.
+
+**Canonical flow**: params come from the ISP/neural controllers, are
+summarized, the guard sanitizes them, then they are fed to the engine.
+Two summarize points violated it:
+
+1. cam-burn `predict()` — raw `RectifierOutput.ccm` straight into
+   `ProcessParams` (`engine.rs:101`, and `to_isp_params` →
+   `isp_params.ccm`).
+2. `NeuralController::params_from_optimized` (cam-isp) — raw
+   `optimized.ccm` override into `IspParams`, whose callers feed
+   `ccm_matrix` → mnn engine (`cam-ipa/src/context.rs:272`,
+   `unified_pipeline.rs`, `bench_neural_e2e.rs:145`).
+
+**Fix**: run the predicted CCM through the shared goalkeeper
+`cam_isp::ccm_engine::sanitize_ccm` at both summarize points — the same
+call `IspController::update_from_hardware` makes
+(`controller.rs:368`). On the degenerate matrix the guard's row-sum step
+(row sum ≤ 0.001 → identity row) yields identity: neutral, non-black. A
+plausible matrix passes with only invariant violations clamped, so the
+mechanism/logic is literally shared with the mnn engine's controller
+path rather than reimplemented in burn.
+
+**Verified** (`.tmp/bench_guard.log`, both rows non-black, exit 0): the
+`burn context:` log now shows the guarded matrix
+`ccm=[1.0000,0.0000,0.0000 | 0.0000,1.0000,0.0000 | 0.0000,0.0000,1.0000]
+rowsums=[1.000,1.000,1.000]` and `burn_cpu` mean rises 3.5 → **175.3**
+against `mnn_vulkan` **180.1** — the residual delta is the remaining
+param difference (burn applies the model's WB/tone, mnn the
+controller's), not a brightness failure.
+
+**Follow-up (why the model predicts a degenerate CCM)**: burn's feature
+vector (`cam-burn/src/features.rs::from_frame`) diverges from the
+training layout (`isp-rectifier/src/types.rs::to_feature_vector`) —
+`metadata[7]` is contrast (training: AF sharpness), `metadata[10]` is
+`exposure_gain/4` (training: `noise_level/0.3`), `metadata[4]` uses
+`exposure_ns/1e8` (training: seconds), and the fallback histogram is
+chunk means rather than luminance counts. The same ONNX through
+`isp_rectifier` yields a sane CCM in `test_rectifier_integration`
+(diag > 0.5 asserted, passing), so the model is not uniformly broken.
+Aligning the feature contract is the follow-up so the guard passes real
+corrections instead of neutralizing every frame to identity.
+
 ## Verdict
 
 1. **Does `burn_vulkan` build and run on the device?** Yes — after the
@@ -368,9 +502,22 @@ vs. declaring the current half-res working size).
    1920x1080 LITE frame on the same stack — **MNN is 2.07× faster**, and
    it is faster still on the Adreno HAL (74.36 ms). `burn_vulkan` beats
    only the burn CPU baseline (1.25×).
-3. **Known issue (mnn_vulkan black frame)** — *not* driver-specific: it
-   reproduces identically on Mesa Turnip and the Adreno HAL, with a
+3. **Known issue (mnn_vulkan black frame)** — *not* driver-specific:
+   it reproduces identically on Mesa Turnip and the Adreno HAL, with a
    healthy input and a healthy `ToneBlock` feeding an all-zero
-   `DisplayBlock`. Next step is the `DisplayBlock` runtime-weight feed in
-   the primitive LITE graph.
+   `DisplayBlock`. Root cause found: the primitive PackedRgb pack Conv
+   carries `2^24` weights (`pack_pair_w`), which overflow fp16 tensor
+   storage (max 65504) to `+Inf`; `Cast(INT32)` turns Inf into 0. The
+   existing fp16→fp32 force-down only covers fused `isp.*` chains, so
+   the primitive chain stays fp16. Fix: force fp32 storage when a graph
+   input's f32 values exceed the fp16 range (see above).
 4. **Open item**: LITE's undeclared half-resolution output (above).
+5. **burn vs mnn brightness divergence** — *resolved*: burn applied the
+   rectifier model's raw CCM, which was degenerate (rowsums negative →
+   black); the mnn path only ever sees controller CCMs that pass
+   `ccm_engine::sanitize_ccm`. Both summarize points (cam-burn
+   `predict()`, `NeuralController::params_from_optimized`) now run the
+   goalkeeper, and the rows agree (175.3 vs 180.1 mean). Follow-ups
+   tracked in `docs/ROADMAP.md`: align burn's feature vector with the
+   training layout so the guard passes real corrections instead of
+   neutralizing to identity.
