@@ -68,6 +68,12 @@
   and workers poll forever; test whether surface re-attach (resume)
   recovers or a restart is required — the WIP diagnostics in
   `anw/src/app.rs` / `anw/src/camera.rs` target exactly this.
+  **Confirmed recurring (2026-12-11/12)**: error-4 fired in 4 sessions
+  at 13.9 s / 24.1 s / 26.7 s / 33.9 s, always after healthy frames
+  (`last frame presented 5114 ms ago`), each caught by the WIP
+  `on_device_error received error=4` line; every session then zombie-polls
+  (`NNNNN polls with no frame`). It now blocks any long-run observation
+  (see the darken-to-black retest below) — fix this first.
 - **TODO — `sanitize_ccm` guard defects (shared code)**: (a) step 3/4
   can turn a healthy row into the diagonal-only row `[0,0.5,0]` which
   step 6 skips — rowsum-1 invariant lost; `validated_ccm` repairs it for
@@ -92,6 +98,13 @@
   after syncing origin, and if it reproduces, bisect stats batching vs
   the u8 decode change (bench LITE/no-rotate stays non-black, so the
   app-specific factors are FUSED + rotate mode 3 + closed-loop 3A).
+  **Retest after origin sync (2026-12-12 session 16:21:52 UTC, post-sync
+  core `f8155189`)**: no darkening observed — non-black climbed 2.8 % →
+  86.4 % and rgb mean rose to `[87,109,96]` through frame 50 (27.7 s),
+  but the fatal latch killed the session at 33.9 s (error-4) at ~55
+  frames, short of the ~75-frame point where the old session collapsed.
+  **Inconclusive**: re-run once fatal-latch recovery exists; if it
+  reproduces, bisect stats batching vs the u8 decode change.
 - **TODO — validate model chroma on real camera frames (device numbers
   2026-12-11)**: on device the neural path (identity CCM + WB
   `[1.09,1,0.83]`) leaves red ~4× deficient (R58 vs G214) while mnn
