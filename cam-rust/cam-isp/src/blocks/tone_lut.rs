@@ -26,7 +26,7 @@
 //! block applies them per-pixel after the parametric tone stage.
 
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 
 /// Segment width shared by the 7 control points at `x = i/6`.
 pub const TONE_LUT_SEGMENT_WIDTH: f32 = 1.0 / 6.0;
@@ -138,6 +138,9 @@ impl ToneLutBlock {
 }
 
 impl IspBlock for ToneLutBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Tone]
+    }
     fn id(&self) -> &str {
         &self.id
     }

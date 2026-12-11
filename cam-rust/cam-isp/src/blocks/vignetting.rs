@@ -3,6 +3,7 @@
 //! Compensates for natural vignetting in camera lenses.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Vignetting correction block.
@@ -170,6 +171,9 @@ impl VignettingBlock {
 }
 
 impl IspBlock for VignettingBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Vignetting]
+    }
     fn id(&self) -> &str {
         "vignetting"
     }

@@ -9,6 +9,7 @@
 //! Default strength: 0.5 (moderate sharpening).
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// SharpenBlock — unsharp mask enhancement.
@@ -39,6 +40,9 @@ impl SharpenBlock {
 }
 
 impl IspBlock for SharpenBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Sharpen]
+    }
     fn id(&self) -> &str {
         &self.id
     }

@@ -22,6 +22,7 @@
 //!   - Film-like curves with shadow lift
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// GammaBlock — sRGB gamma correction via Log→Mul→Exp.
@@ -59,6 +60,9 @@ impl GammaBlock {
 }
 
 impl IspBlock for GammaBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Gamma]
+    }
     fn id(&self) -> &str {
         &self.id
     }

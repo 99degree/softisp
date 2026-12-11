@@ -6,6 +6,7 @@
 //!   - Testing pipeline composition without processing
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// PassthroughBlock — identity pass-through with a descriptive name.
@@ -31,6 +32,9 @@ impl PassthroughBlock {
 }
 
 impl IspBlock for PassthroughBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Identity]
+    }
     fn id(&self) -> &str {
         &self.id
     }

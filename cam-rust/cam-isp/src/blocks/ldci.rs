@@ -19,7 +19,7 @@
 //! - Current: Pool(AVG 3×3) → local contrast → per-channel boost → 4 ops, R5 fuses
 
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 
 /// LdciBlock — Local Detail and Contrast Enhancement.
 ///
@@ -61,6 +61,9 @@ impl LdciBlock {
     }
 }
 impl IspBlock for LdciBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Ldci]
+    }
     fn id(&self) -> &str {
         &self.id
     }

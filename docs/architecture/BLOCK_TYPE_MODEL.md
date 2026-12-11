@@ -201,9 +201,9 @@ primitive pattern's kinds. That turns an ad-hoc table into a checked invariant.
 |---|---|---|---|
 | B1 | Add `BlockKind` + `kinds()` default + `name()` | done | compiles; default empty; no behaviour change |
 | B2 | Tag the demosaic family with subtypes (`Demosaic` + `Conv`/`Bilinear`/`Binning`/`Mhc`/`Fast`) | done | every demosaic `is_a(Demosaic)`; `DemosaicCcm` also `Ccm` |
-| B3 | Tag tone/gamma, EE, saturation, display | doing | `ToneBlock` = `[Tone, Gamma]`; EE done; saturation/display pending |
+| B3 | Tag tone/gamma, EE, saturation, display | done | `ToneBlock` = `[Tone, Gamma]`; EE, saturation, display tagged |
 | B4 | Tag the RAW head family and primitives (unpack/normalize/cfa/blc) | done | fused head ⊇ primitives (tested) |
-| B5 | Tag stats blocks and calibration | todo | aux chain equivalence test |
+| B5 | Tag stats blocks and calibration | done | stats + calibration tagged |
 | B6 | Add `tensor_alias()` and the alias-uniqueness test | done | invariant 3 |
 | B7 | Validate `IspFusionPatterns` against `kinds()` | todo | invariant 1; invalid pattern fails a test |
 | B8 | Tag remaining blocks; make the list exhaustive via a test | todo | every block either tagged or explicitly exempt |

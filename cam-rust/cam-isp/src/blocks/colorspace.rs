@@ -12,6 +12,7 @@
 //! provide the correct math for CPU-side post-processing.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Color space conversion types.
@@ -71,6 +72,9 @@ impl ColorSpaceBlock {
 }
 
 impl IspBlock for ColorSpaceBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Colorspace]
+    }
     fn id(&self) -> &str {
         match self.conversion {
             ColorSpace::RgbToHsv => "rgb_to_hsv",

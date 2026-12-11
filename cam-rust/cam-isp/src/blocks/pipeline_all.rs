@@ -22,7 +22,7 @@
 //! the 0..1 domain softisp's planar consumers expect.
 
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 
 /// Which `isp.pipeline` stages to run.
 ///
@@ -149,6 +149,9 @@ impl PipelineAllBlock {
 }
 
 impl IspBlock for PipelineAllBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Pipeline]
+    }
     fn id(&self) -> &str {
         &self.id
     }

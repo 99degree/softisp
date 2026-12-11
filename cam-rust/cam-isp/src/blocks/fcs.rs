@@ -21,6 +21,7 @@
 //! with minimal numeric change (luma deviation near 0 → corr≈1.0).
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// FcsBlock — Film Contrast Stretch (S-curve).
@@ -54,6 +55,9 @@ impl FcsBlock {
     }
 }
 impl IspBlock for FcsBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Fcs]
+    }
     fn id(&self) -> &str {
         &self.id
     }
