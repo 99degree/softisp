@@ -761,20 +761,12 @@ impl GraphComposer {
             }
         }
 
-        // 4. Validate aux block inputs
-        for blk in aux_blocks {
-            for t in blk.input_tensors() {
-                let extra_names: HashSet<String> =
-                    blk.extra_inputs().iter().map(|e| e.0.clone()).collect();
-                if !produced_by.contains_key(&t) && !extra_names.contains(&t) {
-                    warn!(
-                        "{}: Aux block {} needs '{}' — no producer found",
-                        Self::TAG,
-                        blk.id(),
-                        t
-                    );
-                }
-            }
+        // 4. Validate resolvability of every tensor read by the chain. An
+        // unproduced, undeclared tensor becomes a graph input the engine has
+        // no value for, which surfaces as a missing-input failure at
+        // inference; report it here with the block's stage kinds instead.
+        for issue in super::validation::validate_chain(pipeline, aux_blocks) {
+            warn!("{}: {}", Self::TAG, issue);
         }
 
         // 5. Collect nodes, initializers, value infos
