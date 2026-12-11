@@ -87,6 +87,50 @@ Rules:
 4. **Behaviour stays on the trait.** `kinds()` must never replace `nodes()`
    dispatch; a central behavioural enum is explicitly out of scope.
 
+## Subtypes: interface plus specialisation
+
+A block can be a *general* stage and a *specialised* one at the same time. That
+is how a consumer sees "a demosaic block chain" while the algorithm-specific
+work stays in a subfunction block:
+
+```
+[ Demosaic ] -> [ DemosaicMalvar ]   // shared params/metadata + algo specifics
+```
+
+Model it in the same tag enum with a parent relation:
+
+```rust
+impl BlockKind {
+    /// The general stage this tag specialises, if any.
+    pub fn parent(self) -> Option<BlockKind>;
+    /// True when `self` is `other` or a (transitive) subtype of it.
+    pub fn is_a(self, other: BlockKind) -> bool;
+}
+```
+
+Examples:
+
+| block | `kinds()` |
+|---|---|
+| `DemosaicBlock` (Malvar) | `[Demosaic, DemosaicMalvar]` |
+| `DemosaicInterpBlock` | `[Demosaic, DemosaicInterp]` |
+| `BayerDemosaicBlock` | `[Demosaic, DemosaicEdge]` |
+| `FastDemosaickBlock` | `[Demosaic, DemosaicFast]` |
+| `DemosaicCcmBlock` | `[Demosaic, DemosaicEdge, Ccm]` |
+
+Rules:
+
+1. **Report the whole path.** A block lists its general interface and every
+   subtype down to its concrete algorithm (`is_a` then works transitively).
+2. **Shared handling goes on the interface.** Bayer phase, CFA layout, tensor
+   aliases and common parameter validation belong to `Demosaic`; kernel
+   choice, edge thresholds and algorithm-specific metadata belong to the
+   subtype.
+3. **Patterns match the interface.** `IspFusionPatterns` keeps matching
+   `demosaic`; any subtype satisfies it.
+4. **Subtypes are still metadata.** Dispatch stays on `IspBlock`; the tag set
+   never becomes a match that decides behaviour.
+
 ## How it connects the existing pieces
 
 ```
@@ -126,7 +170,7 @@ primitive pattern's kinds. That turns an ad-hoc table into a checked invariant.
 | ID | Item | Status | Acceptance |
 |---|---|---|---|
 | B1 | Add `BlockKind` + `kinds()` default + `name()` | todo | compiles; default empty; no behaviour change |
-| B2 | Tag the demosaic family (`Demosaic`, `DemosaicCcm` = demosaic+ccm) | todo | invariant 2 test passes |
+| B2 | Tag the demosaic family with subtypes (`Demosaic` + `DemosaicMalvar`/`Interp`/`Edge`/`Fast`) | todo | every demosaic `is_a(Demosaic)`; `DemosaicCcm` also `Ccm` |
 | B3 | Tag tone/gamma, EE, saturation, display | todo | `ToneBlock` = `[Tone, Gamma]` |
 | B4 | Tag the RAW head family and primitives (unpack/normalize/cfa/blc) | todo | fused head ⊇ primitives |
 | B5 | Tag stats blocks and calibration | todo | aux chain equivalence test |
@@ -134,6 +178,7 @@ primitive pattern's kinds. That turns an ad-hoc table into a checked invariant.
 | B7 | Validate `IspFusionPatterns` against `kinds()` | todo | invariant 1; invalid pattern fails a test |
 | B8 | Tag remaining blocks; make the list exhaustive via a test | todo | every block either tagged or explicitly exempt |
 | B9 | Optional `BlockKindSet` bitset if set operations become hot | todo | profile first |
+| B10 | Move shared demosaic param/metadata handling onto the `Demosaic` interface, algorithm specifics onto subtypes | todo | no duplicated bayer/CFA handling across demosaic blocks |
 
 All of B1-B8 are metadata additions: the ONNX graph and runtime behaviour must
 not change. Verify with `./build.sh test` plus the graph-composition tests.
