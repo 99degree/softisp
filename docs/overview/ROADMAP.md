@@ -44,6 +44,16 @@
   Metadata Flow" (running contract + guard layer, two storage places,
   shared engine adaptation). Findings: `docs/isp/20261210-burn-vulkan-vs-mnn.md`
   (Diagnosis 5).
+- **App crash on latest build diagnosed (stale core, 2026-12-11)**:
+  `FATAL engine.build failed: unsupported: Burn engine only supports the
+  LITE, MED, HEAVY and FUSED primitive profile chains; got [...
+  rotate, stats_downscale ...]`. The pushed core (built 14:38) predated
+  upstream's `ac2db394 fix(burn): ignore resolution-dependent stats
+  downscale in chain match` and `2d2a5f51 feat(burn): run app-shaped
+  primitive chains with orientation replay`, which strip exactly those
+  blocks in `pipeline::detect_kind` (`rotate_mode()` /
+  `is_stats_preprocess()` hooks). Resolution: rebuild + push the core
+  from current HEAD (contains both fixes); no code change needed.
 - **TODO — validate model chroma on real camera frames**: on the
   synthetic bench scene the model pins R gain at the 0.2 clamp floor
   and burn sits at 122 vs mnn 180; the model was trained on real DNG
