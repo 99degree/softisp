@@ -1,4 +1,5 @@
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Resize block — spatial scaling via ONNX Resize (nearest).
@@ -88,6 +89,9 @@ impl ResizeBlock {
 }
 
 impl IspBlock for ResizeBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Resize]
+    }
     fn id(&self) -> &str {
         &self.id
     }

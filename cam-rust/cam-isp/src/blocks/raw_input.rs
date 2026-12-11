@@ -20,6 +20,7 @@
 //!     .chain(DisplayBlock::new(width));
 //! ```
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Generates one raw-input block variant. `$elem` is the ONNX element type
@@ -78,6 +79,9 @@ macro_rules! impl_raw_input_block {
         }
 
         impl IspBlock for $struct {
+            fn kinds(&self) -> &'static [BlockKind] {
+                &[BlockKind::RawInput]
+            }
             #[inline]
             fn id(&self) -> &str {
                 &self.id

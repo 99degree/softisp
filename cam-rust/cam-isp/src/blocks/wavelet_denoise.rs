@@ -19,6 +19,7 @@
 //! Typical range: 0.01–0.1 for normalized [0,1] images.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// WaveletDenoiseBlock — single-level Haar wavelet denoising.
@@ -62,6 +63,9 @@ impl WaveletDenoiseBlock {
 }
 
 impl IspBlock for WaveletDenoiseBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::WaveletDenoise]
+    }
     fn id(&self) -> &str {
         &self.id
     }

@@ -7,6 +7,7 @@
 //! using a 3x3 color matrix, applied via a 1x1 convolution.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// YUV to RGB color space conversion matrix types.
@@ -123,6 +124,9 @@ impl YuvToRgbBlock {
 }
 
 impl IspBlock for YuvToRgbBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Colorspace]
+    }
     #[inline]
     fn id(&self) -> &str {
         &self.id

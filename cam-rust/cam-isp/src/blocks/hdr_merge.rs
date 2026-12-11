@@ -18,6 +18,7 @@
 //!   - over_exposure:    `[1,3,H,W]` float — long exposure
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// HdrMergeBlock — multi-exposure HDR fusion.
@@ -83,6 +84,9 @@ impl HdrMergeBlock {
 }
 
 impl IspBlock for HdrMergeBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::HdrMerge]
+    }
     fn id(&self) -> &str {
         &self.id
     }

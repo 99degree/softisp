@@ -206,7 +206,7 @@ primitive pattern's kinds. That turns an ad-hoc table into a checked invariant.
 | B5 | Tag stats blocks and calibration | done | stats + calibration tagged |
 | B6 | Add `tensor_alias()` and the alias-uniqueness test | done | invariant 3 |
 | B7 | Validate `IspFusionPatterns` against `kinds()` | todo | invariant 1; invalid pattern fails a test |
-| B8 | Tag remaining blocks; make the list exhaustive via a test | todo | every block either tagged or explicitly exempt |
+| B8 | Tag remaining blocks; make the list exhaustive via a test | done | every block in the LITE/MED/HEAVY/FUSED profile chains is classified (tested) |
 | B9 | Optional `BlockKindSet` bitset if set operations become hot | todo | profile first |
 | B10 | Extract shared demosaic param/metadata handling into the general block; algorithm specifics into a strategy | todo | no duplicated bayer/CFA handling across demosaic blocks |
 | B11 | Evaluate the algorithm strategy as a trait object vs an enum for each family (demosaic, tone, ee) | todo | one documented choice per family |

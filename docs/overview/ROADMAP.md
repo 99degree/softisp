@@ -260,10 +260,10 @@
   896 passed, 0 failed, 6 ignored.
 - **Plans**: `BLOCK_TYPE_MODEL.md` (B1-B11), `BLOCK_CATALOG.md` (C1-C7),
   `MODULARIZATION_PLAN.md` (M1-M22), `PLATFORM_ISOLATION.md`.
-- **Pending**: validate `IspFusionPatterns` against kinds (B7), exhaustive block
-  coverage (B8), catalog implementation (C1-C7), block simplifications
-  (M18-M21), and the `burn_vulkan` runtime test (core builds keep being
-  interrupted by restarts).
+- **Pending**: validate `IspFusionPatterns` against kinds (B7), catalog
+  implementation (C1-C7), block simplifications (M18-M21, M19 still open), and
+  the `burn_vulkan` runtime test (core builds keep being interrupted by
+  restarts).
 
 ## Status (2026-12-08) — Burn is the primary inference engine
 

@@ -10,6 +10,7 @@
 //! Supported modes: 16:9, 4:3, 1:1, or custom ratio.
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// AspectCropBlock — center-crop to target aspect ratio.
@@ -52,6 +53,9 @@ impl AspectCropBlock {
 }
 
 impl IspBlock for AspectCropBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Crop]
+    }
     fn id(&self) -> &str {
         &self.id
     }

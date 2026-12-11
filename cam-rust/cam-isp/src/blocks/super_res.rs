@@ -20,6 +20,7 @@
 //! The `num_frames` parameter controls how many frames are fused (2-8).
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// SuperResBlock — multi-frame super-resolution via contrast-weighted fusion.
@@ -68,6 +69,9 @@ impl SuperResBlock {
 }
 
 impl IspBlock for SuperResBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::SuperRes]
+    }
     fn id(&self) -> &str {
         &self.id
     }

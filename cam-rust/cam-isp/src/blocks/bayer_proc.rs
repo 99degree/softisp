@@ -2,6 +2,7 @@
 #[cfg(test)]
 use crate::blocks::{RawInput16Block, RawInputBlock};
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Processing mode for the Bayer pipeline.
@@ -173,6 +174,9 @@ impl BayerProcBlock {
 }
 
 impl IspBlock for BayerProcBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::BayerProc]
+    }
     fn id(&self) -> &str {
         &self.id
     }

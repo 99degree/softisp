@@ -50,6 +50,21 @@ pub enum BlockKind {
     NoiseEstimate,
     Warp,
     Identity,
+    BayerProc,
+    Crop,
+    ChromaticAberration,
+    Depth,
+    Downscale,
+    Grayscale,
+    HdrMerge,
+    Plugin,
+    Pyramid,
+    Resize,
+    SuperRes,
+    TemporalDenoise,
+    Watermark,
+    WaveletDenoise,
+    YuvInput,
     Pipeline,
 }
 
@@ -117,6 +132,21 @@ impl BlockKind {
             Self::Warp => "warp",
             Self::Identity => "identity",
             Self::Pipeline => "pipeline",
+            Self::BayerProc => "bayer_proc",
+            Self::Crop => "crop",
+            Self::ChromaticAberration => "chromatic_aberration",
+            Self::Depth => "depth",
+            Self::Downscale => "downscale",
+            Self::Grayscale => "grayscale",
+            Self::HdrMerge => "hdr_merge",
+            Self::Plugin => "plugin",
+            Self::Pyramid => "pyramid",
+            Self::Resize => "resize",
+            Self::SuperRes => "super_res",
+            Self::TemporalDenoise => "temporal_denoise",
+            Self::Watermark => "watermark",
+            Self::WaveletDenoise => "wavelet_denoise",
+            Self::YuvInput => "yuv_input",
         }
     }
 
@@ -161,6 +191,21 @@ impl BlockKind {
             Self::Warp => "warp/frame",
             Self::Identity => "identity/frame",
             Self::Pipeline => "pipeline/frame",
+            Self::BayerProc => "bayer_proc/frame",
+            Self::Crop => "crop/frame",
+            Self::ChromaticAberration => "chromatic_aberration/frame",
+            Self::Depth => "depth/frame",
+            Self::Downscale => "downscale/frame",
+            Self::Grayscale => "grayscale/frame",
+            Self::HdrMerge => "hdr_merge/frame",
+            Self::Plugin => "plugin/frame",
+            Self::Pyramid => "pyramid/frame",
+            Self::Resize => "resize/frame",
+            Self::SuperRes => "super_res/frame",
+            Self::TemporalDenoise => "temporal_denoise/frame",
+            Self::Watermark => "watermark/frame",
+            Self::WaveletDenoise => "wavelet_denoise/frame",
+            Self::YuvInput => "yuv_input/frame",
             // Subtypes returned above through `parent()`.
             Self::DemosaicConv
             | Self::DemosaicBilinear
@@ -176,7 +221,7 @@ mod tests {
     use super::*;
     use crate::pipeline::IspBlock;
 
-    const ALL: [BlockKind; 36] = [
+    const ALL: &[BlockKind] = &[
         BlockKind::RawInput,
         BlockKind::Unpack,
         BlockKind::Normalize,
@@ -212,12 +257,27 @@ mod tests {
         BlockKind::NoiseEstimate,
         BlockKind::Warp,
         BlockKind::Identity,
+        BlockKind::BayerProc,
+        BlockKind::Crop,
+        BlockKind::ChromaticAberration,
+        BlockKind::Depth,
+        BlockKind::Downscale,
+        BlockKind::Grayscale,
+        BlockKind::HdrMerge,
+        BlockKind::Plugin,
+        BlockKind::Pyramid,
+        BlockKind::Resize,
+        BlockKind::SuperRes,
+        BlockKind::TemporalDenoise,
+        BlockKind::Watermark,
+        BlockKind::WaveletDenoise,
+        BlockKind::YuvInput,
         BlockKind::Pipeline,
     ];
 
     #[test]
     fn every_demosaic_algorithm_is_a_demosaic() {
-        for kind in ALL {
+        for &kind in ALL {
             if kind.parent() == Some(BlockKind::Demosaic) {
                 assert!(kind.is_a(BlockKind::Demosaic), "{kind:?}");
                 assert!(!kind.is_a(BlockKind::Ccm), "{kind:?}");
@@ -227,7 +287,7 @@ mod tests {
 
     #[test]
     fn is_a_is_reflexive_and_transitive() {
-        for kind in ALL {
+        for &kind in ALL {
             assert!(kind.is_a(kind), "{kind:?}");
         }
         assert!(BlockKind::DemosaicMhc.is_a(BlockKind::Demosaic));
@@ -271,9 +331,32 @@ mod tests {
     }
 
     #[test]
+    fn every_block_in_a_profile_chain_is_classified() {
+        use crate::profile::PipelineProfile;
+
+        for profile in [
+            PipelineProfile::LITE,
+            PipelineProfile::MED,
+            PipelineProfile::HEAVY,
+            PipelineProfile::FUSED,
+        ] {
+            let mut blocks = profile.build_blocks(64, 64, 0);
+            blocks.extend(profile.build_aux_blocks(64, 64));
+            for block in &blocks {
+                assert!(
+                    !block.kinds().is_empty(),
+                    "{} ({}) has no BlockKind classification",
+                    block.id(),
+                    profile.label
+                );
+            }
+        }
+    }
+
+    #[test]
     fn aliases_are_unique_per_general_stage() {
         let mut seen = std::collections::BTreeMap::new();
-        for kind in ALL {
+        for &kind in ALL {
             let alias = kind.tensor_alias();
             let root = kind.parent().unwrap_or(kind);
             if let Some(previous) = seen.insert(alias, root) {
@@ -283,7 +366,7 @@ mod tests {
                 );
             }
         }
-        for kind in ALL {
+        for &kind in ALL {
             if let Some(parent) = kind.parent() {
                 assert_eq!(kind.tensor_alias(), parent.tensor_alias());
             }

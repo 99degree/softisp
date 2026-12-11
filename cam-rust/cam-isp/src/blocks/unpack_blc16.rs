@@ -1,4 +1,5 @@
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// UnpackBlc16Block -- INT16 Bayer -> FLOAT32 with fused BLC.
@@ -47,6 +48,9 @@ impl UnpackBlc16Block {
 }
 
 impl IspBlock for UnpackBlc16Block {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Unpack, BlockKind::Blc]
+    }
     fn id(&self) -> &str {
         &self.id
     }

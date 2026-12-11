@@ -9,6 +9,7 @@
 //! motion estimation engine (DeshakeEngine).
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 #[derive(Debug)]
@@ -39,6 +40,9 @@ impl GrayscaleBlock {
 }
 
 impl IspBlock for GrayscaleBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Grayscale]
+    }
     fn id(&self) -> &str {
         &self.id
     }

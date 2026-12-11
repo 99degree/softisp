@@ -20,6 +20,7 @@
 //!   5. Mul(intensity) + Clip
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Tone mapping operator variant.
@@ -89,6 +90,9 @@ impl HdrToneBlock {
 }
 
 impl IspBlock for HdrToneBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Tone]
+    }
     fn id(&self) -> &str {
         &self.id
     }

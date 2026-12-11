@@ -20,6 +20,7 @@
 //!   - High threshold (0.10): conservative denoise, preserves motion
 
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// TemporalDenoiseBlock — multi-frame noise reduction.
@@ -77,6 +78,9 @@ impl TemporalDenoiseBlock {
 }
 
 impl IspBlock for TemporalDenoiseBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::TemporalDenoise]
+    }
     fn id(&self) -> &str {
         &self.id
     }
