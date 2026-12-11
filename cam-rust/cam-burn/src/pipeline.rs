@@ -5,7 +5,9 @@
 //! plus BurnPack weights; `onnx-import` only regenerates them.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use burn::prelude::{Device, Int, Tensor};
 use burn::tensor::TensorData;
@@ -475,6 +477,15 @@ pub(crate) struct BurnPipeline {
     model: PipelineModel,
     /// Sensor-orientation permutation replayed after the generated model.
     rotate_mode: Option<i32>,
+    /// Timing of the last `run()`, split for `FramePhaseTimings`:
+    /// context/upload prep, forward (GPU dispatch + small tensor uploads),
+    /// decode (output readbacks + pixel conversion), and within decode the
+    /// synchronous statistics readbacks. Relaxed atomics — the owning engine
+    /// thread is the only reader.
+    last_prep_ns: AtomicU64,
+    last_forward_ns: AtomicU64,
+    last_decode_ns: AtomicU64,
+    last_stats_ns: AtomicU64,
 }
 
 struct RuntimeContext {
@@ -561,6 +572,10 @@ impl BurnPipeline {
             inputs,
             model,
             rotate_mode,
+            last_prep_ns: AtomicU64::new(0),
+            last_forward_ns: AtomicU64::new(0),
+            last_decode_ns: AtomicU64::new(0),
+            last_stats_ns: AtomicU64::new(0),
         })
     }
 
@@ -589,11 +604,15 @@ impl BurnPipeline {
             ));
         }
 
+        let prep_started = Instant::now();
         let context = self.context(params, isp_params, controller)?;
         let mut inputs = self.inputs.clone();
         apply_runtime_inputs(&mut inputs, &context);
 
         let frame = self.frame_tensor(params)?;
+        self.last_prep_ns
+            .store(prep_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let forward_started = Instant::now();
         let runtime = RuntimeInputs {
             inputs: &inputs,
             device: &self.device,
@@ -801,7 +820,30 @@ impl BurnPipeline {
             }
         };
 
-        self.decode(tensors, rgb, params)
+        self.last_forward_ns.store(
+            forward_started.elapsed().as_nanos() as u64,
+            Ordering::Relaxed,
+        );
+        let decode_started = Instant::now();
+        let output = self.decode(tensors, rgb, params);
+        self.last_decode_ns.store(
+            decode_started.elapsed().as_nanos() as u64,
+            Ordering::Relaxed,
+        );
+        output
+    }
+
+    /// Phase timings recorded by the last [`Self::run`] call, in order:
+    /// prep (context + input clone + frame deinterleave/upload), forward
+    /// (GPU dispatch + runtime tensor uploads), decode (readbacks + copy),
+    /// and the synchronous statistics readbacks inside decode.
+    pub(crate) fn last_phase_ns(&self) -> [u64; 4] {
+        [
+            self.last_prep_ns.load(Ordering::Relaxed),
+            self.last_forward_ns.load(Ordering::Relaxed),
+            self.last_decode_ns.load(Ordering::Relaxed),
+            self.last_stats_ns.load(Ordering::Relaxed),
+        ]
     }
 
     fn context(
@@ -959,12 +1001,61 @@ impl BurnPipeline {
         rgb: Tensor<4>,
         params: &ProcessParams<'_>,
     ) -> IspResult<PipelineOutput> {
-        let calibration_values = tensor_f32(tensors.calibration, 24)?;
-        let mut calibration = [0.0f32; 24];
-        let n = calibration_values.len().min(24);
-        calibration[..n].copy_from_slice(&calibration_values[..n]);
+        let stats_started = Instant::now();
+        // Batch the five stats readbacks into a single synchronous transfer:
+        // each `into_data()` costs a full wgpu queue round trip (~4.5 ms on
+        // device). Shapes come from tensor metadata, which needs no sync.
+        let cal_n = tensors.calibration.dims().iter().product::<usize>();
+        let channel_dims = tensors.channel.dims().to_vec();
+        let channel_n = channel_dims.iter().product::<usize>();
+        let zone_dims = tensors.zone.dims().to_vec();
+        let zone_n = zone_dims.iter().product::<usize>();
+        let tone_n = tensors
+            .tone
+            .as_ref()
+            .map(|tensor| tensor.dims().iter().product::<usize>());
+        let histogram_n = tensors
+            .histogram
+            .as_ref()
+            .map(|tensor| tensor.dims().iter().product::<usize>());
 
-        let (channel_dims, channel_values) = tensor_values(tensors.channel)?;
+        let mut parts = vec![
+            tensors.calibration.reshape([1, cal_n]),
+            tensors.channel.reshape([1, channel_n]),
+            tensors.zone.reshape([1, zone_n]),
+        ];
+        let channel_off = cal_n;
+        let zone_off = channel_off + channel_n;
+        let mut next = zone_off + zone_n;
+        let tone_off = next;
+        if let Some(tensor) = tensors.tone {
+            let n = tone_n.unwrap_or(0);
+            parts.push(tensor.reshape([1, n]));
+            next += n;
+        }
+        let histogram_off = next;
+        if let Some(tensor) = tensors.histogram {
+            let n = histogram_n.unwrap_or(0);
+            parts.push(tensor.reshape([1, n]));
+            next += n;
+        }
+        let batched = Tensor::cat(parts, 1);
+        let data = batched.into_data();
+        let values = data.as_slice::<f32>().map_err(|error| {
+            IspError::Unsupported(format!("Burn stats tensor is not f32: {error}"))
+        })?;
+        if values.len() < next {
+            return Err(IspError::Unsupported(format!(
+                "Burn stats readback has {} values, needs {next}",
+                values.len()
+            )));
+        }
+
+        let mut calibration = [0.0f32; 24];
+        let n = cal_n.min(24);
+        calibration[..n].copy_from_slice(&values[..n]);
+
+        let channel_values = &values[channel_off..channel_off + channel_n];
         let channel_means = match channel_values.len() {
             3 => Some([channel_values[0], channel_values[1], channel_values[2]]),
             4 => Some(planes_to_rgb(
@@ -983,7 +1074,7 @@ impl BurnPipeline {
             }
         };
 
-        let (zone_dims, zone_values) = tensor_values(tensors.zone)?;
+        let zone_values = &values[zone_off..zone_off + zone_n];
         if zone_dims.len() != 4 || zone_dims[1] < 3 {
             return Err(IspError::Unsupported(format!(
                 "Burn zone-stats output has unexpected shape {zone_dims:?}"
@@ -1006,27 +1097,21 @@ impl BurnPipeline {
             zone_stats.push(zone_values[zone * 3 + 2]);
         }
 
-        let tone_stats = match tensors.tone {
-            Some(tensor) => {
-                let values = tensor_f32(tensor, 6)?;
-                let mut stats = [0.0f32; 6];
-                let n = values.len().min(6);
-                stats[..n].copy_from_slice(&values[..n]);
-                Some(stats)
-            }
-            None => None,
-        };
-        let histogram = match tensors.histogram {
-            Some(tensor) => {
-                let values = tensor_f32(tensor, 16)?;
-                let mut bins = [0.0f32; 16];
-                let n = values.len().min(16);
-                bins[..n].copy_from_slice(&values[..n]);
-                Some(bins)
-            }
-            None => None,
-        };
+        let tone_stats = tone_n.map(|tone_len| {
+            let mut stats = [0.0f32; 6];
+            let n = tone_len.min(6);
+            stats[..n].copy_from_slice(&values[tone_off..tone_off + n]);
+            stats
+        });
+        let histogram = histogram_n.map(|hist_len| {
+            let mut bins = [0.0f32; 16];
+            let n = hist_len.min(16);
+            bins[..n].copy_from_slice(&values[histogram_off..histogram_off + n]);
+            bins
+        });
 
+        self.last_stats_ns
+            .store(stats_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let (data, float_data, width, height) =
             decode_rgb(rgb, params.output_format, self.rotate_mode)?;
         let external = match params.output_buffer {
@@ -1064,20 +1149,6 @@ impl BurnPipeline {
             zone_dims: Some((rows, cols)),
         })
     }
-}
-
-fn tensor_values<const D: usize>(tensor: Tensor<D>) -> IspResult<(Vec<usize>, Vec<f32>)> {
-    let dims = tensor.dims().to_vec();
-    let data = tensor.into_data();
-    let values = data
-        .as_slice::<f32>()
-        .map_err(|error| IspError::Unsupported(format!("Burn stats tensor is not f32: {error}")))?;
-    Ok((dims, values.to_vec()))
-}
-
-fn tensor_f32<const D: usize>(tensor: Tensor<D>, max: usize) -> IspResult<Vec<f32>> {
-    let (_, values) = tensor_values(tensor)?;
-    Ok(values.into_iter().take(max).collect())
 }
 
 type DecodedRgb = (Vec<u8>, Option<Vec<f32>>, usize, usize);

@@ -581,6 +581,240 @@ both guard layers are now enforced either way.
 histogram instead of the controller's `estimated_cct` — same contract
 class, tracked as a follow-up in `docs/overview/ROADMAP.md`.
 
+## Diagnosis 6: where burn_vulkan's 186 ms goes (2026-12-11)
+
+### Baseline on current HEAD (Mesa Turnip, `.tmp/bench_vulkan_20261211.log`)
+
+| backend       | build ms | first ms | avg ms  | infer ms |
+|---------------|----------|----------|---------|----------|
+| `burn_vulkan` | —        | 6974.3   | **186.18** | 131.99 |
+| `mnn_vulkan`  | —        | —        | **91.30**  | 77.95  |
+| `burn_cpu`    | —        | —        | 4243.30 | —        |
+
+All three outputs non-black. `burn_vulkan` is within 1 ms of the
+Dec-10 baseline (187.94), `mnn_vulkan` within 0.4 ms (90.98) — the
+gap is stable at **2.04×**, so this is a structural cost, not noise.
+
+### The `burn_cpu` 4243 ms anomaly is a build-profile artifact, not a regression
+
+`burn_cpu` measured 235.75 ms on Dec-10 and 4243.30 ms today (18×).
+Root cause: commit `40fd8565` (`build: share compiled artifacts between
+the ISP and app targets`, committer-landed 2026-12-11 14:00) added
+
+```toml
+[profile.test.package."*"]
+opt-level = 0
+```
+
+Before it, the test profile's `opt-level = 2` reached third-party
+dependencies too; after it, **Burn / ndarray / wgpu / cubecl compile at
+opt-level 0 in every test binary**. Evidence: the `burn-ndarray` rlib
+profile hash changed between the 13:10 build (opt-level 2 unit) and the
+15:41 build (opt-level 0 unit), exactly straddling the commit's landing.
+`burn_cpu` is host-bound (ndarray loops), so it absorbed the full 18×;
+`burn_vulkan` did not move (187.94 → 186.18), which is itself a
+diagnosis: **the Vulkan path is GPU-bound, not host-bound**.
+
+Consequences for this investigation:
+
+* The bench measures burn's *host* code (burn/wgpu/cubecl crates) at
+  opt-level 0 while the release APK builds everything at opt-level 2.
+  Host-side bench numbers are therefore a **lower bound**; if the phase
+  breakdown (below) shows host cost, restore optimization for the hot
+  deps with explicit `[profile.test.package.<name>]` overrides rather
+  than reverting the build-time trade-off wholesale.
+* `burn_cpu` at 4243 ms is not comparable to the Dec-10 figure and is
+  out of scope (the Vulkan path is the concern).
+
+### Phase breakdown (instrumented this change)
+
+`pipeline.rs::run()` now records three segments in relaxed atomics on
+`BurnPipeline`, surfaced through the existing `FramePhaseTimings`
+aux field:
+
+* `tensor_upload_ns` — `context()` + `inputs.clone()` +
+  `apply_runtime_inputs()` + `frame_tensor()` (CPU deinterleave + frame
+  upload), before the forward;
+* `inference_ns` — `model.forward()` (GPU dispatch plus the ~19
+  small runtime-tensor uploads evaluated as its arguments);
+* `output_copy_ns` — `decode()` (6 synchronous `into_data()` readbacks
+  + pixel conversion).
+
+`setup_ns` keeps its meaning: `predict()` (4 readbacks + feature
+extraction + `sanitize_ccm`) + `tuned_params()` outside `run()`.
+
+### Run recipe root cause: cargo's runner poisons the Mesa probe (2026-12-11)
+
+Four consecutive bench attempts died at `burn_vulkan`'s first frame with
+`wgpu device was lost (Unknown)` + SIGSEGV, after
+
+```text
+[softisp-vulkan] mesa probe: physical devices=0   (×3)
+[softisp-vulkan] HAL ready: libsoftisp_vulkan_adreno.so ...   ← Diagnosis 3 rejection
+```
+
+Discriminator (same binary, 10 s probe runs):
+
+| `LD_LIBRARY_PATH` | Mesa probe | outcome |
+|---|---|---|
+| `$PWD/cam-rust/lib/aarch64-v8a` | **devices=1** (Adreno 7c+ Gen 3, api 1.3.354) | mesa tier, run completes |
+| `…/aarch64-v8a:/system/lib64:/vendor/lib64` | **devices=0** | vendor HAL → `VK_ERROR_UNKNOWN` at first `vkCreateComputePipelines` → device lost → SIGSEGV |
+
+The 3-entry value comes from `.cargo/config.toml`'s
+`[target.aarch64-linux-android] runner` — Termux's host triple *is*
+`aarch64-linux-android`, so **`cargo test` executes the harness through
+that runner regardless of the `LD_LIBRARY_PATH` prefix on the cargo
+command**. `/vendor/lib64`'s `libvulkan.so.1` wins the load (it is
+needed by `libMNN_Vulkan.so`, a `DT_NEEDED` of the test binary, and
+`/vendor/lib64` precedes `$PREFIX/lib` in the search), and the process
+then enumerates 0 Mesa devices no matter which loader candidate the
+wrapper tries.
+
+**Recipe (verified exit 0, all non-black):** build with
+`cargo test … --no-run`, then execute the harness binary directly:
+
+```bash
+LD_LIBRARY_PATH="$PWD/cam-rust/lib/aarch64-v8a" \
+  target/debug/deps/bench_engine_backends-<hash> --ignored --nocapture
+```
+
+(The 2026-12-10 baseline went through `cargo test` and still saw
+`devices=1`; how that invocation avoided the runner is unresolved — the
+config has been committed since 2026-11-25. The direct-execution recipe
+is deterministic and is what all numbers below use.)
+
+### Phase breakdown — first instrumented run (direct execution, exit 0)
+
+| backend | avg ms | setup | upload | forward | decode | (stats) | (frame) |
+|---|---|---|---|---|---|---|---|
+| `burn_vulkan` | 192.98 | **57.24** | 13.42 | 12.13 | **109.72** | — | — |
+| `mnn_vulkan`  | 93.96  | 0.00 | 7.24 | 78.87 | 1.28 | — | — |
+| `burn_cpu`    | 3509.69 | 241.99 | 61.35 | 3199.87 | 6.14 | — | — |
+
+Reading:
+
+* **Burn's `forward` (12.13 ms) is only graph build + kernel enqueue** —
+  Burn tensors are lazy, so the GPU's actual execution is charged to the
+  *first synchronous readback* inside `decode` (that is why `decode` is
+  109.72 ms on Vulkan but 6.14 ms on CPU, where `into_data()` is a plain
+  memcpy). The GPU compute + sync wait therefore sits in `decode`, and
+  MNN's synchronous `runSession` reports it as `forward` (78.87 ms).
+* **`setup` (57.24 ms) is `predict()`**: rectifier feature extraction +
+  rectifier inference (its own GPU dispatch + 4 synchronous readbacks) +
+  `sanitize_ccm`/`guard_awb_gains`, versus `tuned_params` (negligible).
+  MNN's engine reports 0 here, so this whole column is burn-specific
+  overhead on the visible path.
+* **`burn_cpu`'s anomaly decomposes**: 3199.87 of 3509.69 ms (91 %) is
+  `forward` — ndarray running at `opt-level = 0` (profile artifact,
+  above); its `decode` at 6.14 ms confirms the CPU path has no sync
+  cost, isolating Vulkan's decode excess to GPU wait/readbacks.
+
+A second instrumentation round (split `predict` into features vs
+rectifier infer, and `decode` into stats readbacks vs frame conversion)
+lands with this change; its numbers fill the `(stats)`/`(frame)` columns
+and the `burn phases:` info lines in the run log.
+
+### Split run (`.tmp/bench_vulkan_split.log`, exit 0, non-black)
+
+| backend | avg | setup | upload | forward | decode | → stats | → frame |
+|---|---|---|---|---|---|---|---|
+| `burn_vulkan` | 215.43 | 65.85 | 15.32 | 11.88 | 121.81 | **93.58** | **28.23** |
+| `mnn_vulkan`  | 106.88 | 0.01 | 7.04 | 84.73 | 3.76 | 2.08 | 1.68 |
+| `burn_cpu`    | 3690.50 | 242.37 | 61.63 | 3379.90 | 6.28 | 0.06 | 6.21 |
+
+(`burn phases:` info lines: `predict … [features 6.4 + rectifier 40.7–41.3
++ guard 0.1]` on Vulkan; `[features 6.4 + rectifier 234–253]` on CPU —
+the latter is the `opt-level = 0` ndarray artifact again.)
+
+Gap accounting, burn_vulkan 215.43 vs mnn_vulkan 106.88 (**+108.5 ms**):
+
+| component | burn | mnn | delta | verdict |
+|---|---|---|---|---|
+| rectifier predict (4 GPU syncs) | ~47 (41 + features 6.4) | ~7 (unaccounted) | **+40** | biggest lever |
+| `decode_rgb` frame readback | 28.23 | 1.68 | **+22** | ~6 is CPU conversion (burn_cpu 6.21) ⇒ ~22 wgpu readback overhead |
+| forward enqueue (graph build) | 11.88 | 0 | **+12** | burn rebuilds the lazy op graph per frame |
+| frame upload/deinterleave | 15.32 | 7.04 | **+8** | |
+| main GPU execution | 93.58 (stats) | 84.73 (forward) | +9 | **roughly at par** |
+| outside phases | ~7 | ~7 | 0 | |
+
+So the GPU kernel throughput is *not* the gap: burn pays the same ~85–95 ms
+of GPU execution, then **~70 ms of synchronization and transfer structure**
+around it (4 rectifier readbacks, a 22 ms frame readback, per-frame graph
+build, CPU deinterleave).
+
+### Third round: rectifier sub-split (`.tmp/bench_vulkan_rect.log`, exit 0)
+
+| backend | avg | setup | upload | forward | decode → stats/frame |
+|---|---|---|---|---|---|
+| `burn_vulkan` | 191.64 | 52.83 | 13.49 | 10.97 | 113.88 → 90.28 / 23.60 |
+| `mnn_vulkan`  | 88.46 | 0.00 | 5.21 | 76.33 | 2.12 → 1.30 / 0.82 |
+
+`burn phases:` — `rectifier 42.0–56.7 (enq 21.8–25.6 + first 8.9–16.3 +
+rest 11.3–14.9)`:
+
+* **`enq` ≈ 23 ms** — the generated rectifier (3 conv1d + 11 linears,
+  no per-frame weight re-upload; weights are `Param<Tensor>`) costs
+  ~23 ms of *eager per-op dispatch* before any sync, more than the
+  entire main LITE graph's 11 ms enqueue. On CPU the same phase absorbs
+  everything (231 ms at `opt-level = 0`), confirming `enq` is where the
+  backend executes/queues work.
+* **`first` ≈ 8.9–16.3 ms** — first readback: rectifier GPU execution
+  (~5–12 ms) + one sync round trip.
+* **`rest` ≈ 11.3–14.9 ms for 3 tiny readbacks ≈ 4.5 ms each** — the
+  fixed cost of one `into_data()` round trip (staging reserve + copy +
+  queue flush + `map_async` + wait, `cubecl-wgpu stream.rs`). The same
+  ~4.5 ms is inside `stats 90.28` (4 subsequent readbacks ≈ 18 ms of
+  it) and explains the rectifier's 4-readback tax.
+
+### Why MNN's decode is 0.82 ms: pre-allocated AHB zero-copy
+
+The MNN path runs `zero_copy = p.output_buffer.is_some()`
+(`mnnengine.rs`): when the caller supplies the output buffer (the
+pre-allocated AHardwareBuffer), MNN's GPU writes land **directly in it**
+— the 0.82 ms "frame" is a handoff, not a transfer. Burn has no
+equivalent: `decode_rgb` always reads the f32 RGB tensor back
+(~23.6 ms) and only then memcpy's into `output_buffer`. Whether
+burn/wgpu can adopt this buffer management (wgpu-hal enables
+`VK_KHR_external_memory_fd`, but wgpu-core exposes no import API and
+burn has no external-buffer concept) is recorded as a TODO in
+`docs/overview/ROADMAP.md`.
+
+### Fourth round: batched readbacks — first fix (`.tmp/bench_vulkan_batched.log`, exit 0, non-black)
+
+Fix: concatenate the tiny output tensors on the GPU into **one** tensor and
+read them back in a **single** synchronous transfer —
+
+* rectifier (`model.rs infer`): `Tensor::cat` of the four outputs
+  (wb 3 + ccm 9 + tone 7 + zoom 1 = 20 f32) → 1 readback instead of 4;
+* stats (`pipeline.rs decode`): `Tensor::cat` of calibration + channel +
+  zone + tone + histogram → 1 readback instead of 5 (shapes come from
+  tensor `dims()`, which is metadata and needs no sync).
+
+| backend | avg | setup | upload | forward | decode → stats/frame |
+|---|---|---|---|---|---|
+| `burn_vulkan` | **167.75** | 50.34 | 13.02 | 11.42 | 92.42 → 71.20 / 21.22 |
+| `mnn_vulkan`  | 87.37 | 0.00 | 4.55 | 75.44 | 2.69 → 1.57 / 1.12 |
+
+**−23.9 ms** (191.64 → 167.75): stats 90.28 → 71.20 (−19), rectifier
+`rest` 11.3–14.9 → 0 (−10-ish inside setup; setup 52.83 → 50.34). Gap to
+mnn: +103 → **+80.4 ms**. `rectifier` now reads
+`up + fwd + first + rest` (four-way split lands with the next run).
+
+Notes for the gap accounting after this fix:
+
+* **The bench is asymmetric on the rectifier**: `BurnEngine::predict()`
+  runs the neural rectifier (features + GPU infer + `sanitize_ccm`/
+  `guard_awb_gains`, ~50 ms) *inside* every `process()`, while
+  `MnnEngine` runs no rectifier at all in this bench (no external neural
+  params are fed to either engine — `ProcessParams::new` only). The
+  mnn row therefore measures engine-only; burn's row includes the
+  user-mandated neural-controller addition.
+* Main-GPU-exec parity holds: burn `stats` 71.2 (≈67 exec + 1 readback)
+  vs mnn `forward` 75.44.
+* `enq`/`features`/`upload`/frame-conversion are host code compiled at
+  `opt-level = 0` by `[profile.test.package."*"]` (the APK builds at
+  opt 2), so those columns understate the shipped binary.
+
 ## Verdict
 
 1. **Does `burn_vulkan` build and run on the device?** Yes — after the

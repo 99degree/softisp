@@ -1,5 +1,8 @@
 //! Generated Burn rectifier model and typed input/output wrappers.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
 use burn::prelude::{Device, Tensor};
 use burn::tensor::TensorData;
 use cam_isp::isp_params::{CcmParams, IspParams, ToneParams, WbParams};
@@ -37,6 +40,14 @@ impl Default for RectifierConfig {
 pub struct IspRectifier {
     model: GeneratedRectifier,
     device: Device,
+    /// Sub-phase timings of the last `infer()`: input tensor upload, lazy
+    /// forward graph build/dispatch, the single batched synchronous readback
+    /// (which pays the GPU execution). `rest_read_ns` stays 0 — the outputs
+    /// are read in one round trip.
+    upload_ns: AtomicU64,
+    enqueue_ns: AtomicU64,
+    first_read_ns: AtomicU64,
+    rest_read_ns: AtomicU64,
 }
 
 impl IspRectifier {
@@ -44,7 +55,21 @@ impl IspRectifier {
         Self {
             model: GeneratedRectifier::from_embedded(&config.device),
             device: config.device,
+            upload_ns: AtomicU64::new(0),
+            enqueue_ns: AtomicU64::new(0),
+            first_read_ns: AtomicU64::new(0),
+            rest_read_ns: AtomicU64::new(0),
         }
+    }
+
+    /// Timing of the last [`Self::infer`]: `[upload, forward, first_read, rest_read]`.
+    pub fn phase_ns(&self) -> [u64; 4] {
+        [
+            self.upload_ns.load(Ordering::Relaxed),
+            self.enqueue_ns.load(Ordering::Relaxed),
+            self.first_read_ns.load(Ordering::Relaxed),
+            self.rest_read_ns.load(Ordering::Relaxed),
+        ]
     }
 
     pub fn device(&self) -> &Device {
@@ -52,6 +77,7 @@ impl IspRectifier {
     }
 
     pub fn infer(&self, features: &RectifierFeatures) -> Result<RectifierOutput, BurnEngineError> {
+        let upload_started = Instant::now();
         let histogram = Tensor::<2>::from_data(
             TensorData::new(features.histogram.to_vec(), [1, 256]),
             &self.device,
@@ -60,32 +86,81 @@ impl IspRectifier {
             TensorData::new(features.metadata.to_vec(), [1, 52]),
             &self.device,
         );
+        self.upload_ns.store(
+            upload_started.elapsed().as_nanos() as u64,
+            Ordering::Relaxed,
+        );
+        let enqueue_started = Instant::now();
         let (wb, ccm, tone, zoom) = self.model.forward(histogram, metadata);
+        self.enqueue_ns.store(
+            enqueue_started.elapsed().as_nanos() as u64,
+            Ordering::Relaxed,
+        );
+
+        // One synchronous readback instead of four: the first `into_data()`
+        // is where the lazy graph actually executes on the GPU, and every
+        // extra readback costs another full wgpu queue round trip (~4.5 ms
+        // on device) for a 20-f32 payload.
+        let read_started = Instant::now();
+        let expected = [
+            OUTPUT_WB_LEN,
+            OUTPUT_CCM_LEN,
+            OUTPUT_TONE_LEN,
+            OUTPUT_ZOOM_LEN,
+        ];
+        let lens = [
+            wb.dims().iter().product::<usize>(),
+            ccm.dims().iter().product::<usize>(),
+            tone.dims().iter().product::<usize>(),
+            zoom.dims().iter().product::<usize>(),
+        ];
+        for (&len, &want) in lens.iter().zip(&expected) {
+            if len != want {
+                return Err(BurnEngineError::Backend(format!(
+                    "expected {want} model outputs, got {len}"
+                )));
+            }
+        }
+        let batched = Tensor::cat(
+            vec![
+                flatten_row(wb),
+                flatten_row(ccm),
+                flatten_row(tone),
+                flatten_row(zoom),
+            ],
+            1,
+        );
+        let data = batched.into_data();
+        let values = data
+            .as_slice::<f32>()
+            .map_err(|error| BurnEngineError::Backend(error.to_string()))?;
+        let total: usize = expected.iter().sum();
+        if values.len() != total {
+            return Err(BurnEngineError::Backend(format!(
+                "expected {total} model outputs, got {}",
+                values.len()
+            )));
+        }
+        let ccm_end = OUTPUT_WB_LEN + OUTPUT_CCM_LEN;
+        let tone_end = ccm_end + OUTPUT_TONE_LEN;
+        self.first_read_ns
+            .store(read_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.rest_read_ns.store(0, Ordering::Relaxed);
 
         RectifierOutput::from_raw(
-            &read_output(wb, OUTPUT_WB_LEN)?,
-            &read_output(ccm, OUTPUT_CCM_LEN)?,
-            &read_output(tone, OUTPUT_TONE_LEN)?,
-            &read_output(zoom, OUTPUT_ZOOM_LEN)?,
+            &values[..OUTPUT_WB_LEN],
+            &values[OUTPUT_WB_LEN..ccm_end],
+            &values[ccm_end..tone_end],
+            &values[tone_end..],
         )
     }
 }
 
-fn read_output<const D: usize>(
-    tensor: Tensor<D>,
-    expected: usize,
-) -> Result<Vec<f32>, BurnEngineError> {
-    let data = tensor.into_data();
-    let values = data
-        .as_slice::<f32>()
-        .map_err(|error| BurnEngineError::Backend(error.to_string()))?;
-    if values.len() != expected {
-        return Err(BurnEngineError::Backend(format!(
-            "expected {expected} model outputs, got {}",
-            values.len()
-        )));
-    }
-    Ok(values.to_vec())
+/// Reshape a tensor to a `[1, n]` row so the four rectifier outputs can be
+/// concatenated and read back in a single synchronous transfer.
+fn flatten_row<const D: usize>(tensor: Tensor<D>) -> Tensor<2> {
+    let n = tensor.dims().iter().product::<usize>();
+    tensor.reshape([1, n])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
