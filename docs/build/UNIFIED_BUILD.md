@@ -71,3 +71,65 @@ dependency graph dominates build time.
   on a fast host.
 - Off Termux, `build-env.sh` is a no-op and `build.sh` behaves like plain
   Cargo.
+
+## Unit identity: what makes Cargo reuse an artifact
+
+Every build unit is keyed on all of:
+
+| input | examples in this repo |
+|---|---|
+| package + target | `cam-isp` lib, `softisp-anw` cdylib, `softisp-shim` cdylib, each test harness |
+| profile | `dev`, `test`, `release` |
+| features (after unification) | `rectifier`, `mnn`, `direct_vulkan`, `burn`, `burn_vulkan`, `ort` |
+| target triple | host (`target/debug`) vs `--target aarch64-linux-android` (`target/aarch64-linux-android/debug`) |
+| `RUSTFLAGS` | `cargo-apk2` adds `-Clink-arg=--target=...` and a `-L` path |
+| build-script env | `CC_aarch64-linux-android`, `AR_...`, `CFLAGS_...`, linker |
+| profile settings | `opt-level`, `debug`, `codegen-units`, `panic` |
+
+Any difference creates a new unit, and a changed unit invalidates every unit
+that depends on it. `cam-isp` sits under `cam-burn`, `cam-core`, `cam-ipa`,
+`softisp-anw` and `softisp-shim`, so one feature flip there recompiles almost
+everything.
+
+Concrete worlds in this repository:
+
+| invocation | triple dir | cam-isp features | rustflags | NDK env | profile |
+|---|---|---|---|---|---|
+| `cargo test -p cam-isp --lib --features rectifier` | `target/debug` | rectifier | default | default | test |
+| `cargo test -p cam-isp --lib` | `target/debug` | none | default | default | test |
+| `cargo test -p cam-isp --lib --features "rectifier mnn"` | `target/debug` | rectifier+mnn | default | default | test |
+| `cargo test -p cam-burn --lib` | `target/debug` | depends on unification | default | default | test |
+| `cargo apk2 build -p softisp-anw` | `target/aarch64-linux-android/debug` | rectifier | apk2 link args | NDK | dev |
+| `cargo apk2 build -p softisp-anw --features direct_vulkan` | same | rectifier+direct_vulkan | same | NDK | dev |
+| `cargo apk2 build -p softisp-shim` | same | whatever the shim enables | same | NDK | dev |
+| `cargo build -p softisp-anw --features burn_vulkan` | host dir | rectifier | default | default | dev |
+| CI `--all-features`, `--release` | separate | all | default | default | release |
+
+Before `scripts/build-env.sh`, rows 1 and 5 differed in *every* column of the
+lower half - triple directory, rustflags, NDK environment and profile - so no
+artifact could be reused.
+
+## What can and cannot be shared
+
+- **Shareable**: dependency rlibs (`cam-isp`, `cam-burn`, `burn`, ...) and a
+  package's own lib unit, as long as the identity inputs above match. The
+  test harness, the cdylib and the APK packaging are separate link steps and
+  are always rebuilt.
+- **Not shareable**: anything compiled for a different feature set or
+  profile. `--release`, `--all-features`, `--features mnn` and
+  `--features burn_vulkan` each open a new world.
+- `cargo test` uses the `test` profile; the app uses `dev`. `profile.test`
+  inherits `dev`, but a `[profile.test]` override still makes them distinct.
+  Our `[profile.test.package."*"] opt-level = 0` speeds up cold test builds
+  and, by design, does not share dependency artifacts with `dev` app builds.
+
+## Practical policy
+
+1. Use `./build.sh ...` so the triple, rustflags and NDK environment match.
+2. Keep one feature set per session. `./build.sh test` uses
+   `cam-isp/rectifier`, matching the default app build.
+3. Do not alternate `--all-features`, `--release` or `mnn`/`burn_vulkan`
+   builds with the default one unless you accept a rebuild.
+4. If you must alternate two worlds often, give each its own
+   `CARGO_TARGET_DIR` (disk is the cost); that is the only way to keep both
+   warm.
