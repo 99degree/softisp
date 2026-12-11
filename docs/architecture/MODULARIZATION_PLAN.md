@@ -157,6 +157,39 @@ Forbidden:
 These can be enforced with a workspace test that parses `cargo metadata` and
 asserts the dependency edges.
 
+## 5b. Finer grain: tagged block types
+
+The C pattern is a tag plus a payload:
+
+```c
+enum block_type { BLOCK_RAW_INPUT, BLOCK_BLC, BLOCK_TONE, ... };
+struct block { enum block_type type; union { ... } payload; };
+```
+
+Each primitive block is one type and dispatch is a `switch` on the tag. The
+Rust equivalents are:
+
+| option | shape | trade-off |
+|---|---|---|
+| God enum | `enum Block { RawInput(RawInputBlock), Blc(BlcBlock), ... }` | exhaustive match and no vtable, but every new block edits one central type and every match; closed to downstream crates. AGENTS section 6 forbids replacing the trait object with this. |
+| Status quo | `Box<dyn IspBlock>` | open and object-safe; one vtable hop per stage; no tag for introspection, profiling or serialisation. |
+| **Hybrid (recommended)** | keep `dyn IspBlock`, add a non-exhaustive `BlockKind` tag | each block file declares its own kind once; `match` on the tag works without a central behavioural enum; stable names for logs and tests. |
+
+The second, orthogonal refinement is the graph fragment itself. `IspBlock`
+currently returns serialised protobuf (`nodes() -> Vec<Vec<u8>>`), so block
+authors hand-assemble ONNX. A typed node IR (`Node { op: Op, inputs, outputs,
+attrs }` with `enum Op`) would let each primitive block define its op as a type
+and let `GraphComposer` own serialisation.
+
+Planned steps:
+
+- `BlockKind` (non-exhaustive) with `IspBlock::kind()`, defaulting to
+  `BlockKind::Other`; a `block_kind!` macro declares the tag in each block file.
+- `Op` enum for the primitive ONNX ops (Conv, Sub, Mul, Add, Div, Pow, Clip,
+  Reshape, Transpose, Gather, Concat, AveragePool, ReduceMean, ...), with
+  `Op::node()` serialising at the composer boundary.
+- Migrate the FUSED preview chain first, then the rest of `blocks/`.
+
 ## 6. Continuous plan
 
 Status: `todo` · `doing` · `done` · `dropped`. Update on every boundary change.
@@ -177,6 +210,9 @@ Status: `todo` · `doing` · `done` · `dropped`. Update on every boundary chang
 | M12 | Move AHB slots onto `cam-native-android` safe wrappers | todo | no raw `AHardwareBuffer_*` in `anw` |
 | M13 | Publish a stable engine-selection API (no `as_any` in apps) | todo | one config trait |
 | M14 | Document each unit's public API in `docs/api/` | todo | one page per unit |
+| M15 | Add non-exhaustive `BlockKind` + `IspBlock::kind()` with a `block_kind!` macro | todo | every block has a stable tag; no behavioural god enum |
+| M16 | Typed ONNX node IR (`Op` enum) instead of `nodes(): Vec<Vec<u8>>` | todo | blocks never touch protobuf bytes |
+| M17 | Migrate the FUSED preview chain to the typed IR | todo | same generated graph, verified by the existing graph tests |
 
 ## 7. Verification per step
 
@@ -191,3 +227,4 @@ Status: `todo` · `doing` · `done` · `dropped`. Update on every boundary chang
 | date | change |
 |---|---|
 | 2026-12-11 | Plan created from the path review; units and backlog defined. |
+| 2026-12-11 | Added the tagged-block-type analysis (M15-M17). |
