@@ -1,6 +1,26 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-12-11. See [`AGENTS.md`](../../AGENTS.md) §14 for the canonical pointer.
+> Last updated: 2026-12-12. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+
+## Status (2026-12-12) — Burn GPU: native Vulkan rejected, wgpu/WGSL runs
+
+- **Driver probe**: the Adreno 618 reports Vulkan 1.1.128 (vendor 0x5143) and
+  advertises `VK_KHR_buffer_device_address`. The loader prints this with
+  `SOFTISP_VULKAN_PROBE=1` (documented in
+  `docs/guides/SOFTISP_VULKAN_LOADER.md`).
+- **`burn/vulkan` cannot run on this device**: CubeCL's native Vulkan storage
+  path allocates with `DEVICE_ADDRESS` and calls the 1.2-core
+  `vkGetBufferDeviceAddress`. The system loader gives ash a null entry point
+  (panic); the softisp loader aliases core→KHR, but the first upload still
+  segfaults in `WgpuStream::write_mapped`. Findings:
+  `docs/isp/20261212-burn-vulkan-device-test.md`.
+- **`burn/wgpu` works on device**: new `wgpu` feature uses the `burn/webgpu`
+  runtime with `Device::wgpu` (wgpu picks the platform API instead of the
+  browser-only WebGPU pin). `burn_wgpu_processes_raw_frame` passes in 3.42s.
+  WGSL has no `u8` storage type, so the GPU quantize handoff stays off for
+  this backend.
+- **Next**: wire `burn-wgpu` into `anw`, measure frame time, and compare with
+  `burn_cpu` and `mnn_vulkan`.
 
 ## Status (2026-12-11) — mnn black-frame fix + burn/mnn CCM parity
 
