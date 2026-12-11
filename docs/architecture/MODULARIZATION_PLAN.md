@@ -6,8 +6,9 @@ crate boundary updates the status table at the bottom.
 
 Related: [`ARCHITECTURE.md`](ARCHITECTURE.md) (current overview),
 [`PLATFORM_ISOLATION.md`](PLATFORM_ISOLATION.md) (platform/feature split),
-[`../build/UNIFIED_BUILD.md`](../build/UNIFIED_BUILD.md) (why boundaries affect
-build reuse).
+[`BACKEND_EXTRACTION_PLAN.md`](BACKEND_EXTRACTION_PLAN.md) (M5/M8/M9
+sequencing), [`../build/UNIFIED_BUILD.md`](../build/UNIFIED_BUILD.md) (why
+boundaries affect build reuse).
 
 ## 1. Design principles
 
