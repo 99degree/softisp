@@ -181,14 +181,13 @@ authors hand-assemble ONNX. A typed node IR (`Node { op: Op, inputs, outputs,
 attrs }` with `enum Op`) would let each primitive block define its op as a type
 and let `GraphComposer` own serialisation.
 
-Planned steps:
-
-- `BlockKind` (non-exhaustive) with `IspBlock::kind()`, defaulting to
-  `BlockKind::Other`; a `block_kind!` macro declares the tag in each block file.
-- `Op` enum for the primitive ONNX ops (Conv, Sub, Mul, Add, Div, Pow, Clip,
-  Reshape, Transpose, Gather, Concat, AveragePool, ReduceMean, ...), with
-  `Op::node()` serialising at the composer boundary.
-- Migrate the FUSED preview chain first, then the rest of `blocks/`.
+The detailed model is in [`BLOCK_TYPE_MODEL.md`](BLOCK_TYPE_MODEL.md): a
+non-exhaustive `BlockKind` stage tag, `IspBlock::kinds()` returning every stage
+a fused block replaces (`ToneBlock` = `[Tone, Gamma]`, `DemosaicCcmBlock` =
+`[Demosaic, Ccm]`, the RAW head = `[Unpack, Normalize, Cfa, Blc]`), canonical
+tensor aliases, and validation of `IspFusionPatterns` against the tags. A
+separate refinement is the typed ONNX node IR (`Op` enum) replacing serialised
+protobuf in `nodes()`.
 
 ## 6. Continuous plan
 
@@ -210,9 +209,9 @@ Status: `todo` · `doing` · `done` · `dropped`. Update on every boundary chang
 | M12 | Move AHB slots onto `cam-native-android` safe wrappers | todo | no raw `AHardwareBuffer_*` in `anw` |
 | M13 | Publish a stable engine-selection API (no `as_any` in apps) | todo | one config trait |
 | M14 | Document each unit's public API in `docs/api/` | todo | one page per unit |
-| M15 | Add non-exhaustive `BlockKind` + `IspBlock::kind()` with a `block_kind!` macro | todo | every block has a stable tag; no behavioural god enum |
-| M16 | Typed ONNX node IR (`Op` enum) instead of `nodes(): Vec<Vec<u8>>` | todo | blocks never touch protobuf bytes |
-| M17 | Migrate the FUSED preview chain to the typed IR | todo | same generated graph, verified by the existing graph tests |
+| M15 | Add `BlockKind` + `IspBlock::kinds()` and tag the core blocks (B1-B4) | todo | fused head covers its primitive stages; no behavioural god enum |
+| M16 | Add tensor aliases and validate `IspFusionPatterns` against the tags (B6-B7) | todo | invalid fusion pattern fails a test |
+| M17 | Typed ONNX node IR (`Op` enum) instead of `nodes(): Vec<Vec<u8>>` | todo | blocks never touch protobuf bytes |
 
 ## 7. Verification per step
 
