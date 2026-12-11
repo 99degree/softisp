@@ -94,67 +94,78 @@ mod wavelet_denoise;
 mod yuv_input;
 mod yuv_to_rgb;
 
-pub use adaptive_downscale::AdaptiveDownscaleBlock;
-pub use aspect_crop::AspectCropBlock;
-pub use auto_contrast::AutoContrastBlock;
-pub use bayer_demosaic::{BayerDemosaicBlock, DemosaicAlgo};
-pub use bayer_proc::{BayerMode, BayerPattern, BayerProcBlock};
+// ── Raw input and the fused RAW head ────────────────────────────────────
 pub use bayer_wb::BayerWbBlock;
-pub use bilateral::BilateralBlock;
 pub use blc::BlcBlock;
 pub use blc50::Blc50Block;
-pub use ccm::CcmBlock;
 pub use cfa::{CfaBlock, CfaBlockPacked};
-pub use chromatic_aberration::ChromaticAberrationBlock;
-pub use colorspace::{ColorSpace, ColorSpaceBlock};
-pub use demosaic::DemosaicBlock;
-pub use demosaic_ccm::DemosaicCcmBlock;
-pub use demosaic_interp::DemosaicInterpBlock;
-pub use display::DisplayBlock;
-pub use dyn_resize::DynResizeBlock;
-pub use ee::EeBlock;
-pub use fcs::FcsBlock;
-pub use gamma::GammaBlock;
-pub use gpu_warp::GpuWarpBlock;
-pub use grayscale::GrayscaleBlock;
-pub use hdr_debayer::HdrDebayerBlock;
-pub use hdr_merge::HdrMergeBlock;
-pub use hdr_tone::{HdrToneBlock, ToneOperator};
-pub use identity::{BridgeIdentityBlock, FastDemosaicBlock, IdentityBlock};
-pub use laplacian_pyramid::LaplacianPyramidBlock;
-pub use ldci::LdciBlock;
-pub use noise_estimate::NoiseEstimateBlock;
 pub use normalize::NormalizeBlock;
 pub use normalize_blc_unpack16_cfa::NormalizeBlcUnpack16Cfa;
 pub use normalize_blc_unpack32_cfa::NormalizeBlcUnpack32Cfa;
 pub use normalize_blc_unpack_cfa::NormalizeBlcUnpackCfa;
-pub use pipeline_all::{PipelineAllBlock, PipelineStages};
-pub use plugin::PluginBlock;
-pub use pyramid::PyramidBlock;
 pub use raw_input::{RawFloatInputBlock, RawInput16Block, RawInputBlock, RawInputPackedBlock};
-pub use resize::ResizeBlock;
-pub use rgb_downscale::RgbDownscaleBlock;
-pub use rotate::RotateBlock;
-pub use runtime_warp::RuntimeWarpBlock;
-pub use saturation::SaturationBlock;
-pub use sharpen::SharpenBlock;
-pub use stats::{
-    CalibrationBlock, ChannelMeansBlock, CoarseHistogramBlock, StatsDownscaleBlock, ToneStatsBlock,
-    ZoneStatsBlock,
-};
-pub use stereo_depth::StereoDepthBlock;
-pub use super_res::SuperResBlock;
-pub use temporal_denoise::TemporalDenoiseBlock;
-pub use tone::ToneBlock;
-pub use tone_lut::{tone_curve_slopes, ToneLutBlock, TONE_LUT_SEGMENT_WIDTH};
 pub use unpack::UnpackBlock;
 pub use unpack_bayer_fp16::UnpackBayerToFp16Block;
 pub use unpack_blc16::UnpackBlc16Block;
 pub use unpack_cfa::{UnpackCfaBlock, UnpackMode};
+
+// ── Demosaic and colour ─────────────────────────────────────────────────
+pub use bayer_demosaic::{BayerDemosaicBlock, DemosaicAlgo};
+pub use bayer_proc::{BayerMode, BayerPattern, BayerProcBlock};
+pub use ccm::CcmBlock;
+pub use colorspace::{ColorSpace, ColorSpaceBlock};
+pub use demosaic::DemosaicBlock;
+pub use demosaic_ccm::DemosaicCcmBlock;
+pub use demosaic_interp::DemosaicInterpBlock;
+pub use gamma::GammaBlock;
+pub use grayscale::GrayscaleBlock;
+pub use hdr_debayer::HdrDebayerBlock;
+pub use saturation::SaturationBlock;
+pub use tone::ToneBlock;
+pub use tone_lut::{tone_curve_slopes, ToneLutBlock, TONE_LUT_SEGMENT_WIDTH};
+
+// ── Detail, denoise and tone shaping ────────────────────────────────────
+pub use auto_contrast::AutoContrastBlock;
+pub use bilateral::BilateralBlock;
+pub use ee::EeBlock;
+pub use fcs::FcsBlock;
+pub use hdr_merge::HdrMergeBlock;
+pub use hdr_tone::{HdrToneBlock, ToneOperator};
+pub use laplacian_pyramid::LaplacianPyramidBlock;
+pub use ldci::LdciBlock;
+pub use noise_estimate::NoiseEstimateBlock;
+pub use pyramid::PyramidBlock;
+pub use sharpen::SharpenBlock;
+pub use super_res::SuperResBlock;
+pub use temporal_denoise::TemporalDenoiseBlock;
+pub use wavelet_denoise::WaveletDenoiseBlock;
+
+// ── Geometry, warp and CCM-adjacent corrections ─────────────────────────
+pub use adaptive_downscale::AdaptiveDownscaleBlock;
+pub use aspect_crop::AspectCropBlock;
+pub use chromatic_aberration::ChromaticAberrationBlock;
+pub use dyn_resize::DynResizeBlock;
+pub use gpu_warp::GpuWarpBlock;
+pub use resize::ResizeBlock;
+pub use rgb_downscale::RgbDownscaleBlock;
+pub use rotate::RotateBlock;
+pub use runtime_warp::RuntimeWarpBlock;
+pub use stereo_depth::StereoDepthBlock;
 pub use vignetting::VignettingBlock;
 pub use warp::*;
 pub use watermark::WatermarkBlock;
-pub use wavelet_denoise::WaveletDenoiseBlock;
+
+// ── Statistics ──────────────────────────────────────────────────────────
+pub use stats::{
+    CalibrationBlock, ChannelMeansBlock, CoarseHistogramBlock, StatsDownscaleBlock, ToneStatsBlock,
+    ZoneStatsBlock,
+};
+
+// ── Output, composition and input adapters ──────────────────────────────
+pub use display::DisplayBlock;
+pub use identity::{BridgeIdentityBlock, FastDemosaicBlock, IdentityBlock};
+pub use pipeline_all::{PipelineAllBlock, PipelineStages};
+pub use plugin::PluginBlock;
 pub use yuv_input::{Nv12InputBlock, Nv21InputBlock, Yuv420InputBlock};
 pub use yuv_to_rgb::{YuvColorSpace, YuvToRgbBlock};
 
