@@ -209,9 +209,13 @@ Status: `todo` · `doing` · `done` · `dropped`. Update on every boundary chang
 | M12 | Move AHB slots onto `cam-native-android` safe wrappers | todo | no raw `AHardwareBuffer_*` in `anw` |
 | M13 | Publish a stable engine-selection API (no `as_any` in apps) | todo | one config trait |
 | M14 | Document each unit's public API in `docs/api/` | todo | one page per unit |
-| M15 | Add `BlockKind` + `IspBlock::kinds()` and tag the core blocks (B1-B4) | todo | fused head covers its primitive stages; no behavioural god enum |
+| M15 | Add `BlockKind` + `IspBlock::kinds()` and tag the core blocks (B1-B4) | doing | fused head covers its primitive stages; no behavioural god enum |
 | M16 | Add tensor aliases and validate `IspFusionPatterns` against the tags (B6-B7) | todo | invalid fusion pattern fails a test |
 | M17 | Typed ONNX node IR (`Op` enum) instead of `nodes(): Vec<Vec<u8>>` | todo | blocks never touch protobuf bytes |
+| M18 | Consolidate identity-like blocks (`Identity`, `BridgeIdentity`, `Passthrough`, `Stage`) into one block with a role | todo | one Identity implementation; `FastDemosaic` stays in demosaic |
+| M19 | Collapse the unpack/normalize/CFA head family (7 files) into one parameterised head with a strategy | todo | one head type; bit depth/packing are parameters |
+| M20 | Split `blocks/stats.rs` (6 block types, 1000+ lines) into a `stats/` module | todo | one file per stats block |
+| M21 | Group `blocks/mod.rs` re-exports by family | todo | readable module map; no API break |
 
 ## 7. Verification per step
 
@@ -227,3 +231,4 @@ Status: `todo` · `doing` · `done` · `dropped`. Update on every boundary chang
 |---|---|
 | 2026-12-11 | Plan created from the path review; units and backlog defined. |
 | 2026-12-11 | Added the tagged-block-type analysis (M15-M17). |
+| 2026-12-11 | `BlockKind` shipped for the demosaic family, tone/gamma, EE, the RAW head and the unpack/normalize/cfa/blc primitives; added simplification items M18-M21. |

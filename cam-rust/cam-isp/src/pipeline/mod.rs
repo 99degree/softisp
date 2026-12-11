@@ -8,6 +8,7 @@
 //! - Snapshot: save/restore pipeline state for fast restart
 
 pub mod base;
+pub mod block_kind;
 pub mod build;
 pub mod builder;
 pub mod diff;
@@ -16,6 +17,7 @@ pub mod snapshot;
 pub mod traits;
 pub mod types;
 
+pub use block_kind::BlockKind;
 pub use build::*;
 pub use builder::PipelineBuilder;
 pub use diff::PipelineDiff;

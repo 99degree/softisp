@@ -1,4 +1,5 @@
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// BlcBlock — Black Level Correction with instance-aware naming.
@@ -54,6 +55,9 @@ impl BlcBlock {
     }
 }
 impl IspBlock for BlcBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Blc]
+    }
     fn id(&self) -> &str {
         &self.id
     }

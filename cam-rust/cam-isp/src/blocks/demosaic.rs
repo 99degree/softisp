@@ -1,4 +1,5 @@
 use crate::onnx::proto::Proto;
+use crate::pipeline::BlockKind;
 use crate::pipeline::IspBlock;
 
 /// Demosaic block — Conv 1×1 converts 4 Bayer channels → 3 RGB channels.
@@ -81,6 +82,9 @@ impl DemosaicBlock {
 }
 
 impl IspBlock for DemosaicBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Demosaic, BlockKind::DemosaicConv]
+    }
     fn id(&self) -> &str {
         &self.id
     }

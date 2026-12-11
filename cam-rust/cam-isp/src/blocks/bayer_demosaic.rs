@@ -4,7 +4,7 @@
 //! The DemosaicAlgo enum selects the algorithm at build time.
 
 use crate::onnx::proto::Proto;
-use crate::pipeline::IspBlock;
+use crate::pipeline::{BlockKind, IspBlock};
 
 /// BayerDemosaicBlock — configurable Bayer demosaic with Binning/Bilinear/MHC.
 ///
@@ -129,6 +129,13 @@ impl BayerDemosaicBlock {
 }
 
 impl IspBlock for BayerDemosaicBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        match self.algo {
+            DemosaicAlgo::Binning => &[BlockKind::Demosaic, BlockKind::DemosaicBinning],
+            DemosaicAlgo::Bilinear => &[BlockKind::Demosaic, BlockKind::DemosaicBilinear],
+            DemosaicAlgo::Mhc => &[BlockKind::Demosaic, BlockKind::DemosaicMhc],
+        }
+    }
     fn id(&self) -> &str {
         &self.id
     }

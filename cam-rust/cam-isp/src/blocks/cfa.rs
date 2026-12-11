@@ -1,5 +1,5 @@
 use crate::onnx::proto::Proto;
-use crate::pipeline::IspBlock;
+use crate::pipeline::{BlockKind, IspBlock};
 
 /// CFA unpack block — extracts 2x2 Bayer quad positions using Conv stride=2.
 ///
@@ -49,6 +49,9 @@ impl CfaBlock {
 }
 
 impl IspBlock for CfaBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Cfa]
+    }
     fn id(&self) -> &str {
         &self.id
     }
@@ -247,6 +250,9 @@ impl CfaBlockPacked {
 }
 
 impl IspBlock for CfaBlockPacked {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Cfa]
+    }
     fn id(&self) -> &str {
         &self.id
     }

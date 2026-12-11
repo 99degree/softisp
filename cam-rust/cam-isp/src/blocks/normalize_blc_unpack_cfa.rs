@@ -1,5 +1,5 @@
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 
 /// Fused block that combines Normalize → BLC50 → UnpackCfa into a single ISP operation.
 ///
@@ -257,6 +257,14 @@ impl NormalizeBlcUnpackCfa {
 }
 
 impl IspBlock for NormalizeBlcUnpackCfa {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[
+            BlockKind::Unpack,
+            BlockKind::Normalize,
+            BlockKind::Cfa,
+            BlockKind::Blc,
+        ]
+    }
     fn id(&self) -> &str {
         "isp_unpack_blc"
     }
