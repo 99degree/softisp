@@ -98,15 +98,35 @@ fn bench(
     }
 
     let mut infer_ns = 0u128;
+    let mut phase_ns = [0u128; 5];
     let mut last = first;
     let t = Instant::now();
     for _ in 0..ITERS {
         last = engine.process(params).expect("bench frame");
         infer_ns += u128::from(last.inference_duration_ns);
+        if let Some(timing) = last.aux.as_ref().and_then(|aux| aux.timing.as_ref()) {
+            phase_ns[0] += u128::from(timing.setup_ns);
+            phase_ns[1] += u128::from(timing.tensor_upload_ns);
+            phase_ns[2] += u128::from(timing.inference_ns);
+            phase_ns[3] += u128::from(timing.output_copy_ns);
+            phase_ns[4] += u128::from(timing.readback_ns);
+        }
     }
     let avg_ms = t.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
     println!("[bench] {backend}: timed loop done (avg {avg_ms:.2} ms)");
     let infer_avg_ms = infer_ns as f64 / ITERS as f64 / 1e6;
+    if phase_ns != [0u128; 5] {
+        let ms = |v: u128| v as f64 / ITERS as f64 / 1e6;
+        println!(
+            "[bench] {backend}: phases setup {:.2} + upload {:.2} + forward {:.2} + decode {:.2} (stats {:.2} + frame {:.2}) ms",
+            ms(phase_ns[0]),
+            ms(phase_ns[1]),
+            ms(phase_ns[2]),
+            ms(phase_ns[3] + phase_ns[4]),
+            ms(phase_ns[4]),
+            ms(phase_ns[3])
+        );
+    }
 
     let pixels: &[u8] = if !last.data.is_empty() {
         &last.data

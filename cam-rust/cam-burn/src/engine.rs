@@ -1,5 +1,6 @@
 //! Burn-backed ISP engine.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Instant;
 
@@ -62,6 +63,10 @@ pub struct BurnEngine {
     /// Two engines run ping-pong; only the measuring one updates the
     /// controller, the other consumes its state. Mirrors `MnnEngine`.
     stats_enabled: bool,
+    /// Sub-phase timings of the last `predict()`: feature extraction (CPU)
+    /// and rectifier inference (GPU dispatch + synchronous readbacks).
+    predict_features_ns: AtomicU64,
+    predict_infer_ns: AtomicU64,
 }
 
 impl BurnEngine {
@@ -73,6 +78,8 @@ impl BurnEngine {
             model: None,
             loaded: false,
             stats_enabled: true,
+            predict_features_ns: AtomicU64::new(0),
+            predict_infer_ns: AtomicU64::new(0),
         }
     }
 
@@ -99,8 +106,16 @@ impl BurnEngine {
             .controller
             .lock()
             .map_err(|_| IspError::Config("Burn controller mutex poisoned".into()))?;
+        let features_started = Instant::now();
         let features = RectifierFeatures::from_frame(params, &controller);
+        self.predict_features_ns.store(
+            features_started.elapsed().as_nanos() as u64,
+            Ordering::Relaxed,
+        );
+        let infer_started = Instant::now();
         let mut output = model.infer(&features).map_err(to_isp_error)?;
+        self.predict_infer_ns
+            .store(infer_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // Last gatekeeper: the neural CCM must pass sanitize_ccm — the same
         // goalkeeper the IspController path applies — before it becomes params.
         cam_isp::ccm_engine::sanitize_ccm(
@@ -239,7 +254,9 @@ impl BurnEngine {
         }
 
         let started = Instant::now();
+        let predict_started = Instant::now();
         let predicted = self.predict(params)?;
+        let predict_ns = predict_started.elapsed().as_nanos() as u64;
         let base_params = params
             .isp_params
             .clone()
@@ -261,6 +278,38 @@ impl BurnEngine {
         let inference_ns = run_started.elapsed().as_nanos() as u64;
         let prep_ns = (run_started - started).as_nanos() as u64;
         let total_ns = started.elapsed().as_nanos() as u64;
+        let phases = pipeline.last_phase_ns();
+        static PHASE_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = PHASE_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+        if seq < 3 || seq.is_multiple_of(10) {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let features = self.predict_features_ns.load(Ordering::Relaxed);
+            let rectifier = self.predict_infer_ns.load(Ordering::Relaxed);
+            let rp = self
+                .model
+                .as_ref()
+                .map(IspRectifier::phase_ns)
+                .unwrap_or([0; 4]);
+            log::info!(
+                "burn phases: predict {:.1} ms [features {:.1} + rectifier {:.1} \
+                 (up {:.1} + fwd {:.1} + first {:.1} + rest {:.1}) + guard {:.1}] \
+                 tuned {:.1} | run upload {:.1} + forward {:.1} + decode {:.1} [stats {:.1} + frame {:.1}]",
+                ms(predict_ns),
+                ms(features),
+                ms(rectifier),
+                ms(rp[0]),
+                ms(rp[1]),
+                ms(rp[2]),
+                ms(rp[3]),
+                ms(predict_ns.saturating_sub(features + rectifier)),
+                ms(prep_ns.saturating_sub(predict_ns)),
+                ms(phases[0]),
+                ms(phases[1]),
+                ms(phases[2]),
+                ms(phases[3]),
+                ms(phases[2].saturating_sub(phases[3])),
+            );
+        }
         self.update_controller(&output)?;
 
         let tone_stats = output.tone_stats.map(|stats| {
@@ -286,7 +335,10 @@ impl BurnEngine {
             stats_measured: true,
             timing: Some(FramePhaseTimings {
                 setup_ns: prep_ns,
-                inference_ns,
+                tensor_upload_ns: phases[0],
+                inference_ns: phases[1],
+                output_copy_ns: phases[2].saturating_sub(phases[3]),
+                readback_ns: phases[3],
                 ..Default::default()
             }),
             ..Default::default()
