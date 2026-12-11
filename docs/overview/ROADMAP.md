@@ -121,6 +121,28 @@
   next inference even if it is m frames old (n−m, bounded by an
   age/timestamp so guards can reject overly stale values); processing can
   then happen off the inference critical path. Follow up later.
+- **TODO — burn_vulkan performance (wgpu/cubecl)**: `burn_vulkan` is
+  the priority perf concern (not `burn_cpu`). Bench on Mesa Turnip:
+  187.94 ms avg per 1920×1080 LITE frame vs `mnn_vulkan` 90.98 ms on
+  the same stack — **MNN is 2.07× faster**; burn_vulkan is only 1.25×
+  faster than burn_cpu (235.75) and its cold first frame is 1371.9 ms
+  (~14× steady state, shader/pipeline compile). Profile where the
+  steady-state time goes (per-op dispatch, host readbacks in
+  `decode()`, `frame_tensor` upload) and close the gap toward
+  `mnn_vulkan`. Findings: `docs/isp/20261210-burn-vulkan-vs-mnn.md`
+  (Verdict 2).
+- **TODO — burn_vulkan pipeline path (on-device)**: burn_vulkan exists
+  only behind the build-time `burn-vulkan` feature
+  (`ENGINE_NAME = "burn_vulkan"` in `anw/src/app.rs`); the shipped
+  build selects `burn_cpu` and the first on-device session ran CPU at
+  ~1.1 s/frame. Wire the Vulkan path into the running pipeline: (a)
+  make `burn-vulkan` an APK/shim build option and confirm the FUSED
+  app-shaped chain (rotate replay, stats downscale strip) builds and
+  runs under `BurnBackend::Vulkan`; (b) clear Diagnosis 3 — the vendor
+  Adreno HAL rejects cubecl's module (`VK_ERROR_UNKNOWN`, poisons the
+  device), so it currently runs only on Mesa Turnip; (c) verify
+  engine auto-selection picks it over `burn_cpu`/`mnn_vulkan`
+  (both register at the same `BURN_PRIORITY` 100).
 - **TODO — LITE explicit downscale block**: LITE's undeclared 480×540
   graph output at 1920×1080 input is an artifact of `CfaBlockPacked`
   stride-2 quads plus 4→3 demosaic at the same grid
