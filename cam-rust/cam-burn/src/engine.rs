@@ -40,6 +40,21 @@ impl BurnBackend {
         }
     }
 
+    /// Quantize u8 outputs on the GPU before the readback. Only the wgpu
+    /// backend benefits: NdArray computes on the host, where the f32 -> u8
+    /// conversion is already part of the decode loop.
+    fn quantize_on_gpu(self) -> bool {
+        #[cfg(feature = "vulkan")]
+        {
+            matches!(self, Self::Vulkan)
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
     fn device(self) -> Device {
         match self {
             // NdArray is the portable host fallback; Flex/CubeCL are not
@@ -400,6 +415,7 @@ impl IspEngine for BurnEngine {
             &aux_blocks,
             self.backend.device(),
             opset_version,
+            self.backend.quantize_on_gpu(),
         )?;
         let config = RectifierConfig {
             device: self.backend.device(),

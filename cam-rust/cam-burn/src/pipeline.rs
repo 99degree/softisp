@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use burn::prelude::{Device, Int, Tensor};
-use burn::tensor::TensorData;
+use burn::tensor::{IntDType, TensorData};
 use cam_isp::bayer_planes::{gains_by_plane, planes_to_rgb};
 use cam_isp::blocks::VignettingBlock;
 use cam_isp::controller::IspController;
@@ -477,6 +477,10 @@ pub(crate) struct BurnPipeline {
     model: PipelineModel,
     /// Sensor-orientation permutation replayed after the generated model.
     rotate_mode: Option<i32>,
+    /// Quantize u8 outputs on the GPU before the readback (6.2 MB u8
+    /// instead of 24.9 MB f32, mirroring MNN's in-graph u8 handoff).
+    /// Only the wgpu backend benefits; NdArray keeps the host conversion.
+    quantize_on_gpu: bool,
     /// Timing of the last `run()`, split for `FramePhaseTimings`:
     /// context/upload prep, forward (GPU dispatch + small tensor uploads),
     /// decode (output readbacks + pixel conversion), and within decode the
@@ -533,6 +537,7 @@ impl BurnPipeline {
         aux: &[Box<dyn IspBlock>],
         device: Device,
         opset_version: i64,
+        quantize_on_gpu: bool,
     ) -> IspResult<Self> {
         if opset_version != 21 {
             return Err(IspError::Unsupported(format!(
@@ -572,6 +577,7 @@ impl BurnPipeline {
             inputs,
             model,
             rotate_mode,
+            quantize_on_gpu,
             last_prep_ns: AtomicU64::new(0),
             last_forward_ns: AtomicU64::new(0),
             last_decode_ns: AtomicU64::new(0),
@@ -1112,8 +1118,12 @@ impl BurnPipeline {
 
         self.last_stats_ns
             .store(stats_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let (data, float_data, width, height) =
-            decode_rgb(rgb, params.output_format, self.rotate_mode)?;
+        let (data, float_data, width, height) = decode_rgb(
+            rgb,
+            params.output_format,
+            self.rotate_mode,
+            self.quantize_on_gpu,
+        )?;
         let external = match params.output_buffer {
             Some((ptr, len)) => {
                 if ptr.is_null() || len < data.len() {
@@ -1178,12 +1188,12 @@ fn rotate_steps(mode: i32) -> &'static [RotateStep] {
 /// `HFlip` reverses each row, `VFlip` reverses the row order. Keeping the
 /// decomposition identical to the ONNX block is what makes the Burn output
 /// match the MNN path pixel for pixel.
-fn rotate_frame(
-    values: &[f32],
+fn rotate_frame<T: Copy + Default>(
+    values: &[T],
     height: usize,
     width: usize,
     mode: i32,
-) -> (Vec<f32>, usize, usize) {
+) -> (Vec<T>, usize, usize) {
     let mut current = values.to_vec();
     let mut height = height;
     let mut width = width;
@@ -1192,7 +1202,7 @@ fn rotate_frame(
             RotateStep::Transpose => {
                 let plane = height * width;
                 let planes = current.len() / plane;
-                let mut transposed = vec![0.0f32; current.len()];
+                let mut transposed = vec![T::default(); current.len()];
                 for p in 0..planes {
                     let source = &current[p * plane..(p + 1) * plane];
                     let target = &mut transposed[p * plane..(p + 1) * plane];
@@ -1213,7 +1223,7 @@ fn rotate_frame(
             RotateStep::VFlip => {
                 let plane = height * width;
                 let planes = current.len() / plane;
-                let mut flipped = vec![0.0f32; current.len()];
+                let mut flipped = vec![T::default(); current.len()];
                 for p in 0..planes {
                     for y in 0..height {
                         let source = &current[p * plane + y * width..p * plane + (y + 1) * width];
@@ -1233,12 +1243,9 @@ fn decode_rgb(
     tensor: Tensor<4>,
     format: OutputFormat,
     rotate_mode: Option<i32>,
+    quantize_on_gpu: bool,
 ) -> IspResult<DecodedRgb> {
     let dims = tensor.dims().to_vec();
-    let data = tensor.into_data();
-    let values = data.as_slice::<f32>().map_err(|error| {
-        IspError::Unsupported(format!("Burn RGB pipeline output is not f32: {error}"))
-    })?;
     if dims.len() != 4 || dims[0] != 1 || dims[1] != 3 {
         return Err(IspError::Unsupported(format!(
             "Burn RGB pipeline output has unexpected shape {dims:?}; expected [1,3,H,W]"
@@ -1246,6 +1253,61 @@ fn decode_rgb(
     }
     let (height, width) = (dims[2], dims[3]);
     let plane = height * width;
+
+    // u8 handoff on the GPU: quantize (mul -> clamp -> floor -> cast) so the
+    // readback carries 1 byte/element (6.2 MB at 1080p) instead of f32
+    // (24.9 MB), mirroring MNN's in-graph u8 output. floor() before the cast
+    // pins the result to truncation, i.e. identical to `as u8` on the host.
+    // Quantization is elementwise and rotation is a permutation, so rotating
+    // the u8 planes commutes with the f32 path's rotate-then-quantize order.
+    if quantize_on_gpu
+        && matches!(
+            format,
+            OutputFormat::PackedRgb
+                | OutputFormat::Bgra
+                | OutputFormat::Rgba
+                | OutputFormat::Argb
+                | OutputFormat::Abgr
+                | OutputFormat::Rgb
+                | OutputFormat::Bgr
+        )
+    {
+        let quantized = tensor
+            .mul_scalar(255.0)
+            .clamp(0.0, 255.0)
+            .floor()
+            .cast(IntDType::U8);
+        let data = quantized.into_data();
+        let values = data.as_slice::<u8>().map_err(|error| {
+            IspError::Unsupported(format!("Burn RGB pipeline output is not u8: {error}"))
+        })?;
+        if values.len() < plane * 3 {
+            return Err(IspError::Unsupported(format!(
+                "Burn RGB output has {} values, needs {}",
+                values.len(),
+                plane * 3
+            )));
+        }
+        let (values, height, width) = match rotate_mode {
+            Some(mode) if mode != 0 => rotate_frame(values, height, width, mode),
+            _ => (values[..plane * 3].to_vec(), height, width),
+        };
+        let plane = height * width;
+        let bytes = pack_u8(
+            format,
+            &values[..plane],
+            &values[plane..plane * 2],
+            &values[plane * 2..plane * 3],
+            width,
+            height,
+        );
+        return Ok((bytes, None, width, height));
+    }
+
+    let data = tensor.into_data();
+    let values = data.as_slice::<f32>().map_err(|error| {
+        IspError::Unsupported(format!("Burn RGB pipeline output is not f32: {error}"))
+    })?;
     if values.len() < plane * 3 {
         return Err(IspError::Unsupported(format!(
             "Burn RGB output has {} values, needs {}",
@@ -1304,16 +1366,49 @@ fn decode_rgb(
             }
             floats = Some(planar);
         }
+        OutputFormat::PackedRgb
+        | OutputFormat::Bgra
+        | OutputFormat::Rgba
+        | OutputFormat::Argb
+        | OutputFormat::Abgr
+        | OutputFormat::Rgb
+        | OutputFormat::Bgr => {
+            let quantize = |plane_values: &[f32]| -> Vec<u8> {
+                plane_values
+                    .iter()
+                    .map(|value| (value * 255.0).clamp(0.0, 255.0) as u8)
+                    .collect()
+            };
+            let red = quantize(r);
+            let green = quantize(g);
+            let blue = quantize(b);
+            bytes = pack_u8(format, &red, &green, &blue, width, height);
+        }
+    }
+    Ok((bytes, floats, width, height))
+}
+
+/// Pack already-quantized u8 planes into the host output layout. Shared by
+/// the f32 decode path and the GPU-quantize fast path so both produce
+/// byte-identical output.
+fn pack_u8(
+    format: OutputFormat,
+    r: &[u8],
+    g: &[u8],
+    b: &[u8],
+    width: usize,
+    height: usize,
+) -> Vec<u8> {
+    let plane = width * height;
+    let mut bytes = Vec::new();
+    match format {
         OutputFormat::PackedRgb => {
             bytes.reserve((width / 2) * height * 4);
             for row in 0..height {
                 for x in (0..width).step_by(2) {
                     let even = row * width + x;
                     let odd = if x + 1 < width { even + 1 } else { even };
-                    let red = (r[even] * 255.0).clamp(0.0, 255.0) as u32;
-                    let green = (g[even] * 255.0).clamp(0.0, 255.0) as u32;
-                    let blue = (b[odd] * 255.0).clamp(0.0, 255.0) as u32;
-                    let word = red * 65_536 + green * 256 + blue;
+                    let word = (r[even] as u32) * 65_536 + (g[even] as u32) * 256 + b[odd] as u32;
                     bytes.extend_from_slice(&(word as i32).to_le_bytes());
                 }
             }
@@ -1327,9 +1422,7 @@ fn decode_rgb(
             let channels = format.channel_count();
             bytes.reserve(plane * channels);
             for index in 0..plane {
-                let red = (r[index] * 255.0).clamp(0.0, 255.0) as u8;
-                let green = (g[index] * 255.0).clamp(0.0, 255.0) as u8;
-                let blue = (b[index] * 255.0).clamp(0.0, 255.0) as u8;
+                let (red, green, blue) = (r[index], g[index], b[index]);
                 match format {
                     OutputFormat::Bgra => bytes.extend_from_slice(&[blue, green, red, 255]),
                     OutputFormat::Rgba => bytes.extend_from_slice(&[red, green, blue, 255]),
@@ -1341,8 +1434,9 @@ fn decode_rgb(
                 }
             }
         }
+        _ => unreachable!("float formats handled above"),
     }
-    Ok((bytes, floats, width, height))
+    bytes
 }
 
 fn f32_to_f16(value: f32) -> u16 {
@@ -1601,7 +1695,7 @@ mod tests {
     fn build_pipeline(kind: PipelineKind) -> BurnPipeline {
         let mut blocks = canonical_blocks(kind);
         let head = blocks.remove(0);
-        BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21)
+        BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21, false)
             .unwrap_or_else(|error| panic!("{} pipeline: {error}", kind.label()))
     }
 
@@ -1715,7 +1809,7 @@ mod tests {
                 block.set_opset_mode(mode);
             }
             let head = blocks.remove(0);
-            let Err(error) = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21) else {
+            let Err(error) = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21, false) else {
                 panic!("non-primitive opset must fail")
             };
             assert!(error.to_string().contains("primitive ONNX ops"));
@@ -1726,7 +1820,7 @@ mod tests {
     fn rejects_unsupported_opset_version() {
         let mut blocks = canonical_blocks(PipelineKind::Lite);
         let head = blocks.remove(0);
-        let Err(error) = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 20) else {
+        let Err(error) = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 20, false) else {
             panic!("opset 20 must fail")
         };
         assert!(error.to_string().contains("opset 21"));
@@ -1748,10 +1842,17 @@ mod tests {
     #[test]
     fn decodes_every_output_format() {
         let device = ndarray();
-        let values = vec![0.25f32; 3 * 4 * 4];
+        // Fractional (v * 255) values plus the 0.0/1.0 clamps, so the
+        // truncation the fast path must reproduce is actually exercised.
+        let mut values = Vec::with_capacity(3 * 4 * 4);
+        for index in 0..3 * 4 * 4 {
+            values.push(index as f32 / (3 * 4 * 4) as f32);
+        }
+        values[0] = 0.0;
+        values[1] = 1.0;
         let tensor = Tensor::from_data(TensorData::new(values, [1, 3, 4, 4]), &device);
         for format in ALL_OUTPUT_FORMATS {
-            let (bytes, floats, width, height) = decode_rgb(tensor.clone(), format, None)
+            let (bytes, floats, width, height) = decode_rgb(tensor.clone(), format, None, false)
                 .unwrap_or_else(|error| panic!("{format:?}: {error}"));
             assert_eq!((width, height), (4, 4));
             assert_eq!(bytes.len(), 4 * 4 * format.bytes_per_pixel());
@@ -1759,6 +1860,25 @@ mod tests {
                 floats.is_some(),
                 format.is_raw_output() && format != OutputFormat::PackedRgb
             );
+            // The GPU-quantize path must be byte-identical to the f32 path
+            // for every u8 format (here run on ndarray, same arithmetic).
+            if !format.is_raw_output() || format == OutputFormat::PackedRgb {
+                let (gpu_bytes, gpu_floats, gw, gh) =
+                    decode_rgb(tensor.clone(), format, None, true)
+                        .unwrap_or_else(|error| panic!("{format:?} gpu: {error}"));
+                assert_eq!((gw, gh), (width, height));
+                assert_eq!(gpu_bytes, bytes, "{format:?} gpu path differs");
+                assert!(gpu_floats.is_none());
+            }
+        }
+        // Rotation commutes with quantization: rotating the u8 planes after
+        // quantizing equals rotating f32 first, then quantizing.
+        for mode in 1..=3 {
+            let (cpu_bytes, ..) =
+                decode_rgb(tensor.clone(), OutputFormat::Bgra, Some(mode), false).unwrap();
+            let (gpu_bytes, ..) =
+                decode_rgb(tensor.clone(), OutputFormat::Bgra, Some(mode), true).unwrap();
+            assert_eq!(gpu_bytes, cpu_bytes, "rotate mode {mode}");
         }
     }
 
