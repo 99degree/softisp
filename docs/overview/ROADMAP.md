@@ -80,6 +80,18 @@
   is updated from burn's output stats and features read the ready slot
   back — confirm with `exposure`/`tone` visibility and break the loop if
   real.
+- **TODO — on-device output darkens progressively to black (shim session
+  2026-12-11 15:51 UTC)**: with the readback-batching + GPU-u8 core the
+  preview darkens over ~75 frames until all-black (`non-black 91.8 % →
+  0–13 %` flickering while input raw stays healthy, `mean 158.4`,
+  `max 1023`); the previous session on the old core held 75–91 %.
+  Camera `error=4 (ERROR_CAMERA_DEVICE)` fired at 79 s — now confirmed
+  by the WIP diagnostic — but error-4 also fired in earlier sessions
+  (13.9 s / 26.7 s, old cores), so it predates this build and black
+  frames precede it. Likely the brightness feedback loop above; re-test
+  after syncing origin, and if it reproduces, bisect stats batching vs
+  the u8 decode change (bench LITE/no-rotate stays non-black, so the
+  app-specific factors are FUSED + rotate mode 3 + closed-loop 3A).
 - **TODO — validate model chroma on real camera frames (device numbers
   2026-12-11)**: on device the neural path (identity CCM + WB
   `[1.09,1,0.83]`) leaves red ~4× deficient (R58 vs G214) while mnn
