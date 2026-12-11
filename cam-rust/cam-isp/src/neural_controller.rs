@@ -410,9 +410,19 @@ impl NeuralController {
             .clone();
 
         // Neural model outputs override the rule-based defaults:
-        params.wb.r = optimized.wb_r_gain;
-        params.wb.g = optimized.wb_g_gain;
-        params.wb.b = optimized.wb_b_gain;
+        // the WB passes the shared gatekeeper (reference G=1, register
+        // range, CCT-capped B) just like the ONNX override path.
+        let guarded_wb = crate::controller::guard_awb_gains(
+            &[
+                optimized.wb_r_gain,
+                optimized.wb_g_gain,
+                optimized.wb_b_gain,
+            ],
+            5500,
+        );
+        params.wb.r = guarded_wb[0];
+        params.wb.g = guarded_wb[1];
+        params.wb.b = guarded_wb[2];
 
         params.ccm.matrix = {
             let mut m = [0.0f32; 9];

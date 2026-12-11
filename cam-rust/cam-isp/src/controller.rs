@@ -296,24 +296,10 @@ impl IspController {
 
     /// Apply ONNX AWB gains with EMA smoothing and B-gain CCT capping.
     pub fn set_onnx_awb_gains(&mut self, gains: &[f32; 3], alpha: f32) {
-        let raw_r = gains[0].clamp(0.1, 5.0);
-        let mut raw_b = gains[2].clamp(0.1, 5.0);
-        let cct = self.estimated_cct.unwrap_or(5000) as f32;
-        let diff_to_center = cct - 5250.0;
-        let warm_slope = if diff_to_center < 0.0 { 0.0006 } else { 0.0003 };
-        let max_b = (1.4 + diff_to_center.abs() * warm_slope).clamp(1.4, 2.8);
-        if raw_b > max_b {
-            log::debug!(
-                "AWB: B capped from {:.2} to {:.2} (CCT={:.0})",
-                raw_b,
-                max_b,
-                cct
-            );
-            raw_b = max_b;
-        }
+        let target = guard_awb_gains(gains, self.estimated_cct.unwrap_or(5000));
         // Use the same smoothed fields (avg_r/avg_b serve as smoothed state)
-        self.avg_r += (raw_r - self.avg_r) * alpha;
-        self.avg_b += (raw_b - self.avg_b) * alpha;
+        self.avg_r += (target[0] - self.avg_r) * alpha;
+        self.avg_b += (target[2] - self.avg_b) * alpha;
         self.awb_gains = [self.avg_r, 1.0, self.avg_b];
     }
 
@@ -424,6 +410,29 @@ impl IspController {
     }
 }
 
+/// Last gatekeeper for model/ONNX white-balance gains: clamp to the
+/// register range [0.1, 5.0], cap B by CCT, and force the reference
+/// channel G to 1.0 — the invariants the rule-based path maintains
+/// (`IspParams.wb.g = 1.0`). Shared by the ONNX override path and the
+/// neural engines so every model-predicted WB is guarded identically.
+pub fn guard_awb_gains(gains: &[f32; 3], cct: i32) -> [f32; 3] {
+    let raw_r = gains[0].clamp(0.1, 5.0);
+    let mut raw_b = gains[2].clamp(0.1, 5.0);
+    let diff_to_center = cct as f32 - 5250.0;
+    let warm_slope = if diff_to_center < 0.0 { 0.0006 } else { 0.0003 };
+    let max_b = (1.4 + diff_to_center.abs() * warm_slope).clamp(1.4, 2.8);
+    if raw_b > max_b {
+        log::debug!(
+            "AWB: B capped from {:.2} to {:.2} (CCT={})",
+            raw_b,
+            max_b,
+            cct
+        );
+        raw_b = max_b;
+    }
+    [raw_r, 1.0, raw_b]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +443,20 @@ mod tests {
         assert_eq!(ctrl.awb_gains, [1.0, 1.0, 1.0]);
         assert_eq!(ctrl.frame_count, 0);
         assert!(ctrl.estimated_cct.is_none());
+    }
+
+    #[test]
+    fn test_guard_awb_gains() {
+        // Reference channel forced to 1, B capped by CCT (5000 K -> ~1.55).
+        let guarded = guard_awb_gains(&[0.2, 0.334, 2.681], 5000);
+        assert_eq!(guarded[1], 1.0);
+        assert!((guarded[0] - 0.2).abs() < 1e-6, "r={}", guarded[0]);
+        assert!((guarded[2] - 1.55).abs() < 1e-3, "b={}", guarded[2]);
+        // Register-range clamps.
+        let guarded = guard_awb_gains(&[9.0, 1.0, 0.01], 6500);
+        assert_eq!(guarded[0], 5.0);
+        assert_eq!(guarded[2], 0.1);
+        assert_eq!(guarded[1], 1.0);
     }
 
     #[test]
