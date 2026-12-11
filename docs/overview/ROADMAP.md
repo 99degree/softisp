@@ -23,8 +23,8 @@
   same goalkeeper: `burn_cpu` mean 3.5 → **175.3** vs `mnn_vulkan`
   **180.1**. Findings: `docs/isp/20261210-burn-vulkan-vs-mnn.md`
   (Diagnosis 4).
-- **Tests**: cam-isp lib 863 passed, `test_rectifier_integration` 9
-  passed, cam-burn 19 passed; `cargo fmt --check` and clippy
+- **Tests**: cam-isp lib 860 passed, `test_rectifier_integration` 9
+  passed, cam-burn 26 passed; `cargo fmt --check` and clippy
   `-D warnings` (cam-isp `rectifier mnn`, cam-burn, softisp-anw `burn`)
   clean.
 - **Rectifier feature contract aligned + WB gate (done)**: `features.rs`
@@ -44,22 +44,49 @@
   Metadata Flow" (running contract + guard layer, two storage places,
   shared engine adaptation). Findings: `docs/isp/20261210-burn-vulkan-vs-mnn.md`
   (Diagnosis 5).
-- **App crash on latest build diagnosed (stale core, 2026-12-11)**:
-  `FATAL engine.build failed: unsupported: Burn engine only supports the
-  LITE, MED, HEAVY and FUSED primitive profile chains; got [...
-  rotate, stats_downscale ...]`. The pushed core (built 14:38) predated
-  upstream's `ac2db394 fix(burn): ignore resolution-dependent stats
-  downscale in chain match` and `2d2a5f51 feat(burn): run app-shaped
-  primitive chains with orientation replay`, which strip exactly those
-  blocks in `pipeline::detect_kind` (`rotate_mode()` /
+- **App crash on latest build diagnosed + verified fixed on device
+  (2026-12-11)**: `FATAL engine.build failed: unsupported: Burn engine
+  only supports the LITE, MED, HEAVY and FUSED primitive profile chains;
+  got [... rotate, stats_downscale ...]`. The pushed core (built 14:38)
+  predated upstream's `ac2db394 fix(burn): ignore resolution-dependent
+  stats downscale in chain match` and `2d2a5f51 feat(burn): run
+  app-shaped primitive chains with orientation replay`, which strip
+  exactly those blocks in `pipeline::detect_kind` (`rotate_mode()` /
   `is_stats_preprocess()` hooks). Resolution: rebuild + push the core
-  from current HEAD (contains both fixes); no code change needed.
-- **TODO — validate model chroma on real camera frames**: on the
-  synthetic bench scene the model pins R gain at the 0.2 clamp floor
-  and burn sits at 122 vs mnn 180; the model was trained on real DNG
-  photos, so its chroma/tone decisions must be judged on device frames
-  (shim reload → `/sdcard/download/softisp-app.log`), not the
-  synthetic pattern.
+  from current HEAD (contains both fixes). **Verified on device**: post-
+  reload session builds the 19-block FUSED chain, `Selected engine:
+  burn_cpu (priority=100)`, frames flow — no FATAL.
+- **First on-device burn run analysed (2026-12-11)**: full analysis in
+  `docs/isp/20261211-burn-ondevice-first-run.md` — non-black frames at
+  ~1.1 s/frame (0.9 fps CPU backend), strong green/cyan cast (output
+  `[58,214,205]` vs neutral input; applied CCM effectively identity on
+  94 % of frames + neural WB `[1.09,1,0.83]` vs controller's red
+  shaping), camera `ERROR_CAMERA_DEVICE(4)` ~26 s in when the app
+  backgrounded → fatal latch → **no recovery** (16 min zombie polling).
+- **TODO — camera fatal-latch recovery**: after `ERROR_CAMERA_DEVICE`
+  the flag latches, the reopened "ready" session never restarts capture,
+  and workers poll forever; test whether surface re-attach (resume)
+  recovers or a restart is required — the WIP diagnostics in
+  `anw/src/app.rs` / `anw/src/camera.rs` target exactly this.
+- **TODO — `sanitize_ccm` guard defects (shared code)**: (a) step 3/4
+  can turn a healthy row into the diagonal-only row `[0,0.5,0]` which
+  step 6 skips — rowsum-1 invariant lost; `validated_ccm` repairs it for
+  burn only, the controller path applies it raw. (b) Step 6b (AWB
+  feasibility scaling) runs after step 5 (magnitude bound) and can emit
+  `|off-diag| ≈ 38` (first-frame evidence); bounded only by
+  `is_usable_ccm` on the burn path.
+- **TODO — output-brightness feedback loop**: output rgb mean drifted
+  ~4× over 25 s while raw input stayed stable; the shared 3A controller
+  is updated from burn's output stats and features read the ready slot
+  back — confirm with `exposure`/`tone` visibility and break the loop if
+  real.
+- **TODO — validate model chroma on real camera frames (device numbers
+  2026-12-11)**: on device the neural path (identity CCM + WB
+  `[1.09,1,0.83]`) leaves red ~4× deficient (R58 vs G214) while mnn
+  (controller CCM+AWB) is neutral; split the deficit between the WB head
+  and the identity-CCM fallback with one info-level `burn context` log
+  on a real scene, then decide the fallback policy. Bench context: R
+  gain pinned at the 0.2 clamp floor, burn 122 vs mnn 180.
 - **TODO — temporal smoothing for burn's instant predictions**: the
   guard layer bounds magnitude, but cam-burn applies predicted
   WB/CCM/tone to a frame instantly; wire them through the controller's
