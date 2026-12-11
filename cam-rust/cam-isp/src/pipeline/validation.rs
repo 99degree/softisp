@@ -77,11 +77,18 @@ pub fn validate_chain(pipeline: &[&dyn IspBlock], aux: &[&dyn IspBlock]) -> Vec<
     }
 
     let mut producers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut alias_producers: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut runtime_inputs: HashSet<String> = HashSet::new();
     for block in &blocks {
         for tensor in block.output_tensors() {
             producers
                 .entry(tensor)
+                .or_default()
+                .push(block.id().to_string());
+        }
+        for alias in block.tensor_aliases() {
+            alias_producers
+                .entry(alias)
                 .or_default()
                 .push(block.id().to_string());
         }
@@ -100,7 +107,11 @@ pub fn validate_chain(pipeline: &[&dyn IspBlock], aux: &[&dyn IspBlock]) -> Vec<
             if tensor.is_empty() {
                 continue;
             }
+            let alias_served = alias_producers
+                .get(tensor.as_str())
+                .is_some_and(|ids| ids.iter().any(|id| id != block.id()));
             if producers.contains_key(&tensor)
+                || alias_served
                 || head_input.as_deref() == Some(tensor.as_str())
                 || runtime_inputs.contains(&tensor)
             {
@@ -142,6 +153,20 @@ mod tests {
         raw.set_input_source("raw_frame");
         ccm.set_input_source(raw.frame_tensor().expect("raw output"));
         let chain: [&dyn IspBlock; 2] = [&raw, &ccm];
+        assert_eq!(validate_chain(&chain, &[]), Vec::new());
+    }
+
+    #[test]
+    fn a_fused_producer_satisfies_an_alias_consumer() {
+        use crate::blocks::DemosaicCcmBlock;
+
+        let mut raw = RawInputBlock::new();
+        raw.set_input_source("raw_frame");
+        let mut fused = DemosaicCcmBlock::new(0);
+        fused.set_input_source(raw.frame_tensor().expect("raw output"));
+        let mut ccm = CcmBlock::new();
+        ccm.set_input_source("ccm/frame"); // interface alias, not a concrete name
+        let chain: [&dyn IspBlock; 3] = [&raw, &fused, &ccm];
         assert_eq!(validate_chain(&chain, &[]), Vec::new());
     }
 

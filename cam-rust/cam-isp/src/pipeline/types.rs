@@ -438,6 +438,20 @@ pub trait IspBlock: Send + std::fmt::Debug {
         false
     }
 
+    /// Interface tensor names this block's output can be addressed by.
+    ///
+    /// Derived from [`IspBlock::kinds`]: a fused block is addressable as any
+    /// stage it provides, so a consumer wired against a primitive alias
+    /// (`demosaic/frame`, `ccm/frame`) still resolves after substitution.
+    /// Concrete [`IspBlock::frame_tensor`] names remain the wiring currency;
+    /// `GraphComposer::resolve_aliases` rewrites aliases to them.
+    fn tensor_aliases(&self) -> Vec<&'static str> {
+        self.kinds()
+            .iter()
+            .map(|kind| kind.tensor_alias())
+            .collect()
+    }
+
     /// Additional graph inputs (e.g., "sensor_max", "sizes").
     /// Each entry: (tensor_name, elem_type, shape_dims as i64).
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
@@ -1067,6 +1081,35 @@ impl GraphComposer {
     ///
     /// Returns the blocks that do something, wired to each other. A chain of
     /// nothing but noops comes back empty: there is no work to express.
+    /// Rewrite interface-alias inputs to the concrete producer tensor.
+    ///
+    /// A block may wire its input to a [`BlockKind::tensor_alias`] instead of a
+    /// concrete `frame_tensor()`. That is what lets a fused block substitute
+    /// for a primitive sequence: the consumer keeps asking for `demosaic/frame`
+    /// or `ccm/frame`, and whichever producer provides that interface is
+    /// found. Resolution is forward-only and nearest-producer wins, so
+    /// concrete names are never touched and duplicate instances stay ordered.
+    pub fn resolve_aliases(blocks: &mut [Box<dyn IspBlock>]) {
+        let mut produced: HashMap<&'static str, String> = HashMap::new();
+        let mut concrete: HashSet<String> = HashSet::new();
+        for block in blocks.iter_mut() {
+            if let Some(current) = block.input_source().map(str::to_string) {
+                if !concrete.contains(&current) {
+                    if let Some(target) = produced.get(current.as_str()) {
+                        block.set_input_source(target);
+                    }
+                }
+            }
+            if let Some(tensor) = block.frame_tensor() {
+                let tensor = tensor.to_string();
+                concrete.insert(tensor.clone());
+                for alias in block.tensor_aliases() {
+                    produced.insert(alias, tensor.clone());
+                }
+            }
+        }
+    }
+
     pub fn elide_noops(blocks: Vec<Box<dyn IspBlock>>) -> Vec<Box<dyn IspBlock>> {
         // A graph-input placeholder whose first consumer declares the boundary
         // itself has nothing to declare. This is what makes the head one block:
