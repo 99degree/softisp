@@ -501,11 +501,16 @@ pub(crate) struct BurnPipeline {
     /// instead of 24.9 MB f32, mirroring MNN's in-graph u8 handoff).
     /// Only the wgpu backend benefits; NdArray keeps the host conversion.
     quantize_on_gpu: bool,
+    /// Batched statistics tensor from the last decoded frame, not yet read
+    /// back. `process_frame` takes it at the start of the next frame (see
+    /// [`Self::take_pending_stats`]) so the blocking GPU sync happens after
+    /// the display frame was handed to the presenter.
+    pending_stats: Mutex<Option<PendingStats>>,
     /// Timing of the last `run()`, split for `FramePhaseTimings`:
     /// context/upload prep, forward (GPU dispatch + small tensor uploads),
-    /// decode (output readbacks + pixel conversion), and within decode the
-    /// synchronous statistics readbacks. Relaxed atomics — the owning engine
-    /// thread is the only reader.
+    /// decode (display readback + pixel conversion), and the deferred
+    /// statistics readback resolved at the start of the next frame. Relaxed
+    /// atomics — the owning engine thread is the only reader.
     last_prep_ns: AtomicU64,
     last_forward_ns: AtomicU64,
     last_decode_ns: AtomicU64,
@@ -534,12 +539,19 @@ pub(crate) struct PipelineOutput {
     pub data: Vec<u8>,
     pub float_data: Option<Vec<f32>>,
     pub external: Option<ExternalBuffer>,
+}
+
+/// Statistics parsed from the batched readback produced by one frame.
+///
+/// They are resolved at the start of the *next* frame so the GPU sync stays
+/// off the display critical path. `zone_dims` is the grid behind `zone_stats`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PipelineStats {
     pub calibration: Option<[f32; 24]>,
     pub channel_means: Option<[f32; 3]>,
     pub tone_stats: Option<[f32; 6]>,
     pub histogram: Option<[f32; 16]>,
     pub zone_stats: Option<Vec<f32>>,
-    /// Zone grid dimensions `(rows, cols)` behind `zone_stats`.
     pub zone_dims: Option<(usize, usize)>,
 }
 
@@ -549,6 +561,74 @@ struct OutputTensors {
     channel: Tensor<2>,
     tone: Option<Tensor<1>>,
     histogram: Option<Tensor<1>>,
+}
+
+/// Offsets and shapes of the concatenated stats tensor, captured before
+/// `Tensor::cat` discards them. Tensor metadata needs no GPU sync.
+struct StatsLayout {
+    cal_n: usize,
+    channel_dims: Vec<usize>,
+    channel_n: usize,
+    zone_dims: Vec<usize>,
+    zone_n: usize,
+    tone_n: Option<usize>,
+    histogram_n: Option<usize>,
+    channel_off: usize,
+    zone_off: usize,
+    tone_off: usize,
+    histogram_off: usize,
+    total: usize,
+    bayer_pattern: i32,
+}
+
+impl StatsLayout {
+    fn new(tensors: &OutputTensors, bayer_pattern: i32) -> Self {
+        let cal_n = tensors.calibration.dims().iter().product::<usize>();
+        let channel_dims = tensors.channel.dims().to_vec();
+        let channel_n = channel_dims.iter().product::<usize>();
+        let zone_dims = tensors.zone.dims().to_vec();
+        let zone_n = zone_dims.iter().product::<usize>();
+        let tone_n = tensors
+            .tone
+            .as_ref()
+            .map(|tensor| tensor.dims().iter().product::<usize>());
+        let histogram_n = tensors
+            .histogram
+            .as_ref()
+            .map(|tensor| tensor.dims().iter().product::<usize>());
+        let channel_off = cal_n;
+        let zone_off = channel_off + channel_n;
+        let mut next = zone_off + zone_n;
+        let tone_off = next;
+        if let Some(n) = tone_n {
+            next += n;
+        }
+        let histogram_off = next;
+        if let Some(n) = histogram_n {
+            next += n;
+        }
+        Self {
+            cal_n,
+            channel_dims,
+            channel_n,
+            zone_dims,
+            zone_n,
+            tone_n,
+            histogram_n,
+            channel_off,
+            zone_off,
+            tone_off,
+            histogram_off,
+            total: next,
+            bayer_pattern,
+        }
+    }
+}
+
+/// One frame's concatenated statistics tensor waiting for its readback.
+struct PendingStats {
+    tensor: Tensor<2>,
+    layout: StatsLayout,
 }
 
 impl BurnPipeline {
@@ -602,6 +682,7 @@ impl BurnPipeline {
             model,
             rotate_mode,
             quantize_on_gpu,
+            pending_stats: Mutex::new(None),
             last_prep_ns: AtomicU64::new(0),
             last_forward_ns: AtomicU64::new(0),
             last_decode_ns: AtomicU64::new(0),
@@ -864,8 +945,9 @@ impl BurnPipeline {
 
     /// Phase timings recorded by the last [`Self::run`] call, in order:
     /// prep (context + input clone + frame deinterleave/upload), forward
-    /// (GPU dispatch + runtime tensor uploads), decode (readbacks + copy),
-    /// and the synchronous statistics readbacks inside decode.
+    /// (GPU dispatch + runtime tensor uploads), decode (display readback +
+    /// copy), and the deferred statistics readback resolved by
+    /// [`Self::take_pending_stats`] at the start of the next frame.
     pub(crate) fn last_phase_ns(&self) -> [u64; 4] {
         [
             self.last_prep_ns.load(Ordering::Relaxed),
@@ -873,6 +955,26 @@ impl BurnPipeline {
             self.last_decode_ns.load(Ordering::Relaxed),
             self.last_stats_ns.load(Ordering::Relaxed),
         ]
+    }
+
+    /// Read back and parse the statistics batched by the previous [`Self::run`].
+    ///
+    /// Called at the start of the next frame, after that frame was presented,
+    /// so the blocking GPU sync no longer sits on the display critical path.
+    /// Returns `None` when nothing is pending (the first frame of a pipeline).
+    pub(crate) fn take_pending_stats(&self) -> IspResult<Option<PipelineStats>> {
+        let started = Instant::now();
+        let pending = {
+            let mut slot = self
+                .pending_stats
+                .lock()
+                .map_err(|_| IspError::Config("Burn pending stats mutex poisoned".into()))?;
+            slot.take()
+        };
+        let stats = pending.map(parse_stats).transpose()?;
+        self.last_stats_ns
+            .store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Ok(stats)
     }
 
     fn context(
@@ -1030,123 +1132,50 @@ impl BurnPipeline {
         rgb: Tensor<4>,
         params: &ProcessParams<'_>,
     ) -> IspResult<PipelineOutput> {
-        let stats_started = Instant::now();
-        // Batch the five stats readbacks into a single synchronous transfer:
-        // each `into_data()` costs a full wgpu queue round trip (~4.5 ms on
-        // device). Shapes come from tensor metadata, which needs no sync.
-        let cal_n = tensors.calibration.dims().iter().product::<usize>();
-        let channel_dims = tensors.channel.dims().to_vec();
-        let channel_n = channel_dims.iter().product::<usize>();
-        let zone_dims = tensors.zone.dims().to_vec();
-        let zone_n = zone_dims.iter().product::<usize>();
-        let tone_n = tensors
-            .tone
-            .as_ref()
-            .map(|tensor| tensor.dims().iter().product::<usize>());
-        let histogram_n = tensors
-            .histogram
-            .as_ref()
-            .map(|tensor| tensor.dims().iter().product::<usize>());
-
-        let mut parts = vec![
-            tensors.calibration.reshape([1, cal_n]),
-            tensors.channel.reshape([1, channel_n]),
-            tensors.zone.reshape([1, zone_n]),
-        ];
-        let channel_off = cal_n;
-        let zone_off = channel_off + channel_n;
-        let mut next = zone_off + zone_n;
-        let tone_off = next;
-        if let Some(tensor) = tensors.tone {
-            let n = tone_n.unwrap_or(0);
-            parts.push(tensor.reshape([1, n]));
-            next += n;
-        }
-        let histogram_off = next;
-        if let Some(tensor) = tensors.histogram {
-            let n = histogram_n.unwrap_or(0);
-            parts.push(tensor.reshape([1, n]));
-            next += n;
-        }
-        let batched = Tensor::cat(parts, 1);
-        let data = batched.into_data();
-        let values = data.as_slice::<f32>().map_err(|error| {
-            IspError::Unsupported(format!("Burn stats tensor is not f32: {error}"))
-        })?;
-        if values.len() < next {
-            return Err(IspError::Unsupported(format!(
-                "Burn stats readback has {} values, needs {next}",
-                values.len()
-            )));
-        }
-
-        let mut calibration = [0.0f32; 24];
-        let n = cal_n.min(24);
-        calibration[..n].copy_from_slice(&values[..n]);
-
-        let channel_values = &values[channel_off..channel_off + channel_n];
-        let channel_means = match channel_values.len() {
-            3 => Some([channel_values[0], channel_values[1], channel_values[2]]),
-            4 => Some(planes_to_rgb(
-                &[
-                    channel_values[0],
-                    channel_values[1],
-                    channel_values[2],
-                    channel_values[3],
-                ],
-                params.bayer_pattern,
-            )),
-            other => {
-                return Err(IspError::Unsupported(format!(
-                    "Burn channel-means output has {other} values (expected 3 or 4); dims {channel_dims:?}"
-                )));
-            }
-        };
-
-        let zone_values = &values[zone_off..zone_off + zone_n];
-        if zone_dims.len() != 4 || zone_dims[1] < 3 {
-            return Err(IspError::Unsupported(format!(
-                "Burn zone-stats output has unexpected shape {zone_dims:?}"
-            )));
-        }
-        let rows = zone_dims[2];
-        let cols = zone_dims[3];
-        let zones = rows * cols;
-        if zone_values.len() < zones * 3 {
-            return Err(IspError::Unsupported(format!(
-                "Burn zone-stats output has {} values, needs {}",
-                zone_values.len(),
-                zones * 3
-            )));
-        }
-        let mut zone_stats = Vec::with_capacity(zones * 3);
-        for zone in 0..zones {
-            zone_stats.push(zone_values[zone * 3]);
-            zone_stats.push(zone_values[zone * 3 + 1]);
-            zone_stats.push(zone_values[zone * 3 + 2]);
-        }
-
-        let tone_stats = tone_n.map(|tone_len| {
-            let mut stats = [0.0f32; 6];
-            let n = tone_len.min(6);
-            stats[..n].copy_from_slice(&values[tone_off..tone_off + n]);
-            stats
-        });
-        let histogram = histogram_n.map(|hist_len| {
-            let mut bins = [0.0f32; 16];
-            let n = hist_len.min(16);
-            bins[..n].copy_from_slice(&values[histogram_off..histogram_off + n]);
-            bins
-        });
-
-        self.last_stats_ns
-            .store(stats_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // Decode the display tensor first: it is the frame the presenter
+        // needs, and it must not sit behind any statistics work in the queue.
         let (data, float_data, width, height) = decode_rgb(
             rgb,
             params.output_format,
             self.rotate_mode,
             self.quantize_on_gpu,
         )?;
+
+        // Shapes come from tensor metadata, which needs no GPU sync; capture
+        // the layout before `cat` flattens it. The five stats tensors are
+        // batched into one transfer: each `into_data()` costs a full wgpu
+        // queue round trip (~4.5 ms on device).
+        let layout = StatsLayout::new(&tensors, params.bayer_pattern);
+        let mut parts = vec![
+            tensors.calibration.reshape([1, layout.cal_n]),
+            tensors.channel.reshape([1, layout.channel_n]),
+            tensors.zone.reshape([1, layout.zone_n]),
+        ];
+        if let Some(tensor) = tensors.tone {
+            parts.push(tensor.reshape([1, layout.tone_n.unwrap_or(0)]));
+        }
+        if let Some(tensor) = tensors.histogram {
+            parts.push(tensor.reshape([1, layout.histogram_n.unwrap_or(0)]));
+        }
+        let batched = Tensor::cat(parts, 1);
+        // Keep the stats for the next frame instead of blocking here: the
+        // display readback above already synchronised the queue, so the
+        // readback of this tensor is cheap and off the visible path.
+        {
+            let mut slot = self
+                .pending_stats
+                .lock()
+                .map_err(|_| IspError::Config("Burn pending stats mutex poisoned".into()))?;
+            if slot.is_some() {
+                return Err(IspError::Config(
+                    "Burn stats from the previous frame were not taken before the next run".into(),
+                ));
+            }
+            *slot = Some(PendingStats {
+                tensor: batched,
+                layout,
+            });
+        }
         let external = match params.output_buffer {
             Some((ptr, len)) => {
                 if ptr.is_null() || len < data.len() {
@@ -1174,14 +1203,94 @@ impl BurnPipeline {
             data,
             float_data,
             external,
-            calibration: Some(calibration),
-            channel_means,
-            tone_stats,
-            histogram,
-            zone_stats: Some(zone_stats),
-            zone_dims: Some((rows, cols)),
         })
     }
+}
+
+/// Read back one pending stats tensor and decode its concatenated sections.
+fn parse_stats(pending: PendingStats) -> IspResult<PipelineStats> {
+    let PendingStats { tensor, layout } = pending;
+    let data = tensor.into_data();
+    let values = data
+        .as_slice::<f32>()
+        .map_err(|error| IspError::Unsupported(format!("Burn stats tensor is not f32: {error}")))?;
+    if values.len() < layout.total {
+        return Err(IspError::Unsupported(format!(
+            "Burn stats readback has {} values, needs {}",
+            values.len(),
+            layout.total
+        )));
+    }
+
+    let mut calibration = [0.0f32; 24];
+    let n = layout.cal_n.min(24);
+    calibration[..n].copy_from_slice(&values[..n]);
+
+    let channel_values = &values[layout.channel_off..layout.channel_off + layout.channel_n];
+    let channel_means = match channel_values.len() {
+        3 => Some([channel_values[0], channel_values[1], channel_values[2]]),
+        4 => Some(planes_to_rgb(
+            &[
+                channel_values[0],
+                channel_values[1],
+                channel_values[2],
+                channel_values[3],
+            ],
+            layout.bayer_pattern,
+        )),
+        other => {
+            return Err(IspError::Unsupported(format!(
+                "Burn channel-means output has {other} values (expected 3 or 4); dims {:?}",
+                layout.channel_dims
+            )));
+        }
+    };
+
+    let zone_values = &values[layout.zone_off..layout.zone_off + layout.zone_n];
+    if layout.zone_dims.len() != 4 || layout.zone_dims[1] < 3 {
+        return Err(IspError::Unsupported(format!(
+            "Burn zone-stats output has unexpected shape {:?}",
+            layout.zone_dims
+        )));
+    }
+    let rows = layout.zone_dims[2];
+    let cols = layout.zone_dims[3];
+    let zones = rows * cols;
+    if zone_values.len() < zones * 3 {
+        return Err(IspError::Unsupported(format!(
+            "Burn zone-stats output has {} values, needs {}",
+            zone_values.len(),
+            zones * 3
+        )));
+    }
+    let mut zone_stats = Vec::with_capacity(zones * 3);
+    for zone in 0..zones {
+        zone_stats.push(zone_values[zone * 3]);
+        zone_stats.push(zone_values[zone * 3 + 1]);
+        zone_stats.push(zone_values[zone * 3 + 2]);
+    }
+
+    let tone_stats = layout.tone_n.map(|tone_len| {
+        let mut stats = [0.0f32; 6];
+        let n = tone_len.min(6);
+        stats[..n].copy_from_slice(&values[layout.tone_off..layout.tone_off + n]);
+        stats
+    });
+    let histogram = layout.histogram_n.map(|hist_len| {
+        let mut bins = [0.0f32; 16];
+        let n = hist_len.min(16);
+        bins[..n].copy_from_slice(&values[layout.histogram_off..layout.histogram_off + n]);
+        bins
+    });
+
+    Ok(PipelineStats {
+        calibration: Some(calibration),
+        channel_means,
+        tone_stats,
+        histogram,
+        zone_stats: Some(zone_stats),
+        zone_dims: Some((rows, cols)),
+    })
 }
 
 type DecodedRgb = (Vec<u8>, Option<Vec<f32>>, usize, usize);
@@ -1732,14 +1841,19 @@ mod tests {
             .unwrap_or_else(|error| panic!("{} pipeline: {error}", kind.label()))
     }
 
-    fn process(kind: PipelineKind, format: OutputFormat) -> IspResult<PipelineOutput> {
+    fn process(
+        kind: PipelineKind,
+        format: OutputFormat,
+    ) -> IspResult<(PipelineOutput, Option<PipelineStats>)> {
         let pipeline = build_pipeline(kind);
         let raw = raw_frame();
         let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
         params.sensor_max = 4095.0;
         params.output_format = format;
         let controller = Mutex::new(IspController::new());
-        pipeline.run(&params, &IspParams::identity(), &controller)
+        let output = pipeline.run(&params, &IspParams::identity(), &controller)?;
+        let stats = pipeline.take_pending_stats()?;
+        Ok((output, stats))
     }
 
     #[test]
@@ -1918,22 +2032,54 @@ mod tests {
     #[test]
     fn processes_every_supported_profile() {
         for kind in PipelineKind::ALL {
-            let output = process(kind, OutputFormat::Bgra)
+            let (output, stats) = process(kind, OutputFormat::Bgra)
                 .unwrap_or_else(|error| panic!("{}: {error}", kind.label()));
             assert_eq!((output.width, output.height), (WIDTH / 2, HEIGHT / 2));
             assert_eq!(
                 output.data.len(),
                 (WIDTH / 2) as usize * (HEIGHT / 2) as usize * 4
             );
-            assert!(output.calibration.is_some());
-            assert!(output.channel_means.is_some());
-            assert!(output.zone_stats.is_some());
-            assert_eq!(output.tone_stats.is_some(), kind != PipelineKind::Lite);
+            let stats = stats
+                .unwrap_or_else(|| panic!("{}: one run must leave stats pending", kind.label()));
+            assert!(stats.calibration.is_some());
+            assert!(stats.channel_means.is_some());
+            assert!(stats.zone_stats.is_some());
+            assert_eq!(stats.tone_stats.is_some(), kind != PipelineKind::Lite);
             assert_eq!(
-                output.histogram.is_some(),
+                stats.histogram.is_some(),
                 matches!(kind, PipelineKind::Heavy | PipelineKind::Fused)
             );
         }
+    }
+
+    #[test]
+    fn stats_are_deferred_until_taken() {
+        let pipeline = build_pipeline(PipelineKind::Lite);
+        let raw = raw_frame();
+        let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+        params.sensor_max = 4095.0;
+        let controller = Mutex::new(IspController::new());
+
+        pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("first run");
+        // A second run before the readback must fail loudly instead of
+        // overwriting (and silently dropping) the pending statistics.
+        assert!(
+            pipeline
+                .run(&params, &IspParams::identity(), &controller)
+                .is_err(),
+            "unconsumed stats must not be overwritten"
+        );
+        let stats = pipeline
+            .take_pending_stats()
+            .expect("readback")
+            .expect("pending stats");
+        assert!(stats.calibration.is_some());
+        assert!(pipeline
+            .take_pending_stats()
+            .expect("empty readback")
+            .is_none());
     }
 
     #[test]

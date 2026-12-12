@@ -15,7 +15,7 @@ use cam_types::FrameFormat;
 use crate::error::BurnEngineError;
 use crate::features::RectifierFeatures;
 use crate::model::{IspRectifier, RectifierConfig, RectifierOutput};
-use crate::pipeline::{BurnPipeline, PipelineOutput};
+use crate::pipeline::{BurnPipeline, PipelineStats};
 
 /// Selection priority when the Burn factories are registered.
 ///
@@ -305,7 +305,7 @@ impl BurnEngine {
         }
     }
 
-    fn update_controller(&self, output: &PipelineOutput) -> IspResult<()> {
+    fn update_controller(&self, stats: &PipelineStats) -> IspResult<()> {
         if !self.stats_enabled {
             return Ok(());
         }
@@ -313,21 +313,21 @@ impl BurnEngine {
             .controller
             .lock()
             .map_err(|_| IspError::Config("Burn controller mutex poisoned".into()))?;
-        if let Some((rows, cols)) = output.zone_dims {
+        if let Some((rows, cols)) = stats.zone_dims {
             if rows > 0 && cols > 0 && !controller.zone_stats_enabled {
                 controller.init_zone_stats(rows, cols);
             }
         }
-        if let Some(means) = output.channel_means {
+        if let Some(means) = stats.channel_means {
             controller.update_channel_stats(&means);
         }
-        if let Some(tone) = output.tone_stats {
+        if let Some(tone) = stats.tone_stats {
             controller.update_tone_stats(&[tone[0], tone[1], tone[2]]);
         }
-        if let Some(histogram) = output.histogram.as_ref() {
+        if let Some(histogram) = stats.histogram.as_ref() {
             controller.update_histogram(histogram);
         }
-        if let Some(zone_stats) = output.zone_stats.as_ref() {
+        if let Some(zone_stats) = stats.zone_stats.as_ref() {
             controller.update_zone_stats(zone_stats);
         }
         controller.rotate_stats();
@@ -340,6 +340,18 @@ impl BurnEngine {
         }
 
         let started = Instant::now();
+        let pipeline = self
+            .pipeline
+            .as_ref()
+            .ok_or_else(|| IspError::Config("Burn pixel pipeline is not built".into()))?;
+        // Resolve the previous frame's stats first: that frame's display
+        // readback already synchronised the queue, so this blocking copy is
+        // off the visible path. Updating the controller here (before `predict`)
+        // keeps it seeing every frame in order, one frame of pipelining later.
+        let pending_stats = pipeline.take_pending_stats()?;
+        if let Some(stats) = pending_stats.as_ref() {
+            self.update_controller(stats)?;
+        }
         let predict_started = Instant::now();
         let predicted = self.predict(params)?;
         let predict_ns = predict_started.elapsed().as_nanos() as u64;
@@ -355,10 +367,6 @@ impl BurnEngine {
             .clone()
             .unwrap_or_else(cam_isp::isp_params::IspParams::identity);
         let tuned = self.tuned_params(params, &predicted, &base_params);
-        let pipeline = self
-            .pipeline
-            .as_ref()
-            .ok_or_else(|| IspError::Config("Burn pixel pipeline is not built".into()))?;
         let run_started = Instant::now();
         let output = pipeline.run(
             &tuned,
@@ -384,9 +392,10 @@ impl BurnEngine {
                 .map(IspRectifier::phase_ns)
                 .unwrap_or([0; 4]);
             log::info!(
-                "burn phases: predict {:.1} ms [features {:.1} + rectifier {:.1} \
+                "burn phases: stats {:.1} (deferred) | predict {:.1} ms [features {:.1} + rectifier {:.1} \
                  (up {:.1} + fwd {:.1} + first {:.1} + rest {:.1}) + guard {:.1}] \
-                 tuned {:.1} | run upload {:.1} + forward {:.1} + decode {:.1} [stats {:.1} + frame {:.1}]",
+                 tuned {:.1} | run upload {:.1} + forward {:.1} + decode {:.1}",
+                ms(phases[3]),
                 ms(predict_ns),
                 ms(features),
                 ms(rectifier),
@@ -395,17 +404,17 @@ impl BurnEngine {
                 ms(rp[2]),
                 ms(rp[3]),
                 ms(predict_ns.saturating_sub(features + rectifier)),
-                ms(prep_ns.saturating_sub(predict_ns)),
+                ms(prep_ns
+                    .saturating_sub(predict_ns)
+                    .saturating_sub(phases[3])),
                 ms(phases[0]),
                 ms(phases[1]),
                 ms(phases[2]),
-                ms(phases[3]),
-                ms(phases[2].saturating_sub(phases[3])),
             );
         }
-        self.update_controller(&output)?;
 
-        let tone_stats = output.tone_stats.map(|stats| {
+        let aux_stats = pending_stats.as_ref();
+        let tone_stats = aux_stats.and_then(|stats| stats.tone_stats).map(|stats| {
             let [mean, min, max, ..] = stats;
             [mean, min, max]
         });
@@ -418,19 +427,25 @@ impl BurnEngine {
         frame.float_data = output.float_data;
         frame.external_data = output.external;
         frame.aux = Some(IspAuxOutput {
-            channel_means: output.channel_means,
+            // The stats readback happens after the previous frame was
+            // presented, so frame N reports frame N-1's measurements (one
+            // frame of lag). The controller is not lagged: it is updated
+            // before `predict`.
+            channel_means: aux_stats.and_then(|stats| stats.channel_means),
             tone_stats,
             wb_gains: Some(predicted.wb),
-            histogram: output.histogram.map(|histogram| histogram.to_vec()),
-            zone_stats: output.zone_stats,
+            histogram: aux_stats
+                .and_then(|stats| stats.histogram)
+                .map(|histogram| histogram.to_vec()),
+            zone_stats: aux_stats.and_then(|stats| stats.zone_stats.clone()),
             ae_gain: None,
-            calibration_stats: output.calibration,
-            stats_measured: true,
+            calibration_stats: aux_stats.and_then(|stats| stats.calibration),
+            stats_measured: aux_stats.is_some(),
             timing: Some(FramePhaseTimings {
-                setup_ns: prep_ns,
+                setup_ns: prep_ns.saturating_sub(phases[3]),
                 tensor_upload_ns: phases[0],
                 inference_ns: phases[1],
-                output_copy_ns: phases[2].saturating_sub(phases[3]),
+                output_copy_ns: phases[2],
                 readback_ns: phases[3],
                 ..Default::default()
             }),
@@ -655,6 +670,27 @@ mod tests {
         assert!(!frame.data.is_empty());
         assert!(frame.params.wb.r.is_finite());
         assert!((1.0..=4.0).contains(&frame.params.zoom));
+    }
+
+    #[test]
+    fn stats_are_applied_one_frame_late() {
+        let engine = build_engine();
+        let raw = test_raw_frame(8, 8);
+        let params = ProcessParams::new(8, 8, &raw);
+
+        // The first frame has nothing pending, so its aux is honestly empty.
+        let first = engine.process(&params).expect("first frame");
+        let first_aux = first.aux.expect("aux");
+        assert!(!first_aux.stats_measured);
+        assert!(first_aux.calibration_stats.is_none());
+
+        // The second frame resolves the first frame's stats before predict.
+        let second = engine.process(&params).expect("second frame");
+        let second_aux = second.aux.expect("aux");
+        assert!(second_aux.stats_measured);
+        assert!(second_aux.calibration_stats.is_some());
+        assert!(second_aux.channel_means.is_some());
+        assert!(second_aux.zone_stats.is_some());
     }
 
     #[cfg(feature = "vulkan")]
