@@ -89,6 +89,8 @@ pub struct IspController {
     pub exposure_gain: f32,
     /// Smoothed LSC strength.
     pub lsc_strength: f32,
+    /// Lens VCM position `[0,1]` when known; drives the LSC strength.
+    pub vcm_position: Option<f32>,
     /// Running averages of luminance stats.
     pub avg_lum_mean: f32,
     pub avg_lum_min: f32,
@@ -207,6 +209,7 @@ impl IspController {
             tone_saturation: 1.1,
             exposure_gain: 1.0,
             lsc_strength: 0.0,
+            vcm_position: None,
             avg_lum_mean: 0.0,
             avg_lum_min: 0.0,
             avg_lum_max: 1.0,
@@ -488,6 +491,37 @@ mod tests {
         // Should compute exposure gain to approach 0.18
         let ae = ctrl.get_effective_exposure_gain();
         assert!(ae > 0.0);
+    }
+
+    #[test]
+    fn test_lsc_follows_vcm_position() {
+        // No VCM yet: the position is unknown.
+        let mut ctrl = IspController::new();
+        assert_eq!(ctrl.get_vcm_position(), None);
+
+        // Converge at macro focus (VCM = 1.0).
+        ctrl.set_vcm_position(1.0);
+        assert_eq!(ctrl.get_vcm_position(), Some(1.0));
+        for _ in 0..200 {
+            ctrl.update_tone_stats(&[0.2, 0.05, 0.8]);
+        }
+        let macro_lsc = ctrl.get_lsc_strength();
+
+        // Converge at near-infinity focus (small VCM).
+        let mut far = IspController::new();
+        far.set_vcm_position(0.01);
+        for _ in 0..200 {
+            far.update_tone_stats(&[0.2, 0.05, 0.8]);
+        }
+        let far_lsc = far.get_lsc_strength();
+
+        assert!(
+            macro_lsc > far_lsc + 0.2,
+            "LSC should grow with VCM: macro={macro_lsc:.3} far={far_lsc:.3}"
+        );
+        // 0.0 is the "unknown" sentinel and must not override a real position.
+        far.set_vcm_position(0.0);
+        assert_eq!(far.get_vcm_position(), Some(0.01));
     }
 
     #[test]
