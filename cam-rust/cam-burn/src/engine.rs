@@ -335,6 +335,13 @@ impl BurnEngine {
         let predict_started = Instant::now();
         let predicted = self.predict(params)?;
         let predict_ns = predict_started.elapsed().as_nanos() as u64;
+        // Feed the lens focus position to the controller so LSC follows it;
+        // `0.0` means "unknown" and leaves the exposure-based estimate.
+        if let Some(isp) = params.isp_params.as_ref() {
+            if let Ok(mut controller) = self.controller.lock() {
+                controller.set_vcm_position(isp.vcm_position);
+            }
+        }
         let base_params = params
             .isp_params
             .clone()
