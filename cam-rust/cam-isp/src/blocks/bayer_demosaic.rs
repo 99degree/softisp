@@ -58,11 +58,11 @@ impl DemosaicAlgo {
         }
     }
 
+    /// Conv group. The Bayer input is single-channel, so the group must divide
+    /// 1; the 2×2 binning is expressed entirely by the per-output-channel taps
+    /// of the `[out, 1, k, k]` weight instead of channel groups.
     pub fn group(&self) -> i64 {
-        match self {
-            Self::Binning => 4,
-            _ => 1,
-        }
+        1
     }
 
     pub fn output_height(&self, h: i64) -> i64 {
@@ -375,6 +375,113 @@ mod tests {
             assert_eq!(block.extra_input_defaults().len(), 2);
         }
     }
+    fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = buf[*pos];
+            *pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    /// Minimal NodeProto decoder: field 1 = input, 2 = output, 4 = op_type.
+    fn parse_node(bytes: &[u8]) -> (String, Vec<String>, Vec<String>) {
+        let mut op = String::new();
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let key = read_varint(bytes, &mut pos);
+            let field = (key >> 3) as u32;
+            match key & 7 {
+                0 => {
+                    read_varint(bytes, &mut pos);
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut pos) as usize;
+                    let data = &bytes[pos..pos + len];
+                    pos += len;
+                    let text = String::from_utf8_lossy(data).into_owned();
+                    match field {
+                        1 => inputs.push(text),
+                        2 => outputs.push(text),
+                        4 => op = text,
+                        _ => {}
+                    }
+                }
+                5 => pos += 4,
+                1 => pos += 8,
+                wire => panic!("unsupported wire type {wire}"),
+            }
+        }
+        (op, inputs, outputs)
+    }
+
+    #[test]
+    fn test_binning_conv_group_divides_channels() {
+        let mut block = BayerDemosaicBlock::new().with_algorithm(DemosaicAlgo::Binning);
+        block.set_input_source("raw");
+        let group = block.algo.group();
+        let in_channels = 1i64;
+        let weight_shape = &block.extra_inputs()[0].2;
+        let out_channels = weight_shape[0];
+        assert!(group >= 1, "group must be positive");
+        assert_eq!(in_channels % group, 0, "group must divide input channels");
+        assert_eq!(out_channels % group, 0, "group must divide output channels");
+        assert_eq!(
+            weight_shape[1],
+            in_channels / group,
+            "Conv weight in-dim must be input_channels/group"
+        );
+        // The node must actually declare the group attribute.
+        let node = &block.nodes()[0];
+        assert!(
+            node.windows(5).any(|w| w == b"group"),
+            "Conv node should carry a group attribute"
+        );
+    }
+
+    #[test]
+    fn test_demosaic_no_dangling_node_inputs() {
+        use std::collections::HashSet;
+        for algo in &[
+            DemosaicAlgo::Binning,
+            DemosaicAlgo::Bilinear,
+            DemosaicAlgo::Mhc,
+        ] {
+            let mut block = BayerDemosaicBlock::new().with_algorithm(*algo);
+            block.set_input_source("raw");
+            let mut available: HashSet<String> = HashSet::new();
+            available.insert("raw".to_string());
+            for (name, _, _) in block.extra_inputs() {
+                available.insert(name);
+            }
+            for bytes in block.nodes() {
+                let (op, inputs, outputs) = parse_node(&bytes);
+                for inp in &inputs {
+                    if inp.is_empty() {
+                        continue;
+                    }
+                    assert!(
+                        available.contains(inp),
+                        "{algo:?}: dangling input {inp} consumed by {op}"
+                    );
+                }
+                for out in &outputs {
+                    assert!(
+                        available.insert(out.clone()),
+                        "{algo:?}: output {out} defined twice"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_mhc_weights_nonzero() {
         // Verify MHC generates non-zero 6×6 kernel weights
