@@ -1,4 +1,4 @@
-// Generated from ONNX "/data/data/com.termux/files/home/softisp/target/debug/build/cam-burn/c49086124856b703/out/pipeline_lite.onnx" by burn-onnx
+// Generated from ONNX "/data/data/com.termux/files/home/softisp/target/debug/build/cam-burn-4c345273a220b8ad/out/pipeline_lite.onnx" by burn-onnx
 extern crate alloc;
 use burn::nn::pool::AvgPool2d;
 use burn::nn::pool::AvgPool2dConfig;
@@ -79,6 +79,7 @@ impl Model {
         ccmblock_ccm_bias: Tensor<1>,
         ccm_block_ccm_zero: f32,
         ccm_block_ccm_one: f32,
+        rgb_downscale_block_sizes: Tensor<1, Int>,
         tone_block_contrast: Tensor<1>,
         tone_block_brightness: Tensor<1>,
         tone_block_exposure: Tensor<1>,
@@ -128,8 +129,22 @@ impl Model {
             ),
         );
         let clip2_out1 = conv2d3_out1.clamp(ccm_block_ccm_zero as f64, ccm_block_ccm_one as f64);
+        let resize1_out1 = {
+            let sizes_data = rgb_downscale_block_sizes.to_data().convert::<i64>();
+            let sizes_array = sizes_data.as_slice::<i64>().unwrap();
+            let target_height = sizes_array[2] as usize;
+            let target_width = sizes_array[3] as usize;
+            burn::tensor::module::interpolate(
+                clip2_out1,
+                burn::tensor::ops::InterpolateOptions::new(
+                    burn::tensor::ops::InterpolateMode::Bilinear,
+                )
+                .with_output_size([target_height, target_width])
+                .with_align_corners(false),
+            )
+        };
         let mul1_out1 =
-            clip2_out1.mul((tone_block_exposure).unsqueeze_dims(&[0isize, 1isize, 2isize]));
+            resize1_out1.mul((tone_block_exposure).unsqueeze_dims(&[0isize, 1isize, 2isize]));
         let mul2_out1 =
             mul1_out1.mul((tone_block_contrast).unsqueeze_dims(&[0isize, 1isize, 2isize]));
         let add1_out1 =

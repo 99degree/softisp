@@ -73,6 +73,7 @@ fn main() {
                 .run_from_cli();
             let source = patch_generated_include(name);
             let source = patch_dynamic_pools(name, &strip_clamp_parens(&source));
+            let source = patch_bool_and(&source);
             let source = strip_unused_from_bytes(&source);
             std::fs::write(format!("src/generated/{name}.rs"), &source)
                 .expect("patch generated Burn pipeline");
@@ -99,6 +100,11 @@ fn main() {
             "src/generated/pipeline_heavy.rs",
             "src/generated/pipeline_fused.rs",
             "src/generated/pipeline_meta.rs",
+        ]);
+        patch_scalar_from_data(&[
+            "src/generated/pipeline_med.rs",
+            "src/generated/pipeline_heavy.rs",
+            "src/generated/pipeline_fused.rs",
         ]);
     }
 }
@@ -148,6 +154,34 @@ fn patch_dynamic_pools(name: &str, source: &str) -> String {
         _ => return source.to_string(),
     };
     source.replace(old, new)
+}
+
+#[cfg(feature = "onnx-import")]
+fn patch_bool_and(source: &str) -> String {
+    // `cast_bool_comparisons` turns BOOL comparison results into F32 0/1
+    // masks, so the ONNX `And` nodes generated afterwards receive F32
+    // tensors and Burn has no `bool_and` for them. Multiplication is the
+    // exact AND for 0/1 masks.
+    source.replace(".bool_and(", ".mul(")
+}
+
+#[cfg(feature = "onnx-import")]
+fn patch_scalar_from_data(files: &[&str]) {
+    // The ONNX `Size` op lowers to a scalar wrapped as a rank-2 tensor, but
+    // burn-onnx feeds it rank-1 data and Burn 0.22 rejects the mismatch at
+    // runtime. Build the scalar at rank 1; the following `reshape([1, 1])`
+    // restores the rank-2 shape. This runs after rustfmt because burn-onnx
+    // splits `Tensor::<2usize` and `>::from_data(` across lines.
+    for file in files {
+        let source = std::fs::read_to_string(file).expect("read generated Burn pipeline");
+        let patched = source.replace(
+            "Tensor::<2usize>::from_data(",
+            "Tensor::<1usize>::from_data(",
+        );
+        if patched != source {
+            std::fs::write(file, patched).expect("patch scalar from_data rank");
+        }
+    }
 }
 
 #[cfg(feature = "onnx-import")]

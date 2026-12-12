@@ -14,6 +14,7 @@ pub const PIPELINE_LITE_INPUTS: &[&str] = &[
     "ccmblock_ccm_bias",
     "ccm_block_ccm_zero",
     "ccm_block_ccm_one",
+    "rgb_downscale_block_sizes",
     "tone_block_contrast",
     "tone_block_brightness",
     "tone_block_exposure",
@@ -98,7 +99,6 @@ pub const PIPELINE_HEAVY_INPUTS: &[&str] = &[
     "ldci_block_strength",
     "ee_block_kernel_ee",
     "ee_block_bias_ee",
-    "vignetting_gain_map",
     "sharpen_strength",
     "tone_stats_block_luma_w",
     "tone_stats_block_luma_b",
@@ -121,7 +121,6 @@ pub const PIPELINE_HEAVY_INPUTS: &[&str] = &[
     "coarse_histogram_block_e13",
     "coarse_histogram_block_e14",
     "coarse_histogram_block_e15",
-    "coarse_histogram_block_axis",
     "calibration_block_eps",
 ];
 #[cfg(test)]
@@ -139,6 +138,7 @@ pub const PIPELINE_FUSED_INPUTS: &[&str] = &[
     "isp_unpack32_blc_max_val",
     "isp_unpack32_blc_cfa_w",
     "isp_unpack32_blc_cfa_b",
+    "vignetting_lsc_gain_map",
     "demosaicccmblock_w",
     "demosaicccmblock_b",
     "demosaic_ccm_block_zero",
@@ -173,7 +173,6 @@ pub const PIPELINE_FUSED_INPUTS: &[&str] = &[
     "coarse_histogram_block_e13",
     "coarse_histogram_block_e14",
     "coarse_histogram_block_e15",
-    "coarse_histogram_block_axis",
     "calibration_block_eps",
 ];
 #[cfg(test)]
