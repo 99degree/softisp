@@ -3646,9 +3646,6 @@ impl MnnEngine {
                     ctrl.update_channel_stats(&p_cm);
                 }
                 if p_ts[0] > 0.0 {
-                    if let Some(isp) = p.isp_params.as_ref() {
-                        ctrl.set_vcm_position(isp.vcm_position);
-                    }
                     ctrl.update_tone_stats(&p_ts);
                 }
                 if p_hist_ok {
