@@ -223,6 +223,53 @@
   (metadata n−m), rectifier cadence, opt-level measurement at APK
   settings. Findings: `docs/isp/20261210-burn-vulkan-vs-mnn.md`
   (Diagnosis 6).
+- **TODO / in progress — proximity + IMU-driven warp-block stabilization
+  (2026-12-12)**: aid the warp block's EIS with the Android sensors via
+  the NDK. Analysis: `ASensorManager_getInstance` →
+  `ASensorManager_getDefaultSensor` (proximity / gyro / accel) →
+  `ASensorManager_createEventQueue` on the worker thread's `ALooper`
+  (`ALooper_prepare(ALLOW_NON_CALLBACKS)`) → `ASensorEventQueue_enableSensor`
+  + `setEventRate` → `ALooper_pollOnce(0)` + `ASensorEventQueue_getEvents`
+  (non-blocking drain); symbols come from `ndk-sys`, linked against
+  `libandroid.so`. Implemented in `anw/src/proximity.rs`: `SensorSource`
+  (proximity + gyro + accel), `ImuFusion` (complementary filter: gyro
+  integration corrected by the accel gravity vector for roll/pitch,
+  gyro-only yaw), `ProximityStabilizer` (hysteresis 3→5 cm + EMA gain),
+  and `WarpStabilizer` (EIS compensation → `[1,H,W,2]` grid, blended
+  toward identity by the gain). Wired in `pipeline_runner` behind
+  `SOFTISP_EIS` (or `/sdcard/download/softisp-eis-on`): poll → fuse →
+  `ProcessParams::warp_grid`. Remaining: base motion is gyro-only today
+  (deshake/EIS trajectory smoothing not yet wired), focal length is
+  approximated as frame width, needs on-device validation, then default.
+- **TODO / in progress — wire LSC strength to the lens VCM position
+  (2026-12-12)**: LSC was a fixed ratio derived only from exposure gain
+  (`controller_tone.rs`). `IspController` now carries
+  `vcm_position: Option<f32>` (`set_vcm_position`/`get_vcm_position`,
+  `0.0` = unknown sentinel) and the tone update drives LSC from it
+  (`0.20` at infinity → `0.50` at macro, placeholder linear model until
+  per-lens shading calibration exists), falling back to the exposure-gain
+  estimate when no VCM is supplied. Fed from
+  `IspParams.vcm_position` in cam-burn, `cpu.rs` and `mnnengine.rs`.
+  Remaining: nothing on the ISP side fills `IspParams.vcm_position` from
+  the camera yet (the app never sets it), so the LSC stays on the
+  exposure fallback until the camera/AF metadata path supplies the lens
+  position.
+- **TODO / in progress — vignetting-status stats block + VCM↔LSC
+  calibration (2026-12-12)**: a stats block should (a) measure the actual
+  lens-shading falloff from the frame (corner vs center luminance from
+  zone stats), (b) report whether the ISP controller's LSC calibration has
+  converged, and (c) use the measurement to correct the camera's VCM
+  position reading and refine the VCM→LSC relation instead of the fixed
+  linear placeholder. Design: `blocks/stats/vignetting.rs` exposes pure
+  `center_corner_ratio(zone_stats, rows, cols)`; `IspController` gains
+  `observe_vignetting(center, corner)` which EMA-smooths the measured
+  falloff, nudges a bounded `vcm_offset` correction (so the reported VCM
+  reading is adjusted, not trusted blindly), refines the LSC slope, and
+  sets `lsc_calibration_done` once enough stable frames are seen; the tone
+  update uses the corrected VCM. Fed from the engines' existing zone stats
+  where they already set the VCM (cam-burn `update_controller`, cpu.rs,
+  mnnengine.rs). Tests: synthetic zone grids with known falloff converge
+  to the right VCM correction; calibration_done only after stability.
 - **TODO — burn zero-copy output (pre-allocated AHB, like MNN)**: the
   MNN path runs `zero_copy = p.output_buffer.is_some()` — the GPU
   writes straight into the pre-allocated AHardwareBuffer and the frame
