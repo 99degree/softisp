@@ -29,9 +29,9 @@ about one frame per forward time (~0.5–0.9 fps here), not two.
 
 - **It is the CPU backend.** The log registers only `CPU`, `mnn_vulkan_a`,
   `mnn_vulkan_b` and `burn_cpu`; `burn_vulkan`/`burn_wgpu` is not registered at
-  all, so auto-selection picks `burn_cpu` (priority 100). `anw/Cargo.toml`
-  defaults to `burn` only; the GPU backend needs `burn-wgpu` (or `burn-vulkan`).
-  `BURN_WGPU=1 ./shim-debug.sh core` builds it. On this Adreno the wgpu backend
+  all, so auto-selection picks `burn_cpu` (priority 100). `anw/Cargo.toml` now
+  defaults to `burn-wgpu`, so `./shim-debug.sh core` builds the GPU engine. On
+  this Adreno the wgpu backend
   is the one that works without the native Vulkan storage-buffer extensions.
 - **Full-resolution LSC is expensive on CPU.** The only graph difference between
   the two runs is `lsc: IDENTITY` vs `lsc: VignettingBlock (4-plane, post-CFA)`,
@@ -55,7 +55,7 @@ about one frame per forward time (~0.5–0.9 fps here), not two.
 
 ## Recommended order of work
 
-1. Build the shim with `BURN_WGPU=1` and re-measure; confirm the engine registers
+1. Build the shim (wgpu is the default feature) and re-measure; confirm the engine registers
    as `burn_wgpu` and compare `forward` against the CPU numbers above.
 2. With the GPU path active, re-check LSC: it should stop dominating. Keep LSC
    in the Bayer domain (it replaces tail vignetting, never both).

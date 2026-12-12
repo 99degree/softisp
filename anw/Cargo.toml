@@ -27,8 +27,10 @@ crate-type = ["rlib", "cdylib"]
 [features]
 # The Burn engine is the primary inference path: it executes the full ISP
 # graph as standard ONNX primitive ops, so the pipeline no longer depends on
-# MNN's fused isp.* ops. MNN stays available as an opt-in backend.
-default = ["burn"]
+# MNN's fused isp.* ops. The wgpu backend is the default because it runs the
+# graph on the device GPU; `--no-default-features --features burn` gives the
+# CPU-only fallback. MNN stays available as an opt-in backend.
+default = ["burn-wgpu"]
 
 # Vulkan MNN inference. The libMNN_Vulkan.so backend runs MNN's fused ISP ops
 # on the GPU. The runtime libs are copied into the APK via `runtime_libs`, so
@@ -44,8 +46,9 @@ direct_vulkan = ["cam-isp/direct_vulkan"]
 burn = ["dep:cam-burn"]
 
 # Burn Vulkan backend (cubecl/wgpu over the device's libvulkan). Kept separate
-# from `burn` so the APK does not pull the wgpu stack unless asked; used by the
-# on-device backend benchmark (`tests/bench_engine_backends.rs`).
+# from `burn-wgpu` because it needs the native Vulkan storage-buffer
+# extensions; used by the on-device backend benchmark
+# (`tests/bench_engine_backends.rs`).
 burn-vulkan = ["burn", "cam-burn/vulkan"]
 
 # Burn wgpu/WGSL backend. Unlike `burn-vulkan` it does not need the native
