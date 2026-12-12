@@ -106,7 +106,7 @@ impl IspBlock for CoarseHistogramBlock {
         let ns = self.tensor_ns();
         let mut nodes = Vec::new();
 
-        // ── Compute luma via Conv1×1 ──
+        // ── Compute luma via Conv1×1 (3-channel RGB → 1-channel luma) ──
         nodes.push(Proto::node(
             "Conv",
             &[
@@ -162,18 +162,27 @@ impl IspBlock for CoarseHistogramBlock {
                     &[&high],
                     &[],
                 ));
-                nodes.push(Proto::node("Mul", &[&low, &high], &[&bin_name], &[]));
+                nodes.push(Proto::node("And", &[&low, &high], &[&bin_name], &[]));
             }
         }
 
         // ── Reduce each bin mask to a scalar count ──
+        // `Less`/`Greater`/`And` yield BOOL, and ONNX `ReduceSum` has no BOOL
+        // type, so each mask is cast to FLOAT before the reduction.
         let mut bin_counts: Vec<String> = Vec::with_capacity(self.num_bins as usize);
         for i in 0..self.num_bins {
             let cnt = format!("{}/c{}", ns, i);
+            let mask_f = format!("{}/b{}_f", ns, i);
             bin_counts.push(cnt.clone());
             nodes.push(Proto::node(
-                "ReduceSum",
+                "Cast",
                 &[&format!("{}/b{}", ns, i)],
+                &[&mask_f],
+                &[Proto::attribute_int("to", 1)],
+            ));
+            nodes.push(Proto::node(
+                "ReduceSum",
+                &[&mask_f],
                 &[&cnt],
                 &[
                     Proto::attribute_ints("axes", &[2, 3]),
@@ -183,9 +192,8 @@ impl IspBlock for CoarseHistogramBlock {
         }
 
         // ── Concat all bin counts → [1, num_bins] ──
-        let axis_name = format!("{}/axis", ns);
-        let mut inputs: Vec<&str> = bin_counts.iter().map(|s| s.as_str()).collect();
-        inputs.push(&axis_name);
+        // `axis` is a Concat attribute, never a data input.
+        let inputs: Vec<&str> = bin_counts.iter().map(|s| s.as_str()).collect();
         nodes.push(Proto::node(
             "Concat",
             &inputs,
@@ -203,13 +211,12 @@ impl IspBlock for CoarseHistogramBlock {
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         let ns = self.tensor_ns();
         let mut inputs = vec![
-            (format!("{}/luma_w", ns).to_string(), 1, vec![1, 4, 1, 1]),
+            (format!("{}/luma_w", ns).to_string(), 1, vec![1, 3, 1, 1]),
             (format!("{}/luma_b", ns).to_string(), 1, vec![1]),
         ];
         for i in 0..=self.num_bins {
             inputs.push((format!("{}/e{}", ns, i).to_string(), 1, vec![]));
         }
-        inputs.push((format!("{}/axis", ns).to_string(), 6, vec![1]));
         inputs
     }
 
@@ -218,7 +225,7 @@ impl IspBlock for CoarseHistogramBlock {
         let mut defaults = vec![
             (
                 format!("{}/luma_w", ns).to_string(),
-                [0.25f32, 0.25f32, 0.25f32, 0.25f32]
+                [0.299f32, 0.587, 0.114]
                     .iter()
                     .flat_map(|v| v.to_ne_bytes())
                     .collect::<Vec<u8>>(),
@@ -238,17 +245,178 @@ impl IspBlock for CoarseHistogramBlock {
                 (edge_val).to_ne_bytes().to_vec(),
             ));
         }
-        defaults.push((
-            format!("{}/axis", ns).to_string(),
-            [1i32]
-                .iter()
-                .flat_map(|v| v.to_ne_bytes())
-                .collect::<Vec<u8>>(),
-        ));
         defaults
     }
 
     fn graph_output_name(&self) -> Option<&str> {
         Some(&self.frame_tensor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct TestNode {
+        op: String,
+        inputs: Vec<String>,
+        outputs: Vec<String>,
+        attrs: Vec<Vec<u8>>,
+    }
+
+    fn read_varint(buf: &[u8], i: &mut usize) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0;
+        loop {
+            let b = buf[*i];
+            *i += 1;
+            value |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    /// Minimal protobuf walker: `(field, wire, payload)` in wire order.
+    fn fields(bytes: &[u8]) -> Vec<(u64, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let key = read_varint(bytes, &mut i);
+            let (field, wire) = (key >> 3, key & 7);
+            match wire {
+                0 => {
+                    let start = i;
+                    read_varint(bytes, &mut i);
+                    out.push((field, wire, bytes[start..i].to_vec()));
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut i) as usize;
+                    out.push((field, wire, bytes[i..i + len].to_vec()));
+                    i += len;
+                }
+                5 => {
+                    out.push((field, wire, bytes[i..i + 4].to_vec()));
+                    i += 4;
+                }
+                other => panic!("unexpected wire type {other}"),
+            }
+        }
+        out
+    }
+
+    fn as_string(bytes: &[u8]) -> String {
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn parse_node(bytes: &[u8]) -> TestNode {
+        let f = fields(bytes);
+        TestNode {
+            op: as_string(&f.iter().find(|x| x.0 == 4).expect("op_type").2),
+            inputs: f
+                .iter()
+                .filter(|x| x.0 == 1)
+                .map(|x| as_string(&x.2))
+                .collect(),
+            outputs: f
+                .iter()
+                .filter(|x| x.0 == 2)
+                .map(|x| as_string(&x.2))
+                .collect(),
+            attrs: f.iter().filter(|x| x.0 == 5).map(|x| x.2.clone()).collect(),
+        }
+    }
+
+    fn attr_names(attr: &[u8]) -> Vec<String> {
+        fields(attr)
+            .iter()
+            .filter(|x| x.0 == 1 && x.1 == 2)
+            .map(|x| as_string(&x.2))
+            .collect()
+    }
+
+    fn nodes_of(b: &CoarseHistogramBlock) -> Vec<TestNode> {
+        b.nodes().iter().map(|n| parse_node(n)).collect()
+    }
+
+    #[test]
+    fn histogram_luma_conv_matches_input_channels() {
+        let b = CoarseHistogramBlock::new(16);
+        let conv = nodes_of(&b)
+            .into_iter()
+            .find(|n| n.op == "Conv")
+            .expect("Conv");
+        let w_name = &conv.inputs[1];
+        let dims = b
+            .extra_inputs()
+            .into_iter()
+            .find(|(n, _, _)| n == w_name)
+            .expect("luma weight declared")
+            .2;
+        assert_eq!(
+            dims,
+            vec![1, 3, 1, 1],
+            "Conv weight must match the 3-channel input"
+        );
+        let default = b
+            .extra_input_defaults()
+            .into_iter()
+            .find(|(n, _)| n == w_name)
+            .expect("luma weight default")
+            .1;
+        assert_eq!(default.len(), 3 * 4, "three f32 luma weights");
+    }
+
+    #[test]
+    fn histogram_reduce_sums_consume_float_masks() {
+        let nodes = nodes_of(&CoarseHistogramBlock::new(8));
+        let mut producer: HashMap<&str, &str> = HashMap::new();
+        for n in &nodes {
+            for o in &n.outputs {
+                producer.insert(o.as_str(), n.op.as_str());
+            }
+        }
+        let reduces: Vec<&TestNode> = nodes.iter().filter(|n| n.op == "ReduceSum").collect();
+        assert_eq!(reduces.len(), 8);
+        for r in reduces {
+            let src = r.inputs[0].as_str();
+            assert_eq!(
+                producer.get(src).copied(),
+                Some("Cast"),
+                "ReduceSum({src}) must read a FLOAT mask, not BOOL"
+            );
+        }
+        assert!(
+            !nodes.iter().any(|n| n.op == "Mul"),
+            "BOOL masks must be combined with And, not Mul"
+        );
+    }
+
+    #[test]
+    fn histogram_concat_axis_is_an_attribute() {
+        let b = CoarseHistogramBlock::new(16);
+        let concat = nodes_of(&b)
+            .into_iter()
+            .find(|n| n.op == "Concat")
+            .expect("Concat");
+        assert_eq!(
+            concat.inputs.len(),
+            16,
+            "Concat takes only the 16 bin counts"
+        );
+        assert_eq!(concat.outputs, vec![b.frame_tensor.clone()]);
+        assert!(
+            concat
+                .attrs
+                .iter()
+                .any(|a| attr_names(a).iter().any(|n| n == "axis")),
+            "Concat axis must be an attribute"
+        );
+        assert!(
+            !concat.inputs.iter().any(|i| i.ends_with("/axis")),
+            "axis must not be a data input"
+        );
     }
 }

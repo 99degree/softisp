@@ -78,8 +78,8 @@ fn test_tone_stats_nodes() {
     let nodes = ToneStatsBlock::new().nodes();
     assert_eq!(
         nodes.len(),
-        10,
-        "ToneStats: luma+mean+min+max+clip+shadow+px+concat=10"
+        14,
+        "ToneStats: luma+mean+min+max+clip+cast+shadow+cast+px(size+cast+reshape)+concat=14"
     );
 }
 
@@ -100,17 +100,18 @@ fn test_tone_stats_pipeline() {
 #[test]
 fn test_histogram_nodes() {
     let b = CoarseHistogramBlock::new(8);
-    // 1 (luma) + 2 (first+last bins) + 3*(n-2) (inner) + n (reduce) + 1 (concat) = 4n - 2
-    assert_eq!(b.nodes().len(), (4 * b.num_bins - 2) as usize);
+    // 1 (luma) + 2 (first+last bins) + 3*(n-2) (inner) + n (cast mask)
+    // + n (reduce) + 1 (concat) = 5n - 2
+    assert_eq!(b.nodes().len(), (5 * b.num_bins - 2) as usize);
 }
 
 #[test]
 fn test_histogram_initializers() {
     let b = CoarseHistogramBlock::new(16);
-    // luma_w + luma_b + (num_bins+1) edges + axis = 4 + 16
+    // luma_w + luma_b + (num_bins+1) edges
     assert_eq!(
         b.extra_input_defaults().len(),
-        2 + (b.num_bins + 1) as usize + 1
+        2 + (b.num_bins + 1) as usize
     );
 }
 
