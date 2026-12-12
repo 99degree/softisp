@@ -23,6 +23,7 @@ pub mod crashlog;
 pub mod pipeline;
 pub mod pipeline_runner;
 pub mod presentation;
+pub mod proximity;
 pub mod storage;
 
 pub(crate) mod app;
