@@ -174,6 +174,67 @@ fn limit_off_diagonal(m: &mut [f32; 9], limit: f32) -> bool {
     true
 }
 
+/// Clamp a matrix back into the CCM family: off-diagonals into `[-1, 0]`
+/// and the main diagonal into `[0.5, 3.0]`.
+///
+/// Returns `(changed, diagonal_extreme)`; `diagonal_extreme` is only set for a
+/// diagonal clamp so it can drive `CCM_DIAGONAL_EXTREME`.
+fn clamp_shape(m: &mut [f32; 9]) -> (bool, bool) {
+    let mut changed = false;
+    for i in 0..9 {
+        if i != 0 && i != 4 && i != 8 {
+            if m[i] > 0.0 {
+                m[i] = 0.0;
+                changed = true;
+            }
+            if m[i] < -1.0 {
+                m[i] = -1.0;
+                changed = true;
+            }
+        }
+    }
+    let mut diagonal_extreme = false;
+    for &idx in &[0, 4, 8] {
+        if m[idx] < 0.5 {
+            m[idx] = 0.5;
+            changed = true;
+            diagonal_extreme = true;
+        }
+        if m[idx] > 3.0 {
+            m[idx] = 3.0;
+            changed = true;
+            diagonal_extreme = true;
+        }
+    }
+    (changed, diagonal_extreme)
+}
+
+/// Normalize row `r` to sum to one, falling back to the identity row when the
+/// sum is unusable. Returns `true` when the row changed.
+///
+/// Unlike the first-pass normalization this never skips a row: a diagonal-only
+/// `[0, 0.5, 0]` left behind by the clamps is exactly the case that must be
+/// repaired to `[0, 1, 0]`.
+fn normalize_row(m: &mut [f32; 9], r: usize) -> bool {
+    let base = r * 3;
+    let row_sum: f32 = m[base..base + 3].iter().sum();
+    if row_sum.is_finite() && (row_sum - 1.0).abs() <= 0.0001 {
+        return false;
+    }
+    if row_sum.is_finite() && row_sum >= 0.5 {
+        let inv = 1.0 / row_sum;
+        for c in 0..3 {
+            m[base + c] *= inv;
+        }
+    } else {
+        m[base] = 0.0;
+        m[base + 1] = 0.0;
+        m[base + 2] = 0.0;
+        m[base + r] = 1.0;
+    }
+    true
+}
+
 /// Validate and clamp a 3×3 CCM matrix (row-major) against ISP sanity criteria.
 ///
 /// Enforced invariants:
@@ -225,6 +286,18 @@ pub fn sanitize_ccm(
         };
     }
 
+    // ── 0. Reject non-finite entries ──
+    // NaN compares false against every range check, so it would slip through
+    // all the guards below untouched; Inf can also poison a row sum when it is
+    // multiplied by 1/sum. Replace each with the neutral value for its
+    // position before clamping.
+    for i in 0..9 {
+        if !matrix[i].is_finite() {
+            matrix[i] = if i == 0 || i == 4 || i == 8 { 1.0 } else { 0.0 };
+            clamped = true;
+        }
+    }
+
     // ── 1. Row-normalize ──
     // Renormalizing divides by the row sum, so the amplification factor is
     // 1/row_sum: bound it at 2× (row_sum >= 0.5) and fall back to the
@@ -235,15 +308,14 @@ pub fn sanitize_ccm(
     for r in 0..3 {
         let base = r * 3;
         let row_sum: f32 = matrix[base..base + 3].iter().sum();
-        if (row_sum - 1.0).abs() > 0.0001 {
+        if !row_sum.is_finite() || (row_sum - 1.0).abs() > 0.0001 {
             let diag_idx = base + r;
-            let off_diag_sum =
-                matrix[base] + matrix[base + 1] + matrix[base + 2] - matrix[diag_idx];
-            if off_diag_sum.abs() < 0.001 && row_sum > 0.001 {
+            let off_diag_sum = row_sum - matrix[diag_idx];
+            if row_sum.is_finite() && off_diag_sum.abs() < 0.001 && row_sum > 0.001 {
                 // Diagonal-only row — step 4 clamps the gain into range.
                 continue;
             }
-            if row_sum >= 0.5 {
+            if row_sum.is_finite() && row_sum >= 0.5 {
                 let inv = 1.0 / row_sum;
                 for c in 0..3 {
                     matrix[base + c] *= inv;
@@ -271,33 +343,10 @@ pub fn sanitize_ccm(
         clamped = true;
     }
 
-    // ── 3. Clamp off-diagonals to [-1.0, 0] ──
-    for i in 0..9 {
-        if i != 0 && i != 4 && i != 8 {
-            if matrix[i] > 0.0 {
-                matrix[i] = 0.0;
-                clamped = true;
-            }
-            if matrix[i] < -1.0 {
-                matrix[i] = -1.0;
-                clamped = true;
-            }
-        }
-    }
-
-    // ── 4. Clamp main diagonal to [0.5, 3.0] ──
-    let mut diagonal_extreme = false;
-    for &idx in &[0, 4, 8] {
-        if matrix[idx] < 0.5 {
-            matrix[idx] = 0.5;
-            clamped = true;
-            diagonal_extreme = true;
-        }
-        if matrix[idx] > 3.0 {
-            matrix[idx] = 3.0;
-            clamped = true;
-            diagonal_extreme = true;
-        }
+    // ── 3-4. Clamp off-diagonals to [-1.0, 0] and main diagonal to [0.5, 3.0] ──
+    let (shape_changed, diagonal_extreme) = clamp_shape(matrix);
+    if shape_changed {
+        clamped = true;
     }
     if diagonal_extreme {
         or_flag!(CCM_DIAGONAL_EXTREME);
@@ -323,21 +372,7 @@ pub fn sanitize_ccm(
     // sane, identity-fall-back when it is not, and never skip a row — the
     // row-sum-1 invariant is what keeps neutral input neutral.
     for r in 0..3 {
-        let base = r * 3;
-        let row_sum: f32 = matrix[base..base + 3].iter().sum();
-        if (row_sum - 1.0).abs() > 0.0001 {
-            if row_sum >= 0.5 {
-                let inv = 1.0 / row_sum;
-                for c in 0..3 {
-                    matrix[base + c] *= inv;
-                }
-            } else {
-                matrix[base] = 0.0;
-                matrix[base + 1] = 0.0;
-                matrix[base + 2] = 0.0;
-                matrix[base + r] = 1.0;
-            }
-        }
+        normalize_row(matrix, r);
     }
 
     // ── 6. AWB feasibility: sensor gray → check required gains ──
@@ -356,21 +391,12 @@ pub fn sanitize_ccm(
     if r_out > 0.001 {
         let r_gain = g_out / r_out;
         if !(0.5..=3.0).contains(&r_gain) {
-            let target_r_out = g_out * 0.5; // yields R_gain = 2.0
-            let scale = target_r_out / r_out;
-            matrix[0] *= scale;
-            matrix[1] *= scale;
-            matrix[2] *= scale;
-            // Re-normalize R row
-            let off_diag_r = matrix[1] + matrix[2];
-            if off_diag_r.abs() > 0.001 {
-                let r_sum = matrix[0] + matrix[1] + matrix[2];
-                if (r_sum - 1.0).abs() > 0.0001 && r_sum > 0.001 {
-                    let inv = 1.0 / r_sum;
-                    matrix[0] *= inv;
-                    matrix[1] *= inv;
-                    matrix[2] *= inv;
+            let scale = (g_out * 0.5) / r_out; // yields R_gain = 2.0
+            if scale.is_finite() {
+                for c in 0..3 {
+                    matrix[c] *= scale;
                 }
+                normalize_row(matrix, 0);
             }
             clamped = true;
             awb_unfeasible = true;
@@ -381,21 +407,12 @@ pub fn sanitize_ccm(
     if b_out > 0.001 {
         let b_gain = g_out / b_out;
         if !(0.5..=3.0).contains(&b_gain) {
-            let target_b_out = g_out * 0.5;
-            let scale = target_b_out / b_out;
-            matrix[6] *= scale;
-            matrix[7] *= scale;
-            matrix[8] *= scale;
-            // Re-normalize B row
-            let off_diag_b = matrix[7] + matrix[8];
-            if off_diag_b.abs() > 0.001 {
-                let b_sum = matrix[6] + matrix[7] + matrix[8];
-                if (b_sum - 1.0).abs() > 0.0001 && b_sum > 0.001 {
-                    let inv = 1.0 / b_sum;
-                    matrix[6] *= inv;
-                    matrix[7] *= inv;
-                    matrix[8] *= inv;
+            let scale = (g_out * 0.5) / b_out;
+            if scale.is_finite() {
+                for c in 0..3 {
+                    matrix[6 + c] *= scale;
                 }
+                normalize_row(matrix, 2);
             }
             clamped = true;
             awb_unfeasible = true;
@@ -404,6 +421,26 @@ pub fn sanitize_ccm(
     if awb_unfeasible {
         or_flag!(CCM_AWB_UNFEASIBLE);
         set_cct!();
+        // The feasibility scale multiplies a whole row, so it can push the
+        // off-diagonals past MAX_OFF_DIAGONAL (or flip them positive when the
+        // gain is negative) and leave the row sum != 1. Re-apply the shape
+        // guards so this step can never emit an out-of-family matrix.
+        let (shape_changed, diagonal_extreme) = clamp_shape(matrix);
+        if shape_changed {
+            clamped = true;
+        }
+        if diagonal_extreme {
+            or_flag!(CCM_DIAGONAL_EXTREME);
+            set_cct!();
+        }
+        if limit_off_diagonal(matrix, MAX_OFF_DIAGONAL) {
+            clamped = true;
+            or_flag!(CCM_DIAGONAL_EXTREME);
+            set_cct!();
+        }
+        for r in 0..3 {
+            normalize_row(matrix, r);
+        }
     }
 
     if clamped {
@@ -667,5 +704,92 @@ mod tests {
         sanitize_ccm(&mut ccm, 5500, "test", None, None);
         assert_neutral_and_bounded(&ccm, "cancellation row");
         assert_eq!(ccm[0], 1.0, "R row must fall back to identity: {ccm:?}");
+    }
+
+    #[test]
+    fn test_sanitize_rejects_non_finite() {
+        // NaN compares false against every range check and Inf * 0 becomes
+        // NaN in the row normalization, so without an explicit guard the
+        // matrix would come back non-finite.
+        let mut ccm = [
+            f32::NAN,
+            0.0,
+            0.0, //
+            0.0,
+            f32::INFINITY,
+            0.0, //
+            0.0,
+            0.0,
+            f32::NEG_INFINITY,
+        ];
+        sanitize_ccm(&mut ccm, 5500, "test", None, None);
+        assert!(
+            ccm.iter().all(|v| v.is_finite()),
+            "non-finite entry escaped: {ccm:?}"
+        );
+        assert_neutral_and_bounded(&ccm, "non-finite");
+    }
+
+    #[test]
+    fn test_sanitize_extreme_rows_stay_neutral() {
+        // An overflowing row sum must fall back to identity instead of
+        // dividing by Inf, and mixed-sign rows must not leave a row sum
+        // other than one.
+        let cases: [[f32; 9]; 3] = [
+            [0.0; 9],
+            [
+                f32::MAX,
+                f32::MAX,
+                f32::MAX, //
+                0.0,
+                1.0,
+                0.0, //
+                0.0,
+                0.0,
+                1.0,
+            ],
+            [
+                1.0, 1.0, 1.0, //
+                -1.0, -1.0, -1.0, //
+                2.0, 2.0, 2.0,
+            ],
+        ];
+        for (i, case) in cases.iter().enumerate() {
+            let mut ccm = *case;
+            sanitize_ccm(&mut ccm, 5500, "test", None, None);
+            assert_neutral_and_bounded(&ccm, &format!("case {i}"));
+        }
+    }
+
+    #[test]
+    fn test_select_ccm_extreme_cct() {
+        // CCT is an i32 hint; the quadratic fit must stay finite and
+        // neutral-preserving outside the documented 2000-10000 K range.
+        for cct in [i32::MIN, -1, 0, 1, i32::MAX] {
+            let ccm = select_ccm(cct);
+            assert!(
+                ccm.iter().all(|v| v.is_finite()),
+                "non-finite CCM at {cct}K: {ccm:?}"
+            );
+            assert_neutral_and_bounded(&ccm, &format!("cct {cct}"));
+        }
+    }
+
+    #[test]
+    fn test_sanitize_awb_scaling_stays_bounded() {
+        // AWB feasibility scaling multiplies a whole row; the result must
+        // still satisfy the row-sum and magnitude invariants.
+        let mut ccm = [
+            1.55, -0.55, 0.0, //
+            0.0, 1.0, 0.0, //
+            0.0, 0.0, 1.0,
+        ];
+        sanitize_ccm(&mut ccm, 5500, "test", None, None);
+        assert_neutral_and_bounded(&ccm, "awb scaling");
+        assert!(
+            off_diagonal_spread(&ccm) <= MAX_OFF_DIAGONAL + 1e-3,
+            "off-diagonal spread {} exceeds the bound: {ccm:?}",
+            off_diagonal_spread(&ccm)
+        );
     }
 }
