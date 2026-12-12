@@ -113,68 +113,115 @@ impl IspBlock for BilateralBlock {
     }
 
     fn nodes(&self) -> Vec<Vec<u8>> {
-        // Bilateral filter: Simplified version using standard ONNX ops
-        // 1. Box blur (AveragePool) for spatial smoothing
-        // 2. Edge detection via |input - blurred|
-        // 3. Weighted blend
+        // Joint (edge-aware) bilateral blend built from standard ONNX ops:
+        //
+        //   center = box^n(input)                     // local mean
+        //   d      = input - center
+        //   w      = exp(-d^2 / (2 * sigma_range^2))  // range weight
+        //   num    = box(w * input)
+        //   den    = box(w)
+        //   output = num / (den + eps)
+        //
+        // `box` is AveragePool over the kernel_size window. Flat regions have
+        // d ~ 0, so w ~ 1 and the pixels are averaged; across an edge |d| is
+        // large, w ~ 0, and the edge survives. eps keeps the division defined
+        // where den underflows. n is chosen so the box cascade approximates a
+        // Gaussian of sigma_spatial: n * (kernel_size^2 - 1) / 12 ~ sigma^2.
         let input = if self.input_source.is_empty() {
             "bilateral/input"
         } else {
             &self.input_source
         };
         let ns = self.tensor_ns();
+        let kernel = self.kernel_size.max(3) as i64;
+        let pad = kernel / 2;
 
-        let nodes = vec![
-            // Gaussian blur approximation via AveragePool
-            Proto::node(
+        let box_attrs = || {
+            vec![
+                Proto::attribute_ints("kernel_shape", &[kernel, kernel]),
+                Proto::attribute_ints("strides", &[1, 1]),
+                Proto::attribute_ints("pads", &[pad, pad, pad, pad]),
+            ]
+        };
+
+        let mut nodes = Vec::new();
+
+        // Spatial term: n box passes approximate the Gaussian of sigma_spatial.
+        let variance = ((kernel * kernel - 1) as f32) / 12.0;
+        let sigma = self.sigma_spatial.max(0.1);
+        let passes = ((sigma * sigma / variance).round() as usize).clamp(1, 3);
+        let mut center = input.to_string();
+        for i in 0..passes {
+            let next = format!("{}/center{}", ns, i);
+            nodes.push(Proto::node(
                 "AveragePool",
-                &[input],
-                &[&format!("{}/blurred", ns)],
-                &[
-                    Proto::attribute_ints(
-                        "kernel_shape",
-                        &[self.kernel_size as i64, self.kernel_size as i64],
-                    ),
-                    Proto::attribute_ints("strides", &[1, 1]),
-                    Proto::attribute_ints(
-                        "pads",
-                        &[
-                            self.kernel_size as i64 / 2,
-                            self.kernel_size as i64 / 2,
-                            self.kernel_size as i64 / 2,
-                            self.kernel_size as i64 / 2,
-                        ],
-                    ),
-                ],
-            ),
-            // Edge detection: |input - blurred|
-            Proto::node(
-                "Sub",
-                &[input, &format!("{}/blurred", ns)],
-                &[&format!("{}/diff", ns)],
-                &[],
-            ),
-            Proto::node(
-                "Abs",
-                &[&format!("{}/diff", ns)],
-                &[&format!("{}/edges", ns)],
-                &[],
-            ),
-            // Simplified bilateral: just use blurred output
-            // (Full bilateral requires weighted blending based on edge strength)
-            Proto::node(
-                "Identity",
-                &[&format!("{}/blurred", ns)],
-                &[self.frame_tensor().unwrap_or("bilateral/output")],
-                &[],
-            ),
-        ];
+                &[&center],
+                &[&next],
+                &box_attrs(),
+            ));
+            center = next;
+        }
+
+        // Range term: Gaussian falloff on the local contrast |input - center|.
+        let diff = format!("{}/diff", ns);
+        nodes.push(Proto::node("Sub", &[input, &center], &[&diff], &[]));
+        let sq = format!("{}/sq", ns);
+        nodes.push(Proto::node("Mul", &[&diff, &diff], &[&sq], &[]));
+        let exponent = format!("{}/exponent", ns);
+        nodes.push(Proto::node(
+            "Mul",
+            &[&sq, &format!("{}/range_scale", ns)],
+            &[&exponent],
+            &[],
+        ));
+        let weight = format!("{}/weight", ns);
+        nodes.push(Proto::node("Exp", &[&exponent], &[&weight], &[]));
+
+        // Normalized weighted average: sum(w * input) / (sum(w) + eps).
+        let weighted = format!("{}/weighted", ns);
+        nodes.push(Proto::node("Mul", &[&weight, input], &[&weighted], &[]));
+        let num = format!("{}/num", ns);
+        nodes.push(Proto::node(
+            "AveragePool",
+            &[&weighted],
+            &[&num],
+            &box_attrs(),
+        ));
+        let den = format!("{}/den", ns);
+        nodes.push(Proto::node(
+            "AveragePool",
+            &[&weight],
+            &[&den],
+            &box_attrs(),
+        ));
+        let den_eps = format!("{}/den_eps", ns);
+        nodes.push(Proto::node(
+            "Add",
+            &[&den, &format!("{}/eps", ns)],
+            &[&den_eps],
+            &[],
+        ));
+        nodes.push(Proto::node(
+            "Div",
+            &[&num, &den_eps],
+            &[self.frame_tensor().unwrap_or("bilateral/output")],
+            &[],
+        ));
 
         nodes
     }
 
     fn initializers(&self) -> Vec<Vec<u8>> {
-        vec![]
+        let ns = self.tensor_ns();
+        let sigma = self.sigma_range.max(1e-3);
+        vec![
+            Proto::tensor_proto_float(
+                &format!("{}/range_scale", ns),
+                &[1],
+                &[-1.0 / (2.0 * sigma * sigma)],
+            ),
+            Proto::tensor_proto_float(&format!("{}/eps", ns), &[1], &[1e-6]),
+        ]
     }
 }
 
@@ -196,11 +243,42 @@ mod tests {
         assert!(block.sigma_range > 0.0);
     }
 
+    fn has_op(nodes: &[Vec<u8>], op: &[u8]) -> bool {
+        nodes.iter().any(|n| n.windows(op.len()).any(|w| w == op))
+    }
+
     #[test]
     fn test_bilateral_nodes() {
         let block = BilateralBlock::new_default();
         let nodes = block.nodes();
         assert!(!nodes.is_empty());
+        // Spatial term, Gaussian range term, and the normalized blend.
+        assert!(has_op(&nodes, b"AveragePool"));
+        assert!(has_op(&nodes, b"Exp"));
+        assert!(has_op(&nodes, b"Div"));
+        // The old box-blur shortcut must be gone.
+        assert!(!has_op(&nodes, b"Identity"));
+        // The final node writes the block output.
+        let out = block.frame_tensor().unwrap();
+        assert!(nodes
+            .last()
+            .unwrap()
+            .windows(out.len())
+            .any(|w| w == out.as_bytes()));
+    }
+
+    #[test]
+    fn test_bilateral_initializers() {
+        let block = BilateralBlock::new_default();
+        let inits = block.initializers();
+        assert_eq!(inits.len(), 2);
+        let has_init = |name: &str| {
+            inits
+                .iter()
+                .any(|t| t.windows(name.len()).any(|w| w == name.as_bytes()))
+        };
+        assert!(has_init("BilateralBlock/range_scale"));
+        assert!(has_init("BilateralBlock/eps"));
     }
 
     #[test]
