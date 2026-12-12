@@ -25,6 +25,10 @@ Build the libraries used by softisp-test.apk without building the APK.
   (no flags)     Build MNN, strip/retune it, then build libsoftisp.so
   --core-only    Rebuild only libsoftisp.so; keep the current MNN libs
   --loader-only  Regenerate and rebuild vulkan.*.so loader wrappers only
+
+Environment:
+  DIRECT_VULKAN=1  Build the direct-Vulkan engine
+  BURN_WGPU=1      Build the Burn wgpu/WGSL backend (works on the Adreno 618)
 EOF
 }
 
@@ -141,8 +145,11 @@ else
 fi
 
 EXTRA_FEATURES=()
+if [ "${BURN_WGPU:-0}" = "1" ]; then
+    EXTRA_FEATURES+=(--features burn-wgpu)
+fi
 if [ "${DIRECT_VULKAN:-0}" = "1" ]; then
-    EXTRA_FEATURES=(--features direct_vulkan)
+    EXTRA_FEATURES+=(--features direct_vulkan)
     if [ "${DIRECT_ONLY:-0}" = "1" ]; then
         # No `mnn` on softisp-anw: `ENGINE_NAME` = direct_vulkan. (cam-ipa
         # still builds cam-isp's `mnn`, so libMNN is linked.)
