@@ -36,11 +36,16 @@ fn test_unpack_bayer_fp16_onnx_construction() {
 
     // 4. Check that it contains expected node types
     let onnx_str = String::from_utf8_lossy(&onnx_bytes);
-    assert!(onnx_str.contains("RightShift"), "Missing RightShift node");
-    assert!(onnx_str.contains("BitwiseAnd"), "Missing BitwiseAnd node");
+    assert!(
+        !onnx_str.contains("RightShift"),
+        "RightShift is not an ONNX op"
+    );
+    assert!(!onnx_str.contains("BitwiseAnd"), "masks use arithmetic Mod");
+    assert!(onnx_str.contains("Mod"), "Missing Mod node");
     assert!(onnx_str.contains("Cast"), "Missing Cast node");
     assert!(onnx_str.contains("Div"), "Missing Div node");
     assert!(onnx_str.contains("Concat"), "Missing Concat node");
+    assert!(onnx_str.contains("Conv"), "Missing quad-fold Conv node");
 
     println!("[TEST] ONNX model construction successful");
     println!("Model size: {} bytes", onnx_bytes.len());
