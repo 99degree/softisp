@@ -140,12 +140,16 @@ impl IspBlock for HdrDebayerBlock {
         let short = format!("{}/short", ns);
         let long = format!("{}/long", ns);
 
-        // Use ONNX Split: splits input into N parts along axis=1
+        // Split the 2-channel input into its two exposures along axis=1.
+        // Opset 13+ Split needs either the `split` input or `num_outputs`.
         nodes.push(Proto::node(
             "Split",
             &[&self.input_source],
             &[&short, &long],
-            &[Proto::attribute_int("axis", 1)],
+            &[
+                Proto::attribute_int("axis", 1),
+                Proto::attribute_int("num_outputs", 2),
+            ],
         ));
 
         // Gain up the short exposure
@@ -229,7 +233,7 @@ mod tests {
     fn test_hdr_debayer_emit_onnx() {
         let b = HdrDebayerBlock::new();
         let nodes = b.nodes();
-        // Slice + Slice + Mul + Add + Div = 5 nodes
+        // Split + Mul + Add + Div = 4 nodes
         assert!(nodes.len() >= 4, "need >= 4 nodes, got {}", nodes.len());
     }
 
@@ -237,7 +241,7 @@ mod tests {
     fn test_hdr_debayer_max_mode() {
         let b = HdrDebayerBlock::new().with_merge_mode(1);
         let nodes = b.nodes();
-        // Slice + Slice + Mul + Max = 4 nodes
+        // Split + Mul + Max = 3 nodes
         assert!(
             nodes.len() >= 3,
             "max mode needs >= 3 nodes, got {}",
@@ -263,5 +267,206 @@ mod tests {
         let b = HdrDebayerBlock::new();
         let extras = b.extra_inputs();
         assert_eq!(extras.len(), 2, "should have gain + zero extra inputs");
+    }
+
+    // ── Narrow graph-consistency tests ──
+    //
+    // These decode the emitted ONNX protobuf directly so the declared
+    // value_info shapes are checked against what the nodes actually consume,
+    // not against a hard-coded copy of the shape.
+
+    enum Field<'a> {
+        Varint(u64),
+        Bytes(&'a [u8]),
+    }
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = buf[*pos];
+            *pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    fn parse_fields(bytes: &[u8]) -> Vec<(u32, Field<'_>)> {
+        let mut fields = Vec::new();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let key = read_varint(bytes, &mut pos);
+            let number = (key >> 3) as u32;
+            match key & 7 {
+                0 => fields.push((number, Field::Varint(read_varint(bytes, &mut pos)))),
+                2 => {
+                    let len = read_varint(bytes, &mut pos) as usize;
+                    fields.push((number, Field::Bytes(&bytes[pos..pos + len])));
+                    pos += len;
+                }
+                5 => pos += 4,
+                1 => pos += 8,
+                wire => panic!("unsupported wire type {wire}"),
+            }
+        }
+        fields
+    }
+
+    struct ParsedNode {
+        op: String,
+        inputs: Vec<String>,
+        outputs: Vec<String>,
+        attrs: Vec<(String, i64)>,
+    }
+
+    fn parse_node(bytes: &[u8]) -> ParsedNode {
+        let mut node = ParsedNode {
+            op: String::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            attrs: Vec::new(),
+        };
+        for (number, field) in parse_fields(bytes) {
+            let Field::Bytes(data) = field else { continue };
+            match number {
+                1 => node.inputs.push(String::from_utf8_lossy(data).into_owned()),
+                2 => node
+                    .outputs
+                    .push(String::from_utf8_lossy(data).into_owned()),
+                4 => node.op = String::from_utf8_lossy(data).into_owned(),
+                5 => {
+                    let mut name = String::new();
+                    let mut i = 0;
+                    for (attr_number, attr_field) in parse_fields(data) {
+                        match (attr_number, attr_field) {
+                            (1, Field::Bytes(s)) => name = String::from_utf8_lossy(s).into_owned(),
+                            (3, Field::Varint(v)) => i = v as i64,
+                            _ => {}
+                        }
+                    }
+                    node.attrs.push((name, i));
+                }
+                _ => {}
+            }
+        }
+        node
+    }
+
+    /// Returns `(name, dims)` from a ValueInfoProto. Numeric dims are
+    /// rendered as decimal strings, symbolic dims keep their param name.
+    fn parse_value_info(bytes: &[u8]) -> (String, Vec<String>) {
+        let mut name = String::new();
+        let mut dims = Vec::new();
+        for (number, field) in parse_fields(bytes) {
+            let Field::Bytes(data) = field else { continue };
+            match number {
+                1 => name = String::from_utf8_lossy(data).into_owned(),
+                2 => {
+                    // TypeProto → TensorTypeProto
+                    for (tt_number, tt_field) in parse_fields(data) {
+                        let Field::Bytes(tt) = tt_field else { continue };
+                        if tt_number != 1 {
+                            continue;
+                        }
+                        for (t_number, t_field) in parse_fields(tt) {
+                            let (2, Field::Bytes(shape)) = (t_number, t_field) else {
+                                continue;
+                            };
+                            for (d_number, d_field) in parse_fields(shape) {
+                                let Field::Bytes(dim) = d_field else { continue };
+                                if d_number != 1 {
+                                    continue;
+                                }
+                                for (v_number, v_field) in parse_fields(dim) {
+                                    match (v_number, v_field) {
+                                        (1, Field::Varint(v)) => dims.push(v.to_string()),
+                                        (2, Field::Bytes(s)) => {
+                                            dims.push(String::from_utf8_lossy(s).into_owned())
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (name, dims)
+    }
+
+    fn block(mode: u8) -> HdrDebayerBlock {
+        let mut b = HdrDebayerBlock::new().with_merge_mode(mode);
+        b.set_input_source("in/raw");
+        b
+    }
+
+    #[test]
+    fn test_hdr_debayer_input_declares_two_exposures() {
+        let dims = parse_value_info(&block(0).input_value_info().unwrap()).1;
+        assert_eq!(dims, vec!["1", "2", "H", "W"]);
+    }
+
+    #[test]
+    fn test_hdr_debayer_output_is_single_merged_channel() {
+        let b = block(0);
+        let (name, dims) = parse_value_info(&b.output_value_info().unwrap());
+        assert_eq!(name, b.frame_tensor);
+        assert_eq!(dims, vec!["1", "1", "H", "W"]);
+    }
+
+    #[test]
+    fn test_hdr_debayer_split_matches_declared_channels() {
+        for mode in [0u8, 1] {
+            let b = block(mode);
+            let (input_name, dims) = parse_value_info(&b.input_value_info().unwrap());
+            let channels: usize = dims[1].parse().expect("channel dim must be static");
+
+            let nodes = b.nodes();
+            let split = parse_node(&nodes[0]);
+            assert_eq!(split.op, "Split");
+            assert_eq!(split.inputs, vec![input_name.clone()]);
+            assert_eq!(
+                split.outputs.len(),
+                channels,
+                "Split must produce one output per declared input channel"
+            );
+            assert_eq!(
+                split.attrs,
+                vec![("axis".to_string(), 1), ("num_outputs".to_string(), 2)],
+                "Split must name its axis and output count"
+            );
+        }
+    }
+
+    #[test]
+    fn test_hdr_debayer_no_dangling_inputs() {
+        for mode in [0u8, 1] {
+            let b = block(mode);
+            let mut defined: std::collections::HashSet<String> = std::collections::HashSet::new();
+            defined.insert(b.input_source.clone());
+            for (name, _, _) in b.extra_inputs() {
+                defined.insert(name);
+            }
+
+            for (index, raw) in b.nodes().iter().enumerate() {
+                let node = parse_node(raw);
+                for input in &node.inputs {
+                    assert!(
+                        defined.contains(input),
+                        "node {index} ({}) consumes undefined input {input}",
+                        node.op
+                    );
+                }
+                defined.extend(node.outputs);
+            }
+
+            let last = parse_node(b.nodes().last().unwrap());
+            assert_eq!(last.outputs, vec![b.frame_tensor.clone()]);
+        }
     }
 }
