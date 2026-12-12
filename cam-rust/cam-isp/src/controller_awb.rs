@@ -57,14 +57,16 @@ impl IspController {
         let g = channel_means[1].max(min_rgb);
         let b = channel_means[2].max(min_rgb);
 
-        // Handle clamp feedback: if CCM was broken at previous CCT, reset
-        if self.clamp_flags & (ccm_engine::CCM_R_OUT_NEGATIVE | ccm_engine::CCM_DIAGONAL_EXTREME)
-            != 0
-        {
+        // Handle clamp feedback: if CCM was broken at previous CCT, reset.
+        // Only the shape/negative-output bits feed the reset: AWB_UNFEASIBLE
+        // is advisory (the sanitizer already rescales the row) and is set by
+        // the neutral 5500 K matrix itself, so reacting to it would pin CCT.
+        let clamp_flags = self.clamp_flags();
+        if clamp_flags & (ccm_engine::CCM_R_OUT_NEGATIVE | ccm_engine::CCM_DIAGONAL_EXTREME) != 0 {
             log::warn!(
                 "CCM clamp flags=0x{:x} at CCT={} -> resetting CCT to 5500",
-                self.clamp_flags,
-                self.clamp_cct_ref
+                clamp_flags,
+                self.clamp_cct_ref()
             );
             self.estimated_cct = Some(5500);
             self.clamp_flags = 0;
@@ -229,5 +231,48 @@ impl IspController {
     /// Get current CCM matrix (3×3 row-major).
     pub fn get_ccm(&self) -> [f32; 9] {
         self.smoothed_ccm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ccm_engine::{CCM_DIAGONAL_EXTREME, CCM_R_OUT_NEGATIVE};
+
+    /// Dark means keep `cct_lum_threshold` from re-estimating CCT, so the
+    /// reaction's reset (or its absence) is observable afterwards.
+    const DARK: [f32; 3] = [0.001, 0.001, 0.001];
+
+    #[test]
+    fn awb_clamp_reaction_fires_for_reaction_flags() {
+        for flag in [CCM_R_OUT_NEGATIVE, CCM_DIAGONAL_EXTREME] {
+            let mut ctrl = IspController::new();
+            ctrl.estimated_cct = Some(3000);
+            ctrl.clamp_flags = flag;
+            ctrl.clamp_cct_ref = 3000;
+
+            ctrl.update_channel_stats(&DARK);
+
+            assert_eq!(
+                ctrl.estimated_cct,
+                Some(5500),
+                "flag 0x{flag:x} should reset the CCT"
+            );
+            assert_eq!(
+                ctrl.clamp_flags() & (CCM_R_OUT_NEGATIVE | CCM_DIAGONAL_EXTREME),
+                0,
+                "flag 0x{flag:x} should be consumed"
+            );
+        }
+    }
+
+    #[test]
+    fn awb_clamp_reaction_ignores_clear_flags() {
+        let mut ctrl = IspController::new();
+        ctrl.estimated_cct = Some(3000);
+
+        ctrl.update_channel_stats(&DARK);
+
+        assert_eq!(ctrl.estimated_cct, Some(3000));
     }
 }
