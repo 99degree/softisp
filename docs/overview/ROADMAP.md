@@ -1381,3 +1381,14 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
 | `cam-isp/src/blocks/` | 52 ISP block implementations |
 | `docs/reference/TensorNames.java` | Canonical runtime tensor-name registry for future renames |
 | `docs/overview/ROADMAP.md` | This document |
+- **TODO / open question — rectifier vs pipeline session topology
+  (2026-12-12)**: should the rectifier run as another model in the same
+  burn session as the ISP pipeline, as 2 pipeline sessions + 1 rectifier
+  session, or as a separate CPU engine? Analysis: wgpu exposes one device
+  and one queue, so multiple GPU sessions serialize on the same queue
+  while each keeps its own weights/workspace (memory pressure is what
+  previously killed the process at 5 Mpx). More GPU sessions therefore
+  buy memory cost, not parallelism. The real win is running the small
+  MLP rectifier on the CPU backend concurrently with the GPU pipeline,
+  with one frame of latency (ties into the metadata n-m TODO). Keep the
+  rectifier cadence as the cheap fallback until that is measured.
