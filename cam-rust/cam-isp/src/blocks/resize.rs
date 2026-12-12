@@ -193,13 +193,16 @@ impl IspBlock for ResizeBlock {
                 &[],
             )]
         } else {
+            let scales = format!("{}/scales", ns);
+            // ONNX Resize-11 inputs: X, roi, scales, sizes. `scales` belongs in
+            // slot 2; slots 1 and 3 stay empty.
             vec![Proto::node(
                 "Resize",
-                &[&self.input_source, "", "", &format!("{}/scales", ns)],
+                &[self.input_source.as_str(), "", scales.as_str(), ""],
                 &[&self.frame_tensor],
                 &[
                     Proto::attribute_string("mode", "nearest"),
-                    Proto::attribute_int("coordinate_transformation_mode", 0), // half_pixel
+                    Proto::attribute_string("coordinate_transformation_mode", "half_pixel"),
                 ],
             )]
         }
@@ -298,5 +301,80 @@ mod tests {
     fn test_resize_tensor_ns() {
         let b = ResizeBlock::new(0.5).with_concrete_dims(64, 64);
         assert!(!b.tensor_ns().is_empty());
+    }
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = buf[*pos];
+            *pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    /// Minimal ONNX NodeProto decoder: field 1 = input, 4 = op_type.
+    fn parse_node_inputs(bytes: &[u8]) -> Vec<String> {
+        let mut inputs = Vec::new();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let key = read_varint(bytes, &mut pos);
+            let field = (key >> 3) as u32;
+            match key & 7 {
+                0 => {
+                    read_varint(bytes, &mut pos);
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut pos) as usize;
+                    let data = &bytes[pos..pos + len];
+                    pos += len;
+                    if field == 1 {
+                        inputs.push(String::from_utf8_lossy(data).into_owned());
+                    }
+                }
+                5 => pos += 4,
+                1 => pos += 8,
+                wire => panic!("unsupported wire type {wire}"),
+            }
+        }
+        inputs
+    }
+
+    #[test]
+    fn test_resize_scales_occupies_input_slot_2() {
+        let b = ResizeBlock::new(0.5).with_concrete_dims(64, 64);
+        let inputs = parse_node_inputs(&b.nodes()[0]);
+        assert_eq!(inputs.len(), 4, "Resize declares all four input slots");
+        assert!(inputs[1].is_empty(), "roi slot stays empty");
+        assert!(
+            inputs[2].ends_with("/scales"),
+            "scales must be input 2, got {:?}",
+            inputs
+        );
+        assert!(inputs[3].is_empty(), "sizes slot stays empty");
+    }
+
+    #[test]
+    fn test_resize_scales_extra_input_is_float_rank1() {
+        let b = ResizeBlock::new(0.5);
+        let extras = b.extra_inputs();
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].1, 1, "Resize scales is FLOAT");
+        assert_eq!(extras[0].2, vec![4], "scales is rank-1 length 4");
+        let defaults = b.extra_input_defaults();
+        assert_eq!(defaults.len(), 1, "scales has a non-empty default");
+        assert_eq!(defaults[0].1.len(), 4 * 4);
+    }
+
+    #[test]
+    fn test_resize_coordinate_transformation_mode_is_string() {
+        let b = ResizeBlock::new(0.5).with_concrete_dims(64, 64);
+        let node = String::from_utf8_lossy(&b.nodes()[0]).into_owned();
+        assert!(node.contains("half_pixel"), "{node}");
+        assert!(node.contains("nearest"), "{node}");
     }
 }

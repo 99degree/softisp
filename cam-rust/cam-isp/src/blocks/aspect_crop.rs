@@ -139,22 +139,23 @@ impl IspBlock for AspectCropBlock {
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         let ns = self.tensor_ns();
         vec![
-            (format!("{}/starts", ns).to_string(), 6, vec![0, 0, 0, 0]),
-            (
-                format!("{}/ends", ns).to_string(),
-                6,
-                vec![1, 3, self.target_h, self.target_w],
-            ),
-            (format!("{}/axes", ns).to_string(), 6, vec![0, 1, 2, 3]),
+            (format!("{}/starts", ns).to_string(), 7, vec![4]),
+            (format!("{}/ends", ns).to_string(), 7, vec![4]),
+            (format!("{}/axes", ns).to_string(), 7, vec![4]),
         ]
     }
 
     fn extra_input_defaults(&self) -> Vec<(String, Vec<u8>)> {
         let ns = self.tensor_ns();
+        let encode =
+            |vals: [i64; 4]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_ne_bytes()).collect() };
         vec![
-            (format!("{}/starts", ns).to_string(), vec![]),
-            (format!("{}/ends", ns).to_string(), vec![]),
-            (format!("{}/axes", ns).to_string(), vec![]),
+            (format!("{}/starts", ns).to_string(), encode([0, 0, 0, 0])),
+            (
+                format!("{}/ends", ns).to_string(),
+                encode([1, 3, self.target_h, self.target_w]),
+            ),
+            (format!("{}/axes", ns).to_string(), encode([0, 1, 2, 3])),
         ]
     }
 }
@@ -210,5 +211,43 @@ mod tests {
         // Portrait: target wider than source
         let block = AspectCropBlock::new(480, 640);
         assert!(!block.nodes().is_empty());
+    }
+
+    #[test]
+    fn test_aspect_crop_slice_tensors_are_rank1_int64() {
+        let block = AspectCropBlock::new(1920, 1080);
+        let extras = block.extra_inputs();
+        let defaults = block.extra_input_defaults();
+        assert_eq!(extras.len(), 3);
+        for (name, elem_type, dims) in &extras {
+            assert_eq!(*elem_type, 7, "{name} must be INT64");
+            assert_eq!(dims.len(), 1, "{name} must be rank-1");
+            let default = defaults
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("{name} must have a default"));
+            assert_eq!(
+                default.1.len(),
+                dims[0] as usize * 8,
+                "{name} default must be non-empty i64 data"
+            );
+        }
+    }
+
+    #[test]
+    fn test_aspect_crop_slice_defaults_match_declared_values() {
+        let block = AspectCropBlock::new(640, 360);
+        let defaults = block.extra_input_defaults();
+        let ends = defaults.iter().find(|(n, _)| n.ends_with("/ends")).unwrap();
+        let vals: Vec<i64> = ends
+            .1
+            .chunks_exact(8)
+            .map(|c| i64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            vals,
+            vec![1, 3, 360, 640],
+            "ends default carries the Slice end values"
+        );
     }
 }
