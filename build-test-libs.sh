@@ -28,7 +28,7 @@ Build the libraries used by softisp-test.apk without building the APK.
 
 Environment:
   DIRECT_VULKAN=1  Build the direct-Vulkan engine
-  BURN_WGPU=1      Build the Burn wgpu/WGSL backend (works on the Adreno 618)
+                   (the Burn wgpu backend is on by default)
 EOF
 }
 
@@ -145,9 +145,6 @@ else
 fi
 
 EXTRA_FEATURES=()
-if [ "${BURN_WGPU:-0}" = "1" ]; then
-    EXTRA_FEATURES+=(--features burn-wgpu)
-fi
 if [ "${DIRECT_VULKAN:-0}" = "1" ]; then
     EXTRA_FEATURES+=(--features direct_vulkan)
     if [ "${DIRECT_ONLY:-0}" = "1" ]; then
