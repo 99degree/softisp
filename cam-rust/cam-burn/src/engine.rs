@@ -199,8 +199,11 @@ impl BurnEngine {
         let mut output = raw;
         let cct = controller.estimated_cct.unwrap_or(5500);
         // Split-borrow the two fields so both can be passed mutably at once.
-        let clamp_flags = &mut controller.clamp_flags;
-        let clamp_cct_ref = &mut controller.clamp_cct_ref;
+        // Reborrow the guard's contents once: field-disjoint mutable borrows
+        // are only allowed on the struct, not through the guard's Deref.
+        let ctrl: &mut cam_isp::controller::IspController = &mut controller;
+        let clamp_flags = &mut ctrl.clamp_flags;
+        let clamp_cct_ref = &mut ctrl.clamp_cct_ref;
         cam_isp::ccm_engine::sanitize_ccm(
             &mut output.ccm,
             cct,
