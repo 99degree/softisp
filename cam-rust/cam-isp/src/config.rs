@@ -263,14 +263,23 @@ impl PipelineConfig {
 }
 
 impl Default for PipelineConfig {
+    /// The production preview profile. FUSED is MED's stage set expressed as
+    /// fused `isp.*` dispatches; it is what the app runs.
     fn default() -> Self {
-        Self::from_profile(PipelineProfile::MED)
+        Self::from_profile(PipelineProfile::FUSED)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_default_config_is_fused() {
+        let cfg = PipelineConfig::default();
+        assert_eq!(cfg.profile.label, "FUSED");
+        assert_eq!(cfg.profile.level, crate::profile::PipelineLevel::Medium);
+    }
 
     #[test]
     fn test_from_profile() {

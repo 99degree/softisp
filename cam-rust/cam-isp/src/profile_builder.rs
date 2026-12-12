@@ -55,28 +55,31 @@ impl PipelineProfile {
         bayer_pattern: i32,
     ) -> Vec<Box<dyn IspBlock>> {
         let mut blocks: Vec<Box<dyn IspBlock>> = Vec::new();
+        // Defensive normalisation: a profile must build for any geometry.
+        // The packed CFA and the demosaic both halve an edge with integer
+        // division, so an edge below 2 would produce a zero-sized tensor.
+        // Odd edges are fine — every stage floors the half consistently.
+        let target_width = target_width.max(2);
+        let sensor_height = sensor_height.max(2);
+        // Android Bayer patterns are 0..=3 (RGGB/GRBG/GBRG/BGGR). A caller
+        // passing anything else is a bug, not a reason to panic: fall back to
+        // RGGB and say so in the log.
+        let bayer_pattern = if (0..=3).contains(&bayer_pattern) {
+            bayer_pattern
+        } else {
+            log::warn!(
+                "{} profile: unsupported bayer pattern {}; using RGGB (0)",
+                self.label,
+                bayer_pattern
+            );
+            0
+        };
         info!(
             "build_blocks: profile={}, target_width={}, sensor_height={}, bayer_pattern={}, input_type={}",
             self.label, target_width, sensor_height, bayer_pattern, self.input_type
         );
         let full_w = target_width as i64;
-        let packed_w = (target_width / 2) as i64;
-
         let concrete_h = sensor_height as i64;
-        assert!(
-            concrete_h > 0,
-            "{} profile: concrete_h must be > 0, got {} for width {}",
-            self.label,
-            concrete_h,
-            target_width
-        );
-        assert!(
-            packed_w > 0,
-            "{} profile: packed_w must be > 0, got {} for width {}",
-            self.label,
-            packed_w,
-            target_width
-        );
 
         // Handle different input types
         match self.input_type {
@@ -455,8 +458,19 @@ impl PipelineProfile {
         // sensor's, and `post_ccm_downscale` is expressed in those too.
         let rgb_w = (target_width / 2).max(1);
         let rgb_h = ((concrete_h as u32) / 2).max(1);
-        let (ds_w, ds_h) = self.post_ccm_downscale;
-        let (tail_w, tail_h) = if ds_w > 0 && ds_h > 0 && ds_w != rgb_w {
+        // LITE declares its RGB working size with an explicit downscale stage
+        // instead of leaving it implicit in the packed-CFA stride (ROADMAP:
+        // "LITE explicit downscale block"). The reduction is the same one the
+        // CFA/demosaic pair already performs; the block makes the geometry a
+        // property of the chain rather than an artifact of two blocks' strides.
+        let declare_working_size =
+            self.declares_rgb_working_size() && self.post_ccm_downscale == (0, 0);
+        let (ds_w, ds_h) = if declare_working_size {
+            (rgb_w, rgb_h)
+        } else {
+            self.post_ccm_downscale
+        };
+        let (tail_w, tail_h) = if ds_w > 0 && ds_h > 0 && (ds_w != rgb_w || declare_working_size) {
             info!("  post-CCM downscale: {rgb_w}x{rgb_h} -> {ds_w}x{ds_h}");
 
             // Fused: one `isp.downscale` dispatch instead of a `Resize` node.
@@ -469,9 +483,15 @@ impl PipelineProfile {
             let fused = self
                 .fuse_stages
                 .allows(self.opset_mode, self.fuse_stages.tail_downscale);
-            if fused {
-                let ds = RgbDownscaleBlock::new(ds_w as i64, ds_h as i64)
+            if fused || declare_working_size {
+                // `declare_working_size` uses the primitive form: LITE runs
+                // opset 0, and the point is a declared `Resize`, not the fused
+                // shader.
+                let mut ds = RgbDownscaleBlock::new(ds_w as i64, ds_h as i64)
                     .with_concrete_dims(rgb_h as i64, rgb_w as i64);
+                if !fused {
+                    ds = ds.with_opset_mode(BlockOpsetMode::Primitive);
+                }
                 blocks.push(Box::new(ds));
                 (ds_w, ds_h)
             } else {
@@ -575,10 +595,12 @@ impl PipelineProfile {
 
         if self.use_vignetting {
             info!("  vignetting: VignettingBlock");
-            blocks.push(Box::new(crate::blocks::VignettingBlock::new_default(
-                tail_w,
-                (tail_w as f64 * 9.0 / 16.0) as u32,
-            )));
+            // The gain map has to describe the RGB tail it corrects, not a
+            // guessed 16:9 crop of it. Three planes, because both engines write
+            // the tail map as `[1,3,h,w]` (`vignetting/gain_map`).
+            blocks.push(Box::new(
+                crate::blocks::VignettingBlock::new_default(tail_w, tail_h).with_channels(3),
+            ));
         } else {
             info!("  vignetting: IDENTITY");
             blocks.push(Box::new(crate::blocks::IdentityBlock::new("vignetting")));
@@ -696,6 +718,12 @@ impl PipelineProfile {
     /// Build auxiliary ONNX blocks (stats blocks) for the pipeline.
     pub fn build_aux_blocks(&self, input_h: i64, input_w: i64) -> Vec<Box<dyn IspBlock>> {
         let mut aux: Vec<Box<dyn IspBlock>> = Vec::new();
+        // A tap point can be absent or zero-sized (a chain that failed to
+        // build, a degenerate frame). Statistics are best-effort: clamp to a
+        // single pixel rather than letting a negative or zero extent reach a
+        // pooling kernel.
+        let input_h = input_h.max(1);
+        let input_w = input_w.max(1);
         info!(
             "build_aux_blocks: profile={}, input={}×{}",
             self.label, input_h, input_w

@@ -84,7 +84,7 @@ pub struct PipelineManager {
 impl PipelineManager {
     pub fn new() -> Self {
         Self {
-            profile: PipelineProfile::MED,
+            profile: PipelineProfile::FUSED,
             controller: IspController::new(),
             target_width: 480,
             bayer_pattern: 3,                  // BGGR default
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn test_manager_create() {
         let mgr = PipelineManager::new();
-        assert_eq!(mgr.profile.label, "MED");
+        assert_eq!(mgr.profile.label, "FUSED");
         assert_eq!(mgr.status(), PipelineStatus::Building);
     }
 

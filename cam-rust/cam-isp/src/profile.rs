@@ -110,7 +110,9 @@ pub struct PipelineProfile {
     /// Example: 4K sensor (3840) → set to 1920 for FHD-equivalent processing.
     pub pipeline_downscale_target: u32,
     /// Downscale to `(w, h)` immediately **after** `CcmBlock`, before tone and
-    /// the cosmetic stages. `(0, 0)` disables it.
+    /// the cosmetic stages. `(0, 0)` leaves the size alone, except for LITE,
+    /// which declares its CFA-derived RGB working size explicitly (see
+    /// [`PipelineProfile::declares_rgb_working_size`]).
     ///
     /// This is the cheap place to shrink the frame. Everything before CCM runs
     /// on Bayer mosaics (¼ the elements of RGB at the same pixel count), so
@@ -483,7 +485,11 @@ impl PipelineProfile {
         eis_margin: 0.0,
         use_bilateral: false,
         use_saturation: true,
-        use_vignetting: false,
+        // The tail vignetting is a plain Mul against a runtime gain map, not an
+        // `isp.*` fused op, so it coexists with the fused stages: MNN executes
+        // the primitive node like any other in the session. Both engines already
+        // fill `vignetting/gain_map` for this geometry.
+        use_vignetting: true,
         use_colorspace: false,
         // Gamma is encoded by isp.tone now; keep it enabled so the fused
         // preview matches the gamma the display shader used to apply.
@@ -984,6 +990,19 @@ impl PipelineProfile {
         }
     }
 
+    /// Whether this profile states its RGB working size with an explicit
+    /// downscale stage instead of leaving it implicit in the packed-CFA and
+    /// demosaic strides.
+    ///
+    /// `CfaBlockPacked` extracts 2×2 Bayer quads (halving both edges) and the
+    /// demosaic mixes 4→3 channels at that same grid, so the RGB tail of every
+    /// RAW profile runs at half the sensor resolution. For LITE that was an
+    /// undeclared side effect; the builder now emits an explicit downscale to
+    /// the same geometry so the chain carries the size it actually produces.
+    pub fn declares_rgb_working_size(&self) -> bool {
+        self.label == "LITE"
+    }
+
     /// Force the pure 16-bit raw input convention (`[1,1,H,W]` INT16) instead
     /// of the packed 2×int16-as-int32 tensor. The MNN converter upcasts the
     /// INT16 input to FLOAT32; the engine adapts to either convention.
@@ -1130,6 +1149,191 @@ mod tests {
             blocks.iter().any(|b| b.id().starts_with("blc_dpc")),
             "HEAVY should keep its bad-pixel correction"
         );
+    }
+
+    /// HEAVY is the "everything that must still be correct" profile: every
+    /// stage it turns on has to survive into the wired chain.
+    #[test]
+    fn test_heavy_chain_keeps_its_stages() {
+        let blocks = PipelineProfile::HEAVY.build_blocks(640, 480, 0);
+        let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
+        for stage in [
+            "blc_dpc",
+            "fcs",
+            "ldci",
+            "ee",
+            "bilateral",
+            "vignetting",
+            "sharpen",
+        ] {
+            assert!(
+                ids.iter().any(|id| id.starts_with(stage)),
+                "HEAVY lost the {stage} stage: {ids:?}"
+            );
+        }
+        assert_eq!(ids.first(), Some(&"raw_input_packed"));
+        assert_eq!(ids.last(), Some(&"display"));
+    }
+
+    /// The stats branch must build for any tap size, including the degenerate
+    /// ones a failed or tiny chain produces.
+    #[test]
+    fn test_build_aux_blocks_survives_edge_case_dims() {
+        for profile in [
+            PipelineProfile::LITE,
+            PipelineProfile::HEAVY,
+            PipelineProfile::PRO,
+        ] {
+            for (h, w) in [(0i64, 0i64), (-4, -4), (1, 1), (3, 5), (1080, 1920)] {
+                let aux = profile.build_aux_blocks(h, w);
+                assert!(
+                    !aux.is_empty(),
+                    "{} built no stats for {h}x{w}",
+                    profile.label
+                );
+            }
+        }
+    }
+
+    /// LITE's RGB working size used to be an undeclared side effect of the
+    /// packed-CFA stride and the 4→3 demosaic. It is now an explicit stage.
+    #[test]
+    fn test_lite_declares_rgb_working_size() {
+        assert!(PipelineProfile::LITE.declares_rgb_working_size());
+        assert!(!PipelineProfile::HEAVY.declares_rgb_working_size());
+
+        let blocks = PipelineProfile::LITE.build_blocks(1920, 1080, 0);
+        assert!(
+            blocks.iter().any(|b| b.id().contains("downscale")),
+            "LITE must carry an explicit downscale stage, got {:?}",
+            blocks.iter().map(|b| b.id()).collect::<Vec<_>>()
+        );
+        // The declared size is the half-resolution RGB grid, and the chain
+        // still ends at display (the downscale sits in the tail, not after it).
+        assert_eq!(blocks.last().unwrap().id(), "display");
+    }
+
+    /// A caller-supplied `post_ccm_downscale` still wins over the declaration.
+    #[test]
+    fn test_lite_explicit_downscale_honours_override() {
+        let mut p = PipelineProfile::LITE;
+        p.post_ccm_downscale = (320, 180);
+        let blocks = p.build_blocks(1920, 1080, 0);
+        let ds = blocks
+            .iter()
+            .find(|b| b.id() == "adaptive_downscale")
+            .expect("explicit downscale stage");
+        let dbg = format!("{:?}", ds);
+        assert!(dbg.contains("320"), "override not applied: {}", dbg);
+        assert!(dbg.contains("180"), "override not applied: {}", dbg);
+    }
+
+    /// Degenerate geometry and an unsupported Bayer pattern must build a
+    /// usable chain rather than panic. This used to assert on height and
+    /// packed width.
+    #[test]
+    fn test_build_blocks_survives_edge_case_dims() {
+        for profile in [PipelineProfile::LITE, PipelineProfile::HEAVY] {
+            for (w, h) in [
+                (0u32, 0u32),
+                (1, 1),
+                (2, 2),
+                (3, 3),
+                (1, 100),
+                (100, 1),
+                (127, 71),
+            ] {
+                for pattern in [-1, 0, 3, 4, 99] {
+                    let blocks = profile.build_blocks(w, h, pattern);
+                    assert!(
+                        !blocks.is_empty(),
+                        "{} built nothing for {w}x{h} pattern {pattern}",
+                        profile.label
+                    );
+                    assert!(
+                        blocks[0].id().starts_with("raw_input"),
+                        "{} must start at the sensor for {w}x{h} pattern {pattern}, got '{}'",
+                        profile.label,
+                        blocks[0].id()
+                    );
+                    assert_eq!(
+                        blocks.last().unwrap().id(),
+                        "display",
+                        "{} must end at display for {w}x{h} pattern {pattern}",
+                        profile.label
+                    );
+                }
+            }
+        }
+    }
+
+    /// Same inputs, same chain: the count must not drift between builds.
+    #[test]
+    fn test_profile_block_counts_are_stable() {
+        for profile in [
+            PipelineProfile::LITE,
+            PipelineProfile::HEAVY,
+            PipelineProfile::FUSED,
+        ] {
+            let first = profile.build_blocks(128, 72, 0).len();
+            let second = profile.build_blocks(128, 72, 0).len();
+            assert_eq!(
+                first, second,
+                "{} chain count drifted between identical builds",
+                profile.label
+            );
+            assert!(first > 0, "{} built no blocks", profile.label);
+        }
+    }
+
+    /// FUSED now carries the tail vignetting stage. It is a primitive `Mul`
+    /// against a runtime gain map (not an `isp.*` op), which is exactly what
+    /// both engines already know how to feed.
+    #[test]
+    fn test_fused_includes_vignetting_stage() {
+        let blocks = PipelineProfile::FUSED.build_blocks(640, 480, 0);
+        let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
+        assert!(
+            ids.contains(&"vignetting"),
+            "FUSED lost the vignetting stage: {ids:?}"
+        );
+        // The tail block must declare the three RGB planes the engine writes.
+        let vig = blocks
+            .iter()
+            .find(|b| b.id() == "vignetting")
+            .expect("vignetting stage");
+        let extra = vig.extra_inputs();
+        assert_eq!(extra.len(), 1, "one gain map per vignetting instance");
+        assert_eq!(extra[0].0, "vignetting/gain_map");
+        assert_eq!(
+            extra[0].2.get(1).copied(),
+            Some(3),
+            "tail gain map is [1,3,h,w], got {:?}",
+            extra[0].2
+        );
+    }
+
+    /// The FUSED chain must stay resolvable and compose, fused ops included.
+    #[test]
+    fn test_fused_chain_validates_and_composes() {
+        let blocks = PipelineProfile::FUSED.build_blocks(640, 480, 0);
+        let aux = PipelineProfile::FUSED.build_aux_blocks(480, 640);
+        let refs: Vec<&dyn IspBlock> = blocks.iter().map(|b| b.as_ref()).collect();
+        let aux_refs: Vec<&dyn IspBlock> = aux.iter().map(|b| b.as_ref()).collect();
+
+        let issues = crate::pipeline::validate_chain(&refs, &aux_refs);
+        assert!(
+            issues.is_empty(),
+            "FUSED chain has unresolvable tensors: {issues:?}"
+        );
+
+        let onnx = crate::pipeline::GraphComposer::compose_from_vec(&refs, &aux_refs, 16);
+        assert!(
+            onnx.is_ok(),
+            "FUSED chain failed to compose: {:?}",
+            onnx.err()
+        );
+        assert!(!onnx.unwrap().is_empty());
     }
 
     #[test]
