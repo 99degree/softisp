@@ -221,6 +221,10 @@ impl Inputs {
         self.set_values(name, values.to_vec(), Vec::new(), Some(dims.to_vec()));
     }
 
+    fn set_i32(&mut self, name: &str, values: &[i64]) {
+        self.set_values(name, Vec::new(), values.to_vec(), None);
+    }
+
     fn set_values(
         &mut self,
         name: &str,
@@ -478,11 +482,13 @@ fn detect_kind(
     )))
 }
 
+// Boxed: the generated models differ a lot in size and the enum is built
+// once per engine, so the indirection is free and keeps the variants small.
 enum PipelineModel {
-    Lite(pipeline_lite::Model),
-    Med(pipeline_med::Model),
-    Heavy(pipeline_heavy::Model),
-    Fused(pipeline_fused::Model),
+    Lite(Box<pipeline_lite::Model>),
+    Med(Box<pipeline_med::Model>),
+    Heavy(Box<pipeline_heavy::Model>),
+    Fused(Box<pipeline_fused::Model>),
 }
 
 pub(crate) struct BurnPipeline {
@@ -577,13 +583,17 @@ impl BurnPipeline {
         let blocks = canonical_blocks(kind);
         let inputs = Inputs::from_blocks(&blocks, kind)?;
         let model = match kind {
-            PipelineKind::Lite => PipelineModel::Lite(pipeline_lite::Model::from_embedded(&device)),
-            PipelineKind::Med => PipelineModel::Med(pipeline_med::Model::from_embedded(&device)),
+            PipelineKind::Lite => {
+                PipelineModel::Lite(Box::new(pipeline_lite::Model::from_embedded(&device)))
+            }
+            PipelineKind::Med => {
+                PipelineModel::Med(Box::new(pipeline_med::Model::from_embedded(&device)))
+            }
             PipelineKind::Heavy => {
-                PipelineModel::Heavy(pipeline_heavy::Model::from_embedded(&device))
+                PipelineModel::Heavy(Box::new(pipeline_heavy::Model::from_embedded(&device)))
             }
             PipelineKind::Fused => {
-                PipelineModel::Fused(pipeline_fused::Model::from_embedded(&device))
+                PipelineModel::Fused(Box::new(pipeline_fused::Model::from_embedded(&device)))
             }
         };
         Ok(Self {
@@ -653,6 +663,7 @@ impl BurnPipeline {
                     runtime.f32::<1>("ccmblock_ccm_bias")?,
                     runtime.scalar("ccm_block_ccm_zero")?,
                     runtime.scalar("ccm_block_ccm_one")?,
+                    runtime.i32::<1>("rgb_downscale_block_sizes")?,
                     runtime.f32::<1>("tone_block_contrast")?,
                     runtime.f32::<1>("tone_block_brightness")?,
                     runtime.f32::<1>("tone_block_exposure")?,
@@ -746,7 +757,6 @@ impl BurnPipeline {
                     runtime.f32::<1>("ldci_block_strength")?,
                     runtime.f32::<4>("ee_block_kernel_ee")?,
                     runtime.f32::<1>("ee_block_bias_ee")?,
-                    runtime.f32::<4>("vignetting_gain_map")?,
                     runtime.f32::<1>("sharpen_strength")?,
                     runtime.f32::<4>("tone_stats_block_luma_w")?,
                     runtime.f32::<1>("tone_stats_block_luma_b")?,
@@ -769,7 +779,6 @@ impl BurnPipeline {
                     runtime.scalar("coarse_histogram_block_e13")?,
                     runtime.scalar("coarse_histogram_block_e14")?,
                     runtime.scalar("coarse_histogram_block_e15")?,
-                    runtime.i32::<1>("coarse_histogram_block_axis")?,
                     runtime.scalar("calibration_block_eps")?,
                 );
                 (
@@ -790,6 +799,7 @@ impl BurnPipeline {
                     runtime.f32::<1>("isp_unpack32_blc_max_val")?,
                     runtime.f32::<4>("isp_unpack32_blc_cfa_w")?,
                     runtime.f32::<1>("isp_unpack32_blc_cfa_b")?,
+                    runtime.f32::<4>("vignetting_lsc_gain_map")?,
                     runtime.f32::<4>("demosaicccmblock_w")?,
                     runtime.f32::<1>("demosaicccmblock_b")?,
                     runtime.scalar("demosaic_ccm_block_zero")?,
@@ -824,7 +834,6 @@ impl BurnPipeline {
                     runtime.scalar("coarse_histogram_block_e13")?,
                     runtime.scalar("coarse_histogram_block_e14")?,
                     runtime.scalar("coarse_histogram_block_e15")?,
-                    runtime.i32::<1>("coarse_histogram_block_axis")?,
                     runtime.scalar("calibration_block_eps")?,
                 );
                 (
@@ -1494,6 +1503,16 @@ fn apply_runtime_inputs(inputs: &mut Inputs, context: &RuntimeContext) {
     let primitive_demosaic = inputs.has("DemosaicBlock/w");
     let tone_stage = inputs.has("ToneBlock/contrast");
     let tone = &context.isp_tone;
+
+    if inputs.has("RgbDownscaleBlock/sizes") {
+        // LITE declares its RGB working size with an explicit Resize. The
+        // output size is a runtime tensor, so bind it to the actual frame
+        // (half the sensor, the post-demosaic working size) instead of the
+        // 64x64 canonical default baked at build time.
+        let out_h = (context.height() / 2).max(1);
+        let out_w = (context.width() / 2).max(1);
+        inputs.set_i32("RgbDownscaleBlock/sizes", &[1, 3, out_h, out_w]);
+    }
 
     for name in BAYER_WB_GAINS_ALIASES {
         inputs.set_f32(name, &context.bayer);

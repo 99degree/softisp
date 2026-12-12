@@ -1,4 +1,4 @@
-// Generated from ONNX "/data/data/com.termux/files/home/softisp/target/debug/build/cam-burn/c49086124856b703/out/pipeline_med.onnx" by burn-onnx
+// Generated from ONNX "/data/data/com.termux/files/home/softisp/target/debug/build/cam-burn-4c345273a220b8ad/out/pipeline_med.onnx" by burn-onnx
 extern crate alloc;
 use burn::nn::pool::AvgPool2d;
 use burn::nn::pool::AvgPool2dConfig;
@@ -9,13 +9,17 @@ use burn_store::ModuleSnapshot;
 
 #[derive(Module, Debug)]
 pub struct Model {
+    constant1: burn::module::Param<Tensor<4>>,
+    constant2: burn::module::Param<Tensor<1>>,
+    constant3: burn::module::Param<Tensor<1>>,
+    constant4: burn::module::Param<Tensor<1>>,
     averagepool2d1: AvgPool2d,
     #[module(skip)]
     device: Device,
 }
 
 #[repr(C, align(256))]
-struct Aligned256([u8; 256usize]);
+struct Aligned256([u8; 1284usize]);
 static ALIGNED_DATA: Aligned256 = Aligned256(*include_bytes!("pipeline_med.bpk"));
 static EMBEDDED_STATES: &[u8] = &ALIGNED_DATA.0;
 
@@ -51,6 +55,51 @@ impl Model {
 impl Model {
     #[allow(unused_variables)]
     pub fn new(device: &Device) -> Self {
+        let constant1: burn::module::Param<Tensor<4>> = burn::module::Param::uninitialized(
+            burn::module::ParamId::new(),
+            move |device, _require_grad| {
+                Tensor::<4>::zeros([1, 3, 1, 1], (device, burn::tensor::DType::F32))
+            },
+            device.clone(),
+            false,
+            [1, 3, 1, 1].into(),
+        );
+        let constant2: burn::module::Param<Tensor<1>> = burn::module::Param::uninitialized(
+            burn::module::ParamId::new(),
+            move |device, _require_grad| {
+                Tensor::<1>::from_data(
+                    burn::tensor::TensorData::from([1f64]),
+                    (device, burn::tensor::DType::F32),
+                )
+            },
+            device.clone(),
+            false,
+            [1].into(),
+        );
+        let constant3: burn::module::Param<Tensor<1>> = burn::module::Param::uninitialized(
+            burn::module::ParamId::new(),
+            move |device, _require_grad| {
+                Tensor::<1>::from_data(
+                    burn::tensor::TensorData::from([0.0000009999999974752427f64]),
+                    (device, burn::tensor::DType::F32),
+                )
+            },
+            device.clone(),
+            false,
+            [1].into(),
+        );
+        let constant4: burn::module::Param<Tensor<1>> = burn::module::Param::uninitialized(
+            burn::module::ParamId::new(),
+            move |device, _require_grad| {
+                Tensor::<1>::from_data(
+                    burn::tensor::TensorData::from([0f64]),
+                    (device, burn::tensor::DType::F32),
+                )
+            },
+            device.clone(),
+            false,
+            [1].into(),
+        );
         let averagepool2d1 = AvgPool2dConfig::new([11, 8])
             .with_strides([11, 8])
             .with_padding(PaddingConfig2d::Valid)
@@ -58,6 +107,10 @@ impl Model {
             .with_ceil_mode(true)
             .init();
         Self {
+            constant1,
+            constant2,
+            constant3,
+            constant4,
             averagepool2d1,
             device: device.clone(),
         }
@@ -97,6 +150,10 @@ impl Model {
         tone_stats_block_shadow_thresh: f32,
         calibration_block_eps: f32,
     ) -> (Tensor<2>, Tensor<4>, Tensor<4>, Tensor<2>, Tensor<1>) {
+        let constant1_out1 = self.constant1.val();
+        let constant2_out1 = self.constant2.val();
+        let constant3_out1 = self.constant3.val();
+        let constant4_out1 = self.constant4.val();
         let cast1_out1 = raw_input_packed_block_frame
             .float()
             .cast(burn::tensor::DType::F32);
@@ -160,10 +217,35 @@ impl Model {
                 3,
             ),
         );
-        let mul3_out1 = conv2d4_out1.mul(saturation_scale);
+        let mul3_out1 = conv2d4_out1.clone().mul(constant1_out1);
+        let reducesum1_out1 = { mul3_out1.sum_dim(1usize) };
+        let reducemax1_out1 = { conv2d4_out1.clone().max_dim(1usize) };
+        let reducemin1_out1 = { conv2d4_out1.clone().min_dim(1usize) };
+        let max1_out1 = reducemax1_out1
+            .clone()
+            .max_pair((constant3_out1).unsqueeze_dims(&[0isize, 1isize, 2isize]));
+        let sub3_out1 = reducemax1_out1.sub(reducemin1_out1);
+        let div2_out1 = sub3_out1.div(max1_out1);
+        let sub4_out1 = (constant2_out1.clone())
+            .unsqueeze_dims(&[0isize, 1isize, 2isize])
+            .sub(div2_out1);
+        let mul4_out1 = (constant4_out1)
+            .unsqueeze_dims(&[0isize, 1isize, 2isize])
+            .mul(sub4_out1);
+        let add2_out1 = (constant2_out1.clone())
+            .unsqueeze_dims(&[0isize, 1isize, 2isize])
+            .add(mul4_out1);
+        let mul5_out1 = saturation_scale.mul(add2_out1);
+        let mul6_out1 = conv2d4_out1.mul(mul5_out1.clone());
+        let reducemean1_out1 = { mul5_out1.mean_dim(1usize) };
+        let sub5_out1 = (constant2_out1)
+            .unsqueeze_dims(&[0isize, 1isize, 2isize])
+            .sub(reducemean1_out1);
+        let mul7_out1 = reducesum1_out1.mul(sub5_out1);
+        let add3_out1 = mul7_out1.add(mul6_out1);
         let averagepool2d1_out1 =
             crate::pipeline_support::dynamic_avg_pool(&clip2_out1.clone(), 6, 8);
-        let reducemean1_out1 = {
+        let reducemean2_out1 = {
             clip2_out1
                 .clone()
                 .mean_dim(2usize)
@@ -181,21 +263,21 @@ impl Model {
                 1,
             ),
         );
-        let reducemean2_out1 = {
+        let reducemean3_out1 = {
             conv2d5_out1
                 .clone()
                 .mean_dim(2usize)
                 .mean_dim(3usize)
                 .squeeze_dims::<2usize>(&[2, 3])
         };
-        let reducemin1_out1 = {
+        let reducemin2_out1 = {
             conv2d5_out1
                 .clone()
                 .min_dim(2usize)
                 .min_dim(3usize)
                 .squeeze_dims::<2usize>(&[2, 3])
         };
-        let reducemax1_out1 = {
+        let reducemax2_out1 = {
             conv2d5_out1
                 .clone()
                 .max_dim(2usize)
@@ -206,7 +288,7 @@ impl Model {
             .clone()
             .greater_elem(tone_stats_block_clip_thresh);
         let cast3_out1 = greater1_out1.float().cast(burn::tensor::DType::F32);
-        let reducesum1_out1 = {
+        let reducesum2_out1 = {
             cast3_out1
                 .sum_dim(2usize)
                 .sum_dim(3usize)
@@ -215,63 +297,63 @@ impl Model {
         let less1_out1 = conv2d5_out1
             .clone()
             .lower_elem(tone_stats_block_shadow_thresh);
-        let cast4_out1 = less1_out1.float().cast(burn::tensor::DType::F32);
-        let reducesum2_out1 = {
-            cast4_out1
+        let cast5_out1 = less1_out1.float().cast(burn::tensor::DType::F32);
+        let reducesum3_out1 = {
+            cast5_out1
                 .sum_dim(2usize)
                 .sum_dim(3usize)
                 .squeeze_dims::<2usize>(&[2, 3])
         };
         let size1_out1 = conv2d5_out1.shape().num_elements() as i64;
-        let reshape1_out1 = reducemean2_out1.reshape([-1]);
-        let reshape2_out1 = reducemin1_out1.reshape([-1]);
-        let reshape3_out1 = reducemax1_out1.reshape([-1]);
-        let reshape4_out1 = reducesum1_out1.reshape([-1]);
+        let cast7_out1 = size1_out1 as f32;
+        let reshape1_out1 = Tensor::<1usize>::from_data(
+            burn::tensor::TensorData::from([cast7_out1 as f64]),
+            (&self.device, burn::tensor::DType::F32),
+        )
+        .reshape([1, 1]);
+        let reshape2_out1 = reducemean3_out1.reshape([-1]);
+        let reshape3_out1 = reducemin2_out1.reshape([-1]);
+        let reshape4_out1 = reducemax2_out1.reshape([-1]);
         let reshape5_out1 = reducesum2_out1.reshape([-1]);
-        let cast10_out1 = size1_out1 as f32;
-        let concat1_out1 = {
-            let scalar_as_tensor_5: Tensor<1> = Tensor::from_data(
-                burn::tensor::TensorData::from([cast10_out1]),
-                (&self.device, burn::tensor::DType::F32),
-            );
-            burn::tensor::Tensor::cat(
-                [
-                    reshape1_out1,
-                    reshape2_out1,
-                    reshape3_out1,
-                    reshape4_out1,
-                    reshape5_out1,
-                    scalar_as_tensor_5,
-                ]
-                .into(),
-                0,
-            )
-        };
-        let mul4_out1 = clip2_out1.clone().mul(clip2_out1.clone());
-        let reducemean3_out1 = { clip2_out1.clone().mean_dim(2usize).mean_dim(3usize) };
-        let reducemean4_out1 = { mul4_out1.mean_dim(2usize).mean_dim(3usize) };
-        let mul5_out1 = reducemean3_out1.clone().mul(reducemean3_out1.clone());
-        let sub3_out1 = reducemean4_out1.sub(mul5_out1);
-        let reducemin2_out1 = { clip2_out1.clone().min_dim(2usize).min_dim(3usize) };
-        let reducemax2_out1 = { clip2_out1.max_dim(2usize).max_dim(3usize) };
-        let sub4_out1 = reducemax2_out1.clone().sub(reducemin2_out1.clone());
-        let add2_out1 = reducemax2_out1.clone().add_scalar(calibration_block_eps);
-        let div2_out1 = sub4_out1.div(add2_out1);
-        let reducemean5_out1 = { reducemean3_out1.clone().mean_dim(1usize) };
-        let reducemean6_out1 = { sub3_out1.clone().mean_dim(1usize) };
-        let reducemin3_out1 = { reducemin2_out1.clone().min_dim(1usize) };
-        let reducemax3_out1 = { reducemax2_out1.clone().max_dim(1usize) };
+        let reshape6_out1 = reducesum3_out1.reshape([-1]);
+        let reshape7_out1 = reshape1_out1.reshape([-1]);
+        let concat1_out1 = burn::tensor::Tensor::cat(
+            [
+                reshape2_out1,
+                reshape3_out1,
+                reshape4_out1,
+                reshape5_out1,
+                reshape6_out1,
+                reshape7_out1,
+            ]
+            .into(),
+            0,
+        );
+        let mul8_out1 = clip2_out1.clone().mul(clip2_out1.clone());
+        let reducemean4_out1 = { clip2_out1.clone().mean_dim(2usize).mean_dim(3usize) };
+        let reducemean5_out1 = { mul8_out1.mean_dim(2usize).mean_dim(3usize) };
+        let mul9_out1 = reducemean4_out1.clone().mul(reducemean4_out1.clone());
+        let sub6_out1 = reducemean5_out1.sub(mul9_out1);
+        let reducemin3_out1 = { clip2_out1.clone().min_dim(2usize).min_dim(3usize) };
+        let reducemax3_out1 = { clip2_out1.max_dim(2usize).max_dim(3usize) };
+        let sub7_out1 = reducemax3_out1.clone().sub(reducemin3_out1.clone());
+        let add4_out1 = reducemax3_out1.clone().add_scalar(calibration_block_eps);
+        let div3_out1 = sub7_out1.div(add4_out1);
+        let reducemean6_out1 = { reducemean4_out1.clone().mean_dim(1usize) };
+        let reducemean7_out1 = { sub6_out1.clone().mean_dim(1usize) };
+        let reducemin4_out1 = { reducemin3_out1.clone().min_dim(1usize) };
+        let reducemax4_out1 = { reducemax3_out1.clone().max_dim(1usize) };
         let concat2_out1 = burn::tensor::Tensor::cat(
             [
-                reducemean3_out1,
-                sub3_out1,
-                reducemin2_out1,
-                reducemax2_out1,
-                div2_out1,
-                reducemean5_out1,
-                reducemean6_out1,
+                reducemean4_out1,
+                sub6_out1,
                 reducemin3_out1,
                 reducemax3_out1,
+                div3_out1,
+                reducemean6_out1,
+                reducemean7_out1,
+                reducemin4_out1,
+                reducemax4_out1,
             ]
             .into(),
             1,
@@ -279,9 +361,9 @@ impl Model {
         let squeeze1_out1 = concat2_out1.squeeze_dims::<2>(&[2, 3]);
         (
             squeeze1_out1,
-            mul3_out1,
+            add3_out1,
             averagepool2d1_out1,
-            reducemean1_out1,
+            reducemean2_out1,
             concat1_out1,
         )
     }
