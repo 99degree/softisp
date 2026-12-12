@@ -270,6 +270,18 @@
   where they already set the VCM (cam-burn `update_controller`, cpu.rs,
   mnnengine.rs). Tests: synthetic zone grids with known falloff converge
   to the right VCM correction; calibration_done only after stability.
+- **TODO / finding — LSC vs vignetting duplication (2026-12-12)**:
+  `use_lsc` inserts a 4-plane `VignettingBlock` right after CFA and
+  `use_vignetting` inserts a 3-plane one on the RGB tail, but both are the
+  same radial gain model (`VignettingBlock::gain_map_channels`) driven by
+  the same `lsc_strength` (burn pipeline feeds both from
+  `context.lsc_strength`). HDR, HEAVY and PRO enable both, so the lens
+  falloff is corrected twice. Fix: keep one domain (Bayer-domain LSC is
+  physically correct, before demosaic) or split the strength. Related
+  latent overlap: the warp block can also apply lens shading via
+  `warp_shading` / `with_lens_shading`, which would duplicate the
+  vignetting block if ever enabled together; no current code path enables
+  both, so that one is latent only.
 - **TODO — burn zero-copy output (pre-allocated AHB, like MNN)**: the
   MNN path runs `zero_copy = p.output_buffer.is_some()` — the GPU
   writes straight into the pre-allocated AHardwareBuffer and the frame

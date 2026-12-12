@@ -128,7 +128,11 @@ pub struct PipelineProfile {
     pub use_bilateral: bool,
     /// Enable saturation control.
     pub use_saturation: bool,
-    /// Enable vignetting correction.
+    /// Enable vignetting correction on the RGB tail.
+    ///
+    /// Prefer `use_lsc`: lens shading is a radial gain on linear raw light, so
+    /// correcting in the Bayer domain before demosaic/CCM is more accurate.
+    /// Never enable both — the same radial model would be applied twice.
     pub use_vignetting: bool,
     /// Enable color space conversion (HSV/LAB).
     pub use_colorspace: bool,
@@ -453,7 +457,7 @@ impl PipelineProfile {
         demosaic_quality: DemosaicQuality::Standard,
         use_local_contrast: false,
         use_unsharp: true,
-        use_lsc: false,
+        use_lsc: true, // post-CFA Bayer-domain LSC (preferred over tail vignetting)
         lsc_strength: 0.5,
         use_warp: false,
         use_hdr: false,
@@ -489,7 +493,7 @@ impl PipelineProfile {
         // `isp.*` fused op, so it coexists with the fused stages: MNN executes
         // the primitive node like any other in the session. Both engines already
         // fill `vignetting/gain_map` for this geometry.
-        use_vignetting: true,
+        use_vignetting: false, // LSC covers this
         use_colorspace: false,
         // Gamma is encoded by isp.tone now; keep it enabled so the fused
         // preview matches the gamma the display shader used to apply.
@@ -620,7 +624,7 @@ impl PipelineProfile {
         eis_margin: 0.0,
         use_bilateral: true,
         use_saturation: false,
-        use_vignetting: true,
+        use_vignetting: false, // LSC (Bayer domain) covers this; tail vignetting would double-correct
         use_colorspace: false,
         use_gamma: true,
         use_sharpen: true,
@@ -666,7 +670,7 @@ impl PipelineProfile {
         eis_margin: 0.0,
         use_bilateral: true,
         use_saturation: true,
-        use_vignetting: true,
+        use_vignetting: false, // LSC (Bayer domain) covers this; tail vignetting would double-correct
         use_colorspace: true,
         use_gamma: true,
         use_sharpen: true,
@@ -819,7 +823,7 @@ impl PipelineProfile {
         eis_margin: 0.05, // 5% margin for EIS alignment warp
         use_bilateral: false,
         use_saturation: false,
-        use_vignetting: true,
+        use_vignetting: false, // LSC (Bayer domain) covers this; tail vignetting would double-correct
         use_colorspace: false,
         use_gamma: false,
         use_sharpen: false,
@@ -1286,29 +1290,29 @@ mod tests {
         }
     }
 
-    /// FUSED now carries the tail vignetting stage. It is a primitive `Mul`
-    /// against a runtime gain map (not an `isp.*` op), which is exactly what
-    /// both engines already know how to feed.
+    /// FUSED carries lens shading in the Bayer domain (post-CFA LSC), not the
+    /// RGB-tail vignetting stage: the same primitive `Mul` against a runtime
+    /// gain map, but applied before demosaic where the physical model holds.
     #[test]
-    fn test_fused_includes_vignetting_stage() {
+    fn test_fused_includes_lsc_stage() {
         let blocks = PipelineProfile::FUSED.build_blocks(640, 480, 0);
         let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
         assert!(
             ids.contains(&"vignetting"),
-            "FUSED lost the vignetting stage: {ids:?}"
+            "FUSED lost the LSC stage: {ids:?}"
         );
-        // The tail block must declare the three RGB planes the engine writes.
-        let vig = blocks
+        // The LSC block declares the four Bayer planes the engine writes.
+        let lsc = blocks
             .iter()
             .find(|b| b.id() == "vignetting")
-            .expect("vignetting stage");
-        let extra = vig.extra_inputs();
-        assert_eq!(extra.len(), 1, "one gain map per vignetting instance");
-        assert_eq!(extra[0].0, "vignetting/gain_map");
+            .expect("LSC stage");
+        let extra = lsc.extra_inputs();
+        assert_eq!(extra.len(), 1, "one gain map per LSC instance");
+        assert_eq!(extra[0].0, "vignetting_lsc/gain_map");
         assert_eq!(
             extra[0].2.get(1).copied(),
-            Some(3),
-            "tail gain map is [1,3,h,w], got {:?}",
+            Some(4),
+            "LSC gain map is [1,4,h,w], got {:?}",
             extra[0].2
         );
     }
