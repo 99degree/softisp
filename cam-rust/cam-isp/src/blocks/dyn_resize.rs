@@ -137,11 +137,15 @@ impl IspBlock for DynResizeBlock {
     fn nodes(&self) -> Vec<Vec<u8>> {
         let ns = self.tensor_ns();
         let scales = format!("{}/scales", ns);
+        // ONNX Resize-11 inputs: X, roi, scales, sizes.
         vec![Proto::node(
             "Resize",
-            &[&self.input_source, &scales],
+            &[self.input_source.as_str(), "", scales.as_str(), ""],
             &[&self.frame_tensor],
-            &[Proto::attribute_string("mode", "linear")],
+            &[
+                Proto::attribute_string("mode", "linear"),
+                Proto::attribute_string("coordinate_transformation_mode", "half_pixel"),
+            ],
         )]
     }
 
@@ -209,5 +213,78 @@ mod tests {
         let (sh, sw) = block.scale_factors();
         assert!((sh - 1.0).abs() < 0.01);
         assert!((sw - 1.0).abs() < 0.01);
+    }
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = buf[*pos];
+            *pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    /// Minimal ONNX NodeProto decoder: field 1 = input.
+    fn parse_node_inputs(bytes: &[u8]) -> Vec<String> {
+        let mut inputs = Vec::new();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let key = read_varint(bytes, &mut pos);
+            let field = (key >> 3) as u32;
+            match key & 7 {
+                0 => {
+                    read_varint(bytes, &mut pos);
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut pos) as usize;
+                    let data = &bytes[pos..pos + len];
+                    pos += len;
+                    if field == 1 {
+                        inputs.push(String::from_utf8_lossy(data).into_owned());
+                    }
+                }
+                5 => pos += 4,
+                1 => pos += 8,
+                wire => panic!("unsupported wire type {wire}"),
+            }
+        }
+        inputs
+    }
+
+    #[test]
+    fn test_dyn_resize_uses_opset11_input_slots() {
+        let block = DynResizeBlock::new(960, 540).with_source_size(1920, 1080);
+        let inputs = parse_node_inputs(&block.nodes()[0]);
+        assert_eq!(inputs.len(), 4, "Resize declares all four input slots");
+        assert!(inputs[1].is_empty(), "roi slot stays empty");
+        assert!(
+            inputs[2].ends_with("/scales"),
+            "scales must be input 2, got {:?}",
+            inputs
+        );
+        assert!(inputs[3].is_empty(), "sizes slot stays empty");
+    }
+
+    #[test]
+    fn test_dyn_resize_declares_coordinate_transformation_mode() {
+        let block = DynResizeBlock::new(960, 540).with_source_size(1920, 1080);
+        let node = String::from_utf8_lossy(&block.nodes()[0]).into_owned();
+        assert!(node.contains("coordinate_transformation_mode"), "{node}");
+        assert!(node.contains("half_pixel"), "{node}");
+    }
+
+    #[test]
+    fn test_dyn_resize_scales_extra_input_is_float_rank1() {
+        let block = DynResizeBlock::new(960, 540).with_source_size(1920, 1080);
+        let extras = block.extra_inputs();
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].1, 1, "Resize scales is FLOAT");
+        assert_eq!(extras[0].2, vec![4], "scales is rank-1 length 4");
+        assert_eq!(block.extra_input_defaults()[0].1.len(), 4 * 4);
     }
 }

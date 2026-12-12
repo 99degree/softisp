@@ -190,7 +190,7 @@ impl IspBlock for RgbDownscaleBlock {
             // binding 5 — {W, H, outW, outH}
             return vec![(format!("{}/hw", ns), 1, vec![4])];
         }
-        vec![(format!("{}/sizes", ns), 6, vec![4])]
+        vec![(format!("{}/sizes", ns), 7, vec![4])]
     }
 
     fn extra_input_defaults(&self) -> Vec<(String, Vec<u8>)> {
@@ -241,5 +241,81 @@ mod tests {
         assert!(st.contains("Resize"), "{st}");
         // The two empty tensors Resize needs are initializers, not inputs.
         assert_eq!(b.initializers().len(), 2);
+    }
+
+    #[test]
+    fn primitive_resize_sizes_is_rank1_int64() {
+        let b = RgbDownscaleBlock::new(648, 485)
+            .with_concrete_dims(970, 1296)
+            .with_opset_mode(BlockOpsetMode::Primitive);
+        let extras = b.extra_inputs();
+        assert_eq!(extras.len(), 1);
+        assert!(extras[0].0.ends_with("/sizes"));
+        assert_eq!(extras[0].1, 7, "Resize sizes must be INT64");
+        assert_eq!(extras[0].2, vec![4], "sizes is rank-1 length 4");
+        let defaults = b.extra_input_defaults();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].1.len(), 4 * 8, "sizes default is 4 × i64");
+    }
+
+    #[test]
+    fn primitive_resize_keeps_sizes_in_input_slot_3() {
+        let mut b = RgbDownscaleBlock::new(648, 485)
+            .with_concrete_dims(970, 1296)
+            .with_opset_mode(BlockOpsetMode::Primitive);
+        b.set_input_source("in/frame");
+        let node = &b.nodes()[0];
+        let mut inputs: Vec<String> = Vec::new();
+        let mut pos = 0;
+        while pos < node.len() {
+            let mut key = 0u64;
+            let mut shift = 0;
+            loop {
+                let byte = node[pos];
+                pos += 1;
+                key |= u64::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            match key & 7 {
+                0 => loop {
+                    let byte = node[pos];
+                    pos += 1;
+                    if byte & 0x80 == 0 {
+                        break;
+                    }
+                },
+                2 => {
+                    let mut len = 0usize;
+                    let mut shift = 0;
+                    loop {
+                        let byte = node[pos];
+                        pos += 1;
+                        len |= ((byte & 0x7f) as usize) << shift;
+                        if byte & 0x80 == 0 {
+                            break;
+                        }
+                        shift += 7;
+                    }
+                    let data = &node[pos..pos + len];
+                    pos += len;
+                    if key >> 3 == 1 {
+                        inputs.push(String::from_utf8_lossy(data).into_owned());
+                    }
+                }
+                5 => pos += 4,
+                1 => pos += 8,
+                wire => panic!("unsupported wire type {wire}"),
+            }
+        }
+        assert_eq!(inputs.len(), 4);
+        assert!(inputs[1].ends_with("/roi"));
+        assert!(inputs[2].ends_with("/scales"));
+        assert!(
+            inputs[3].ends_with("/sizes"),
+            "sizes is input 3, got {inputs:?}"
+        );
     }
 }
