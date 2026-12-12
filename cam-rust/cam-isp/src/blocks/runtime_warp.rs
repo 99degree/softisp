@@ -233,7 +233,7 @@ impl IspBlock for RuntimeWarpBlock {
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         let ns = self.tensor_ns();
         let mut inputs = vec![(
-            "RuntimeWarp/grid".into(),
+            format!("{}/grid", ns),
             1,
             vec![1, self.output_height as i64, self.output_width as i64, 2],
         )];
@@ -281,7 +281,7 @@ impl IspBlock for RuntimeWarpBlock {
             &[&self.input_source, &format!("{}/grid", ns)],
             &[&sampled],
             &[
-                Proto::attribute_string("mode", "bilinear"),
+                Proto::attribute_string("mode", "linear"),
                 Proto::attribute_string("padding_mode", "border"),
                 Proto::attribute_int("align_corners", 0),
             ],
@@ -425,5 +425,113 @@ mod tests {
             2,
             "Should have grid + shading as extra inputs"
         );
+    }
+
+    // ── ONNX validity tests ──────────────────────────────────────
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut result = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = buf[*pos];
+            *pos += 1;
+            result |= ((byte & 0x7f) as u64) << shift;
+            if byte & 0x80 == 0 {
+                return result;
+            }
+            shift += 7;
+        }
+    }
+
+    struct ParsedNode {
+        op: String,
+        inputs: Vec<String>,
+    }
+
+    fn parse_node(bytes: &[u8]) -> ParsedNode {
+        let mut node = ParsedNode {
+            op: String::new(),
+            inputs: Vec::new(),
+        };
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let key = read_varint(bytes, &mut pos);
+            match key & 7 {
+                0 => {
+                    read_varint(bytes, &mut pos);
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut pos) as usize;
+                    let data = &bytes[pos..pos + len];
+                    pos += len;
+                    match key >> 3 {
+                        1 => node.inputs.push(String::from_utf8_lossy(data).into_owned()),
+                        4 => node.op = String::from_utf8_lossy(data).into_owned(),
+                        _ => {}
+                    }
+                }
+                5 => pos += 4,
+                1 => pos += 8,
+                wire => panic!("unsupported wire type {wire}"),
+            }
+        }
+        node
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn assert_valid_grid_sample(bytes: &[u8]) {
+        assert!(
+            ["linear", "nearest", "cubic"]
+                .iter()
+                .any(|m| contains(bytes, &Proto::attribute_string("mode", m))),
+            "GridSample mode must be linear/nearest/cubic"
+        );
+        assert!(
+            ["zeros", "border", "reflection"]
+                .iter()
+                .any(|p| contains(bytes, &Proto::attribute_string("padding_mode", p))),
+            "GridSample padding_mode must be zeros/border/reflection"
+        );
+        assert!(
+            contains(bytes, &Proto::attribute_int("align_corners", 0))
+                || contains(bytes, &Proto::attribute_int("align_corners", 1)),
+            "align_corners must be an INT attribute"
+        );
+        assert!(
+            !contains(bytes, &Proto::attribute_string("align_corners", "false")),
+            "align_corners must not be a STRING attribute"
+        );
+    }
+
+    #[test]
+    fn test_grid_sample_attrs_are_onnx_valid() {
+        let mut block = RuntimeWarpBlock::new(64, 64);
+        block.set_input_source("in/frame");
+        let nodes = block.nodes();
+        assert_eq!(parse_node(&nodes[0]).op, "GridSample");
+        assert_valid_grid_sample(&nodes[0]);
+    }
+
+    #[test]
+    fn test_grid_extra_input_name_matches_node() {
+        let mut block = RuntimeWarpBlock::new(64, 64);
+        block.set_input_source("in/frame");
+        block.set_shading_lut(vec![1.0; 3 * 64 * 64]);
+        let extras: Vec<String> = block
+            .extra_inputs()
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        assert_eq!(extras[0], "RuntimeWarp/grid");
+        let mut inputs = Vec::new();
+        for bytes in block.nodes() {
+            inputs.extend(parse_node(&bytes).inputs);
+        }
+        for name in &extras {
+            assert!(inputs.contains(name), "{name} must be a node input");
+        }
     }
 }

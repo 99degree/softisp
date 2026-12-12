@@ -45,7 +45,7 @@
 //!
 //! - Input: `[1,3,H,W]` float32 RGB image tensor
 //! - Grid: `[1,OH,OW,2]` float32 sampling grid in `[-1,1]` range
-//! - Mode: bilinear, border (ONNX standard)
+//! - Mode: linear, border (ONNX standard)
 //! - Output: `[1,3,OH,OW]` float32 RGB image tensor
 //!
 //! ## GDC Model
@@ -390,20 +390,16 @@ impl IspBlock for WarpGridBlock {
         // ── 1. GridSample ─────────────────────────────────────────
         // Grid is a runtime extra_input (not an initializer) so MNN cannot
         // statically resolve GridSample to identity.
-        let grid_input = if self.grid_data.is_some() {
-            format!("{}/grid", ns)
-        } else {
-            format!("{}/grid_init", ns)
-        };
+        let grid_input = format!("{}/grid", ns);
         let sampled = format!("{}/sampled", ns);
         nodes.push(Proto::node(
             "GridSample",
             &[&self.effective_input(), &grid_input],
             &[&sampled],
             &[
-                Proto::attribute_string("mode", "bilinear"),
+                Proto::attribute_string("mode", "linear"),
                 Proto::attribute_string("padding_mode", "border"),
-                Proto::attribute_string("align_corners", "false"),
+                Proto::attribute_int("align_corners", 0),
             ],
         ));
 
@@ -534,13 +530,11 @@ impl IspBlock for WarpGridBlock {
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         let ns = self.tensor_ns();
         let mut inputs = Vec::new();
-        if self.grid_data.is_some() {
-            inputs.push((
-                format!("{}/grid", ns),
-                1, // FLOAT
-                vec![1, self.output_height as i64, self.output_width as i64, 2],
-            ));
-        }
+        inputs.push((
+            format!("{}/grid", ns),
+            1, // FLOAT
+            vec![1, self.output_height as i64, self.output_width as i64, 2],
+        ));
         if self.shading_data.is_some() {
             inputs.push((
                 format!("{}/shading_lut", ns),
@@ -551,16 +545,16 @@ impl IspBlock for WarpGridBlock {
         if !self.swaps_dims() {
             let (height, width) = (self.output_height as i64, self.output_width as i64);
             if self.needs_hflip() && width > 0 {
-                inputs.push((format!("{}/hflip_starts", ns).to_string(), 6, vec![1]));
-                inputs.push((format!("{}/hflip_ends", ns).to_string(), 6, vec![1]));
-                inputs.push((format!("{}/hflip_axes", ns).to_string(), 6, vec![1]));
-                inputs.push((format!("{}/hflip_steps", ns).to_string(), 6, vec![1]));
+                inputs.push((format!("{}/hflip_starts", ns).to_string(), 7, vec![1]));
+                inputs.push((format!("{}/hflip_ends", ns).to_string(), 7, vec![1]));
+                inputs.push((format!("{}/hflip_axes", ns).to_string(), 7, vec![1]));
+                inputs.push((format!("{}/hflip_steps", ns).to_string(), 7, vec![1]));
             }
             if self.needs_vflip() && height > 0 {
-                inputs.push((format!("{}/vflip_starts", ns).to_string(), 6, vec![1]));
-                inputs.push((format!("{}/vflip_ends", ns).to_string(), 6, vec![1]));
-                inputs.push((format!("{}/vflip_axes", ns).to_string(), 6, vec![1]));
-                inputs.push((format!("{}/vflip_steps", ns).to_string(), 6, vec![1]));
+                inputs.push((format!("{}/vflip_starts", ns).to_string(), 7, vec![1]));
+                inputs.push((format!("{}/vflip_ends", ns).to_string(), 7, vec![1]));
+                inputs.push((format!("{}/vflip_axes", ns).to_string(), 7, vec![1]));
+                inputs.push((format!("{}/vflip_steps", ns).to_string(), 7, vec![1]));
             }
         }
         if let Some((_bright, _contr, _sat)) = self.bcs {
@@ -577,9 +571,24 @@ impl IspBlock for WarpGridBlock {
     fn extra_input_defaults(&self) -> Vec<(String, Vec<u8>)> {
         let ns = self.tensor_ns();
         let mut defaults = Vec::new();
-        if self.grid_data.is_some() {
-            defaults.push((format!("{}/grid", ns).to_string(), vec![]));
-        }
+        let grid_default = match &self.grid_data {
+            Some(_) => Vec::new(),
+            None => {
+                let (h, w) = (self.output_height.max(2), self.output_width.max(2));
+                (0..h)
+                    .flat_map(|y| {
+                        (0..w).flat_map(move |x| {
+                            [
+                                2.0 * x as f32 / (w - 1) as f32 - 1.0,
+                                2.0 * y as f32 / (h - 1) as f32 - 1.0,
+                            ]
+                        })
+                    })
+                    .flat_map(|v| v.to_ne_bytes())
+                    .collect()
+            }
+        };
+        defaults.push((format!("{}/grid", ns).to_string(), grid_default));
         if self.shading_data.is_some() {
             defaults.push((format!("{}/shading_lut", ns).to_string(), vec![]));
         }
@@ -840,5 +849,138 @@ mod tests {
     fn test_workgroup_setter() {
         let block = WarpGridBlock::new(32, 32).workgroup(32, 8);
         assert_eq!(block.workgroup_size, (32, 8), "should set Mali preset");
+    }
+
+    // ── ONNX validity tests ──────────────────────────────────────
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut result = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = buf[*pos];
+            *pos += 1;
+            result |= ((byte & 0x7f) as u64) << shift;
+            if byte & 0x80 == 0 {
+                return result;
+            }
+            shift += 7;
+        }
+    }
+
+    struct ParsedNode {
+        op: String,
+        inputs: Vec<String>,
+    }
+
+    fn parse_node(bytes: &[u8]) -> ParsedNode {
+        let mut node = ParsedNode {
+            op: String::new(),
+            inputs: Vec::new(),
+        };
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let key = read_varint(bytes, &mut pos);
+            match key & 7 {
+                0 => {
+                    read_varint(bytes, &mut pos);
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut pos) as usize;
+                    let data = &bytes[pos..pos + len];
+                    pos += len;
+                    match key >> 3 {
+                        1 => node.inputs.push(String::from_utf8_lossy(data).into_owned()),
+                        4 => node.op = String::from_utf8_lossy(data).into_owned(),
+                        _ => {}
+                    }
+                }
+                5 => pos += 4,
+                1 => pos += 8,
+                wire => panic!("unsupported wire type {wire}"),
+            }
+        }
+        node
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn assert_valid_grid_sample(bytes: &[u8]) {
+        assert!(
+            ["linear", "nearest", "cubic"]
+                .iter()
+                .any(|m| contains(bytes, &Proto::attribute_string("mode", m))),
+            "GridSample mode must be linear/nearest/cubic"
+        );
+        assert!(
+            ["zeros", "border", "reflection"]
+                .iter()
+                .any(|p| contains(bytes, &Proto::attribute_string("padding_mode", p))),
+            "GridSample padding_mode must be zeros/border/reflection"
+        );
+        assert!(
+            contains(bytes, &Proto::attribute_int("align_corners", 0))
+                || contains(bytes, &Proto::attribute_int("align_corners", 1)),
+            "align_corners must be an INT attribute"
+        );
+        assert!(
+            !contains(bytes, &Proto::attribute_string("align_corners", "false")),
+            "align_corners must not be a STRING attribute"
+        );
+    }
+
+    #[test]
+    fn test_grid_sample_attrs_are_onnx_valid() {
+        let block = WarpGridBlock::new(32, 32).with_grid(Some(vec![0.0; 32 * 32 * 2]));
+        let nodes = block.nodes();
+        assert_eq!(parse_node(&nodes[0]).op, "GridSample");
+        assert_valid_grid_sample(&nodes[0]);
+    }
+
+    #[test]
+    fn test_grid_input_matches_extra_inputs_without_grid_data() {
+        let block = WarpGridBlock::new(32, 32);
+        let extras: Vec<String> = block
+            .extra_inputs()
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        let defaults: Vec<String> = block
+            .extra_input_defaults()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let inputs = parse_node(&block.nodes()[0]).inputs;
+        assert!(inputs.contains(&"WarpGrid/grid".to_string()));
+        assert!(extras.contains(&"WarpGrid/grid".to_string()));
+        assert!(defaults.contains(&"WarpGrid/grid".to_string()));
+    }
+
+    #[test]
+    fn test_flip_slice_tensors_are_int64() {
+        let block = WarpGridBlock::new(32, 32).with_rotate(2);
+        let extras = block.extra_inputs();
+        let mut flip_count = 0;
+        for (name, ty, _) in &extras {
+            if name.contains("flip_") {
+                flip_count += 1;
+                assert_eq!(*ty, 7, "{name} must be INT64 for Slice");
+            }
+        }
+        assert_eq!(flip_count, 8, "hflip + vflip starts/ends/axes/steps");
+
+        let mut slice_inputs = Vec::new();
+        for bytes in block.nodes() {
+            let node = parse_node(&bytes);
+            if node.op == "Slice" {
+                slice_inputs.extend(node.inputs);
+            }
+        }
+        for (name, _, _) in &extras {
+            if name.contains("flip_") {
+                assert!(slice_inputs.contains(name), "{name} must be a Slice input");
+            }
+        }
     }
 }
