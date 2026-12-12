@@ -197,12 +197,16 @@ impl BurnEngine {
         // before it becomes params. The clamp flags feed the AWB clamp
         // reaction in the shared controller's next stats update.
         let mut output = raw;
+        let cct = controller.estimated_cct.unwrap_or(5500);
+        // Split-borrow the two fields so both can be passed mutably at once.
+        let clamp_flags = &mut controller.clamp_flags;
+        let clamp_cct_ref = &mut controller.clamp_cct_ref;
         cam_isp::ccm_engine::sanitize_ccm(
             &mut output.ccm,
-            controller.estimated_cct.unwrap_or(5500),
+            cct,
             "burn",
-            Some(&mut controller.clamp_flags),
-            Some(&mut controller.clamp_cct_ref),
+            Some(clamp_flags),
+            Some(clamp_cct_ref),
         );
         // Same last gatekeeper for WB: reference G=1, register range,
         // CCT-capped B — the invariants the rule-based path maintains.
