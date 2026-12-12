@@ -85,9 +85,11 @@ impl IspBlock for CoarseHistogramBlock {
     }
 
     fn input_value_info(&self) -> Option<Vec<u8>> {
+        // The statistics tap carries a CFA quad (4 planes), the same tensor
+        // `ToneStatsBlock` and `CalibrationBlock` read.
         let dims = vec![
             Proto::tensor_dim_value(1),
-            Proto::tensor_dim_value(3),
+            Proto::tensor_dim_value(4),
             Proto::tensor_dim_param("H"),
             Proto::tensor_dim_param("W"),
         ];
@@ -106,7 +108,7 @@ impl IspBlock for CoarseHistogramBlock {
         let ns = self.tensor_ns();
         let mut nodes = Vec::new();
 
-        // ── Compute luma via Conv1×1 (3-channel RGB → 1-channel luma) ──
+        // ── Compute luma via Conv1×1 (4-plane CFA → 1-channel luma) ──
         nodes.push(Proto::node(
             "Conv",
             &[
@@ -211,7 +213,7 @@ impl IspBlock for CoarseHistogramBlock {
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         let ns = self.tensor_ns();
         let mut inputs = vec![
-            (format!("{}/luma_w", ns).to_string(), 1, vec![1, 3, 1, 1]),
+            (format!("{}/luma_w", ns).to_string(), 1, vec![1, 4, 1, 1]),
             (format!("{}/luma_b", ns).to_string(), 1, vec![1]),
         ];
         for i in 0..=self.num_bins {
@@ -225,7 +227,7 @@ impl IspBlock for CoarseHistogramBlock {
         let mut defaults = vec![
             (
                 format!("{}/luma_w", ns).to_string(),
-                [0.299f32, 0.587, 0.114]
+                [0.25f32, 0.25, 0.25, 0.25]
                     .iter()
                     .flat_map(|v| v.to_ne_bytes())
                     .collect::<Vec<u8>>(),
@@ -357,8 +359,8 @@ mod tests {
             .2;
         assert_eq!(
             dims,
-            vec![1, 3, 1, 1],
-            "Conv weight must match the 3-channel input"
+            vec![1, 4, 1, 1],
+            "Conv weight must match the 4-plane CFA input"
         );
         let default = b
             .extra_input_defaults()
@@ -366,7 +368,7 @@ mod tests {
             .find(|(n, _)| n == w_name)
             .expect("luma weight default")
             .1;
-        assert_eq!(default.len(), 3 * 4, "three f32 luma weights");
+        assert_eq!(default.len(), 4 * 4, "four f32 luma weights");
     }
 
     #[test]
