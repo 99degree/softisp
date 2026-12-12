@@ -206,9 +206,9 @@ impl IspBlock for ChromaticAberrationBlock {
                 &[&self.channel_name(ch), &self.grid_name(ch)],
                 &[&out_name],
                 &[
-                    Proto::attribute_string("mode", "LINEAR"),
-                    Proto::attribute_string("padding_mode", "CLAMP"),
-                    Proto::attribute_string("align_corners", "false"),
+                    Proto::attribute_string("mode", "linear"),
+                    Proto::attribute_string("padding_mode", "border"),
+                    Proto::attribute_int("align_corners", 0),
                 ],
             ));
             sampled.push(out_name);
@@ -317,5 +317,118 @@ mod tests {
     fn test_ca_tensor_ns() {
         let b = ChromaticAberrationBlock::new();
         assert!(!b.tensor_ns().is_empty());
+    }
+
+    // ── ONNX validity tests ──────────────────────────────────────
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut result = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = buf[*pos];
+            *pos += 1;
+            result |= ((byte & 0x7f) as u64) << shift;
+            if byte & 0x80 == 0 {
+                return result;
+            }
+            shift += 7;
+        }
+    }
+
+    struct ParsedNode {
+        op: String,
+        inputs: Vec<String>,
+    }
+
+    fn parse_node(bytes: &[u8]) -> ParsedNode {
+        let mut node = ParsedNode {
+            op: String::new(),
+            inputs: Vec::new(),
+        };
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let key = read_varint(bytes, &mut pos);
+            match key & 7 {
+                0 => {
+                    read_varint(bytes, &mut pos);
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut pos) as usize;
+                    let data = &bytes[pos..pos + len];
+                    pos += len;
+                    match key >> 3 {
+                        1 => node.inputs.push(String::from_utf8_lossy(data).into_owned()),
+                        4 => node.op = String::from_utf8_lossy(data).into_owned(),
+                        _ => {}
+                    }
+                }
+                5 => pos += 4,
+                1 => pos += 8,
+                wire => panic!("unsupported wire type {wire}"),
+            }
+        }
+        node
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn assert_valid_grid_sample(bytes: &[u8]) {
+        assert!(
+            ["linear", "nearest", "cubic"]
+                .iter()
+                .any(|m| contains(bytes, &Proto::attribute_string("mode", m))),
+            "GridSample mode must be linear/nearest/cubic"
+        );
+        assert!(
+            ["zeros", "border", "reflection"]
+                .iter()
+                .any(|p| contains(bytes, &Proto::attribute_string("padding_mode", p))),
+            "GridSample padding_mode must be zeros/border/reflection"
+        );
+        assert!(
+            contains(bytes, &Proto::attribute_int("align_corners", 0))
+                || contains(bytes, &Proto::attribute_int("align_corners", 1)),
+            "align_corners must be an INT attribute"
+        );
+        assert!(
+            !contains(bytes, &Proto::attribute_string("align_corners", "false")),
+            "align_corners must not be a STRING attribute"
+        );
+    }
+
+    #[test]
+    fn test_grid_sample_attrs_are_onnx_valid() {
+        let mut block = ChromaticAberrationBlock::new().with_radial_correction(32, 32, 1.5);
+        block.set_input_source("in/frame");
+        let grid_samples: Vec<Vec<u8>> = block
+            .nodes()
+            .into_iter()
+            .filter(|bytes| parse_node(bytes).op == "GridSample")
+            .collect();
+        assert_eq!(grid_samples.len(), 3);
+        for bytes in &grid_samples {
+            assert_valid_grid_sample(bytes);
+        }
+    }
+
+    #[test]
+    fn test_grid_extra_inputs_match_grid_sample_inputs() {
+        let mut block = ChromaticAberrationBlock::new().with_radial_correction(32, 32, 1.5);
+        block.set_input_source("in/frame");
+        let declared: Vec<String> = block
+            .extra_inputs()
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        let mut grid_inputs = Vec::new();
+        for bytes in block.nodes() {
+            let node = parse_node(&bytes);
+            if node.op == "GridSample" {
+                grid_inputs.push(node.inputs[1].clone());
+            }
+        }
+        assert_eq!(grid_inputs, declared);
     }
 }

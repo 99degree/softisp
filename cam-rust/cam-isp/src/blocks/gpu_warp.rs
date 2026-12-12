@@ -245,7 +245,7 @@ impl GpuWarpBlock {
             &[&self.input_source, &grid_4d],
             &[&sampled],
             &[
-                Proto::attribute_string("mode", "bilinear"),
+                Proto::attribute_string("mode", "linear"),
                 Proto::attribute_string("padding_mode", "border"),
                 Proto::attribute_int("align_corners", 0),
             ],
@@ -444,5 +444,135 @@ mod tests {
         // Both should output to same-sized tensor
         assert_eq!(gpu.output_width, cpu.output_width);
         assert_eq!(gpu.output_height, cpu.output_height);
+    }
+
+    // ── ONNX validity tests ──────────────────────────────────────
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut result = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = buf[*pos];
+            *pos += 1;
+            result |= ((byte & 0x7f) as u64) << shift;
+            if byte & 0x80 == 0 {
+                return result;
+            }
+            shift += 7;
+        }
+    }
+
+    struct ParsedNode {
+        op: String,
+        inputs: Vec<String>,
+        outputs: Vec<String>,
+    }
+
+    fn parse_node(bytes: &[u8]) -> ParsedNode {
+        let mut node = ParsedNode {
+            op: String::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        };
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let key = read_varint(bytes, &mut pos);
+            match key & 7 {
+                0 => {
+                    read_varint(bytes, &mut pos);
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut pos) as usize;
+                    let data = &bytes[pos..pos + len];
+                    pos += len;
+                    match key >> 3 {
+                        1 => node.inputs.push(String::from_utf8_lossy(data).into_owned()),
+                        2 => node
+                            .outputs
+                            .push(String::from_utf8_lossy(data).into_owned()),
+                        4 => node.op = String::from_utf8_lossy(data).into_owned(),
+                        _ => {}
+                    }
+                }
+                5 => pos += 4,
+                1 => pos += 8,
+                wire => panic!("unsupported wire type {wire}"),
+            }
+        }
+        node
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn assert_valid_grid_sample(bytes: &[u8]) {
+        assert!(
+            ["linear", "nearest", "cubic"]
+                .iter()
+                .any(|m| contains(bytes, &Proto::attribute_string("mode", m))),
+            "GridSample mode must be linear/nearest/cubic"
+        );
+        assert!(
+            ["zeros", "border", "reflection"]
+                .iter()
+                .any(|p| contains(bytes, &Proto::attribute_string("padding_mode", p))),
+            "GridSample padding_mode must be zeros/border/reflection"
+        );
+        assert!(
+            contains(bytes, &Proto::attribute_int("align_corners", 0))
+                || contains(bytes, &Proto::attribute_int("align_corners", 1)),
+            "align_corners must be an INT attribute"
+        );
+        assert!(
+            !contains(bytes, &Proto::attribute_string("align_corners", "false")),
+            "align_corners must not be a STRING attribute"
+        );
+    }
+
+    #[test]
+    fn test_grid_sample_attrs_are_onnx_valid() {
+        let mut block = GpuWarpBlock::new(64, 64);
+        block.set_input_source("in/frame");
+        let nodes = block.nodes();
+        let grid_sample = nodes
+            .iter()
+            .find(|bytes| parse_node(bytes).op == "GridSample")
+            .expect("GridSample node");
+        assert_valid_grid_sample(grid_sample);
+    }
+
+    #[test]
+    fn test_extra_inputs_match_node_inputs() {
+        let mut block = GpuWarpBlock::new(64, 64);
+        block.set_input_source("in/frame");
+        let declared: Vec<String> = block
+            .extra_inputs()
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        let mut defined = Vec::new();
+        let mut used = Vec::new();
+        for bytes in block.nodes() {
+            let node = parse_node(&bytes);
+            used.extend(node.inputs);
+            defined.extend(node.outputs);
+        }
+        for name in &declared {
+            assert!(
+                used.contains(name),
+                "declared extra input {name} is never read"
+            );
+            assert!(
+                !defined.contains(name),
+                "extra input {name} is produced internally"
+            );
+        }
+        for input in &used {
+            assert!(
+                input == "in/frame" || declared.contains(input) || defined.contains(input),
+                "node reads unresolved tensor {input}"
+            );
+        }
     }
 }
