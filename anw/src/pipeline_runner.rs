@@ -26,6 +26,7 @@ use crate::ahb_output::{self, AhbOutputSlot, AhbView};
 use crate::app::{raw_stats, raw_to_grayscale_bgra, FrameKind, RawStats};
 use crate::camera::{CameraSession, RawFrame};
 use crate::pipeline::PipelineConfig;
+use crate::proximity::{SensorReading, SensorSource, WarpStabilizer};
 
 /// Cloneable cancellation signal shared with code outside the workers.
 #[derive(Clone, Debug)]
@@ -307,6 +308,18 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         std::env::var_os("SOFTISP_INPUT_AHB_OFF").is_some()
             || std::path::Path::new("/sdcard/download/softisp-input-ahb-off").exists(),
     );
+    // Proximity-gated gyro/IMU stabilization for the warp block. Opt-in: it
+    // builds a full-resolution `[1, H, W, 2]` grid per frame, which is only
+    // worth paying for when the warp block is actually in the chain.
+    let eis_enabled = std::env::var_os("SOFTISP_EIS").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-eis-on").exists();
+    let sensor = if eis_enabled {
+        SensorSource::open()
+    } else {
+        None
+    };
+    let mut stabilizer = WarpStabilizer::new();
+    let mut reading = SensorReading::default();
     // Active input configuration for this worker, logged once up front: every
     // frame in the loop below is gated on these flags.
     log::info!(
@@ -598,6 +611,23 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
             )
         } else {
             let mut params = config.params(frame.width, frame.height, staged, frame.timestamp_ns);
+            if let Some(sensor) = sensor.as_ref() {
+                sensor.poll(&mut reading);
+                let accel = reading.accel.last().map(|&(_, a)| a);
+                reading.accel.clear();
+                for gyro in reading.gyro.drain(..) {
+                    stabilizer.push_imu(gyro, accel);
+                }
+                stabilizer.update_proximity(reading.proximity.take());
+                // Focal length ≈ frame width (≈ 1 rad horizontal FOV); a
+                // calibrated value would only scale the pixel shift.
+                let focal = frame.width as f32;
+                if let Some(grid) =
+                    stabilizer.update(frame.timestamp_ns as i64, focal, frame.width, frame.height)
+                {
+                    params.warp_grid = Some(grid);
+                }
+            }
             if let Some(ahb) = camera_ahb {
                 // MediaNDK owns the frame AHB; `AhbRef` keeps it alive through
                 // inference. `run_prepared` rebinds when this pointer changes.

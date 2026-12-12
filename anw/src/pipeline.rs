@@ -77,6 +77,24 @@ impl PipelineConfig {
         params.timestamp_ns = ts_ns;
         params
     }
+
+    /// Like [`Self::params`], but attaches a per-frame warp sampling grid
+    /// (`[1, H, W, 2]`, normalized) for the warp block's EIS/GDC path.
+    ///
+    /// `warp_grid` must outlive the returned `ProcessParams`; the caller keeps
+    /// the stabilizer's grid buffer alive across the `process` call.
+    pub fn params_with_warp<'a>(
+        &self,
+        width: u32,
+        height: u32,
+        staged: &'a [u8],
+        ts_ns: u64,
+        warp_grid: Option<&'a [f32]>,
+    ) -> ProcessParams<'a> {
+        let mut params = self.params(width, height, staged, ts_ns);
+        params.warp_grid = warp_grid;
+        params
+    }
 }
 
 #[cfg(test)]

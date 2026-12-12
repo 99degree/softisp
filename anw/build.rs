@@ -37,6 +37,8 @@ fn main() {
     }
     eprintln!("[softisp-anw] build: main entry for Android native lib (libsoftisp.so)");
     println!("cargo:rustc-link-lib=dylib=camera2ndk");
+    // Proximity/gyroscope EIS uses ASensorManager/ALooper from libandroid.so.
+    println!("cargo:rustc-link-lib=dylib=android");
     // Add rpath for MNN libraries when building tests
     println!("cargo:rustc-link-arg=-Wl,-rpath,/data/data/com.termux/files/home/softisp/cam-rust/lib/aarch64-v8a");
     // Also the alternate arm64-v8a name that build-apk.sh copies to.
