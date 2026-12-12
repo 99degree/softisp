@@ -87,6 +87,68 @@ impl HdrToneBlock {
         self.white_point = v;
         self
     }
+
+    /// Constant tensors referenced by the selected operator's graph.
+    ///
+    /// Names are operator-scoped (`.../aces/a`, `.../uncharted2/a`, …) so the
+    /// constants of one operator can never shadow another's. Every entry
+    /// carries a non-empty default value and a shape matching how it is used
+    /// (Conv weights are 4-D `[3, 3, 1, 1]`).
+    fn constants(&self) -> Vec<(String, Vec<i64>, Vec<u8>)> {
+        let ns = self.tensor_ns();
+        let scalar = |name: String, value: f32| (name, Vec::new(), value.to_ne_bytes().to_vec());
+        let mut constants = Vec::new();
+
+        match self.operator {
+            ToneOperator::Reinhard => {
+                let white2 = self.white_point * self.white_point;
+                constants.push(scalar(format!("{}/reinhard/white2", ns), white2));
+                constants.push(scalar(format!("{}/reinhard/one", ns), 1.0));
+            }
+            ToneOperator::Aces => {
+                constants.push((
+                    format!("{}/aces/input_matrix", ns),
+                    vec![3, 3, 1, 1],
+                    f32_bytes(&ACES_INPUT_MATRIX),
+                ));
+                constants.push((
+                    format!("{}/aces/output_matrix", ns),
+                    vec![3, 3, 1, 1],
+                    f32_bytes(&ACES_OUTPUT_MATRIX),
+                ));
+                constants.push(scalar(format!("{}/aces/a", ns), 2.51));
+                constants.push(scalar(format!("{}/aces/b", ns), 0.03));
+                constants.push(scalar(format!("{}/aces/c", ns), 2.43));
+                constants.push(scalar(format!("{}/aces/d", ns), 0.59));
+                constants.push(scalar(format!("{}/aces/e", ns), 0.14));
+            }
+            ToneOperator::Uncharted2 => {
+                constants.push(scalar(format!("{}/uncharted2/a", ns), 0.15));
+                constants.push(scalar(format!("{}/uncharted2/b", ns), 0.50));
+                constants.push(scalar(format!("{}/uncharted2/c", ns), 0.10));
+                constants.push(scalar(format!("{}/uncharted2/d", ns), 0.20));
+                constants.push(scalar(format!("{}/uncharted2/e", ns), 0.02));
+                constants.push(scalar(format!("{}/uncharted2/f", ns), 0.30));
+                constants.push(scalar(format!("{}/uncharted2/exposure", ns), 1.0));
+            }
+        }
+
+        let prefix = match self.operator {
+            ToneOperator::Reinhard => "reinhard",
+            ToneOperator::Aces => "aces",
+            ToneOperator::Uncharted2 => "uncharted2",
+        };
+        constants.push(scalar(
+            format!("{}/{}/intensity", ns, prefix),
+            self.intensity,
+        ));
+        if self.operator != ToneOperator::Reinhard {
+            constants.push(scalar(format!("{}/{}/min", ns, prefix), 0.0));
+            constants.push(scalar(format!("{}/{}/max", ns, prefix), 1.0));
+        }
+
+        constants
+    }
 }
 
 impl IspBlock for HdrToneBlock {
@@ -163,43 +225,32 @@ impl IspBlock for HdrToneBlock {
 
         match self.operator {
             ToneOperator::Reinhard => {
-                // Reinhard global: x / (1 + x) with white point
-                // For color: apply per-channel with RGB → luminance adaptation
-                //
-                // Simplified per-channel:
-                //   lum = dot(x, [0.2126, 0.7152, 0.0722])
-                //   scaled = lum / (1 + lum)
-                //   factor = scaled / (lum + 1e-6)
-                //   output = x * factor
-                //
-                // Simpler per-channel (standard Reinhard):
-                //   white2 = white_point^2
-                //   output = x * (1 + x/white2) / (1 + x)
+                // Reinhard with white point:
+                //   out = x * (1 + x/W²) / (1 + x)
+                //       = x * (W² + x) / (W² * (1 + x))
+                // Every tensor is operator-scoped and written once (SSA).
+                let white2 = format!("{}/reinhard/white2", ns);
+                let one = format!("{}/reinhard/one", ns);
+                let x_plus_w2 = format!("{}/reinhard/x_plus_w2", ns);
+                let numerator = format!("{}/reinhard/numerator", ns);
+                let one_plus_x = format!("{}/reinhard/one_plus_x", ns);
+                let denominator = format!("{}/reinhard/denominator", ns);
+                let mut result = format!("{}/reinhard/result", ns);
 
-                let white2_name = format!("{}/white2", ns);
-                let scaled = format!("{}/scaled", ns);
-                let one = format!("{}/one", ns);
-                let denom = format!("{}/denom", ns);
-
-                // scaled = x / white2
+                // x_plus_w2 = x + W²
                 nodes.push(Proto::node(
-                    "Mul",
-                    &[&self.input_source, &white2_name],
-                    &[&scaled],
+                    "Add",
+                    &[&self.input_source, &white2],
+                    &[&x_plus_w2],
                     &[],
                 ));
-
-                // denom = 1 + x/white2 = 1 + scaled
-                nodes.push(Proto::node("Add", &[&scaled, &one], &[&denom], &[]));
-
-                // output = x * (1 + x/white2) / (1 + x/white2)
-                // But simpler: output = x / denom * (1 + x)
-                // Actually standard Reinhard: L * (1 + L/W²) / (1 + L)
-                // = L * (1 + L*invW2) / (1 + L)
-                let numerator = format!("{}/num", ns);
-                let one_plus_x = format!("{}/1px", ns);
-                let inv_w2 = format!("{}/inv_w2", ns);
-
+                // numerator = x * (x + W²)
+                nodes.push(Proto::node(
+                    "Mul",
+                    &[&self.input_source, &x_plus_w2],
+                    &[&numerator],
+                    &[],
+                ));
                 // one_plus_x = 1 + x
                 nodes.push(Proto::node(
                     "Add",
@@ -207,216 +258,207 @@ impl IspBlock for HdrToneBlock {
                     &[&one_plus_x],
                     &[],
                 ));
-
-                // x * inv_w2 = x / W²
+                // denominator = W² * (1 + x)
                 nodes.push(Proto::node(
                     "Mul",
-                    &[&self.input_source, &inv_w2],
-                    &[&scaled],
+                    &[&one_plus_x, &white2],
+                    &[&denominator],
                     &[],
                 ));
-
-                // num = 1 + x/W²
-                nodes.push(Proto::node("Add", &[&scaled, &one], &[&numerator], &[]));
-
-                // x * num / (1 + x)
-                let mut product = format!("{}/product", ns);
-                nodes.push(Proto::node(
-                    "Mul",
-                    &[&self.input_source, &numerator],
-                    &[&product],
-                    &[],
-                ));
-
+                // result = numerator / denominator
                 nodes.push(Proto::node(
                     "Div",
-                    &[&product, &one_plus_x],
-                    &[&product],
+                    &[&numerator, &denominator],
+                    &[&result],
                     &[],
                 ));
 
-                // intensity
                 if (self.intensity - 1.0).abs() > 1e-6 {
-                    let int_name = format!("{}/intensity", ns);
-                    let scaled = format!("{}/final_scaled", ns);
-                    nodes.push(Proto::node("Mul", &[&product, &int_name], &[&scaled], &[]));
-                    product = scaled;
+                    let intensity = format!("{}/reinhard/intensity", ns);
+                    let scaled = format!("{}/reinhard/scaled", ns);
+                    nodes.push(Proto::node("Mul", &[&result, &intensity], &[&scaled], &[]));
+                    result = scaled;
                 }
 
-                // rename to output
                 nodes.push(Proto::node(
                     "Identity",
-                    &[&product],
+                    &[&result],
                     &[&self.frame_tensor],
                     &[],
                 ));
             }
             ToneOperator::Aces => {
-                // ACES filmic approximation (Stephen Hill fit)
-                // Input transform: sRGB → ACES (3x3)
-                // Curve: (x*(2.51x + 0.03)) / (x*(2.43x + 0.59) + 0.14)
-                // Output transform: ACES → sRGB (3x3)
+                // ACES filmic approximation (Stephen Hill fit):
+                //   Conv(input_matrix) -> (x(2.51x+0.03))/(x(2.43x+0.59)+0.14)
+                //   -> Conv(output_matrix) -> intensity -> clip
+                // Conv weights are [out_channels, in_channels, kH, kW] =
+                // [3, 3, 1, 1] for a per-pixel 3×3 colour matrix.
+                let input_matrix = format!("{}/aces/input_matrix", ns);
+                let output_matrix = format!("{}/aces/output_matrix", ns);
 
-                // Step 1: ACES input transform (3×3 Conv)
-                let aces_in = format!("{}/aces_in", ns);
+                let aces_in = format!("{}/aces/in", ns);
                 nodes.push(Proto::node(
                     "Conv",
-                    &[&self.input_source, &format!("{}/input_matrix", ns)],
+                    &[&self.input_source, &input_matrix],
                     &[&aces_in],
                     &[],
                 ));
 
-                // Step 2: ACES curve
-                //   a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14
-                let a_name = format!("{}/a", ns);
-                let b_name = format!("{}/b", ns);
-                let c_name = format!("{}/c", ns);
-                let d_name = format!("{}/d", ns);
-                let e_name = format!("{}/e", ns);
+                let a = format!("{}/aces/a", ns);
+                let b = format!("{}/aces/b", ns);
+                let c = format!("{}/aces/c", ns);
+                let d = format!("{}/aces/d", ns);
+                let e = format!("{}/aces/e", ns);
 
-                let ax = format!("{}/ax", ns);
-                let bx = format!("{}/bx", ns);
-                let numerator = format!("{}/num", ns);
-                let cx = format!("{}/cx", ns);
-                let dx = format!("{}/dx", ns);
-                let sum = format!("{}/sum", ns);
-                let denominator = format!("{}/den", ns);
+                let ax = format!("{}/aces/ax", ns);
+                let bx = format!("{}/aces/bx", ns);
+                let numerator = format!("{}/aces/numerator", ns);
+                let cx = format!("{}/aces/cx", ns);
+                let dx = format!("{}/aces/dx", ns);
+                let sum = format!("{}/aces/sum", ns);
+                let denominator = format!("{}/aces/denominator", ns);
 
-                // ax = a * x = 2.51 * x
-                nodes.push(Proto::node("Mul", &[&a_name, &aces_in], &[&ax], &[]));
-                // bx = ax + b = 2.51x + 0.03
-                nodes.push(Proto::node("Add", &[&ax, &b_name], &[&bx], &[]));
-                // numerator = x * bx = x * (2.51x + 0.03)
+                // ax = 2.51x
+                nodes.push(Proto::node("Mul", &[&a, &aces_in], &[&ax], &[]));
+                // bx = 2.51x + 0.03
+                nodes.push(Proto::node("Add", &[&ax, &b], &[&bx], &[]));
+                // numerator = x(2.51x + 0.03)
                 nodes.push(Proto::node("Mul", &[&aces_in, &bx], &[&numerator], &[]));
 
-                // cx = c * x = 2.43 * x
-                nodes.push(Proto::node("Mul", &[&c_name, &aces_in], &[&cx], &[]));
-                // dx = cx + d = 2.43x + 0.59
-                nodes.push(Proto::node("Add", &[&cx, &d_name], &[&dx], &[]));
-                // sum = x * dx = x * (2.43x + 0.59)
+                // cx = 2.43x
+                nodes.push(Proto::node("Mul", &[&c, &aces_in], &[&cx], &[]));
+                // dx = 2.43x + 0.59
+                nodes.push(Proto::node("Add", &[&cx, &d], &[&dx], &[]));
+                // sum = x(2.43x + 0.59)
                 nodes.push(Proto::node("Mul", &[&aces_in, &dx], &[&sum], &[]));
-                // denominator = sum + e = x*(2.43x+0.59) + 0.14
-                nodes.push(Proto::node("Add", &[&sum, &e_name], &[&denominator], &[]));
+                // denominator = x(2.43x + 0.59) + 0.14
+                nodes.push(Proto::node("Add", &[&sum, &e], &[&denominator], &[]));
 
-                // curve_out = numerator / denominator
-                let curve_out = format!("{}/curved", ns);
+                let curved = format!("{}/aces/curved", ns);
                 nodes.push(Proto::node(
                     "Div",
                     &[&numerator, &denominator],
-                    &[&curve_out],
+                    &[&curved],
                     &[],
                 ));
 
-                // Step 3: ACES output transform (3×3 Conv)
-                let aces_out = format!("{}/aces_out", ns);
+                let aces_out = format!("{}/aces/out", ns);
                 nodes.push(Proto::node(
                     "Conv",
-                    &[&curve_out, &format!("{}/output_matrix", ns)],
+                    &[&curved, &output_matrix],
                     &[&aces_out],
                     &[],
                 ));
 
-                // Step 4: Intensity + clip
                 let mut result = aces_out;
                 if (self.intensity - 1.0).abs() > 1e-6 {
-                    let int_name = format!("{}/intensity", ns);
-                    let scaled = format!("{}/scaled", ns);
-                    nodes.push(Proto::node("Mul", &[&result, &int_name], &[&scaled], &[]));
+                    let intensity = format!("{}/aces/intensity", ns);
+                    let scaled = format!("{}/aces/scaled", ns);
+                    nodes.push(Proto::node("Mul", &[&result, &intensity], &[&scaled], &[]));
                     result = scaled;
                 }
 
                 // Clip to [0, 1]
-                let min_name = format!("{}/min", ns);
-                let max_name = format!("{}/max", ns);
-                let clamped = format!("{}/clamped", ns);
-                nodes.push(Proto::node("Max", &[&result, &min_name], &[&clamped], &[]));
+                let min = format!("{}/aces/min", ns);
+                let max = format!("{}/aces/max", ns);
+                let clamped = format!("{}/aces/clamped", ns);
+                nodes.push(Proto::node("Max", &[&result, &min], &[&clamped], &[]));
                 nodes.push(Proto::node(
                     "Min",
-                    &[&clamped, &max_name],
+                    &[&clamped, &max],
                     &[&self.frame_tensor],
                     &[],
                 ));
             }
             ToneOperator::Uncharted2 => {
-                // Uncharted2 / John Hable's filmic curve
-                // f(x) = ((x*(A*x+C*B)+D*E) / (x*(A*x+B)+D*F)) - E/F
-                // A=0.15, B=0.50, C=0.10, D=0.20, E=0.02, F=0.30
-                //
-                // Per-channel, then scale by exposure
-
-                let exp_name = format!("{}/exposure", ns);
+                // Uncharted2 / John Hable's filmic curve:
+                //   f(x) = ((x*(A*x+C*B)+D*E) / (x*(A*x+B)+D*F)) - E/F
+                // with A=0.15, B=0.50, C=0.10, D=0.20, E=0.02, F=0.30.
+                let exposure = format!("{}/uncharted2/exposure", ns);
 
                 // exposed = x * exposure
-                let exposed = format!("{}/exposed", ns);
+                let exposed = format!("{}/uncharted2/exposed", ns);
                 nodes.push(Proto::node(
                     "Mul",
-                    &[&self.input_source, &exp_name],
+                    &[&self.input_source, &exposure],
                     &[&exposed],
                     &[],
                 ));
 
-                let a = format!("{}/a", ns);
-                let b = format!("{}/b", ns);
-                let c = format!("{}/c", ns);
-                let d = format!("{}/d", ns);
-                let e = format!("{}/e", ns);
-                let f = format!("{}/f", ns);
+                let a = format!("{}/uncharted2/a", ns);
+                let b = format!("{}/uncharted2/b", ns);
+                let c = format!("{}/uncharted2/c", ns);
+                let d = format!("{}/uncharted2/d", ns);
+                let e = format!("{}/uncharted2/e", ns);
+                let f = format!("{}/uncharted2/f", ns);
 
                 // numerator: x*(A*x + C*B) + D*E
-                let ax = format!("{}/ax", ns);
-                let ccb = format!("{}/ccb", ns);
-                let axb = format!("{}/axb", ns);
-                let n1 = format!("{}/n1", ns);
-                let n2 = format!("{}/n2", ns);
+                let ax = format!("{}/uncharted2/ax", ns);
+                let ccb = format!("{}/uncharted2/ccb", ns);
+                let axb = format!("{}/uncharted2/axb", ns);
+                let n1 = format!("{}/uncharted2/n1", ns);
+                let n2 = format!("{}/uncharted2/n2", ns);
 
+                // ax = A*x
                 nodes.push(Proto::node("Mul", &[&a, &exposed], &[&ax], &[]));
+                // ccb = C*B
                 nodes.push(Proto::node("Mul", &[&c, &b], &[&ccb], &[]));
+                // axb = A*x + C*B
                 nodes.push(Proto::node("Add", &[&ax, &ccb], &[&axb], &[]));
+                // n1 = x*(A*x + C*B)
                 nodes.push(Proto::node("Mul", &[&exposed, &axb], &[&n1], &[]));
+                // n2 = D*E
                 nodes.push(Proto::node("Mul", &[&d, &e], &[&n2], &[]));
 
-                let num = format!("{}/num", ns);
-                nodes.push(Proto::node("Add", &[&n1, &n2], &[&num], &[]));
+                let numerator = format!("{}/uncharted2/numerator", ns);
+                nodes.push(Proto::node("Add", &[&n1, &n2], &[&numerator], &[]));
 
                 // denominator: x*(A*x + B) + D*F
-                let axb2 = format!("{}/axb2", ns);
-                let d1 = format!("{}/d1", ns);
-                let d2 = format!("{}/d2", ns);
+                let axb2 = format!("{}/uncharted2/axb2", ns);
+                let d1 = format!("{}/uncharted2/d1", ns);
+                let d2 = format!("{}/uncharted2/d2", ns);
 
+                // axb2 = A*x + B
                 nodes.push(Proto::node("Add", &[&ax, &b], &[&axb2], &[]));
+                // d1 = x*(A*x + B)
                 nodes.push(Proto::node("Mul", &[&exposed, &axb2], &[&d1], &[]));
+                // d2 = D*F
                 nodes.push(Proto::node("Mul", &[&d, &f], &[&d2], &[]));
 
-                let den = format!("{}/den", ns);
-                nodes.push(Proto::node("Add", &[&d1, &d2], &[&den], &[]));
+                let denominator = format!("{}/uncharted2/denominator", ns);
+                nodes.push(Proto::node("Add", &[&d1, &d2], &[&denominator], &[]));
 
-                // curve = num / den
-                let curve = format!("{}/curve", ns);
-                nodes.push(Proto::node("Div", &[&num, &den], &[&curve], &[]));
+                // curve = numerator / denominator
+                let curve = format!("{}/uncharted2/curve", ns);
+                nodes.push(Proto::node(
+                    "Div",
+                    &[&numerator, &denominator],
+                    &[&curve],
+                    &[],
+                ));
 
-                // white_scale: subtract E/F
-                let ef = format!("{}/ef", ns);
+                // white scale: subtract E/F
+                let ef = format!("{}/uncharted2/ef", ns);
                 nodes.push(Proto::node("Div", &[&e, &f], &[&ef], &[]));
 
-                let mut result = format!("{}/tonemapped", ns);
+                let mut result = format!("{}/uncharted2/tonemapped", ns);
                 nodes.push(Proto::node("Sub", &[&curve, &ef], &[&result], &[]));
 
-                // intensity
                 if (self.intensity - 1.0).abs() > 1e-6 {
-                    let int_name = format!("{}/intensity", ns);
-                    let scaled = format!("{}/scaled", ns);
-                    nodes.push(Proto::node("Mul", &[&result, &int_name], &[&scaled], &[]));
+                    let intensity = format!("{}/uncharted2/intensity", ns);
+                    let scaled = format!("{}/uncharted2/scaled", ns);
+                    nodes.push(Proto::node("Mul", &[&result, &intensity], &[&scaled], &[]));
                     result = scaled;
                 }
 
                 // Clip to [0, 1]
-                let min_name = format!("{}/min", ns);
-                let max_name = format!("{}/max", ns);
-                let clamped = format!("{}/clamped", ns);
-                nodes.push(Proto::node("Max", &[&result, &min_name], &[&clamped], &[]));
+                let min = format!("{}/uncharted2/min", ns);
+                let max = format!("{}/uncharted2/max", ns);
+                let clamped = format!("{}/uncharted2/clamped", ns);
+                nodes.push(Proto::node("Max", &[&result, &min], &[&clamped], &[]));
                 nodes.push(Proto::node(
                     "Min",
-                    &[&clamped, &max_name],
+                    &[&clamped, &max],
                     &[&self.frame_tensor],
                     &[],
                 ));
@@ -431,102 +473,234 @@ impl IspBlock for HdrToneBlock {
     }
 
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
-        let ns = self.tensor_ns();
-        vec![
-            (format!("{}/white2", ns).to_string(), 1, vec![]),
-            (format!("{}/inv_w2", ns).to_string(), 1, vec![]),
-            (format!("{}/one", ns).to_string(), 1, vec![]),
-            (format!("{}/intensity", ns).to_string(), 1, vec![]),
-            (format!("{}/input_matrix", ns).to_string(), 1, vec![3, 3]),
-            (format!("{}/a", ns).to_string(), 1, vec![]),
-            (format!("{}/b", ns).to_string(), 1, vec![]),
-            (format!("{}/c", ns).to_string(), 1, vec![]),
-            (format!("{}/d", ns).to_string(), 1, vec![]),
-            (format!("{}/e", ns).to_string(), 1, vec![]),
-            (format!("{}/output_matrix", ns).to_string(), 1, vec![3, 3]),
-            (format!("{}/min", ns).to_string(), 1, vec![]),
-            (format!("{}/max", ns).to_string(), 1, vec![]),
-            (format!("{}/intensity", ns).to_string(), 1, vec![]),
-            (format!("{}/a", ns).to_string(), 1, vec![]),
-            (format!("{}/b", ns).to_string(), 1, vec![]),
-            (format!("{}/c", ns).to_string(), 1, vec![]),
-            (format!("{}/d", ns).to_string(), 1, vec![]),
-            (format!("{}/e", ns).to_string(), 1, vec![]),
-            (format!("{}/f", ns).to_string(), 1, vec![]),
-            (format!("{}/exposure", ns).to_string(), 1, vec![]),
-            (format!("{}/min", ns).to_string(), 1, vec![]),
-            (format!("{}/max", ns).to_string(), 1, vec![]),
-            (format!("{}/intensity", ns).to_string(), 1, vec![]),
-        ]
+        self.constants()
+            .into_iter()
+            .map(|(name, dims, _)| (name, 1, dims))
+            .collect()
     }
 
     fn extra_input_defaults(&self) -> Vec<(String, Vec<u8>)> {
-        let ns = self.tensor_ns();
-        vec![
-            (format!("{}/white2", ns).to_string(), vec![]),
-            (format!("{}/inv_w2", ns).to_string(), vec![]),
-            (format!("{}/one", ns).to_string(), vec![]),
-            (format!("{}/intensity", ns).to_string(), vec![]),
-            (format!("{}/input_matrix", ns).to_string(), vec![]),
-            (
-                format!("{}/a", ns).to_string(),
-                (2.51f32).to_ne_bytes().to_vec(),
-            ),
-            (
-                format!("{}/b", ns).to_string(),
-                (0.03f32).to_ne_bytes().to_vec(),
-            ),
-            (
-                format!("{}/c", ns).to_string(),
-                (2.43f32).to_ne_bytes().to_vec(),
-            ),
-            (
-                format!("{}/d", ns).to_string(),
-                (0.59f32).to_ne_bytes().to_vec(),
-            ),
-            (
-                format!("{}/e", ns).to_string(),
-                (0.14f32).to_ne_bytes().to_vec(),
-            ),
-            (format!("{}/output_matrix", ns).to_string(), vec![]),
-            (format!("{}/min", ns).to_string(), vec![]),
-            (format!("{}/max", ns).to_string(), vec![]),
-            (format!("{}/intensity", ns).to_string(), vec![]),
-            (
-                format!("{}/a", ns).to_string(),
-                (0.15f32).to_ne_bytes().to_vec(),
-            ),
-            (
-                format!("{}/b", ns).to_string(),
-                (0.50f32).to_ne_bytes().to_vec(),
-            ),
-            (
-                format!("{}/c", ns).to_string(),
-                (0.10f32).to_ne_bytes().to_vec(),
-            ),
-            (
-                format!("{}/d", ns).to_string(),
-                (0.20f32).to_ne_bytes().to_vec(),
-            ),
-            (
-                format!("{}/e", ns).to_string(),
-                (0.02f32).to_ne_bytes().to_vec(),
-            ),
-            (
-                format!("{}/f", ns).to_string(),
-                (0.30f32).to_ne_bytes().to_vec(),
-            ),
-            (format!("{}/exposure", ns).to_string(), vec![]),
-            (format!("{}/min", ns).to_string(), vec![]),
-            (format!("{}/max", ns).to_string(), vec![]),
-            (format!("{}/intensity", ns).to_string(), vec![]),
-        ]
+        self.constants()
+            .into_iter()
+            .map(|(name, _, data)| (name, data))
+            .collect()
     }
+}
+
+/// ACES input transform (sRGB → ACES), Stephen Hill's fit.
+const ACES_INPUT_MATRIX: [f32; 9] = [
+    0.59719, 0.35458, 0.04823, 0.07600, 0.90834, 0.01566, 0.02840, 0.13383, 0.83777,
+];
+
+/// ACES output transform (ACES → sRGB), Stephen Hill's fit.
+const ACES_OUTPUT_MATRIX: [f32; 9] = [
+    1.60475, -0.53108, -0.07367, -0.10208, 1.10813, -0.00605, -0.00327, -0.07276, 1.07602,
+];
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_ne_bytes()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = buf[*pos];
+            *pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    struct ParsedNode {
+        op: String,
+        inputs: Vec<String>,
+        outputs: Vec<String>,
+    }
+
+    /// Minimal ONNX NodeProto decoder for the fields this block emits:
+    /// field 1 = input, field 2 = output, field 4 = op_type.
+    fn parse_node(bytes: &[u8]) -> ParsedNode {
+        let mut node = ParsedNode {
+            op: String::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        };
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let key = read_varint(bytes, &mut pos);
+            let field = (key >> 3) as u32;
+            match key & 7 {
+                0 => {
+                    read_varint(bytes, &mut pos);
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut pos) as usize;
+                    let data = &bytes[pos..pos + len];
+                    pos += len;
+                    let text = String::from_utf8_lossy(data).into_owned();
+                    match field {
+                        1 => node.inputs.push(text),
+                        2 => node.outputs.push(text),
+                        4 => node.op = text,
+                        _ => {}
+                    }
+                }
+                5 => pos += 4,
+                1 => pos += 8,
+                wire => panic!("unsupported wire type {wire}"),
+            }
+        }
+        node
+    }
+
+    fn block(op: ToneOperator, intensity: f32) -> HdrToneBlock {
+        let mut b = HdrToneBlock::new()
+            .with_operator(op)
+            .with_intensity(intensity);
+        b.set_input_source("test/frame");
+        b
+    }
+
+    /// Every node input must resolve to the frame input, a declared constant,
+    /// or an output produced earlier; every output is defined exactly once.
+    fn assert_well_formed(op: ToneOperator, intensity: f32) {
+        let b = block(op, intensity);
+        let nodes = b.nodes();
+        assert!(!nodes.is_empty(), "{op:?} produced an empty graph");
+
+        let constants: HashSet<String> = b
+            .extra_inputs()
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        assert!(!constants.is_empty(), "{op:?} produced no constants");
+
+        let mut defined: HashSet<String> = HashSet::new();
+        for bytes in &nodes {
+            let node = parse_node(bytes);
+            assert!(!node.op.is_empty(), "{op:?}: node without op_type");
+            assert!(
+                !node.outputs.is_empty(),
+                "{op:?}: {} without output",
+                node.op
+            );
+            for input in &node.inputs {
+                assert!(
+                    input.as_str() == b.input_source.as_str()
+                        || constants.contains(input)
+                        || defined.contains(input),
+                    "{op:?}: {} reads unresolved tensor {input}",
+                    node.op
+                );
+            }
+            for output in &node.outputs {
+                assert!(
+                    defined.insert(output.clone()),
+                    "{op:?}: tensor {output} is defined twice"
+                );
+            }
+        }
+        assert!(
+            defined.contains(&b.frame_tensor),
+            "{op:?}: graph never writes {}",
+            b.frame_tensor
+        );
+    }
+
+    #[test]
+    fn test_hdr_tone_graphs_are_well_formed() {
+        for op in [
+            ToneOperator::Aces,
+            ToneOperator::Reinhard,
+            ToneOperator::Uncharted2,
+        ] {
+            assert_well_formed(op, 1.0);
+            assert_well_formed(op, 1.5);
+        }
+    }
+
+    #[test]
+    fn test_hdr_tone_conv_weights_are_4d() {
+        let b = block(ToneOperator::Aces, 1.0);
+        let dims: HashMap<String, Vec<i64>> = b
+            .extra_inputs()
+            .into_iter()
+            .map(|(name, _, dims)| (name, dims))
+            .collect();
+        let mut conv_weights = Vec::new();
+        for bytes in b.nodes() {
+            let node = parse_node(&bytes);
+            if node.op == "Conv" {
+                let weight = node.inputs[1].clone();
+                let shape = dims
+                    .get(&weight)
+                    .unwrap_or_else(|| panic!("Conv weight {weight} is not declared"));
+                assert_eq!(shape.as_slice(), &[3, 3, 1, 1], "Conv weight {weight}");
+                conv_weights.push(weight);
+            }
+        }
+        assert_eq!(conv_weights.len(), 2, "ACES needs input and output Conv");
+    }
+
+    #[test]
+    fn test_hdr_tone_constants_unique_and_non_empty() {
+        for op in [
+            ToneOperator::Aces,
+            ToneOperator::Reinhard,
+            ToneOperator::Uncharted2,
+        ] {
+            let b = block(op, 1.0);
+            let mut input_names = HashSet::new();
+            for (name, _, _) in b.extra_inputs() {
+                assert!(input_names.insert(name.clone()), "{op:?}: duplicate {name}");
+            }
+            let mut default_names = HashSet::new();
+            for (name, data) in b.extra_input_defaults() {
+                assert!(
+                    default_names.insert(name.clone()),
+                    "{op:?}: duplicate default {name}"
+                );
+                assert!(!data.is_empty(), "{op:?}: empty default for {name}");
+            }
+            assert_eq!(input_names, default_names, "{op:?}: inputs/defaults differ");
+
+            let outputs: HashSet<String> = b
+                .nodes()
+                .iter()
+                .flat_map(|bytes| parse_node(bytes).outputs)
+                .collect();
+            assert!(
+                input_names.is_disjoint(&outputs),
+                "{op:?}: a constant name is also a node output"
+            );
+        }
+    }
+
+    #[test]
+    fn test_hdr_tone_ops_build_non_empty_graphs() {
+        for op in [
+            ToneOperator::Aces,
+            ToneOperator::Reinhard,
+            ToneOperator::Uncharted2,
+        ] {
+            let b = block(op, 1.0);
+            assert!(!b.nodes().is_empty(), "{op:?} has no nodes");
+            assert!(!b.constants().is_empty(), "{op:?} has no constants");
+            assert!(
+                b.constants().iter().all(|(_, _, data)| !data.is_empty()),
+                "{op:?} has an empty constant"
+            );
+        }
+    }
 
     #[test]
     fn test_hdr_tone_aces_default() {
