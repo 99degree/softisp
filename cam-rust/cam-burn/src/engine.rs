@@ -147,7 +147,7 @@ impl BurnEngine {
     }
 
     fn predict(&self, params: &ProcessParams<'_>) -> IspResult<RectifierOutput> {
-        let controller = self
+        let mut controller = self
             .controller
             .lock()
             .map_err(|_| IspError::Config("Burn controller mutex poisoned".into()))?;
@@ -194,14 +194,15 @@ impl BurnEngine {
 
         // Last gatekeeper (every frame, fresh CCT): the neural CCM must pass
         // sanitize_ccm — the same goalkeeper the IspController path applies —
-        // before it becomes params.
+        // before it becomes params. The clamp flags feed the AWB clamp
+        // reaction in the shared controller's next stats update.
         let mut output = raw;
         cam_isp::ccm_engine::sanitize_ccm(
             &mut output.ccm,
             controller.estimated_cct.unwrap_or(5500),
             "burn",
-            None,
-            None,
+            Some(&mut controller.clamp_flags),
+            Some(&mut controller.clamp_cct_ref),
         );
         // Same last gatekeeper for WB: reference G=1, register range,
         // CCT-capped B — the invariants the rule-based path maintains.

@@ -295,6 +295,18 @@ impl IspController {
         *self = Self::new();
     }
 
+    // ── CCM clamp feedback ──
+
+    /// Clamp flags accumulated by the last `sanitize_ccm` pass.
+    pub fn clamp_flags(&self) -> i32 {
+        self.clamp_flags
+    }
+
+    /// CCT at which the last CCM clamp occurred.
+    pub fn clamp_cct_ref(&self) -> i32 {
+        self.clamp_cct_ref
+    }
+
     // ── ControllerApi ONNX override methods ──
 
     /// Apply ONNX AWB gains with EMA smoothing and B-gain CCT capping.
@@ -446,6 +458,22 @@ mod tests {
         assert_eq!(ctrl.awb_gains, [1.0, 1.0, 1.0]);
         assert_eq!(ctrl.frame_count, 0);
         assert!(ctrl.estimated_cct.is_none());
+    }
+
+    #[test]
+    fn test_clamp_flags_propagate_from_hardware_ccm() {
+        let mut ctrl = IspController::new();
+        ctrl.estimated_cct = Some(6000);
+        // Row sums are 1 but the R diagonal exceeds the 3.0 cap, so the
+        // sanitizer clamps it and reports DIAGONAL_EXTREME.
+        let hw_ccm = [
+            3.5, -1.5, -1.0, //
+            0.0, 1.0, 0.0, //
+            0.0, 0.0, 1.0,
+        ];
+        ctrl.update_from_hardware(None, Some(&hw_ccm), None);
+        assert_ne!(ctrl.clamp_flags() & ccm_engine::CCM_DIAGONAL_EXTREME, 0);
+        assert_eq!(ctrl.clamp_cct_ref(), 6000);
     }
 
     #[test]

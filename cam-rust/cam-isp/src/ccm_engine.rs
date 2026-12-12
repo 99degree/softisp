@@ -587,6 +587,31 @@ mod tests {
     }
 
     #[test]
+    fn test_sanitize_preserves_and_ors_existing_flags() {
+        // Flags accumulate across frames until the AWB reaction consumes
+        // them: a clean matrix must leave pending bits untouched.
+        let mut flags = CCM_AWB_UNFEASIBLE;
+        let mut cct_ref = 4000;
+        let mut ccm = identity_ccm();
+        sanitize_ccm(&mut ccm, 5500, "test", Some(&mut flags), Some(&mut cct_ref));
+        assert_eq!(
+            flags, CCM_AWB_UNFEASIBLE,
+            "clean matrix must keep pending flags"
+        );
+        assert_eq!(cct_ref, 4000, "clean matrix must not move the CCT ref");
+
+        // A clamping matrix ORs its own bit in and records its CCT.
+        let mut ccm = [
+            3.5, -1.5, -1.0, //
+            0.0, 1.0, 0.0, //
+            0.0, 0.0, 1.0,
+        ];
+        sanitize_ccm(&mut ccm, 6000, "test", Some(&mut flags), Some(&mut cct_ref));
+        assert_eq!(flags, CCM_AWB_UNFEASIBLE | CCM_DIAGONAL_EXTREME);
+        assert_eq!(cct_ref, 6000);
+    }
+
+    #[test]
     fn test_select_ccm() {
         for cct in [3000, 5500, 8000].iter() {
             let ccm = select_ccm(*cct);
