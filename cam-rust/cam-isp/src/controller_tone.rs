@@ -97,8 +97,17 @@ impl IspController {
         self.tone_shadow_lift += (target_shadow_lift - self.tone_shadow_lift) * alpha;
         self.tone_highlight_roll += (target_highlight_roll - self.tone_highlight_roll) * alpha;
 
-        // ── LSC strength from exposure gain ──
-        let raw_lsc = ((self.exposure_gain - 1.0).clamp(0.0, 1.0)) * 0.5;
+        // ── LSC strength from lens focus (VCM) or exposure gain ──
+        // Lens shading depends on the focus position: the closer the lens
+        // moves (higher VCM), the stronger the off-axis falloff. When the
+        // camera supplies a VCM position, drive LSC from it; otherwise keep
+        // the exposure-gain estimate.
+        let raw_lsc = match self.vcm_position {
+            // 0.20 at infinity → 0.50 at macro (placeholder linear model
+            // until per-lens shading calibration exists).
+            Some(vcm) => 0.20 + 0.30 * vcm.clamp(0.0, 1.0),
+            None => ((self.exposure_gain - 1.0).clamp(0.0, 1.0)) * 0.5,
+        };
         self.lsc_strength += (raw_lsc - self.lsc_strength) * 0.05;
 
         // ── Saturation ──

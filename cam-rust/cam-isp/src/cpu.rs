@@ -317,6 +317,9 @@ impl IspEngine for CpuEngine {
                     ctrl.init_zone_stats(6, 8);
                 }
                 ctrl.update_channel_stats(&channel_means);
+                if let Some(isp) = p.isp_params.as_ref() {
+                    ctrl.set_vcm_position(isp.vcm_position);
+                }
                 ctrl.update_tone_stats(&tone_stats);
                 ctrl.update_histogram(&histogram);
                 ctrl.update_zone_stats(&zone_stats);

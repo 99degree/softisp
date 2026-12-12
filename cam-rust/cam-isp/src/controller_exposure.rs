@@ -53,6 +53,22 @@ impl IspController {
         self.lsc_strength
     }
 
+    /// Set the lens VCM position `[0,1]`; LSC strength follows it.
+    ///
+    /// Ignored values outside `[0,1]` and `0.0` (the "unknown" default the
+    /// engines pass when the camera has no focus info) keep the previous
+    /// state, so an unset VCM falls back to the exposure-based estimate.
+    pub fn set_vcm_position(&mut self, vcm: f32) {
+        if vcm > 0.0 && vcm.is_finite() {
+            self.vcm_position = Some(vcm.clamp(0.0, 1.0));
+        }
+    }
+
+    /// Current VCM position, when the camera has supplied one.
+    pub fn get_vcm_position(&self) -> Option<f32> {
+        self.vcm_position
+    }
+
     /// Compute exposure time + ISO from current scene stats.
     pub fn compute_exposure(&mut self, brightness_bias: f32) -> (i64, i32) {
         let lum = if self.avg_lum_mean > 0.001 {
