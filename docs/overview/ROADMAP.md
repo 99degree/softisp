@@ -353,10 +353,9 @@
   same bytes. `PackedRgb` is canonicalized to 4 B/px (`bytes_per_pixel`,
   `pack_two_pixels` off by default). `DisplayBlock`'s primitive path now also
   emits the same ARGB8888 word (alpha added after the INT32 cast, `09636038`),
-  so a regenerated burn model that exposes the display output would match
-  MNN's runtime graph. Still open: exposing `DisplayBlock`'s output in the
-  committed burn model (regeneration), and the true zero-copy import (options
-  above).
+  and the Burn runtime pack reuses those constants. As in MNN, the display
+  output is produced at runtime, so no model regeneration is required; the
+  remaining open item is the true zero-copy import (options above).
 - **TODO — burn_vulkan pipeline path (on-device)**: burn_vulkan exists
   only behind the build-time `burn-vulkan` feature
   (`ENGINE_NAME = "burn_vulkan"` in `anw/src/app.rs`); the shipped

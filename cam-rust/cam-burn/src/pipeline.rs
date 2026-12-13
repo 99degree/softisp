@@ -12,7 +12,7 @@ use std::time::Instant;
 use burn::prelude::{Device, Int, Tensor};
 use burn::tensor::{IntDType, TensorData};
 use cam_isp::bayer_planes::{gains_by_plane, planes_to_rgb};
-use cam_isp::blocks::VignettingBlock;
+use cam_isp::blocks::{DisplayBlock, VignettingBlock};
 use cam_isp::controller::IspController;
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::error::{IspError, IspResult};
@@ -1416,9 +1416,9 @@ fn pack_display_words(rgb: Tensor<4>) -> Tensor<4, Int> {
     let red = plane(0);
     let green = plane(1);
     let blue = plane(2);
-    blue.bitwise_or(green.bitwise_left_shift_scalar(8i32))
-        .bitwise_or(red.bitwise_left_shift_scalar(16i32))
-        .bitwise_or_scalar(0xFF00_0000u32 as i32)
+    blue.bitwise_or(green.bitwise_left_shift_scalar(DisplayBlock::PACKED_RGB_SHIFT_G as i32))
+        .bitwise_or(red.bitwise_left_shift_scalar(DisplayBlock::PACKED_RGB_SHIFT_R as i32))
+        .bitwise_or_scalar(DisplayBlock::PACKED_RGB_ALPHA)
         .reshape([1, 1, height, width])
 }
 
