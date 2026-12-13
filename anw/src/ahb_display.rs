@@ -30,7 +30,7 @@ type PfnAsurfaceControlCreateFromWindow =
     extern "C" fn(*mut c_void /*ANativeWindow*/) -> *mut ASurfaceControl;
 type PfnAsurfaceControlRelease = extern "C" fn(*mut ASurfaceControl);
 type PfnAsurfaceTransactionCreate = extern "C" fn() -> *mut ASurfaceTransaction;
-type PfnAsurfaceTransactionRelease = extern "C" fn(*mut ASurfaceTransaction);
+type PfnAsurfaceTransactionDelete = extern "C" fn(*mut ASurfaceTransaction);
 type PfnAsurfaceTransactionSetBuffer = extern "C" fn(
     *mut ASurfaceTransaction,
     *mut ASurfaceControl,
@@ -50,7 +50,7 @@ pub const REQUIRED_SYMBOLS: [&str; 6] = [
     "ASurfaceControl_createFromWindow",
     "ASurfaceControl_release",
     "ASurfaceTransaction_create",
-    "ASurfaceTransaction_release",
+    "ASurfaceTransaction_delete",
     "ASurfaceTransaction_setBuffer",
     "ASurfaceTransaction_apply",
 ];
@@ -82,7 +82,7 @@ pub struct SurfaceControlLoader {
     pub create_from_window: PfnAsurfaceControlCreateFromWindow,
     pub release: PfnAsurfaceControlRelease,
     pub txn_create: PfnAsurfaceTransactionCreate,
-    pub txn_release: PfnAsurfaceTransactionRelease,
+    pub txn_delete: PfnAsurfaceTransactionDelete,
     pub txn_set_buffer: PfnAsurfaceTransactionSetBuffer,
     pub txn_apply: PfnAsurfaceTransactionApply,
     /// The opened libraries, kept alive while the entry points are used.
@@ -152,9 +152,9 @@ impl SurfaceControlLoader {
                     "ASurfaceTransaction_create",
                 ))
             },
-            txn_release: unsafe {
-                std::mem::transmute::<*const c_void, PfnAsurfaceTransactionRelease>(sym(
-                    "ASurfaceTransaction_release",
+            txn_delete: unsafe {
+                std::mem::transmute::<*const c_void, PfnAsurfaceTransactionDelete>(sym(
+                    "ASurfaceTransaction_delete",
                 ))
             },
             txn_set_buffer: unsafe {
@@ -252,7 +252,7 @@ impl AhbDisplay {
         // here for simplicity; SurfaceFlinger presents on the next VSYNC.
 
         (self.loader.txn_apply)(txn);
-        (self.loader.txn_release)(txn);
+        (self.loader.txn_delete)(txn);
 
         self.window_width = width;
         self.window_height = height;
