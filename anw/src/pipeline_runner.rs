@@ -298,8 +298,11 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         .filter(|engine| engine.wgpu_setup().is_some());
     #[cfg(feature = "burn-wgpu")]
     let mut gpu_ahb: Option<GpuAhbTarget> = None;
+    // Escape hatch for field debugging: force the CPU output window even
+    // when the AHB import works. `SOFTISP_BURN_GPU_AHB_OFF` or the marker file.
     #[cfg(feature = "burn-wgpu")]
-    let mut gpu_ahb_disabled = false;
+    let mut gpu_ahb_disabled = std::env::var_os("SOFTISP_BURN_GPU_AHB_OFF").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-burn-gpu-ahb-off").exists();
     #[cfg(feature = "direct_vulkan")]
     let direct = engine.as_any().downcast_ref::<DirectVulkanEngine>();
     #[cfg(feature = "direct_vulkan")]
@@ -722,6 +725,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                                                 &setup.device,
                                             ),
                                         });
+                                        log::info!("worker {worker}: Burn output AHB GPU pack on");
                                     }
                                     Err(e) => {
                                         gpu_ahb_disabled = true;
