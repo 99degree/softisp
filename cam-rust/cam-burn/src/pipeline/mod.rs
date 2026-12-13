@@ -698,7 +698,7 @@ impl BurnPipeline {
         isp_params: &IspParams,
         controller: &Mutex<IspController>,
     ) -> IspResult<RuntimeContext> {
-        let (ctrl_ccm, ctrl_awb, exposure, lsc_strength) = {
+        let (ctrl_ccm, ctrl_awb, exposure, lsc_strength, ae) = {
             let state = controller.lock().map_err(|_| {
                 IspError::Config("Burn controller mutex poisoned while feeding tensors".into())
             })?;
@@ -707,6 +707,12 @@ impl BurnPipeline {
                 state.get_awb_gains(),
                 state.get_effective_exposure_gain(),
                 state.get_lsc_strength(),
+                (
+                    state.exposure_gain,
+                    state.hist_constrained_gain,
+                    state.highlight_ratio,
+                    state.avg_lum_mean,
+                ),
             )
         };
         let awb = params.awb_gains.unwrap_or(ctrl_awb);
@@ -722,10 +728,14 @@ impl BurnPipeline {
         let seq = CONTEXT_LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if seq < 3 || seq.is_multiple_of(10) {
             log::info!(
-                "burn context: exposure={:.4} tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
+                "burn context: exposure={:.4} ae=[gain {:.2} hist {:.2} hl {:.3} lum {:.3}] tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
                  {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}] rowsums=[{:.3},{:.3},{:.3}] \
                  bayer=[{:.3},{:.3},{:.3},{:.3}] sensor_max={:.1}",
                 exposure,
+                ae.0,
+                ae.1,
+                ae.2,
+                ae.3,
                 isp_params.tone.contrast,
                 isp_params.tone.brightness,
                 isp_params.tone.gamma,
@@ -749,10 +759,14 @@ impl BurnPipeline {
             );
         } else {
             log::debug!(
-                "burn context: exposure={:.4} tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
+                "burn context: exposure={:.4} ae=[gain {:.2} hist {:.2} hl {:.3} lum {:.3}] tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
                  {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}] rowsums=[{:.3},{:.3},{:.3}] \
                  bayer=[{:.3},{:.3},{:.3},{:.3}] sensor_max={:.1}",
                 exposure,
+                ae.0,
+                ae.1,
+                ae.2,
+                ae.3,
                 isp_params.tone.contrast,
                 isp_params.tone.brightness,
                 isp_params.tone.gamma,
