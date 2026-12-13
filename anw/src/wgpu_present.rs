@@ -67,14 +67,16 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     var sx = dx;
     var sy = dy;
     if (dims.rotate == 1u) {
-        sx = h - 1u - dx;
-        sy = dy;
+        // transpose then H-flip: dst(y,x) = src(H-1-x, y)
+        sy = h - 1u - dx;
+        sx = dy;
     } else if (dims.rotate == 2u) {
         sx = w - 1u - dx;
         sy = h - 1u - dy;
     } else if (dims.rotate == 3u) {
-        sx = dx;
-        sy = w - 1u - dy;
+        // transpose then V-flip: dst(y,x) = src(x, W-1-y)
+        sy = dx;
+        sx = w - 1u - dy;
     } else if (dims.rotate == 4u) {
         sx = w - 1u - dx;
         sy = dy;
