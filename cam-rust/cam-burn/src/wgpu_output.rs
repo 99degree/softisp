@@ -20,6 +20,10 @@ pub struct WgpuTensorBuffer {
 }
 
 fn cube_buffer(cube: CubeTensor) -> Option<WgpuTensorBuffer> {
+    // Submit anything the scheduler still holds for this tensor's stream.
+    // Callers read the buffer on the same queue without a readback, and
+    // unsubmitted work would leave it zeroed (a black frame).
+    cube.client.flush().ok()?;
     let resource = cube
         .client
         .get_resource::<<WgpuRuntime as Runtime>::Server>(cube.handle.clone())
