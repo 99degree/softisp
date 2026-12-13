@@ -56,11 +56,13 @@ measurement; the next on-device run should confirm it from the
    (`IspController::scene_change`, computed in `controller_awb.rs`), which
    `BurnEngine` now copies into the tuned params instead of duplicating the
    comparison in the Burn decode. No new detector was added.
-2. **Asynchronous readback on a reader thread.** Submit the copy at the end
-   of the frame and parse it on a worker thread, applying the result with
-   `try_recv` at the start of a later frame. Removes the worker stall
-   entirely; costs one more frame of controller lag and a `Tensor` that must
-   be `Send`. Not implemented.
+2. **Asynchronous readback on a reader thread (landed).** The batched stats
+   tensor is parsed on a short-lived thread; the worker drains the result
+   channel non-blockingly at the start of a later frame (`stats_rx`,
+   `stats_inflight`). At most one readback is in flight, so a frame that
+   arrives while the previous one runs is skipped rather than queued. The
+   worker never blocks on the GPU sync; the controller applies the stats one
+   or more frames later.
 3. **Cut the stats GPU work.** If the wait is the stats branch itself (not
    the transfer), compute it on a downscaled image or fewer bins. That
    attacks the source; it changes the measurements' meaning and needs the
@@ -71,8 +73,8 @@ measurement; the next on-device run should confirm it from the
 5. **Keep the deferred design.** It already keeps the readback off the
    display path; there is no gain in moving it back.
 
-Recommendation: confirm the current cost on device first. If it is still
-large, do (2), then evaluate (3).
+Recommendation: confirm the cost on device. The worker stall is already
+removed by the reader thread; if the GPU time still matters, evaluate (3).
 
 ## 5. Can the rectifier help?
 

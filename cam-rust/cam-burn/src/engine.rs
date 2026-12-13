@@ -773,10 +773,19 @@ mod tests {
         assert!(!first_aux.stats_measured);
         assert!(first_aux.calibration_stats.is_none());
 
-        // The second frame resolves the first frame's stats before predict.
-        let second = engine.process(&params).expect("second frame");
-        let second_aux = second.aux.expect("aux");
-        assert!(second_aux.stats_measured);
+        // The readback runs on a reader thread, so the frame that observes it
+        // may be a few frames later; poll for up to a second.
+        let mut measured = None;
+        for _ in 0..1000 {
+            let next = engine.process(&params).expect("next frame");
+            let aux = next.aux.expect("aux");
+            if aux.stats_measured {
+                measured = Some(aux);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let second_aux = measured.expect("stats arrive within a second");
         assert!(second_aux.calibration_stats.is_some());
         assert!(second_aux.channel_means.is_some());
         assert!(second_aux.zone_stats.is_some());
