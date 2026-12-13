@@ -356,6 +356,12 @@
   and the Burn runtime pack reuses those constants. As in MNN, the display
   output is produced at runtime, so no model regeneration is required; the
   remaining open item is the true zero-copy import (options above).
+  **Progress (2026-12-13)**: `cubecl-wgpu` is now vendored under
+  `vendor/cubecl-wgpu` with the AHB device extension enabled when supported
+  (`[patch.crates-io]`), verified to build under both `burn-wgpu` and
+  `burn-vulkan`. Next: reach the output tensor's wgpu buffer through Burn's
+  `extension` feature (`Tensor::into_dispatch` + a `backend_extension`
+  trait), import the AHB as a `wgpu::Buffer`, and GPU-copy into it.
 - **TODO — burn_vulkan pipeline path (on-device)**: burn_vulkan exists
   only behind the build-time `burn-vulkan` feature
   (`ENGINE_NAME = "burn_vulkan"` in `anw/src/app.rs`); the shipped
