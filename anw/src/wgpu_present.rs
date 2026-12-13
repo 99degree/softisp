@@ -347,6 +347,12 @@ impl SurfacePresenter {
         }
         queue.submit(Some(encoder.finish()));
         queue.present(texture);
+        // The caller drops the source tensor as soon as this returns; wait for
+        // the render so cubecl cannot reuse its buffer mid-read (which showed
+        // as colour corruption and horizontal bands).
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| format!("waiting for the surface pass: {error}"))?;
         Ok(true)
     }
 }
