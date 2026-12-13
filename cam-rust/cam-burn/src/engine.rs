@@ -126,6 +126,13 @@ pub struct BurnEngine {
     wgpu: Option<(Device, burn_wgpu::WgpuSetup)>,
 }
 
+/// The wgpu runtime is process-wide: every `BurnEngine` shares one setup.
+/// Registering the same device twice fails with "Service already initialized".
+#[cfg(feature = "wgpu")]
+static WGPU_SETUP: std::sync::OnceLock<(Device, burn_wgpu::WgpuSetup)> = std::sync::OnceLock::new();
+#[cfg(feature = "wgpu")]
+static WGPU_INIT: Mutex<()> = Mutex::new(());
+
 impl BurnEngine {
     pub fn new(backend: BurnBackend) -> Self {
         Self {
@@ -166,14 +173,24 @@ impl BurnEngine {
         match self.backend {
             #[cfg(feature = "wgpu")]
             BurnBackend::Wgpu => {
-                if self.wgpu.is_none() {
-                    let (device, setup) =
-                        Device::wgpu_options().init_with_setup().map_err(|error| {
-                            to_isp_error(BurnEngineError::Backend(error.to_string()))
-                        })?;
-                    self.wgpu = Some((device, setup));
+                if let Some((device, setup)) = WGPU_SETUP.get() {
+                    self.wgpu = Some((device.clone(), setup.clone()));
+                    return Ok(device.clone());
                 }
-                Ok(self.wgpu.as_ref().expect("wgpu device set above").0.clone())
+                // Two workers build engines concurrently: serialise the first
+                // registration, then share it. Registering twice fails with
+                // "Service already initialized".
+                let _guard = WGPU_INIT.lock().unwrap_or_else(|error| error.into_inner());
+                if let Some((device, setup)) = WGPU_SETUP.get() {
+                    self.wgpu = Some((device.clone(), setup.clone()));
+                    return Ok(device.clone());
+                }
+                let (device, setup) = Device::wgpu_options()
+                    .init_with_setup()
+                    .map_err(|error| to_isp_error(BurnEngineError::Backend(error.to_string())))?;
+                let _ = WGPU_SETUP.set((device.clone(), setup.clone()));
+                self.wgpu = Some((device.clone(), setup));
+                Ok(device)
             }
             backend => Ok(backend.device()),
         }
