@@ -738,7 +738,6 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                                         log::warn!(
                                             "AHB output GPU window failed: {e}; using host copy"
                                         );
-                                        slot.mark_free();
                                         prepared = None;
                                     }
                                 }
@@ -947,6 +946,11 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                                                 "AHB GPU pack failed: {e}; dropping this frame"
                                             ),
                                         }
+                                    }
+                                }
+                                if !gpu_ahb_written {
+                                    if let Some(slot) = ahb_slot.as_ref() {
+                                        slot.mark_free();
                                     }
                                 }
                             }

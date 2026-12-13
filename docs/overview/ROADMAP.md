@@ -372,11 +372,22 @@
   to name it. That wiring is the next step.
   **Dead end found (2026-12-13)**: even with `burn/extension`, the `Cube`
   dispatch variant is `burn_fusion::Fusion<CubeBackend>` whenever
-  `burn-cubecl/fusion` is on (it is, pulled by other workspace deps), and
-  `FusionTensor` exposes no way to get its materialized inner tensor without a
-  readback. So the wgpu buffer cannot be reached through the public bridge;
-  doing this needs a `burn-fusion` patch as well. The attempted cam-burn
-  extraction was reverted (it did not compile for that reason).
+  `burn-cubecl/fusion` is on, and `FusionTensor` exposes no way to get its
+  materialized inner tensor without a readback. That was caused by
+  `burn-wgpu`'s default features pulling `fusion`; with `burn-wgpu`
+  `default-features = false` in cam-burn, `Cube` is the plain `CubeBackend`
+  and the bridge yields a real `CubeTensor` (`wgpu_output::wgpu_tensor_buffer`).
+  **Landed (2026-12-13)**: `BurnEngine` now owns the `WgpuSetup` (created once
+  via `Device::wgpu_options().init_with_setup()`), so the exact
+  `wgpu::Device`/`Queue` that owns the tensors is available to the app. For an
+  AHB output the engine stages the `[1,3,H,W]` display tensor instead of
+  reading it back; `anw` imports the output AHB as a `wgpu::Buffer` on that
+  device and runs one compute pass (`anw/src/wgpu_pack.rs`) that packs the RGB
+  planes into BGRA words **directly into the AHB**. No readback, no CPU blit,
+  no intermediate packed buffer: the display buffer is written once, by the
+  GPU, and the pass waits for completion before the AHB goes to the
+  presenter (no release fence needed). The CPU window stays as the fallback
+  when the AHB import is unavailable.
 - **TODO — burn_vulkan pipeline path (on-device)**: burn_vulkan exists
   only behind the build-time `burn-vulkan` feature
   (`ENGINE_NAME = "burn_vulkan"` in `anw/src/app.rs`); the shipped
