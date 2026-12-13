@@ -222,6 +222,26 @@ impl AhbView {
         )
     }
 
+    /// Close the CPU window before the AHB is presented by Path B.
+    ///
+    /// CPU writes to a locked AHB are not guaranteed visible to the
+    /// compositor until `AHardwareBuffer_unlock`, so Path B could otherwise
+    /// show a black or stale buffer. A GPU-written AHB is already unlocked
+    /// (the map is null) and this is a no-op.
+    pub(crate) fn end_cpu_write(&self) -> Result<(), String> {
+        if self.map.load(Ordering::Acquire).is_null() {
+            return Ok(());
+        }
+        let rc = unsafe {
+            sys::AHardwareBuffer_unlock(self.ahb as *mut sys::AHardwareBuffer, null_mut())
+        };
+        if rc != 0 {
+            return Err(format!("AHardwareBuffer_unlock(output) failed: rc={rc}"));
+        }
+        self.map.store(null_mut(), Ordering::Release);
+        Ok(())
+    }
+
     /// Raw `AHardwareBuffer*` backing this view, for `ASurfaceTransaction_setBuffer`
     /// (Path B presentation — no CPU blit).
     pub(crate) fn ahb_ptr(&self) -> *mut std::ffi::c_void {
