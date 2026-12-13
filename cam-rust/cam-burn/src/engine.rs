@@ -45,6 +45,22 @@ fn stats_stride_from_env() -> usize {
         .max(1)
 }
 
+/// Rapid-change tracking for the statistics cadence:
+/// `SOFTISP_BURN_STATS_TRACK_DELTA` is the relative channel-mean change that
+/// switches to per-frame measurement (default 0.15) and
+/// `SOFTISP_BURN_STATS_TRACK_HOLD` how many frames it holds (default 6).
+fn stats_tracking_from_env() -> (f32, usize) {
+    let delta = std::env::var("SOFTISP_BURN_STATS_TRACK_DELTA")
+        .ok()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .unwrap_or(0.15);
+    let hold = std::env::var("SOFTISP_BURN_STATS_TRACK_HOLD")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(6);
+    (delta.max(0.0), hold.max(1))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BurnBackend {
     Cpu,
@@ -564,6 +580,8 @@ impl IspEngine for BurnEngine {
         )?;
         let config = RectifierConfig { device };
         pipeline.set_stats_stride(stats_stride_from_env());
+        let (track_delta, track_hold) = stats_tracking_from_env();
+        pipeline.set_stats_tracking(track_delta, track_hold);
         self.pipeline = Some(pipeline);
         self.model = Some(IspRectifier::new(config));
         // A rebuilt model invalidates any cached rectifier prediction.

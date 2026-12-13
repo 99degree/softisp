@@ -49,6 +49,14 @@ measurement; the next on-device run should confirm it from the
    every frame). The graph still computes the stats branch; only the host
    transfer is skipped. Mirrors MNN's `stats_interval`. Quality cost: the 3A
    controller sees fewer measurements.
+   **Adaptive tracking (landed).** Skipping is only safe while the scene is
+   steady. After each readback the channel means are compared with the
+   previous ones; a relative change above `stats_track_delta` re-arms
+   per-frame measurement for `stats_track_hold` frames
+   (`stats_track_until`). While the trend keeps moving the window keeps
+   refreshing, so a rapid change is followed at full rate and the cadence
+   resumes once it settles. `ProcessParams::scene_change > 0` also forces a
+   measurement.
 2. **Asynchronous readback on a reader thread.** Submit the copy at the end
    of the frame and parse it on a worker thread, applying the result with
    `try_recv` at the start of a later frame. Removes the worker stall
@@ -73,8 +81,12 @@ large, do (2), then evaluate (3).
 # every frame (default)
 SOFTISP_BURN_STATS_STRIDE=1
 
-# read stats every 3rd frame
+# read stats every 3rd frame while the scene is steady
 SOFTISP_BURN_STATS_STRIDE=3
+
+# follow a rapid change for 6 frames once channel means move by 15%
+SOFTISP_BURN_STATS_TRACK_DELTA=0.15
+SOFTISP_BURN_STATS_TRACK_HOLD=6
 ```
 
 Watch `burn phases: stats X (deferred)` in the log, and compare with the
