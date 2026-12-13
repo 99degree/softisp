@@ -1141,11 +1141,23 @@ impl BurnPipeline {
     ) -> IspResult<PipelineOutput> {
         // Decode the display tensor first: it is the frame the presenter
         // needs, and it must not sit behind any statistics work in the queue.
-        let (data, float_data, width, height) = decode_rgb(
+        // When the caller mapped an output buffer (the locked AHB window), the
+        // u8 pack writes straight into it instead of allocating a host Vec.
+        let output_slice = params.output_buffer.and_then(|(ptr, len)| {
+            if ptr.is_null() || len == 0 {
+                None
+            } else {
+                // SAFETY: the caller owns and keeps `output_buffer` alive for
+                // the returned frame's lifetime (same contract as MNN).
+                Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+            }
+        });
+        let (data, float_data, width, height, written) = decode_rgb(
             rgb,
             params.output_format,
             self.rotate_mode,
             self.quantize_on_gpu,
+            output_slice,
         )?;
 
         // Shapes come from tensor metadata, which needs no GPU sync; capture
@@ -1183,8 +1195,9 @@ impl BurnPipeline {
                 layout,
             });
         }
-        let external = match params.output_buffer {
-            Some((ptr, len)) => {
+        let external = match (written, params.output_buffer) {
+            (Some(len), Some((ptr, _))) => Some(ExternalBuffer { ptr, len }),
+            (_, Some((ptr, len))) => {
                 if ptr.is_null() || len < data.len() {
                     return Err(IspError::Unsupported(format!(
                         "Burn output_buffer is {len} bytes (needs {})",
@@ -1201,7 +1214,7 @@ impl BurnPipeline {
                     len: data.len(),
                 })
             }
-            None => None,
+            (_, None) => None,
         };
 
         Ok(PipelineOutput {
@@ -1300,7 +1313,10 @@ fn parse_stats(pending: PendingStats) -> IspResult<PipelineStats> {
     })
 }
 
-type DecodedRgb = (Vec<u8>, Option<Vec<f32>>, usize, usize);
+/// Decoded display frame: host bytes (empty when written externally), optional
+/// float planes, width, height, and the bytes written into the caller's output
+/// buffer when one was supplied.
+type DecodedRgb = (Vec<u8>, Option<Vec<f32>>, usize, usize, Option<usize>);
 
 /// One orientation step, matching `RotateBlock`'s ONNX decomposition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1383,6 +1399,7 @@ fn decode_rgb(
     format: OutputFormat,
     rotate_mode: Option<i32>,
     quantize_on_gpu: bool,
+    out: Option<&mut [u8]>,
 ) -> IspResult<DecodedRgb> {
     let dims = tensor.dims().to_vec();
     if dims.len() != 4 || dims[0] != 1 || dims[1] != 3 {
@@ -1432,15 +1449,30 @@ fn decode_rgb(
             _ => (values[..plane * 3].to_vec(), height, width),
         };
         let plane = height * width;
-        let bytes = pack_u8(
-            format,
-            &values[..plane],
-            &values[plane..plane * 2],
-            &values[plane * 2..plane * 3],
-            width,
-            height,
-        );
-        return Ok((bytes, None, width, height));
+        let written = out.and_then(|buffer| {
+            pack_u8_into(
+                format,
+                &values[..plane],
+                &values[plane..plane * 2],
+                &values[plane * 2..plane * 3],
+                width,
+                height,
+                buffer,
+            )
+        });
+        let bytes = if written.is_some() {
+            Vec::new()
+        } else {
+            pack_u8(
+                format,
+                &values[..plane],
+                &values[plane..plane * 2],
+                &values[plane * 2..plane * 3],
+                width,
+                height,
+            )
+        };
+        return Ok((bytes, None, width, height, written));
     }
 
     let data = tensor.into_data();
@@ -1464,6 +1496,7 @@ fn decode_rgb(
     let b = &values[plane * 2..plane * 3];
     let mut bytes = Vec::new();
     let mut floats = None;
+    let mut written = None;
 
     match format {
         OutputFormat::FloatRgb => {
@@ -1521,10 +1554,88 @@ fn decode_rgb(
             let red = quantize(r);
             let green = quantize(g);
             let blue = quantize(b);
-            bytes = pack_u8(format, &red, &green, &blue, width, height);
+            written = out.and_then(|buffer| {
+                pack_u8_into(format, &red, &green, &blue, width, height, buffer)
+            });
+            bytes = if written.is_some() {
+                Vec::new()
+            } else {
+                pack_u8(format, &red, &green, &blue, width, height)
+            };
         }
     }
-    Ok((bytes, floats, width, height))
+    Ok((bytes, floats, width, height, written))
+}
+
+/// Bytes `pack_u8` writes for `format`; 0 for the float formats.
+fn packed_u8_len(format: OutputFormat, width: usize, height: usize) -> usize {
+    let plane = width * height;
+    match format {
+        OutputFormat::PackedRgb => (width / 2) * height * 4,
+        OutputFormat::Bgra | OutputFormat::Rgba | OutputFormat::Argb | OutputFormat::Abgr => {
+            plane * 4
+        }
+        OutputFormat::Rgb | OutputFormat::Bgr => plane * 3,
+        _ => 0,
+    }
+}
+
+/// Pack already-quantized u8 planes into a caller-owned buffer.
+///
+/// Returns the bytes written, or `None` when the format is not a u8 layout or
+/// `out` is too small. The locked output AHB is passed here so the display
+/// frame is written once, straight into the buffer the presenter reads.
+fn pack_u8_into(
+    format: OutputFormat,
+    r: &[u8],
+    g: &[u8],
+    b: &[u8],
+    width: usize,
+    height: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    let needed = packed_u8_len(format, width, height);
+    if needed == 0 || out.len() < needed {
+        return None;
+    }
+    let plane = width * height;
+    let mut offset = 0;
+    match format {
+        OutputFormat::PackedRgb => {
+            for row in 0..height {
+                for x in (0..width).step_by(2) {
+                    let even = row * width + x;
+                    let odd = if x + 1 < width { even + 1 } else { even };
+                    let word = (r[even] as u32) * 65_536 + (g[even] as u32) * 256 + b[odd] as u32;
+                    out[offset..offset + 4].copy_from_slice(&(word as i32).to_le_bytes());
+                    offset += 4;
+                }
+            }
+        }
+        OutputFormat::Bgra
+        | OutputFormat::Rgba
+        | OutputFormat::Argb
+        | OutputFormat::Abgr
+        | OutputFormat::Rgb
+        | OutputFormat::Bgr => {
+            for index in 0..plane {
+                let (red, green, blue) = (r[index], g[index], b[index]);
+                let pixel: &[u8] = match format {
+                    OutputFormat::Bgra => &[blue, green, red, 255],
+                    OutputFormat::Rgba => &[red, green, blue, 255],
+                    OutputFormat::Argb => &[255, red, green, blue],
+                    OutputFormat::Abgr => &[255, blue, green, red],
+                    OutputFormat::Rgb => &[red, green, blue],
+                    OutputFormat::Bgr => &[blue, green, red],
+                    _ => unreachable!("float formats handled above"),
+                };
+                out[offset..offset + pixel.len()].copy_from_slice(pixel);
+                offset += pixel.len();
+            }
+        }
+        _ => unreachable!("float formats handled above"),
+    }
+    Some(offset)
 }
 
 /// Pack already-quantized u8 planes into the host output layout. Shared by
@@ -1538,44 +1649,11 @@ fn pack_u8(
     width: usize,
     height: usize,
 ) -> Vec<u8> {
-    let plane = width * height;
-    let mut bytes = Vec::new();
-    match format {
-        OutputFormat::PackedRgb => {
-            bytes.reserve((width / 2) * height * 4);
-            for row in 0..height {
-                for x in (0..width).step_by(2) {
-                    let even = row * width + x;
-                    let odd = if x + 1 < width { even + 1 } else { even };
-                    let word = (r[even] as u32) * 65_536 + (g[even] as u32) * 256 + b[odd] as u32;
-                    bytes.extend_from_slice(&(word as i32).to_le_bytes());
-                }
-            }
-        }
-        OutputFormat::Bgra
-        | OutputFormat::Rgba
-        | OutputFormat::Argb
-        | OutputFormat::Abgr
-        | OutputFormat::Rgb
-        | OutputFormat::Bgr => {
-            let channels = format.channel_count();
-            bytes.reserve(plane * channels);
-            for index in 0..plane {
-                let (red, green, blue) = (r[index], g[index], b[index]);
-                match format {
-                    OutputFormat::Bgra => bytes.extend_from_slice(&[blue, green, red, 255]),
-                    OutputFormat::Rgba => bytes.extend_from_slice(&[red, green, blue, 255]),
-                    OutputFormat::Argb => bytes.extend_from_slice(&[255, red, green, blue]),
-                    OutputFormat::Abgr => bytes.extend_from_slice(&[255, blue, green, red]),
-                    OutputFormat::Rgb => bytes.extend_from_slice(&[red, green, blue]),
-                    OutputFormat::Bgr => bytes.extend_from_slice(&[blue, green, red]),
-                    _ => unreachable!("float formats handled above"),
-                }
-            }
-        }
-        _ => unreachable!("float formats handled above"),
+    let mut bytes = vec![0u8; packed_u8_len(format, width, height)];
+    match pack_u8_into(format, r, g, b, width, height, &mut bytes) {
+        Some(_) => bytes,
+        None => Vec::new(),
     }
-    bytes
 }
 
 fn f32_to_f16(value: f32) -> u16 {
@@ -1892,6 +1970,40 @@ mod tests {
     }
 
     #[test]
+    fn writes_display_frame_into_output_buffer() {
+        // With a mapped output buffer the u8 pack writes straight into it and
+        // returns no host Vec, so the presenter reads exactly the bytes the
+        // host path would have produced.
+        let raw = raw_frame();
+        let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+        params.sensor_max = 4095.0;
+        params.output_format = OutputFormat::Bgra;
+
+        let host_pipeline = build_pipeline(PipelineKind::Fused);
+        let host_controller = Mutex::new(IspController::new());
+        let host = host_pipeline
+            .run(&params, &IspParams::identity(), &host_controller)
+            .expect("host run");
+        let _ = host_pipeline.take_pending_stats().expect("stats");
+
+        let direct_pipeline = build_pipeline(PipelineKind::Fused);
+        let direct_controller = Mutex::new(IspController::new());
+        let mut buffer = vec![0u8; host.data.len()];
+        params.output_buffer = Some((buffer.as_mut_ptr(), buffer.len()));
+        let direct = direct_pipeline
+            .run(&params, &IspParams::identity(), &direct_controller)
+            .expect("direct run");
+        let _ = direct_pipeline.take_pending_stats().expect("stats");
+
+        assert!(direct.data.is_empty(), "host Vec must be empty");
+        assert_eq!(
+            direct.external.map(|external| external.len),
+            Some(host.data.len())
+        );
+        assert_eq!(buffer, host.data, "buffer bytes must match the host path");
+    }
+
+    #[test]
     fn input_buffer_unpacks_with_row_stride() {
         // A locked camera AHB is row-padded. The unpack must follow
         // `input_row_stride` instead of assuming the rows are packed, or every
@@ -2045,9 +2157,11 @@ mod tests {
         values[1] = 1.0;
         let tensor = Tensor::from_data(TensorData::new(values, [1, 3, 4, 4]), &device);
         for format in ALL_OUTPUT_FORMATS {
-            let (bytes, floats, width, height) = decode_rgb(tensor.clone(), format, None, false)
-                .unwrap_or_else(|error| panic!("{format:?}: {error}"));
+            let (bytes, floats, width, height, written) =
+                decode_rgb(tensor.clone(), format, None, false, None)
+                    .unwrap_or_else(|error| panic!("{format:?}: {error}"));
             assert_eq!((width, height), (4, 4));
+            assert_eq!(written, None);
             assert_eq!(bytes.len(), 4 * 4 * format.bytes_per_pixel());
             assert_eq!(
                 floats.is_some(),
@@ -2056,21 +2170,35 @@ mod tests {
             // The GPU-quantize path must be byte-identical to the f32 path
             // for every u8 format (here run on ndarray, same arithmetic).
             if !format.is_raw_output() || format == OutputFormat::PackedRgb {
-                let (gpu_bytes, gpu_floats, gw, gh) =
-                    decode_rgb(tensor.clone(), format, None, true)
+                let (gpu_bytes, gpu_floats, gw, gh, gpu_written) =
+                    decode_rgb(tensor.clone(), format, None, true, None)
                         .unwrap_or_else(|error| panic!("{format:?} gpu: {error}"));
                 assert_eq!((gw, gh), (width, height));
+                assert_eq!(gpu_written, None);
                 assert_eq!(gpu_bytes, bytes, "{format:?} gpu path differs");
                 assert!(gpu_floats.is_none());
+
+                // Writing into a caller buffer must produce exactly the same
+                // bytes with no host Vec allocated, for both decode paths.
+                for quantize in [false, true] {
+                    let mut out = vec![0u8; bytes.len()];
+                    let (direct, _, dw, dh, direct_written) =
+                        decode_rgb(tensor.clone(), format, None, quantize, Some(&mut out))
+                            .unwrap_or_else(|error| panic!("{format:?} direct: {error}"));
+                    assert_eq!((dw, dh), (width, height));
+                    assert_eq!(direct_written, Some(bytes.len()));
+                    assert!(direct.is_empty(), "{format:?}: host Vec must be empty");
+                    assert_eq!(out, bytes, "{format:?}: direct write differs");
+                }
             }
         }
         // Rotation commutes with quantization: rotating the u8 planes after
         // quantizing equals rotating f32 first, then quantizing.
         for mode in 1..=3 {
             let (cpu_bytes, ..) =
-                decode_rgb(tensor.clone(), OutputFormat::Bgra, Some(mode), false).unwrap();
+                decode_rgb(tensor.clone(), OutputFormat::Bgra, Some(mode), false, None).unwrap();
             let (gpu_bytes, ..) =
-                decode_rgb(tensor.clone(), OutputFormat::Bgra, Some(mode), true).unwrap();
+                decode_rgb(tensor.clone(), OutputFormat::Bgra, Some(mode), true, None).unwrap();
             assert_eq!(gpu_bytes, cpu_bytes, "rotate mode {mode}");
         }
     }
