@@ -127,8 +127,13 @@ Ordered by value per unit of risk.
   but not `VK_ANDROID_external_memory_android_hardware_buffer`, so the AHB
   import is unavailable there and the Burn path correctly falls back to the
   CPU window; the Adreno vendor ICD does export AHB but is ranked below.
-  Getting the GPU AHB path on this device means selecting the Adreno ICD (or
-  using the dma_buf route on Turnip).
+  **Measured (2026-12-13)**: importing the AHB through its dma-buf fd on
+  Turnip reports `fd types 0x0` from `vkGetMemoryFdPropertiesKHR` (buffer
+  needs `0x5`), i.e. Turnip cannot map this gralloc buffer at all. The
+  Adreno ICD that allocated it is the only importer, but cubecl needs
+  Vulkan 1.2 + buffer device address, which that ICD (1.1) lacks. So on this
+  device the GPU AHB write is blocked by the driver matrix, not by the
+  code; the CPU window + Path B presentation is the working path.
 - The pack pass reads a tensor whose layout is assumed contiguous NCHW. A
   non-contiguous model output would pack wrong pixels; the current graph ends
   in a contiguous tensor, but the assumption should be checked or enforced.
