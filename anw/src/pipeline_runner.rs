@@ -626,6 +626,8 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         // the same signal MNN raises through `external_data`.
         #[cfg(feature = "burn")]
         let mut burn_ahb_written = false;
+        // Whether this frame marked the output AHB slot busy.
+        let mut ahb_bound = false;
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
             prepared = None;
             (
@@ -703,6 +705,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                 // from overwriting pixels the surface may still be reading.
                 slot.wait_free();
                 slot.mark_busy();
+                ahb_bound = true;
                 #[cfg(feature = "burn-wgpu")]
                 if let Some(engine) = burn_wgpu_engine {
                     if let Some(setup) = engine.wgpu_setup() {
@@ -998,6 +1001,14 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         let gpu_pixels_in_ahb = burn_ahb_written;
         #[cfg(not(feature = "burn"))]
         let gpu_pixels_in_ahb = false;
+        // A bound slot is presented (and released by the presenter) only when
+        // the frame carries its handle. On an engine error nothing presents
+        // it, so release it here or the next frame waits forever.
+        if ahb_bound && !gpu_pixels_in_ahb {
+            if let Some(slot) = ahb_slot.as_ref() {
+                slot.mark_free();
+            }
+        }
 
         let done = Done {
             seq: s,
