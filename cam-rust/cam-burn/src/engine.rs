@@ -139,6 +139,11 @@ static WGPU_SETUP: std::sync::OnceLock<(Device, burn_wgpu::WgpuSetup)> = std::sy
 #[cfg(feature = "wgpu")]
 static WGPU_INIT: Mutex<()> = Mutex::new(());
 
+#[cfg(feature = "wgpu")]
+pub fn shared_wgpu_setup() -> Option<&'static burn_wgpu::WgpuSetup> {
+    WGPU_SETUP.get().map(|(_, setup)| setup)
+}
+
 impl BurnEngine {
     pub fn new(backend: BurnBackend) -> Self {
         Self {

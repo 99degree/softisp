@@ -14,6 +14,8 @@ pub(crate) mod pipeline_support;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_output;
 
+#[cfg(feature = "wgpu")]
+pub use engine::shared_wgpu_setup;
 pub use engine::{register_factories, BurnBackend, BurnEngine};
 pub use error::BurnEngineError;
 pub use features::{RectifierFeatures, HISTOGRAM_LEN, METADATA_LEN};
