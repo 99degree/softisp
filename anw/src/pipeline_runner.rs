@@ -637,6 +637,8 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         let mut burn_ahb_written = false;
         // Whether this frame marked the output AHB slot busy.
         let mut ahb_bound = false;
+        // Whether the AHB CPU window is open (CPU-written frame).
+        let mut cpu_window_open = false;
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
             prepared = None;
             (
@@ -862,6 +864,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                 if !gpu_ahb_used && (mnn.is_some() || burn_active) {
                     match slot.begin_worker_window() {
                         Ok(()) => {
+                            cpu_window_open = true;
                             let (binding, buf) = slot.buffers();
                             params.output_buffer = Some(buf);
                             params.output_ahb = Some(binding);
@@ -1107,6 +1110,17 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         // Inference is done: release the camera AHB before the frame is handed
         // to the presenter.
         drop(input_lock);
+
+        // CPU writes are only visible to the compositor after unlock; Path B
+        // presents the AHB, so close the window now (a GPU-written AHB is
+        // already unlocked and this is a no-op).
+        if cpu_window_open {
+            if let Some(slot) = ahb_slot.as_ref() {
+                if let Err(e) = slot.view().end_cpu_write() {
+                    log::warn!("AHB unlock before present failed: {e}");
+                }
+            }
+        }
 
         #[cfg(feature = "burn")]
         let gpu_pixels_in_ahb = burn_ahb_written;
