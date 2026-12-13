@@ -143,6 +143,7 @@ impl SurfacePresenter {
             alpha_mode: capabilities.alpha_modes[0],
             view_formats: Vec::new(),
         };
+        surface.configure(device, &config);
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("surface-pack"),
@@ -282,6 +283,14 @@ impl SurfacePresenter {
         let texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(device, &self.config);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(texture)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+                    _ => return Ok(false),
+                }
+            }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return Ok(false);
             }
@@ -361,25 +370,35 @@ pub(crate) fn present(
 ) -> Result<bool, String> {
     struct State {
         presenter: Option<SurfacePresenter>,
+        /// The window the presenter was built from. A recreated window has a
+        /// different pointer, and the old surface must not be used.
+        window: usize,
         failed: bool,
     }
     static STATE: std::sync::OnceLock<std::sync::Mutex<State>> = std::sync::OnceLock::new();
     let state = STATE.get_or_init(|| {
         std::sync::Mutex::new(State {
             presenter: None,
+            window: 0,
             failed: false,
         })
     });
     let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+    let window = cam_isp::native_window();
+    if window.is_null() {
+        // The activity has no window (yet, or any more): never touch a
+        // surface built from a dead one.
+        return Ok(false);
+    }
+    if state.window != window as usize {
+        state.presenter = None;
+        state.window = window as usize;
+        state.failed = false;
+    }
     if state.failed {
         return Ok(false);
     }
     if state.presenter.is_none() {
-        // The window may not exist yet at the first frame; retry until it does.
-        let window = cam_isp::native_window();
-        if window.is_null() {
-            return Ok(false);
-        }
         let Some(setup) = cam_burn::shared_wgpu_setup() else {
             return Ok(false);
         };
@@ -396,10 +415,7 @@ pub(crate) fn present(
     // Configure the swapchain at the window's real extent, not the ISP
     // output size: the shader letterboxes the (possibly rotated) frame into
     // it. Using the frame size here stretched non-matching aspect ratios.
-    let window = cam_isp::native_window();
-    if !window.is_null() {
-        presenter.resize(device, window_width(window), window_height(window));
-    }
+    presenter.resize(device, window_width(window), window_height(window));
     {
         // One line with the geometry the shader works from.
         static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
