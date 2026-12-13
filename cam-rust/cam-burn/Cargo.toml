@@ -15,6 +15,9 @@ log = { workspace = true }
 thiserror = { workspace = true }
 burn = { version = "0.22.1", default-features = false, features = ["std", "ndarray"] }
 burn-store = "0.22.1"
+burn-wgpu = { version = "0.22.1", optional = true, default-features = false }
+burn-dispatch = { version = "0.22.1", optional = true, default-features = false }
+cubecl = { version = "0.11.4", optional = true, default-features = false }
 
 [build-dependencies]
 burn-onnx = { version = "0.22.0", optional = true }
@@ -27,7 +30,7 @@ onnx-import = ["dep:burn-onnx", "dep:cam-isp"]
 # address; the Adreno ICD on the target device is Vulkan 1.1.
 vulkan = ["burn/vulkan"]
 # Portable wgpu/WGSL path: same GPU through wgpu without the native Vulkan
-# storage-buffer requirements. `burn/webgpu` pulls the wgpu runtime; the
-# device is created with `Device::wgpu` so wgpu picks the platform API
-# (Vulkan on Android) instead of the browser-only WebGPU pin.
-wgpu = ["burn/webgpu"]
+# storage-buffer requirements. `burn/wgpu` pulls the wgpu runtime (the device
+# is created with `Device::wgpu`, so wgpu picks the platform API - Vulkan on
+# Android - rather than the browser-only WebGPU pin that `burn/webgpu` adds).
+wgpu = ["burn/wgpu", "burn/extension", "dep:burn-wgpu", "dep:burn-dispatch", "dep:cubecl"]

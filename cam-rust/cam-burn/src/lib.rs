@@ -11,8 +11,12 @@ pub mod model;
 pub mod onnx_compat;
 mod pipeline;
 pub(crate) mod pipeline_support;
+#[cfg(feature = "wgpu")]
+pub mod wgpu_output;
 
 pub use engine::{register_factories, BurnBackend, BurnEngine};
 pub use error::BurnEngineError;
 pub use features::{RectifierFeatures, HISTOGRAM_LEN, METADATA_LEN};
 pub use model::{IspRectifier, RectifierConfig, RectifierOutput};
+#[cfg(feature = "wgpu")]
+pub use pipeline::GpuDisplay;

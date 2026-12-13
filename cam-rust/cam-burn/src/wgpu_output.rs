@@ -1,0 +1,40 @@
+//! Access to the wgpu buffer behind Burn's display tensor.
+//!
+//! Burn 0.22 erases the backend at the tensor type (`BridgeTensor` →
+//! `DispatchTensor`). The `extension` feature exposes that bridge, and this
+//! module walks it down to the `CubeTensor` so a caller can reach the real
+//! `wgpu::Buffer` without this crate leaking wgpu types.
+
+use burn::prelude::Tensor;
+use burn_dispatch::DispatchKindConversion;
+use burn_wgpu::{CubeTensor, WgpuRuntime};
+use cubecl::__private::Runtime;
+
+/// The wgpu buffer holding a tensor's pixels, with the byte range it uses.
+pub struct WgpuTensorBuffer {
+    /// A boxed `wgpu::Buffer` clone. The receiver owns it and must reclaim it
+    /// exactly once with `Box::from_raw(raw as *mut wgpu::Buffer)`.
+    pub raw: u64,
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// The wgpu buffer backing `tensor`, if it runs on the wgpu backend.
+pub fn wgpu_tensor_buffer(tensor: Tensor<4>) -> Option<WgpuTensorBuffer> {
+    let dispatch = tensor.into_dispatch();
+    let backend = <burn::tensor::DispatchTensor as DispatchKindConversion<
+        burn_dispatch::backends::Cube,
+    >>::try_into_backend(dispatch)
+    .ok()?;
+    let cube: CubeTensor = backend.float();
+    let resource = cube
+        .client
+        .get_resource::<<WgpuRuntime as Runtime>::Server>(cube.handle.clone())
+        .ok()?;
+    let resource = resource.resource();
+    Some(WgpuTensorBuffer {
+        raw: Box::into_raw(Box::new(resource.buffer.clone())) as u64,
+        offset: resource.offset,
+        size: resource.size,
+    })
+}

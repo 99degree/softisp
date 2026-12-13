@@ -506,6 +506,9 @@ pub(crate) struct BurnPipeline {
     /// [`Self::take_pending_stats`]) so the blocking GPU sync happens after
     /// the display frame was handed to the presenter.
     pending_stats: Mutex<Option<PendingStats>>,
+    /// Display tensor kept alive on the GPU for the caller's AHB pack pass.
+    #[cfg(feature = "wgpu")]
+    gpu_display: Mutex<Option<GpuDisplay>>,
     /// Timing of the last `run()`, split for `FramePhaseTimings`:
     /// context/upload prep, forward (GPU dispatch + small tensor uploads),
     /// decode (display readback + pixel conversion), and the deferred
@@ -631,6 +634,22 @@ struct PendingStats {
     layout: StatsLayout,
 }
 
+/// One decoded display frame: bytes, optional float data, width, height and
+/// the number of bytes written into a caller buffer (when one was supplied).
+type DecodedDisplay = (Vec<u8>, Option<Vec<f32>>, usize, usize, Option<usize>);
+
+/// A display tensor kept on the GPU until the caller's AHB pack pass reads it.
+///
+/// Holding the tensor keeps cubecl's allocation bound, so the pass can read
+/// the buffer without the pool reusing it.
+#[cfg(feature = "wgpu")]
+pub struct GpuDisplay {
+    _tensor: Tensor<4>,
+    pub buffer: crate::wgpu_output::WgpuTensorBuffer,
+    pub width: u32,
+    pub height: u32,
+}
+
 impl BurnPipeline {
     pub(crate) fn new(
         head: &dyn IspBlock,
@@ -683,6 +702,8 @@ impl BurnPipeline {
             rotate_mode,
             quantize_on_gpu,
             pending_stats: Mutex::new(None),
+            #[cfg(feature = "wgpu")]
+            gpu_display: Mutex::new(None),
             last_prep_ns: AtomicU64::new(0),
             last_forward_ns: AtomicU64::new(0),
             last_decode_ns: AtomicU64::new(0),
@@ -702,6 +723,7 @@ impl BurnPipeline {
                     .into(),
             ));
         }
+        #[cfg(not(feature = "wgpu"))]
         if params.output_ahb.is_some() && params.output_buffer.is_none() {
             return Err(IspError::Unsupported(
                 "Burn engine cannot write an AHardwareBuffer output without a mapped output_buffer"
@@ -958,7 +980,6 @@ impl BurnPipeline {
     }
 
     /// Read back and parse the statistics batched by the previous [`Self::run`].
-    ///
     /// Called at the start of the next frame, after that frame was presented,
     /// so the blocking GPU sync no longer sits on the display critical path.
     /// Returns `None` when nothing is pending (the first frame of a pipeline).
@@ -975,6 +996,41 @@ impl BurnPipeline {
         self.last_stats_ns
             .store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(stats)
+    }
+
+    /// Take the display tensor staged for the caller's AHB pack pass.
+    ///
+    /// The guard keeps the tensor's GPU allocation bound until it is dropped;
+    /// the caller must finish reading the buffer first.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn take_gpu_display(&self) -> Option<GpuDisplay> {
+        self.gpu_display
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    /// Stage the display tensor for the AHB pack pass instead of reading it back.
+    #[cfg(feature = "wgpu")]
+    fn stage_gpu_display(&self, tensor: Tensor<4>) -> IspResult<DecodedDisplay> {
+        let [_, _, height, width] = tensor.dims();
+        let buffer = crate::wgpu_output::wgpu_tensor_buffer(tensor.clone()).ok_or_else(|| {
+            IspError::Unsupported(
+                "Burn display tensor is not on the wgpu backend; cannot share it with the AHB output"
+                    .into(),
+            )
+        })?;
+        let mut slot = self
+            .gpu_display
+            .lock()
+            .map_err(|_| IspError::Config("Burn GPU display mutex poisoned".into()))?;
+        *slot = Some(GpuDisplay {
+            _tensor: tensor,
+            buffer,
+            width: width as u32,
+            height: height as u32,
+        });
+        Ok((Vec::new(), None, width, height, None))
     }
 
     fn context(
@@ -1152,13 +1208,32 @@ impl BurnPipeline {
                 Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
             }
         });
-        let (data, float_data, width, height, written) = decode_rgb(
-            rgb,
-            params.output_format,
-            self.rotate_mode,
-            self.quantize_on_gpu,
-            output_slice,
-        )?;
+        // GPU display handoff: the caller imported the output AHB on this
+        // device and asked for the raw display tensor instead of a readback.
+        // Keep the tensor alive (allocation bound) until its pack pass ran.
+        #[cfg(feature = "wgpu")]
+        let gpu_output = if params.output_ahb.is_some()
+            && params.output_buffer.is_none()
+            && params.output_format == OutputFormat::PackedRgb
+            && self.rotate_mode.is_none_or(|mode| mode == 0)
+        {
+            Some(self.stage_gpu_display(rgb.clone())?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "wgpu"))]
+        let gpu_output: Option<DecodedDisplay> = None;
+
+        let (data, float_data, width, height, written) = match gpu_output {
+            Some(output) => output,
+            None => decode_rgb(
+                rgb,
+                params.output_format,
+                self.rotate_mode,
+                self.quantize_on_gpu,
+                output_slice,
+            )?,
+        };
 
         // Shapes come from tensor metadata, which needs no GPU sync; capture
         // the layout before `cat` flattens it. The five stats tensors are

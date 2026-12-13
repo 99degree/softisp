@@ -288,6 +288,18 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         .is_some();
     #[cfg(not(feature = "burn"))]
     let burn_active = false;
+    // wgpu-backed Burn engine: its device can import the output AHB, so the
+    // display pack runs on the GPU straight into the buffer the presenter
+    // reads (no readback, no CPU blit).
+    #[cfg(feature = "burn-wgpu")]
+    let burn_wgpu_engine = engine
+        .as_any()
+        .downcast_ref::<cam_burn::BurnEngine>()
+        .filter(|engine| engine.wgpu_setup().is_some());
+    #[cfg(feature = "burn-wgpu")]
+    let mut gpu_ahb: Option<GpuAhbTarget> = None;
+    #[cfg(feature = "burn-wgpu")]
+    let mut gpu_ahb_disabled = false;
     #[cfg(feature = "direct_vulkan")]
     let direct = engine.as_any().downcast_ref::<DirectVulkanEngine>();
     #[cfg(feature = "direct_vulkan")]
@@ -604,6 +616,8 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         // Holds the camera AHB CPU mapping for exactly one inference. Dropping
         // it unlocks the buffer on every exit path.
         let mut input_lock: Option<CameraAhbLock> = None;
+        #[cfg(feature = "burn-wgpu")]
+        let mut gpu_ahb_written = false;
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
             prepared = None;
             (
@@ -674,13 +688,65 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                     params.input_ahb = Some(binding);
                 }
             }
+            let mut gpu_ahb_used = false;
             if let Some(slot) = ahb_slot.as_ref() {
                 // Wait only for this worker's presenter handoff; the other
                 // engine keeps running. Marking busy here prevents the GPU
                 // from overwriting pixels the surface may still be reading.
                 slot.wait_free();
                 slot.mark_busy();
-                if mnn.is_some() || burn_active {
+                #[cfg(feature = "burn-wgpu")]
+                if let Some(engine) = burn_wgpu_engine {
+                    if let Some(setup) = engine.wgpu_setup() {
+                        if !gpu_ahb_disabled {
+                            let (binding, _) = slot.buffers();
+                            let key = binding.ptr as usize;
+                            if gpu_ahb.as_ref().is_none_or(|target| target.ahb != key) {
+                                match unsafe {
+                                    crate::wgpu_ahb::import_ahb_buffer(
+                                        &setup.device,
+                                        binding.ptr as *mut ndk_sys::AHardwareBuffer,
+                                        binding.len as u64,
+                                    )
+                                } {
+                                    Ok(buffer) => {
+                                        gpu_ahb = Some(GpuAhbTarget {
+                                            ahb: key,
+                                            buffer,
+                                            pack: crate::wgpu_pack::PackPipeline::new(
+                                                &setup.device,
+                                            ),
+                                        });
+                                    }
+                                    Err(e) => {
+                                        gpu_ahb_disabled = true;
+                                        gpu_ahb = None;
+                                        log::warn!(
+                                            "AHB GPU import unavailable: {e}; using the CPU output window"
+                                        );
+                                    }
+                                }
+                            }
+                            if gpu_ahb.is_some() {
+                                match slot.begin_gpu_window() {
+                                    Ok(()) => {
+                                        let (binding, _) = slot.buffers();
+                                        params.output_ahb = Some(binding);
+                                        gpu_ahb_used = true;
+                                    }
+                                    Err(e) => {
+                                        log::warn!(
+                                            "AHB output GPU window failed: {e}; using host copy"
+                                        );
+                                        slot.mark_free();
+                                        prepared = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !gpu_ahb_used && (mnn.is_some() || burn_active) {
                     match slot.begin_worker_window() {
                         Ok(()) => {
                             let (binding, buf) = slot.buffers();
@@ -693,7 +759,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                             prepared = None;
                         }
                     }
-                } else {
+                } else if !gpu_ahb_used && !burn_active && mnn.is_none() {
                     match slot.begin_gpu_window() {
                         Ok(()) => {
                             let (binding, _) = slot.buffers();
@@ -850,6 +916,40 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                     let result = engine.process(&params);
                     match result {
                         Ok(out) => {
+                            #[cfg(feature = "burn-wgpu")]
+                            if let (Some(engine), Some(target)) =
+                                (burn_wgpu_engine, gpu_ahb.as_ref())
+                            {
+                                if gpu_ahb_used {
+                                    if let Some(display) = engine.take_gpu_display() {
+                                        let setup = engine
+                                            .wgpu_setup()
+                                            .expect("burn_wgpu_engine has a setup");
+                                        // SAFETY: `raw` is the boxed buffer clone
+                                        // handed over by cam-burn; the guard
+                                        // keeps the tensor allocation alive
+                                        // until it is dropped after the pack.
+                                        let src = unsafe {
+                                            *Box::from_raw(display.buffer.raw as *mut wgpu::Buffer)
+                                        };
+                                        match target.pack.pack(
+                                            &setup.device,
+                                            &setup.queue,
+                                            &src,
+                                            display.buffer.offset,
+                                            display.buffer.size,
+                                            &target.buffer,
+                                            display.width,
+                                            display.height,
+                                        ) {
+                                            Ok(()) => gpu_ahb_written = true,
+                                            Err(e) => log::warn!(
+                                                "AHB GPU pack failed: {e}; dropping this frame"
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
                             let kind = if config.float_output() {
                                 FrameKind::PlanarRgbF32
                             } else {
@@ -873,6 +973,11 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         // to the presenter.
         drop(input_lock);
 
+        #[cfg(feature = "burn-wgpu")]
+        let gpu_pixels_in_ahb = gpu_ahb_written;
+        #[cfg(not(feature = "burn-wgpu"))]
+        let gpu_pixels_in_ahb = false;
+
         let done = Done {
             seq: s,
             worker,
@@ -884,7 +989,11 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
             t_mnn_output_ns: 0,
             error,
             data,
-            ahb: None,
+            ahb: if gpu_pixels_in_ahb {
+                ahb_slot.as_ref().map(|slot| slot.view())
+            } else {
+                None
+            },
             width,
             height,
             kind,
@@ -907,8 +1016,16 @@ fn mnn_input_ahb_supported(format: u32) -> bool {
     format != AHARDWAREBUFFER_FORMAT_RAW16
 }
 
-/// CPU mapping of the camera AHB held for the duration of one inference.
-///
+/// The output AHB imported on the Burn device, plus the pack pass that fills it.
+#[cfg(feature = "burn-wgpu")]
+struct GpuAhbTarget {
+    /// Identity of the AHB this buffer was imported from.
+    ahb: usize,
+    buffer: wgpu::Buffer,
+    pack: crate::wgpu_pack::PackPipeline,
+}
+
+/// CPU mapping of the camera AHB held for the duration of one inference.///
 /// `Drop` unlocks the buffer, so the success, engine-error and early-continue
 /// paths all release it exactly once.
 struct CameraAhbLock {
