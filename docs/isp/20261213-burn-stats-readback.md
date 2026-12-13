@@ -81,12 +81,12 @@ neural controller: it runs every `rectifier_stride` frames on features built
 from `ProcessParams` and the 3A controller, and its output is cached between
 runs. Three places it could contribute:
 
-1. **As a change signal (cheap).** The delta between consecutive rectifier
-   outputs (CCM, WB, tone) is a semantic scene-change measure available
-   *before* the stats readback. It could supplement
-   `IspController::scene_change`. The controller signal already covers this
-   for the cost of three channel means, so only add it if cadence experiments
-   show missed transitions.
+1. **As a change signal (implemented).** The delta between consecutive
+   rectifier outputs (WB and CCM, `rectifier_change` in `engine.rs`) is a
+   semantic scene-change measure available *before* the stats readback. It is
+   folded into `ProcessParams::scene_change` (max with the controller's
+   channel-mean value), so a large neural-controller move forces a stats
+   measurement on the same frame. It costs a pass over 12 floats.
 2. **Consuming the stats on device (the real fit).** The stats tensors are
    already GPU tensors in the same graph. If the rectifier graph took them as
    inputs, the 3A update could stay on the GPU and only the small parameter
