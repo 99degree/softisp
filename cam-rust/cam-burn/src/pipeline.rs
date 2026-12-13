@@ -5,7 +5,7 @@
 //! plus BurnPack weights; `onnx-import` only regenerates them.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -514,6 +514,14 @@ pub(crate) struct BurnPipeline {
     /// branch; only the host readback is skipped.
     stats_stride: AtomicUsize,
     stats_frame: AtomicUsize,
+    /// Measure every frame until this frame index: set when the channel means
+    /// move faster than `stats_track_delta`, so a rapid scene change is
+    /// followed instead of being sampled every `stats_stride` frames.
+    stats_track_until: AtomicUsize,
+    stats_track_delta: AtomicU32,
+    stats_track_hold: AtomicUsize,
+    /// Channel means from the last readback, the trend baseline.
+    stats_prev: Mutex<Option<[f32; 3]>>,
     /// Timing of the last `run()`, split for `FramePhaseTimings`:
     /// context/upload prep, forward (GPU dispatch + small tensor uploads),
     /// decode (display readback + pixel conversion), and the deferred
@@ -711,6 +719,10 @@ impl BurnPipeline {
             gpu_display: Mutex::new(None),
             stats_stride: AtomicUsize::new(1),
             stats_frame: AtomicUsize::new(0),
+            stats_track_until: AtomicUsize::new(0),
+            stats_track_delta: AtomicU32::new(0.15f32.to_bits()),
+            stats_track_hold: AtomicUsize::new(6),
+            stats_prev: Mutex::new(None),
             last_prep_ns: AtomicU64::new(0),
             last_forward_ns: AtomicU64::new(0),
             last_decode_ns: AtomicU64::new(0),
@@ -991,6 +1003,14 @@ impl BurnPipeline {
         self.stats_stride.store(stride.max(1), Ordering::Relaxed);
     }
 
+    /// Tune rapid-change tracking: the relative channel-mean change that
+    /// switches to per-frame measurement, and how many frames it holds.
+    pub(crate) fn set_stats_tracking(&self, delta: f32, hold: usize) {
+        self.stats_track_delta
+            .store(delta.max(0.0).to_bits(), Ordering::Relaxed);
+        self.stats_track_hold.store(hold, Ordering::Relaxed);
+    }
+
     /// Read back and parse the statistics batched by the previous [`Self::run`].
     /// Called at the start of the next frame, after that frame was presented,
     /// so the blocking GPU sync no longer sits on the display critical path.
@@ -1005,6 +1025,25 @@ impl BurnPipeline {
             slot.take()
         };
         let stats = pending.map(parse_stats).transpose()?;
+        // Follow the trend: a channel mean that moves faster than the
+        // threshold re-arms per-frame measurement, so the cadence only skips
+        // while the scene is steady.
+        if let Some(means) = stats.as_ref().and_then(|stats| stats.channel_means) {
+            let delta = f32::from_bits(self.stats_track_delta.load(Ordering::Relaxed));
+            let hold = self.stats_track_hold.load(Ordering::Relaxed).max(1);
+            if let Ok(mut prev) = self.stats_prev.lock() {
+                if let Some(old) = *prev {
+                    let change = (0..3)
+                        .map(|i| (means[i] - old[i]).abs() / old[i].abs().max(1e-3))
+                        .fold(0.0f32, f32::max);
+                    if change > delta {
+                        let now = self.stats_frame.load(Ordering::Relaxed);
+                        self.stats_track_until.store(now + hold, Ordering::Relaxed);
+                    }
+                }
+                *prev = Some(means);
+            }
+        }
         self.last_stats_ns
             .store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(stats)
@@ -1263,7 +1302,9 @@ impl BurnPipeline {
         // computed them; only the transfer is skipped.
         let stride = self.stats_stride.load(Ordering::Relaxed).max(1);
         let frame_idx = self.stats_frame.fetch_add(1, Ordering::Relaxed);
-        if stride == 1 || frame_idx.is_multiple_of(stride) {
+        let tracking = frame_idx < self.stats_track_until.load(Ordering::Relaxed);
+        let forced = params.scene_change > 0.0;
+        if forced || tracking || stride == 1 || frame_idx.is_multiple_of(stride) {
             let layout = StatsLayout::new(&tensors, params.bayer_pattern);
             let mut parts = vec![
                 tensors.calibration.reshape([1, layout.cal_n]),
@@ -2448,6 +2489,33 @@ mod tests {
         pipeline
             .run(&params, &IspParams::identity(), &controller)
             .expect("third run");
+        assert!(pipeline.take_pending_stats().expect("readback").is_some());
+    }
+
+    #[test]
+    fn rapid_change_overrides_the_stats_cadence() {
+        let pipeline = build_pipeline(PipelineKind::Lite);
+        pipeline.set_stats_stride(100);
+        pipeline.set_stats_tracking(0.0, 3);
+        let raw = raw_frame();
+        let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+        params.sensor_max = 4095.0;
+        let controller = Mutex::new(IspController::new());
+        // A baseline the first readback cannot match: any non-zero means is a
+        // "rapid change", so the tracking window arms.
+        *pipeline.stats_prev.lock().unwrap() = Some([0.001, 0.001, 0.001]);
+
+        // Frame 0 is measured by the modulo cadence; its readback arms track.
+        pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("first run");
+        assert!(pipeline.take_pending_stats().expect("readback").is_some());
+
+        // Frame 1 would be skipped by the 100-frame cadence, but tracking
+        // measures it to follow the trend.
+        pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("second run");
         assert!(pipeline.take_pending_stats().expect("readback").is_some());
     }
 
