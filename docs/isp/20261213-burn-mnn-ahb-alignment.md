@@ -129,11 +129,17 @@ Ordered by value per unit of risk.
   CPU window; the Adreno vendor ICD does export AHB but is ranked below.
   **Measured (2026-12-13)**: importing the AHB through its dma-buf fd on
   Turnip reports `fd types 0x0` from `vkGetMemoryFdPropertiesKHR` (buffer
-  needs `0x5`), i.e. Turnip cannot map this gralloc buffer at all. The
-  Adreno ICD that allocated it is the only importer, but cubecl needs
-  Vulkan 1.2 + buffer device address, which that ICD (1.1) lacks. So on this
-  device the GPU AHB write is blocked by the driver matrix, not by the
-  code; the CPU window + Path B presentation is the working path.
+  needs `0x5`), i.e. Turnip cannot map this gralloc buffer through the fd.
+  **But the active driver advertises `fd=true dma_buf=false ahb=true`** -
+  `VK_ANDROID_external_memory_android_hardware_buffer` *is* supported; the
+  AHB import failed only because the wgpu device was created without that
+  extension enabled (stock wgpu-hal does not request it; the vendored
+  cubecl-wgpu patch that adds it applies to cubecl's native Vulkan backend,
+  i.e. `burn-vulkan`, not `burn-wgpu`). The AHB route is therefore open if
+  the wgpu device is created with the extension enabled - either through a
+  raw `VkDevice` + `Adapter::create_device_from_hal` (public in wgpu 30), or
+  by validating under `burn-vulkan` first. The CPU window + Path B remains
+  the working fallback until then.
 - The pack pass reads a tensor whose layout is assumed contiguous NCHW. A
   non-contiguous model output would pack wrong pixels; the current graph ends
   in a contiguous tensor, but the assumption should be checked or enforced.
