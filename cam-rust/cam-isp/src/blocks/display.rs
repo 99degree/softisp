@@ -573,14 +573,18 @@ impl IspBlock for DisplayBlock {
                         nodes.push(Proto::node("Identity", &[&cast_out], &[final_output], &[]));
                     }
                 } else {
-                    // Legacy per-pixel pack: Mul(255) -> Mul(weights [65536,256,1]) -> ReduceSum -> Cast(INT32)
-                    // Output: [1,1,H,W] INT32, each value = R*65536+G*256+B.
+                    // Per-pixel pack, matching the fused shader's ARGB8888
+                    // word: Mul(255) -> Mul(weights [65536,256,1]) ->
+                    // ReduceSum -> Cast(INT32) -> Add(0xFF000000).
+                    // Output: [1,1,H,W] INT32, little-endian bytes B,G,R,A.
                     let scale_255 = format!("{}/scale_255", ns);
                     let scaled = format!("{}/scaled", ns);
                     let pack_w = format!("{}/pack_w", ns);
                     let wweighted = format!("{}/wweighted", ns);
                     let rsum = format!("{}/rsum", ns);
                     let cast_out = format!("{}/cast", ns);
+                    let alpha = format!("{}/alpha", ns);
+                    let packed = format!("{}/packed", ns);
                     nodes.push(Proto::node("Mul", &[&prev, &scale_255], &[&scaled], &[]));
                     nodes.push(Proto::node("Mul", &[&scaled, &pack_w], &[&wweighted], &[]));
                     nodes.push(Proto::node(
@@ -598,8 +602,12 @@ impl IspBlock for DisplayBlock {
                         &[&cast_out],
                         &[Proto::attribute_int("to", 6)],
                     ));
-                    if &cast_out != final_output {
-                        nodes.push(Proto::node("Identity", &[&cast_out], &[final_output], &[]));
+                    // Alpha is added after the cast: 0xFF000000 does not fit
+                    // an i32 positive value, so doing it in f32 first would
+                    // lose the low bits of the colour.
+                    nodes.push(Proto::node("Add", &[&cast_out, &alpha], &[&packed], &[]));
+                    if &packed != final_output {
+                        nodes.push(Proto::node("Identity", &[&packed], &[final_output], &[]));
                     }
                 }
             }
@@ -625,6 +633,14 @@ impl IspBlock for DisplayBlock {
 
     fn initializers(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
+        // The per-pixel PackedRgb path adds the alpha byte after the INT32
+        // cast; a constant initializer avoids a per-frame upload.
+        if self.output_format == OutputFormat::PackedRgb && !self.can_pack_two_pixels() {
+            out.push(Proto::tensor_proto_int32_scalar(
+                &format!("{}/alpha", self.tensor_ns()),
+                (255u32 << 24) as i32,
+            ));
+        }
         // The Conv(1×1) permutation must be a constant: MNN's Vulkan backend
         // reads kernels from the operator, and zero-fills when they are absent
         // (see `conv_weights`). Baked here they also survive constant folding.
@@ -841,6 +857,18 @@ mod tests {
         // two-pixel pack is opt-in (`.with_pack_rgba(true)`).
         let primitive = DisplayBlock::new(640).with_output_format(OutputFormat::PackedRgb);
         assert_eq!(primitive.packed_output_width(640), 640);
+    }
+
+    #[test]
+    fn primitive_packed_rgb_adds_alpha_after_cast() {
+        // The ARGB8888 word needs alpha in bits 31:24, which does not fit a
+        // positive i32, so it is added after the f32→INT32 cast.
+        let block = DisplayBlock::new(640).with_output_format(OutputFormat::PackedRgb);
+        let nodes = block.nodes();
+        let ops: Vec<&str> = nodes.iter().map(|node| op_type(node)).collect();
+        assert!(ops.contains(&"Cast"), "{ops:?}");
+        assert!(ops.contains(&"Add"), "alpha must follow the cast: {ops:?}");
+        assert_eq!(block.initializers().len(), 1, "alpha initializer");
     }
 
     fn op_type(node: &[u8]) -> &str {
