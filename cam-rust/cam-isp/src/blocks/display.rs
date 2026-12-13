@@ -7,9 +7,10 @@
 //! Format → ONNX subgraph:
 //! - `FloatRgb`:  identity Mul(1.0) → `[1,3,H,W]` f32 RGB `[0,1]`
 //! - `FloatBgra`: Conv(1×1) BGR permutation + alpha=255 → `[1,4,H,W]` f32 BGRA `[0,255]`
-//! - `PackedRgb`: primitive path packs two pixels per INT32 word (`[1,1,H,W/2]`);
-//!   the fused `isp.display_uint32_bgra` path emits one BGRA uint32 per pixel
-//!   (`[1,1,H,W]`)
+//! - `PackedRgb`: one INT32 word per pixel (`[1,1,H,W]`, 4 bytes/pixel) by
+//!   default; `.with_pack_rgba(true)` opts the primitive path into the legacy
+//!   two-pixels-per-word pack (`[1,1,H,W/2]`). The fused
+//!   `isp.display_uint32_bgra` path always emits one BGRA uint32 per pixel.
 //! - `Bgra`:      same Conv as FloatBgra → `[1,4,H,W]` f32 BGRA `[0,255]`
 //! - `Rgba`:      Conv(1×1) identity permutation + alpha=255 → `[1,4,H,W]` f32 RGBA `[0,255]`
 //! - `Argb`:      Conv(1×1) alpha-first permutation → `[1,4,H,W]` f32 ARGB `[0,255]`
@@ -41,9 +42,11 @@ pub struct DisplayBlock {
     pub in_w: Option<i64>,
     /// Output pixel format — determines the ONNX subgraph (Conv, Mul, Cast, etc.).
     pub output_format: OutputFormat,
-    /// PackedRgb stores two RGBA pixels per INT32 word on the primitive path:
-    /// lower 16 bits = pixel0.R|G, upper 16 bits = pixel1.B|A. The fused
-    /// shader ignores this and writes one BGRA uint32 per pixel instead.
+    /// PackedRgb stores two RGBA pixels per INT32 word when explicitly enabled
+    /// on the primitive path: lower 16 bits = pixel0.R|G, upper 16 bits =
+    /// pixel1.B|A. The fused shader ignores this and writes one BGRA uint32 per
+    /// pixel instead, and that one-word-per-pixel layout is the canonical
+    /// `OutputFormat::PackedRgb` (4 bytes/pixel), so it is off by default.
     pub pack_two_pixels: bool,
     /// Optional float output tensor name for post-processing pipeline.
     /// When set, the block produces an additional `[1,3,H,W]` float32 tensor
@@ -68,7 +71,7 @@ impl DisplayBlock {
             in_h: None,
             in_w: None,
             output_format: OutputFormat::default(),
-            pack_two_pixels: true,
+            pack_two_pixels: false,
             postprocess_output: None,
             workgroup_size: (0, 0), // auto-tune
             opset_mode_override: None,
@@ -834,9 +837,10 @@ mod tests {
         fused.set_opset_mode(BlockOpsetMode::MnnIspMin);
         assert_eq!(fused.packed_output_width(640), 640);
 
-        // The primitive path still packs two pixels per INT32 word.
+        // The primitive path also declares one word per pixel by default; the
+        // two-pixel pack is opt-in (`.with_pack_rgba(true)`).
         let primitive = DisplayBlock::new(640).with_output_format(OutputFormat::PackedRgb);
-        assert_eq!(primitive.packed_output_width(640), 320);
+        assert_eq!(primitive.packed_output_width(640), 640);
     }
 
     fn op_type(node: &[u8]) -> &str {
