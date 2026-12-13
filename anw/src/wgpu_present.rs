@@ -290,7 +290,6 @@ impl SurfacePresenter {
         let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        sample_source(device, queue, src, offset);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("surface-pack"),
             layout: &self.layout,
@@ -417,51 +416,6 @@ pub(crate) fn present(
         }
     }
     presenter.present(device, queue, src, offset, size, width, height, rotate)
-}
-
-/// Diagnostic: log the first floats of the display tensor every 60th frame.
-fn sample_source(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, offset: u64) {
-    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    if !COUNT
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        .is_multiple_of(60)
-    {
-        return;
-    }
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("surface-pack-sample"),
-        size: 32,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("surface-pack-sample"),
-    });
-    encoder.copy_buffer_to_buffer(src, offset, &staging, 0, 32);
-    queue.submit(Some(encoder.finish()));
-    let slice = staging.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    match rx.recv() {
-        Ok(Ok(())) => match slice.get_mapped_range() {
-            Ok(data) => {
-                let values: Vec<f32> = data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect();
-                log::info!("surface pack source[0..8] = {values:?}");
-                drop(data);
-            }
-            Err(error) => log::warn!("surface pack source range unavailable: {error}"),
-        },
-        _ => log::warn!("surface pack source sample failed"),
-    }
-    staging.unmap();
 }
 
 fn window_width(window: *mut std::ffi::c_void) -> u32 {

@@ -382,8 +382,16 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         // mapping, which does not observe the GPU's writes, so a frame staged
         // into an AHB would present black. Direct Vulkan writes its own AHB
         // and is unaffected.
+        // The surface path presents the window swapchain directly, so it
+        // needs no AHB slot at all (a bound AHB would force the host output
+        // path and starve the surface).
+        #[cfg(feature = "burn-wgpu")]
+        let surface_frame = burn_wgpu_engine.is_some() && crate::wgpu_present::enabled();
+        #[cfg(not(feature = "burn-wgpu"))]
+        let surface_frame = false;
         let ahb_wanted = ahb_output::output_ahb_enabled()
             && uses_ahb
+            && !surface_frame
             && (mnn.is_none() || ahb_present.load(Ordering::Acquire));
         if ahb_wanted != ahb_wanted_last {
             // A prepared frame captured the previous binding mode; reusing it
