@@ -63,6 +63,7 @@ fn time_chain(tag: &str, w: u32, h: u32, extra: Vec<Box<dyn IspBlock>>) {
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: w,

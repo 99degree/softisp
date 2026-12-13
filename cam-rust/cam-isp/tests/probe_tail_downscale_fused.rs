@@ -70,6 +70,7 @@ fn render(fused: bool) -> Option<(Vec<f32>, f64, usize, usize)> {
         width: W * 2,
         height: H * 2,
         stride_width: W * 2,
+        input_row_stride: (W * 2) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: W * 2,

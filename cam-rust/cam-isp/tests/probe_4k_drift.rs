@@ -58,6 +58,7 @@ fn measure(label: &str, stats: bool, w: u32, h: u32, frames: usize) -> Option<f6
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &raw,
         sensor_max: 1023.0,
         target_width: w,

@@ -58,6 +58,7 @@ fn measure(tag: &str, w: u32, h: u32, with_aux: bool) {
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: w,

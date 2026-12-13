@@ -59,6 +59,7 @@ fn render(stages: FuseStages) -> Result<Frame, String> {
         width: W,
         height: H,
         stride_width: W,
+        input_row_stride: (W) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: W,

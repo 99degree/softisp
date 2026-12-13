@@ -44,6 +44,7 @@ fn run_case(ds: (u32, u32)) -> Result<(u32, u32, usize), String> {
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: w,

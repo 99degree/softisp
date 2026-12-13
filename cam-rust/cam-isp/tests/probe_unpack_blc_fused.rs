@@ -109,6 +109,7 @@ fn unpack_blc_computes_the_quad() {
         width: W,
         height: H,
         stride_width: W,
+        input_row_stride: (W) * 2,
         buf: &buf,
         sensor_max: SENSOR_MAX,
         target_width: W,

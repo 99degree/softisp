@@ -54,6 +54,7 @@ fn measure(label: &str, mut p: PipelineProfile, w: u32, h: u32, frames: usize) -
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &raw,
         sensor_max: 1023.0,
         target_width: w,

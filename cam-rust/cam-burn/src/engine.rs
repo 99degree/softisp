@@ -280,6 +280,7 @@ impl BurnEngine {
             width: params.width,
             height: params.height,
             stride_width: params.stride_width,
+            input_row_stride: params.input_row_stride,
             buf: params.buf,
             sensor_max: params.sensor_max,
             target_width: params.target_width,

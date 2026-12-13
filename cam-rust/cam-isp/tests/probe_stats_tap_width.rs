@@ -76,6 +76,7 @@ fn tap(tag: &str, after_cfa: bool) -> Option<(f32, f32, f32)> {
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: w,

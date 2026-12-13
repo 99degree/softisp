@@ -214,6 +214,7 @@ impl PipelineManager {
             width,
             height,
             stride_width: width,
+            input_row_stride: (width) * 2,
             buf: raw_data,
             sensor_max,
             target_width: self.target_width,

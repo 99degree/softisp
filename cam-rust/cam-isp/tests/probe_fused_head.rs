@@ -64,6 +64,7 @@ fn params(buf: &[u8]) -> ProcessParams<'_> {
         width: W,
         height: H,
         stride_width: W,
+        input_row_stride: (W) * 2,
         buf,
         sensor_max: SENSOR_MAX,
         target_width: W,

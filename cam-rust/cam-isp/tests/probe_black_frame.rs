@@ -42,6 +42,7 @@ fn render(sensor_max: f32, sample: u16) -> Result<Vec<u8>, String> {
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &buf,
         sensor_max,
         target_width: w,

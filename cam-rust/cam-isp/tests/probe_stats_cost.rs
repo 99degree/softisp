@@ -44,6 +44,7 @@ fn render(stats_max: u32) -> Option<Out> {
         width: W,
         height: H,
         stride_width: W,
+        input_row_stride: (W) * 2,
         buf: &raw,
         sensor_max: 1023.0,
         target_width: W,

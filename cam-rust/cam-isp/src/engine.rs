@@ -156,6 +156,12 @@ pub struct ProcessParams<'a> {
     pub width: u32,
     pub height: u32,
     pub stride_width: u32,
+    /// Row stride in bytes of the input plane. Defaults to `width * 2`
+    /// (packed RAW16). Set this when `input_buffer` points at a padded mapping
+    /// (for example a locked camera `AHardwareBuffer`) so the unpack copies
+    /// row by row from `ptr + y * input_row_stride` instead of assuming the
+    /// rows are packed.
+    pub input_row_stride: u32,
     pub buf: &'a [u8],
     pub sensor_max: f32,
     pub target_width: u32,
@@ -231,6 +237,7 @@ impl<'a> ProcessParams<'a> {
             width,
             height,
             stride_width: width,
+            input_row_stride: width.saturating_mul(2),
             buf,
             isp_params: None,
             sensor_max: 1023.0,
