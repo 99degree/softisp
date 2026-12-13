@@ -318,25 +318,42 @@ pub(crate) fn present(
     width: u32,
     height: u32,
 ) -> Result<bool, String> {
-    static PRESENTER: std::sync::OnceLock<Option<std::sync::Mutex<SurfacePresenter>>> =
-        std::sync::OnceLock::new();
-    let presenter = PRESENTER.get_or_init(|| {
-        let setup = cam_burn::shared_wgpu_setup()?;
-        let window = cam_isp::native_window();
-        match SurfacePresenter::new(&setup.instance, &setup.adapter, &setup.device, window) {
-            Ok(presenter) => Some(std::sync::Mutex::new(presenter)),
-            Err(error) => {
-                log::warn!("Burn surface presentation unavailable: {error}");
-                None
-            }
-        }
+    struct State {
+        presenter: Option<SurfacePresenter>,
+        failed: bool,
+    }
+    static STATE: std::sync::OnceLock<std::sync::Mutex<State>> = std::sync::OnceLock::new();
+    let state = STATE.get_or_init(|| {
+        std::sync::Mutex::new(State {
+            presenter: None,
+            failed: false,
+        })
     });
-    let Some(presenter) = presenter else {
-        return Ok(false);
-    };
-    let mut presenter = presenter
+    let mut state = state
         .lock()
         .map_err(|_| "surface presenter mutex poisoned".to_string())?;
+    if state.failed {
+        return Ok(false);
+    }
+    if state.presenter.is_none() {
+        // The window may not exist yet at the first frame; retry until it does.
+        let window = cam_isp::native_window();
+        if window.is_null() {
+            return Ok(false);
+        }
+        let Some(setup) = cam_burn::shared_wgpu_setup() else {
+            return Ok(false);
+        };
+        match SurfacePresenter::new(&setup.instance, &setup.adapter, &setup.device, window) {
+            Ok(presenter) => state.presenter = Some(presenter),
+            Err(error) => {
+                log::warn!("Burn surface presentation unavailable: {error}");
+                state.failed = true;
+                return Ok(false);
+            }
+        }
+    }
+    let presenter = state.presenter.as_mut().expect("presenter set above");
     presenter.resize(device, width, height);
     presenter.present(device, queue, src, offset, size, width, height)
 }
