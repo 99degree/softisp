@@ -18,6 +18,9 @@ log = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = { workspace = true }
+# AHardwareBuffer → Vulkan buffer import for the zero-copy output path.
+ash = "0.38"
+wgpu = { version = "30", default-features = false }
 
 [lib]
 name = "softisp"

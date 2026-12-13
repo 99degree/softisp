@@ -25,6 +25,7 @@ pub mod pipeline_runner;
 pub mod presentation;
 pub mod proximity;
 pub mod storage;
+pub mod wgpu_ahb;
 
 pub(crate) mod app;
 
