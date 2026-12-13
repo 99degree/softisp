@@ -98,7 +98,13 @@ pub struct BurnEngine {
     backend: BurnBackend,
     pipeline: Option<BurnPipeline>,
     controller: Arc<Mutex<IspController>>,
-    model: Option<IspRectifier>,
+    model: Option<Arc<IspRectifier>>,
+    /// Background rectifier: feature vectors go out, predictions come back.
+    /// The thread keeps the pipeline worker from waiting on the neural
+    /// controller's synchronous GPU readback.
+    rectifier_jobs: Option<std::sync::mpsc::Sender<RectifierFeatures>>,
+    rectifier_results: Mutex<Option<std::sync::mpsc::Receiver<RectifierOutput>>>,
+    rectifier_busy: Arc<std::sync::atomic::AtomicBool>,
     loaded: bool,
     /// Whether this engine feeds the shared 3A controller.
     ///
@@ -148,6 +154,9 @@ impl BurnEngine {
             rectifier_frame: AtomicUsize::new(0),
             cached_rectifier: Mutex::new(None),
             rectifier_change: AtomicU32::new(0),
+            rectifier_jobs: None,
+            rectifier_results: Mutex::new(None),
+            rectifier_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "wgpu")]
             wgpu: None,
         }
@@ -224,7 +233,27 @@ impl BurnEngine {
             .lock()
             .map_err(|_| IspError::Config("Burn controller mutex poisoned".into()))?;
 
-        // Cadence: run the expensive features+infer only every stride-th
+        // Apply a prediction that finished on the background thread. The
+        // change signal is computed here, where both values are known.
+        let completed = self
+            .rectifier_results
+            .lock()
+            .ok()
+            .and_then(|results| results.as_ref().and_then(|rx| rx.try_recv().ok()));
+        if let Some(output) = completed {
+            let mut cached = self
+                .cached_rectifier
+                .lock()
+                .map_err(|_| IspError::Config("Burn rectifier cache poisoned".into()))?;
+            let change = cached
+                .as_ref()
+                .map_or(0.0, |old| rectifier_change(old, &output));
+            self.rectifier_change
+                .store(change.to_bits(), Ordering::Relaxed);
+            *cached = Some(output);
+        }
+
+        // Cadence: submit the expensive features+infer only every stride-th
         // frame (and always the first), reusing the cached raw output in
         // between. The gatekeepers at the bottom still run every frame.
         let stride = self.rectifier_stride.load(Ordering::Relaxed).max(1);
@@ -233,9 +262,35 @@ impl BurnEngine {
             .cached_rectifier
             .lock()
             .map_err(|_| IspError::Config("Burn rectifier cache poisoned".into()))?;
-        let run_infer = stride == 1 || frame_idx.is_multiple_of(stride) || cached.is_none();
+        let run_infer = stride == 1 || frame_idx.is_multiple_of(stride);
 
-        let raw = if run_infer {
+        // A cached prediction exists and the cadence allows a fresh one: hand
+        // it to the background thread instead of running it here.
+        if run_infer
+            && cached.is_some()
+            && !self.rectifier_busy.load(Ordering::Acquire)
+            && !self.rectifier_busy.swap(true, Ordering::AcqRel)
+        {
+            if let Some(jobs) = self.rectifier_jobs.as_ref() {
+                let features_started = Instant::now();
+                let features = RectifierFeatures::from_frame(params, &controller);
+                self.predict_features_ns.store(
+                    features_started.elapsed().as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
+                if jobs.send(features).is_err() {
+                    self.rectifier_busy.store(false, Ordering::Release);
+                }
+            }
+        }
+
+        let raw = if let Some(cached) = cached {
+            // The background thread carries the neural work; this frame uses
+            // the last completed prediction.
+            self.predict_infer_ns.store(0, Ordering::Relaxed);
+            cached
+        } else {
+            // First frame: nothing to reuse, so run it inline once.
             let model = self
                 .model
                 .as_ref()
@@ -250,27 +305,12 @@ impl BurnEngine {
             let output = model.infer(&features).map_err(to_isp_error)?;
             self.predict_infer_ns
                 .store(infer_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            // The neural controller's own movement is a scene-change signal
-            // known before the stats readback; keep it for the cadence.
-            let change = cached
-                .as_ref()
-                .map_or(0.0, |old| rectifier_change(old, &output));
-            self.rectifier_change
-                .store(change.to_bits(), Ordering::Relaxed);
             *self
                 .cached_rectifier
                 .lock()
                 .map_err(|_| IspError::Config("Burn rectifier cache poisoned".into()))? =
                 Some(output);
             output
-        } else {
-            // Non-infer frame: skip both feature extraction and the GPU
-            // rectifier; reuse the last raw prediction.
-            self.predict_features_ns.store(0, Ordering::Relaxed);
-            self.predict_infer_ns.store(0, Ordering::Relaxed);
-            // No fresh prediction: do not let an old change force measurements.
-            self.rectifier_change.store(0, Ordering::Relaxed);
-            cached.expect("rectifier cadence cache present when run_infer is false")
         };
 
         // Last gatekeeper (every frame, fresh CCT): the neural CCM must pass
@@ -478,7 +518,7 @@ impl BurnEngine {
             let rp = self
                 .model
                 .as_ref()
-                .map(IspRectifier::phase_ns)
+                .map(|model| model.phase_ns())
                 .unwrap_or([0; 4]);
             log::info!(
                 "burn phases: stats {:.1} (deferred) | predict {:.1} ms [features {:.1} + rectifier {:.1} \
@@ -603,7 +643,35 @@ impl IspEngine for BurnEngine {
         let config = RectifierConfig { device };
         pipeline.set_stats_stride(stats_stride_from_env());
         self.pipeline = Some(pipeline);
-        self.model = Some(IspRectifier::new(config));
+        // The neural controller runs on its own thread: `infer` ends in a
+        // synchronous GPU readback, which would otherwise stall this worker
+        // between the frame's upload and forward.
+        let model = Arc::new(IspRectifier::new(config));
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<RectifierFeatures>();
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<RectifierOutput>();
+        let worker_model = Arc::clone(&model);
+        let worker_busy = Arc::clone(&self.rectifier_busy);
+        std::thread::Builder::new()
+            .name("burn-rectifier".into())
+            .spawn(move || {
+                while let Ok(features) = job_rx.recv() {
+                    match worker_model.infer(&features) {
+                        Ok(output) => {
+                            let _ = out_tx.send(output);
+                        }
+                        Err(error) => log::warn!("rectifier inference failed: {error}"),
+                    }
+                    worker_busy.store(false, Ordering::Release);
+                }
+            })
+            .map_err(|error| IspError::Config(format!("spawn rectifier thread: {error}")))?;
+        self.rectifier_jobs = Some(job_tx);
+        *self
+            .rectifier_results
+            .lock()
+            .map_err(|_| IspError::Config("Burn rectifier results mutex poisoned".into()))? =
+            Some(out_rx);
+        self.model = Some(model);
         // A rebuilt model invalidates any cached rectifier prediction.
         *self
             .cached_rectifier
