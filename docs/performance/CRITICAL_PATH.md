@@ -34,19 +34,27 @@ On the **wgpu** backend the order flips:
 4. **predict** 26 ms
 5. **capture/present** ~10 ms each
 
+These numbers predate `9a633233` (`perf(burn): defer stats readback until
+after the frame is presented`). The batched stats tensor is now kept pending
+and resolved at the start of the next frame, so the 287 ms stats sync is no
+longer on the display critical path (the controller still sees every frame,
+one frame late). The frame readback (~187 ms) remains, because the output is
+still presented through a CPU blit.
+
 Frame time p50 dropped from ~2080 ms to ~798 ms (2.6x) and throughput is
-~2.5 fps with two workers. `forward` fell 9x, but the synchronous GPU→CPU
-readbacks now cost more than the graph itself: the wgpu `forward` timer only
+~2.5 fps with two workers. `forward` fell 9x, but the GPU→CPU readback of the
+frame still costs more than the graph itself: the wgpu `forward` timer only
 covers command submission, so the GPU execution wait shows up in `decode`
 (the first `.into_data()` blocks until the graph finishes).
 
 ## Why it is not fast yet
 
-- **Readback is the new critical path.** Every frame reads back the display
-  tensor plus five statistics tensors (calibration, zone, channel, tone,
-  histogram) with blocking copies. `stats` alone is 260-300 ms per frame, more
-  than the whole GPU forward. Batch the stats into one readback (or read them
-  every N frames) and this collapses.
+- **The frame readback is still on the path.** The five statistics tensors
+  (calibration, zone, channel, tone, histogram) are already batched into one
+  transfer, and `9a633233` moved that transfer off the display path. What
+  remains is the display tensor readback (~187 ms): the presenter needs host
+  pixels because the device has no `ASurfaceControl_*`. Zero-copy output (or a
+  GPU-side quantize that writes the display buffer directly) removes it.
 - **Upload is still host staging.** Both workers log
   `input_ahb=false dma_buf=false direct=false mnn=false`, so every RAW frame is
   copied to host and uploaded (~144 ms on wgpu). The AHB import path is blocked
@@ -67,14 +75,12 @@ covers command submission, so the GPU execution wait shows up in `decode`
 
 ## Recommended order of work
 
-1. Cut the synchronous stats readbacks: one batched readback per frame, or a
-   stats cadence (the controller does not need every statistic every frame).
-2. Zero-copy input: AHB import for the Burn/wgpu path (needs a wgpu-core
+1. Zero-copy input: AHB import for the Burn/wgpu path (needs a wgpu-core
    import path) to remove the 144 ms host upload.
-3. Zero-copy output when the device exports `ASurfaceControl_*`; otherwise
+2. Zero-copy output when the device exports `ASurfaceControl_*`; otherwise
    keep the GPU-side u8 quantize before the display readback.
-4. Fix the no-window lifecycle: stop the workers (or back off to an event wait)
+3. Fix the no-window lifecycle: stop the workers (or back off to an event wait)
    on `ERROR_CAMERA_DEVICE`, and reopen the camera on window regain instead of
    polling forever.
-5. Only then tune graph-level work (one worker vs two, histogram bin count,
+4. Only then tune graph-level work (one worker vs two, histogram bin count,
    stats downscale factor).
