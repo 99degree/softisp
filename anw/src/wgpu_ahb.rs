@@ -107,9 +107,30 @@ pub(crate) unsafe fn import_ahb_buffer(
             .map_err(|error| format!("vkCreateBuffer(dma-buf): {error:?}"))?;
         let requirements = raw_device.get_buffer_memory_requirements(raw_buffer);
         let memory_props = raw_instance.get_physical_device_memory_properties(raw_physical);
+        // The fd decides which memory types it can live in; intersecting with
+        // the buffer's requirements is the only valid choice (guessing a
+        // DEVICE_LOCAL type made vkAllocateMemory return
+        // ERROR_INVALID_EXTERNAL_HANDLE).
+        let fd_device = ash::khr::external_memory_fd::Device::new(raw_instance, raw_device);
+        let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+        if let Err(error) = fd_device.get_memory_fd_properties(
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+            fd,
+            &mut fd_props,
+        ) {
+            raw_device.destroy_buffer(raw_buffer, None);
+            return Err(format!("vkGetMemoryFdPropertiesKHR: {error:?}"));
+        }
+        let compatible = requirements.memory_type_bits & fd_props.memory_type_bits;
+        log::info!(
+            "AHB dma-buf: fd {fd} buffer types {:#x}, fd types {:#x}, compatible {:#x}",
+            requirements.memory_type_bits,
+            fd_props.memory_type_bits,
+            compatible
+        );
         let mut type_index = None;
         for index in 0..memory_props.memory_type_count {
-            if requirements.memory_type_bits & (1 << index) == 0 {
+            if compatible & (1 << index) == 0 {
                 continue;
             }
             let flags = memory_props.memory_types[index as usize].property_flags;
@@ -119,7 +140,10 @@ pub(crate) unsafe fn import_ahb_buffer(
         }
         let Some(type_index) = type_index else {
             raw_device.destroy_buffer(raw_buffer, None);
-            return Err("no memory type for the AHB dma-buf".into());
+            return Err(format!(
+                "no memory type for the AHB dma-buf: buffer needs {:#x}, fd offers {:#x}",
+                requirements.memory_type_bits, fd_props.memory_type_bits
+            ));
         };
         let mut import = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
