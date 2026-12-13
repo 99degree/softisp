@@ -1,0 +1,352 @@
+//! Present Burn's display tensor through a wgpu surface on the app window.
+//!
+//! The AHB route needs the Vulkan AHB extension enabled on the device (and
+//! Path B needs buffer rotation). A surface avoids both: the presentation
+//! engine owns the swapchain images and we render the packed frame straight
+//! into the image it hands us, so the compositor reads what the GPU wrote.
+//!
+//! The surface is created where the `ANativeWindow` lives and is `Send +
+//! Sync`, so the render itself can run on a worker.
+
+use std::num::NonZeroU64;
+use std::ptr::NonNull;
+
+use wgpu::rwh::{AndroidNdkWindowHandle, RawWindowHandle};
+
+/// Uniform: display size plus the letterbox transform computed on the host.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Dims {
+    display: [u32; 2],
+    scale: f32,
+    off_x: f32,
+    off_y: f32,
+    _pad: f32,
+}
+
+const SHADER: &str = r#"
+struct Dims {
+    display: vec2<u32>,
+    scale: f32,
+    off_x: f32,
+    off_y: f32,
+    _pad: f32,
+};
+@group(0) @binding(0) var<storage, read> rgb: array<f32>;
+@group(0) @binding(1) var<uniform> dims: Dims;
+
+@vertex
+fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    // Fullscreen triangle.
+    let x = f32(i32(index) - 1) * 2.0;
+    let y = f32(i32(index & 1u)) * 4.0 - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let black = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    let p = pos.xy - vec2<f32>(dims.off_x, dims.off_y);
+    if (p.x < 0.0 || p.y < 0.0) {
+        return black;
+    }
+    let sx = u32(p.x / dims.scale);
+    let sy = u32(p.y / dims.scale);
+    if (sx >= dims.display.x || sy >= dims.display.y) {
+        return black;
+    }
+    let index = sy * dims.display.x + sx;
+    let n = dims.display.x * dims.display.y;
+    let r = clamp(rgb[index], 0.0, 1.0);
+    let g = clamp(rgb[n + index], 0.0, 1.0);
+    let b = clamp(rgb[2u * n + index], 0.0, 1.0);
+    return vec4<f32>(r, g, b, 1.0);
+}
+"#;
+
+/// A configured swapchain plus the pass that packs the display tensor into it.
+pub(crate) struct SurfacePresenter {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    dims: wgpu::Buffer,
+}
+
+impl SurfacePresenter {
+    /// Wrap `window` in a surface and configure it on the Burn device.
+    pub(crate) fn new(
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        window: *mut std::ffi::c_void,
+    ) -> Result<Self, String> {
+        let handle = NonNull::new(window).ok_or("null ANativeWindow")?;
+        let raw_window_handle = RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(handle));
+        // SAFETY: the caller keeps the window alive for the surface's lifetime.
+        let surface = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: None,
+                raw_window_handle,
+            })
+        }
+        .map_err(|error| format!("create_surface: {error}"))?;
+
+        let capabilities = surface.get_capabilities(adapter);
+        let format = capabilities
+            .formats
+            .iter()
+            .copied()
+            .find(|format| format.is_srgb())
+            .or_else(|| capabilities.formats.first().copied())
+            .ok_or("surface has no supported format")?;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: 1,
+            height: 1,
+            present_mode: capabilities.present_modes[0],
+            desired_maximum_frame_latency: 2,
+            alpha_mode: capabilities.alpha_modes[0],
+            view_formats: Vec::new(),
+        };
+
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("surface-pack"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("surface-pack"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("surface-pack"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("surface-pack"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let dims = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("surface-pack-dims"),
+            size: std::mem::size_of::<Dims>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let presenter = Self {
+            surface,
+            config,
+            pipeline,
+            layout,
+            dims,
+        };
+        Ok(presenter)
+    }
+
+    /// (Re)configure the swapchain for the window size.
+    pub(crate) fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if self.config.width == width && self.config.height == height {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(device, &self.config);
+    }
+
+    /// Pack `src[offset..offset + size]` into the next swapchain image.
+    ///
+    /// Returns `Ok(false)` when the surface is not ready (timeout, occluded,
+    /// outdated); the caller keeps the previous frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src: &wgpu::Buffer,
+        offset: u64,
+        size: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, String> {
+        if width == 0 || height == 0 {
+            return Err("empty display frame".into());
+        }
+        if !offset.is_multiple_of(device.limits().min_storage_buffer_offset_alignment as u64) {
+            return Err(format!("display tensor offset {offset} is not aligned"));
+        }
+        if offset + size > src.size() || size < width as u64 * height as u64 * 12 {
+            return Err(format!(
+                "display tensor {offset}+{size} does not hold {width}x{height} RGB"
+            ));
+        }
+
+        let surface_w = self.config.width as f32;
+        let surface_h = self.config.height as f32;
+        let scale = (surface_w / width as f32).min(surface_h / height as f32);
+        let dims = Dims {
+            display: [width, height],
+            scale,
+            off_x: (surface_w - width as f32 * scale) * 0.5,
+            off_y: (surface_h - height as f32 * scale) * 0.5,
+            _pad: 0.0,
+        };
+        queue.write_buffer(&self.dims, 0, as_bytes(&dims));
+
+        let texture = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(false);
+            }
+            status => return Err(format!("surface not ready: {status:?}")),
+        };
+        let view = texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("surface-pack"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: src,
+                        offset,
+                        size: NonZeroU64::new(size),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.dims.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("surface-pack"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("surface-pack"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
+        queue.present(texture);
+        Ok(true)
+    }
+}
+
+/// Whether the surface presentation path is enabled by env or marker file.
+pub(crate) fn enabled() -> bool {
+    std::env::var_os("SOFTISP_BURN_SURFACE").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-burn-surface").exists()
+}
+
+/// Pack `src` into the shared window surface, creating it on first use.
+///
+/// Returns `Ok(false)` when the surface is not ready; the caller keeps the
+/// previous frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn present(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    src: &wgpu::Buffer,
+    offset: u64,
+    size: u64,
+    width: u32,
+    height: u32,
+) -> Result<bool, String> {
+    static PRESENTER: std::sync::OnceLock<Option<std::sync::Mutex<SurfacePresenter>>> =
+        std::sync::OnceLock::new();
+    let presenter = PRESENTER.get_or_init(|| {
+        let setup = cam_burn::shared_wgpu_setup()?;
+        let window = cam_isp::native_window();
+        match SurfacePresenter::new(&setup.instance, &setup.adapter, &setup.device, window) {
+            Ok(presenter) => Some(std::sync::Mutex::new(presenter)),
+            Err(error) => {
+                log::warn!("Burn surface presentation unavailable: {error}");
+                None
+            }
+        }
+    });
+    let Some(presenter) = presenter else {
+        return Ok(false);
+    };
+    let mut presenter = presenter
+        .lock()
+        .map_err(|_| "surface presenter mutex poisoned".to_string())?;
+    presenter.resize(device, width, height);
+    presenter.present(device, queue, src, offset, size, width, height)
+}
+
+fn as_bytes(dims: &Dims) -> &[u8] {
+    // SAFETY: `Dims` is `repr(C)` and plain old data.
+    unsafe {
+        std::slice::from_raw_parts(
+            (dims as *const Dims).cast::<u8>(),
+            std::mem::size_of::<Dims>(),
+        )
+    }
+}

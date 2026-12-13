@@ -69,6 +69,9 @@ pub(crate) struct Done {
     /// is consumed so later frames are not held behind a failed one.
     pub(crate) error: Option<String>,
     pub(crate) data: Vec<u8>,
+    /// The worker already presented this frame (wgpu surface); the app must
+    /// not present it again.
+    pub(crate) presented: bool,
     /// Presenter-facing view of an AHB-backed output. When `Some`, `data` is
     /// empty and the pixels live in this view's mapping.
     pub(crate) ahb: Option<AhbView>,
@@ -630,6 +633,9 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         let mut input_lock: Option<CameraAhbLock> = None;
         #[cfg(feature = "burn-wgpu")]
         let mut gpu_ahb_written = false;
+        // The worker presented the frame through the window surface.
+        #[allow(unused_mut)]
+        let mut surface_presented = false;
         // The Burn engine wrote this frame into the caller's AHB (GPU pack, or
         // the CPU window fallback), so the presenter must consume the handle -
         // the same signal MNN raises through `external_data`.
@@ -888,6 +894,20 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                     }
                 }
             }
+            #[cfg(feature = "burn-wgpu")]
+            if crate::wgpu_present::enabled()
+                && params.output_ahb.is_none()
+                && burn_wgpu_engine.is_some()
+            {
+                // The surface path only needs the display tensor staged:
+                // cam-burn keys that on `output_ahb` with no `output_buffer`.
+                params.output_ahb = Some(cam_types::AhbBinding::new(
+                    std::ptr::null_mut(),
+                    0,
+                    cam_types::AhbFenceTokens::new(-1, -1, 0),
+                ));
+                gpu_ahb_used = true;
+            }
             #[cfg(feature = "direct_vulkan")]
             if direct.is_some() && mnn.is_none() {
                 stage_ns = stage_t0.elapsed().as_nanos() as u64;
@@ -909,6 +929,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                             t_mnn_output_ns: 0,
                             error: None,
                             data: out.data,
+                            presented: false,
                             ahb: ahb_slot.as_ref().map(|slot| slot.view()),
                             width: out.width,
                             height: out.height,
@@ -940,6 +961,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                             t_mnn_output_ns: 0,
                             error: Some(e.to_string()),
                             data: Vec::new(),
+                            presented: false,
                             ahb: None,
                             width: frame.width,
                             height: frame.height,
@@ -994,6 +1016,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                         t_mnn_output_ns: out_ns,
                         error: None,
                         data: out.data,
+                        presented: false,
                         ahb: ahb_slot
                             .as_ref()
                             .filter(|_| pixels_in_ahb)
@@ -1033,9 +1056,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                     match result {
                         Ok(out) => {
                             #[cfg(feature = "burn-wgpu")]
-                            if let (Some(engine), Some(target)) =
-                                (burn_wgpu_engine, gpu_ahb.as_ref())
-                            {
+                            if let Some(engine) = burn_wgpu_engine {
                                 if gpu_ahb_used {
                                     if let Some(display) = engine.take_gpu_display() {
                                         let setup = engine
@@ -1044,28 +1065,45 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                                         // SAFETY: `raw` is the boxed buffer clone
                                         // handed over by cam-burn; the guard
                                         // keeps the tensor allocation alive
-                                        // until it is dropped after the pack.
+                                        // until it is dropped after the pass.
                                         let src = unsafe {
                                             *Box::from_raw(display.buffer.raw as *mut wgpu::Buffer)
                                         };
-                                        match target.pack.pack(
-                                            &setup.device,
-                                            &setup.queue,
-                                            &src,
-                                            display.buffer.offset,
-                                            display.buffer.size,
-                                            &target.buffer,
-                                            display.width,
-                                            display.height,
-                                        ) {
-                                            Ok(()) => gpu_ahb_written = true,
-                                            Err(e) => log::warn!(
-                                                "AHB GPU pack failed: {e}; dropping this frame"
-                                            ),
+                                        if crate::wgpu_present::enabled() {
+                                            match crate::wgpu_present::present(
+                                                &setup.device,
+                                                &setup.queue,
+                                                &src,
+                                                display.buffer.offset,
+                                                display.buffer.size,
+                                                display.width,
+                                                display.height,
+                                            ) {
+                                                Ok(presented) => surface_presented = presented,
+                                                Err(e) => log::warn!(
+                                                    "surface present failed: {e}; dropping this frame"
+                                                ),
+                                            }
+                                        } else if let Some(target) = gpu_ahb.as_ref() {
+                                            match target.pack.pack(
+                                                &setup.device,
+                                                &setup.queue,
+                                                &src,
+                                                display.buffer.offset,
+                                                display.buffer.size,
+                                                &target.buffer,
+                                                display.width,
+                                                display.height,
+                                            ) {
+                                                Ok(()) => gpu_ahb_written = true,
+                                                Err(e) => log::warn!(
+                                                    "AHB GPU pack failed: {e}; dropping this frame"
+                                                ),
+                                            }
                                         }
                                     }
                                 }
-                                if !gpu_ahb_written {
+                                if ahb_bound && !gpu_ahb_written {
                                     if let Some(slot) = ahb_slot.as_ref() {
                                         slot.mark_free();
                                     }
@@ -1146,6 +1184,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
             t_mnn_output_ns: 0,
             error,
             data,
+            presented: surface_presented,
             ahb: if gpu_pixels_in_ahb {
                 ahb_slot.as_ref().map(|slot| slot.view())
             } else {
@@ -1449,6 +1488,7 @@ mod tests {
                 t_mnn_output_ns: 0,
                 error: None,
                 data: produced.data.clone(),
+                presented: false,
                 ahb: None,
                 width: produced.width,
                 height: produced.height,
@@ -1504,6 +1544,7 @@ mod tests {
             t_mnn_output_ns: 0,
             error: None,
             data: Vec::new(),
+            presented: false,
             ahb: None,
             width: 4,
             height: 4,
