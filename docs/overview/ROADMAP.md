@@ -346,6 +346,13 @@
   Payoff is bounded: the output readback is 23.6 ms of an ~800 ms wgpu frame
   (~3%), versus the 287 ms stats readback. So decide the added complexity
   against that number before wiring it in.
+  **Landed (2026-12-13, `6c095c22`)**: Burn now packs the display tensor on
+  the GPU into one BGRA word per pixel (`B|G<<8|R<<16|0xFF<<24`, the fused
+  shader's layout) and reads that back instead of the three f32 planes, so the
+  readback is 4 B/px instead of 12 and both engines feed the presenter the
+  same bytes. `PackedRgb` is canonicalized to 4 B/px (`bytes_per_pixel`,
+  `pack_two_pixels` off by default). Still open: the true zero-copy import
+  (options above).
 - **TODO — burn_vulkan pipeline path (on-device)**: burn_vulkan exists
   only behind the build-time `burn-vulkan` feature
   (`ENGINE_NAME = "burn_vulkan"` in `anw/src/app.rs`); the shipped
