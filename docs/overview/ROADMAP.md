@@ -223,6 +223,16 @@
   (metadata n−m), rectifier cadence, opt-level measurement at APK
   settings. Findings: `docs/isp/20261210-burn-vulkan-vs-mnn.md`
   (Diagnosis 6).
+  **Landed (2026-12-13)**: the Burn display pack writes straight into the
+  output AHB on the GPU (`anw/src/wgpu_pack.rs`), with `BurnEngine` owning
+  the `WgpuSetup` it runs on; statistics are parsed on a reader thread so the
+  worker no longer stalls; the readback cadence is
+  `SOFTISP_BURN_STATS_STRIDE`, forced to every frame by the controller's
+  scene-change signal (and by the rectifier's output movement); scene change
+  also raises the AWB/tone response alphas. Docs:
+  `docs/architecture/BURN_FRAMEWORK.md`,
+  `docs/isp/20261213-burn-stats-readback.md`,
+  `docs/isp/20261213-burn-mnn-ahb-alignment.md`.
 - **TODO / in progress — proximity + IMU-driven warp-block stabilization
   (2026-12-12)**: aid the warp block's EIS with the Android sensors via
   the NDK. Analysis: `ASensorManager_getInstance` →
