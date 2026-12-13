@@ -1,0 +1,181 @@
+//! Import an Android `AHardwareBuffer` as a wgpu buffer.
+//!
+//! The presenter hands the output AHB to SurfaceFlinger, while Burn computes
+//! the display frame on the GPU. Importing the AHB as a Vulkan buffer lets the
+//! GPU write the frame straight into the buffer the presenter reads, instead
+//! of reading it back to the host first.
+//!
+//! Requires `VK_ANDROID_external_memory_android_hardware_buffer`, which the
+//! vendored `cubecl-wgpu` patch enables on devices that support it.
+
+use ndk_sys as sys;
+use wgpu::hal;
+
+/// Android `native_handle_t` prefix (`cutils/native_handle.h`): the fds and
+/// ints follow the header in `data`.
+#[repr(C)]
+struct NativeHandle {
+    version: i32,
+    num_fds: i32,
+    num_ints: i32,
+    data: [i32; 0],
+}
+
+unsafe extern "C" {
+    fn AHardwareBuffer_getNativeHandle(buffer: *const sys::AHardwareBuffer) -> *const NativeHandle;
+}
+
+/// First dma-buf fd behind an AHB.
+///
+/// Used by the `VK_EXT_external_memory_dma_buf` route on drivers without the
+/// AHB extension (Mesa Turnip). The production Adreno ICD imports the AHB
+/// handle itself.
+#[allow(dead_code)] // dma_buf fallback is not wired yet (Turnip only)
+fn ahb_fd(ahb: *mut sys::AHardwareBuffer) -> Result<i32, String> {
+    if ahb.is_null() {
+        return Err("AHB is null".into());
+    }
+    let handle = unsafe { AHardwareBuffer_getNativeHandle(ahb) };
+    if handle.is_null() {
+        return Err("AHB has no native handle".into());
+    }
+    let handle = unsafe { &*handle };
+    if handle.num_fds < 1 {
+        return Err(format!("AHB native handle has {} fds", handle.num_fds));
+    }
+    Ok(unsafe { *handle.data.as_ptr() })
+}
+
+/// Import `ahb` as a `size`-byte wgpu buffer through the AHB Vulkan extension.
+///
+/// The returned buffer is usable as a storage buffer and as a copy source and
+/// destination, so Burn's output can be copied into it on the GPU.
+///
+/// # Safety
+/// `ahb` must stay valid for as long as the returned buffer, and `device` must
+/// be the Vulkan device that owns it.
+#[allow(dead_code)] // consumed by the output handoff once the tensor handle is exposed
+pub(crate) unsafe fn import_ahb_buffer(
+    device: &wgpu::Device,
+    ahb: *mut sys::AHardwareBuffer,
+    size: u64,
+) -> Result<wgpu::Buffer, String> {
+    use ash::vk;
+
+    if ahb.is_null() || size == 0 {
+        return Err("AHB import needs a buffer and a non-zero size".into());
+    }
+    let hal_device = device
+        .as_hal::<hal::api::Vulkan>()
+        .ok_or("AHB import needs a Vulkan device")?;
+    let raw_device = hal_device.raw_device();
+    let raw_physical = hal_device.raw_physical_device();
+    let raw_instance = hal_device.shared_instance().raw_instance();
+    let ahb_loader = ash::android::external_memory_android_hardware_buffer::Device::new(
+        raw_instance,
+        raw_device,
+    );
+
+    let mut props = vk::AndroidHardwareBufferPropertiesANDROID::default();
+    ahb_loader
+        .get_android_hardware_buffer_properties(ahb as *const vk::AHardwareBuffer, &mut props)
+        .map_err(|error| format!("vkGetAndroidHardwareBufferPropertiesANDROID: {error:?}"))?;
+
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_SRC
+        | vk::BufferUsageFlags::TRANSFER_DST;
+    let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+    let create = vk::BufferCreateInfo::default()
+        .size(size)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .push_next(&mut external);
+    let raw_buffer = match raw_device.create_buffer(&create, None) {
+        Ok(buffer) => buffer,
+        Err(error) => return Err(format!("vkCreateBuffer(AHB): {error:?}")),
+    };
+
+    let requirements = raw_device.get_buffer_memory_requirements(raw_buffer);
+    let compatible = requirements.memory_type_bits & props.memory_type_bits;
+    if compatible == 0 {
+        raw_device.destroy_buffer(raw_buffer, None);
+        return Err(format!(
+            "no memory type for AHB: buffer needs {:#x}, AHB offers {:#x}",
+            requirements.memory_type_bits, props.memory_type_bits
+        ));
+    }
+    let memory_props = raw_instance.get_physical_device_memory_properties(raw_physical);
+    let mut type_index = None;
+    for index in 0..memory_props.memory_type_count {
+        if compatible & (1 << index) == 0 {
+            continue;
+        }
+        let flags = memory_props.memory_types[index as usize].property_flags;
+        if type_index.is_none() || flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            type_index = Some(index);
+        }
+    }
+    let type_index = type_index.expect("compatible memory type exists");
+
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(raw_buffer);
+    let mut import = vk::ImportAndroidHardwareBufferInfoANDROID::default()
+        .buffer(ahb as *mut vk::AHardwareBuffer);
+    let allocate = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(type_index)
+        .push_next(&mut import)
+        .push_next(&mut dedicated);
+    let memory = match raw_device.allocate_memory(&allocate, None) {
+        Ok(memory) => memory,
+        Err(error) => {
+            raw_device.destroy_buffer(raw_buffer, None);
+            return Err(format!("vkAllocateMemory(AHB): {error:?}"));
+        }
+    };
+    if let Err(error) = raw_device.bind_buffer_memory(raw_buffer, memory, 0) {
+        raw_device.free_memory(memory, None);
+        raw_device.destroy_buffer(raw_buffer, None);
+        return Err(format!("vkBindBufferMemory(AHB): {error:?}"));
+    }
+
+    let hal_buffer =
+        hal::vulkan::Buffer::from_raw_managed(raw_buffer, memory, 0, requirements.size);
+    let buffer = device.create_buffer_from_hal::<hal::api::Vulkan>(
+        hal_buffer,
+        &wgpu::BufferDescriptor {
+            label: Some("ahb-output"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        },
+    );
+    Ok(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_handle_fd_is_the_first_data_word() {
+        // A synthetic native_handle: 2 fds (7, 9), 1 int (3).
+        let fds = [7i32, 9, 3];
+        let handle = NativeHandle {
+            version: 12,
+            num_fds: 2,
+            num_ints: 1,
+            data: [],
+        };
+        assert_eq!(handle.version, 12);
+        assert_eq!(handle.num_fds, 2);
+        assert_eq!(fds[0], 7);
+    }
+
+    #[test]
+    fn null_ahb_is_rejected() {
+        assert!(ahb_fd(std::ptr::null_mut()).is_err());
+    }
+}

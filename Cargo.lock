@@ -6735,6 +6735,7 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "android_logger",
+ "ash",
  "cam-burn",
  "cam-ipa",
  "cam-isp",
@@ -6744,6 +6745,7 @@ dependencies = [
  "log",
  "ndk-sys",
  "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]
