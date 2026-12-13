@@ -1,6 +1,6 @@
 //! Burn-backed ISP engine.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Instant;
 
@@ -116,6 +116,10 @@ pub struct BurnEngine {
     rectifier_frame: AtomicUsize,
     /// Raw (pre-gatekeeper) rectifier output from the last actual inference.
     cached_rectifier: Mutex<Option<RectifierOutput>>,
+    /// How far the neural controller moved this frame (0..1), from the delta
+    /// between consecutive rectifier outputs. Known before the stats readback,
+    /// so it can gate the stats cadence on the same frame.
+    rectifier_change: AtomicU32,
     /// The wgpu device and its setup, created once. The setup carries the
     /// `wgpu::Device`/`Queue`/`Instance` handles the AHB output import needs.
     #[cfg(feature = "wgpu")]
@@ -136,6 +140,7 @@ impl BurnEngine {
             rectifier_stride: AtomicUsize::new(rectifier_stride_from_env()),
             rectifier_frame: AtomicUsize::new(0),
             cached_rectifier: Mutex::new(None),
+            rectifier_change: AtomicU32::new(0),
             #[cfg(feature = "wgpu")]
             wgpu: None,
         }
@@ -228,6 +233,13 @@ impl BurnEngine {
             let output = model.infer(&features).map_err(to_isp_error)?;
             self.predict_infer_ns
                 .store(infer_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            // The neural controller's own movement is a scene-change signal
+            // known before the stats readback; keep it for the cadence.
+            let change = cached
+                .as_ref()
+                .map_or(0.0, |old| rectifier_change(old, &output));
+            self.rectifier_change
+                .store(change.to_bits(), Ordering::Relaxed);
             *self
                 .cached_rectifier
                 .lock()
@@ -239,6 +251,8 @@ impl BurnEngine {
             // rectifier; reuse the last raw prediction.
             self.predict_features_ns.store(0, Ordering::Relaxed);
             self.predict_infer_ns.store(0, Ordering::Relaxed);
+            // No fresh prediction: do not let an old change force measurements.
+            self.rectifier_change.store(0, Ordering::Relaxed);
             cached.expect("rectifier cadence cache present when run_infer is false")
         };
 
@@ -343,7 +357,12 @@ impl BurnEngine {
             awb_gains: Some(wb),
             bayer_pattern: params.bayer_pattern,
             analog_gain: params.analog_gain,
-            scene_change: params.scene_change.max(controller_scene),
+            scene_change: params
+                .scene_change
+                .max(controller_scene)
+                .max(f32::from_bits(
+                    self.rectifier_change.load(Ordering::Relaxed),
+                )),
             lsc_gains: params.lsc_gains,
             blc_values: params.blc_values,
             warp_grid: params.warp_grid,
@@ -620,6 +639,23 @@ fn validated_ccm(predicted: &[f32; 9]) -> Option<[f32; 9]> {
     Some(ccm)
 }
 
+/// Relative movement between two rectifier outputs, in `0..=1`.
+///
+/// Uses the largest relative change across the WB gains and CCM coefficients -
+/// the outputs the controller reacts to - on the same scale as
+/// `IspController::scene_change` (fraction of the previous value).
+fn rectifier_change(old: &RectifierOutput, new: &RectifierOutput) -> f32 {
+    let rel = |old: f32, new: f32| (new - old).abs() / old.abs().max(0.1);
+    let mut change = 0.0f32;
+    for (old, new) in old.wb.iter().zip(new.wb.iter()) {
+        change = change.max(rel(*old, *new));
+    }
+    for (old, new) in old.ccm.iter().zip(new.ccm.iter()) {
+        change = change.max(rel(*old, *new));
+    }
+    change.min(1.0)
+}
+
 /// The rectifier's WB head is specified with green as the reference channel.
 fn normalize_wb(wb: [f32; 3]) -> [f32; 3] {
     let green = wb[1];
@@ -812,6 +848,28 @@ mod tests {
         let engine = select_engine_by_name("burn_cpu").expect("burn_cpu factory");
         assert_eq!(engine.backend_name(), "burn_cpu");
         assert_eq!(engine.priority(), BURN_PRIORITY);
+    }
+
+    #[test]
+    fn rectifier_change_tracks_output_movement() {
+        use crate::model::{OUTPUT_CCM_LEN, OUTPUT_TONE_LEN};
+
+        let base = RectifierOutput::from_raw(
+            &[1.0, 1.0, 1.0],
+            &[1.0; OUTPUT_CCM_LEN],
+            &[1.0; OUTPUT_TONE_LEN],
+            &[1.0],
+        )
+        .expect("base output");
+        assert_eq!(rectifier_change(&base, &base), 0.0);
+
+        let mut ccm = [1.0; OUTPUT_CCM_LEN];
+        ccm[0] = 2.0;
+        let moved =
+            RectifierOutput::from_raw(&[1.0, 1.0, 1.0], &ccm, &[1.0; OUTPUT_TONE_LEN], &[1.0])
+                .expect("moved output");
+        // (2.0 - 1.0) / 1.0, clamped to the 0..=1 range.
+        assert_eq!(rectifier_change(&base, &moved), 1.0);
     }
 
     #[test]
