@@ -614,6 +614,10 @@ impl BurnPipeline {
                 "Burn RGB pipeline output has unexpected shape {dims:?}; expected [1,3,H,W]"
             )));
         }
+        // The surface shader indexes the planes as tightly packed NCHW rows.
+        // A tensor with padded or permuted strides would tile/shear the image,
+        // so materialize a contiguous copy (a no-op value-wise elementwise op).
+        let tensor = tensor.add_scalar(0.0);
         let [_, _, height, width] = dims;
         let buffer = crate::wgpu_output::wgpu_tensor_buffer(tensor.clone()).ok_or_else(|| {
             IspError::Unsupported(
