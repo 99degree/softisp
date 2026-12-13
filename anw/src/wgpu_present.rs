@@ -123,11 +123,13 @@ impl SurfacePresenter {
         .map_err(|error| format!("create_surface: {error}"))?;
 
         let capabilities = surface.get_capabilities(adapter);
+        // Prefer a non-sRGB format: the ISP output is already
+        // display-encoded, and an sRGB target would encode it a second time.
         let format = capabilities
             .formats
             .iter()
             .copied()
-            .find(|format| format.is_srgb())
+            .find(|format| !format.is_srgb())
             .or_else(|| capabilities.formats.first().copied())
             .ok_or("surface has no supported format")?;
         let config = wgpu::SurfaceConfiguration {
@@ -404,6 +406,21 @@ pub(crate) fn present(
         };
         if win_w > 0 && win_h > 0 {
             presenter.resize(device, win_w as u32, win_h as u32);
+        }
+    }
+    {
+        // One line with the geometry the shader works from.
+        static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if LOGGED.set(()).is_ok() {
+            log::info!(
+                "surface pack: format {:?}, window {}x{}, display {}x{}, rotate {}",
+                presenter.config.format,
+                presenter.config.width,
+                presenter.config.height,
+                width,
+                height,
+                rotate
+            );
         }
     }
     presenter.present(device, queue, src, offset, size, width, height, rotate)
