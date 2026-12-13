@@ -56,9 +56,13 @@ app can import the output AHB on the exact same device.
 1. **Resolve pending stats** from the previous frame (`take_pending_stats`).
    The blocking GPU sync happens here, after the previous frame was
    presented, and the shared 3A controller is updated before prediction.
-2. **Predict** (`IspRectifier`): build `RectifierFeatures`, run the neural
-   controller, apply the `sanitize_ccm` / `guard_awb_gains` gatekeepers. The
-   controller can share state with the other worker (`share_controller`).
+2. **Predict** (`IspRectifier`): build `RectifierFeatures` and apply the
+   `sanitize_ccm` / `guard_awb_gains` gatekeepers. The neural inference itself
+   runs on a background `burn-rectifier` thread (its `into_data()` is a
+   synchronous GPU readback); the worker only submits features and reuses the
+   last completed prediction, so it never waits. The controller can share
+   state with the other worker (`share_controller`). NdArray inference was
+   measured at ~281 ms versus ~213 ms for the GPU phase, so the GPU stays.
 3. **Tune params**: merge the predicted CCM/WB/tone into the incoming
    `IspParams` and build the `ProcessParams` the pipeline runs with.
 4. **Run the pipeline** (`BurnPipeline::run`):
