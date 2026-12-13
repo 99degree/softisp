@@ -71,6 +71,21 @@ pub(crate) unsafe fn import_ahb_buffer(
     let raw_device = hal_device.raw_device();
     let raw_physical = hal_device.raw_physical_device();
     let raw_instance = hal_device.shared_instance().raw_instance();
+    // The AHB extension is only enabled on drivers that advertise it. On a
+    // driver without it (Mesa Turnip has dma_buf, not AHB) the entry points are
+    // null and ash's loader would panic when called, so check first and let the
+    // caller fall back to the CPU window.
+    let get_proc = |name: &std::ffi::CStr| unsafe {
+        raw_instance.get_device_proc_addr(raw_device.handle(), name.as_ptr())
+    };
+    if get_proc(c"vkGetAndroidHardwareBufferPropertiesANDROID").is_none()
+        || get_proc(c"vkGetMemoryAndroidHardwareBufferANDROID").is_none()
+    {
+        return Err(
+            "VK_ANDROID_external_memory_android_hardware_buffer is not enabled on this Vulkan device"
+                .into(),
+        );
+    }
     let ahb_loader = ash::android::external_memory_android_hardware_buffer::Device::new(
         raw_instance,
         raw_device,

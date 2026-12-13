@@ -123,6 +123,12 @@ Ordered by value per unit of risk.
 - Importing the AHB inside `cam-burn` means the Android-specific import code
   has to move or be exposed from a shared crate (`cam-native-android` is the
   natural home); `cam-burn` must not grow `ndk-sys`/`ash` dependencies.
+- The shim's Vulkan wrapper ranks Mesa Turnip first. Turnip exports dma_buf
+  but not `VK_ANDROID_external_memory_android_hardware_buffer`, so the AHB
+  import is unavailable there and the Burn path correctly falls back to the
+  CPU window; the Adreno vendor ICD does export AHB but is ranked below.
+  Getting the GPU AHB path on this device means selecting the Adreno ICD (or
+  using the dma_buf route on Turnip).
 - The pack pass reads a tensor whose layout is assumed contiguous NCHW. A
   non-contiguous model output would pack wrong pixels; the current graph ends
   in a contiguous tensor, but the assumption should be checked or enforced.
