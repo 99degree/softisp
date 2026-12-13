@@ -112,6 +112,20 @@ pub(crate) unsafe fn import_ahb_buffer(
         // DEVICE_LOCAL type made vkAllocateMemory return
         // ERROR_INVALID_EXTERNAL_HANDLE).
         let fd_device = ash::khr::external_memory_fd::Device::new(raw_instance, raw_device);
+        let advertised: Vec<String> = raw_instance
+            .enumerate_device_extension_properties(raw_physical)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|extension| extension.extension_name_as_c_str().ok())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        let has_ext = |name: &str| advertised.iter().any(|extension| extension == name);
+        log::info!(
+            "AHB dma-buf: driver advertises fd={} dma_buf={} ahb={}",
+            has_ext("VK_KHR_external_memory_fd"),
+            has_ext("VK_EXT_external_memory_dma_buf"),
+            has_ext("VK_ANDROID_external_memory_android_hardware_buffer")
+        );
         let mut fd_props = vk::MemoryFdPropertiesKHR::default();
         if let Err(error) = fd_device.get_memory_fd_properties(
             vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,

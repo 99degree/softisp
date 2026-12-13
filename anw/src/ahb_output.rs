@@ -131,6 +131,14 @@ pub(crate) fn force_host_output() {
     FORCE_HOST_OUTPUT.store(true, Ordering::SeqCst);
 }
 
+/// Whether the output AHB should be allocated from the CPU/system heap
+/// (no GPU usage). Opt-in experiment: `SOFTISP_AHB_CPU_HEAP` or the
+/// `/sdcard/download/softisp-ahb-cpu-heap` marker.
+fn cpu_heap_requested() -> bool {
+    std::env::var_os("SOFTISP_AHB_CPU_HEAP").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-ahb-cpu-heap").exists()
+}
+
 pub(crate) fn output_ahb_enabled() -> bool {
     init_switches();
     !FORCE_HOST_OUTPUT.load(Ordering::SeqCst) && ENABLED.load(Ordering::Relaxed)
@@ -341,9 +349,15 @@ impl AhbOutputSlot {
         } else {
             desc.width = capacity as u32;
             desc.height = 1;
-            desc.usage = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0
-                | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN.0
-                | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER.0;
+            let mut usage = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0
+                | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN.0;
+            // Experiment: a system-heap allocation (no GPU usage) may be
+            // importable as external memory by Turnip, where the GPU heap is
+            // not. Opt in with a marker file or env var.
+            if !cpu_heap_requested() {
+                usage |= sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER.0;
+            }
+            desc.usage = usage;
         }
 
         let mut ahb: *mut sys::AHardwareBuffer = null_mut();
