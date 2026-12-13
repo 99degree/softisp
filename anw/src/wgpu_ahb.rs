@@ -30,7 +30,6 @@ unsafe extern "C" {
 /// Used by the `VK_EXT_external_memory_dma_buf` route on drivers without the
 /// AHB extension (Mesa Turnip). The production Adreno ICD imports the AHB
 /// handle itself.
-#[allow(dead_code)] // dma_buf fallback is not wired yet (Turnip only)
 fn ahb_fd(ahb: *mut sys::AHardwareBuffer) -> Result<i32, String> {
     if ahb.is_null() {
         return Err("AHB is null".into());
@@ -78,13 +77,84 @@ pub(crate) unsafe fn import_ahb_buffer(
     let get_proc = |name: &std::ffi::CStr| unsafe {
         raw_instance.get_device_proc_addr(raw_device.handle(), name.as_ptr())
     };
-    if get_proc(c"vkGetAndroidHardwareBufferPropertiesANDROID").is_none()
-        || get_proc(c"vkGetMemoryAndroidHardwareBufferANDROID").is_none()
-    {
-        return Err(
-            "VK_ANDROID_external_memory_android_hardware_buffer is not enabled on this Vulkan device"
-                .into(),
-        );
+    let has_ahb = get_proc(c"vkGetAndroidHardwareBufferPropertiesANDROID").is_some()
+        && get_proc(c"vkGetMemoryAndroidHardwareBufferANDROID").is_some();
+    if !has_ahb {
+        // Drivers without the AHB extension (Mesa Turnip has dma_buf instead)
+        // can still import the buffer's native dma-buf fd through
+        // VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf.
+        if get_proc(c"vkGetMemoryFdKHR").is_none() {
+            return Err(
+                "neither VK_ANDROID_external_memory_android_hardware_buffer nor \
+                 VK_KHR_external_memory_fd is enabled on this Vulkan device"
+                    .into(),
+            );
+        }
+        let fd = ahb_fd(ahb)?;
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let create = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut external);
+        let raw_buffer = raw_device
+            .create_buffer(&create, None)
+            .map_err(|error| format!("vkCreateBuffer(dma-buf): {error:?}"))?;
+        let requirements = raw_device.get_buffer_memory_requirements(raw_buffer);
+        let memory_props = raw_instance.get_physical_device_memory_properties(raw_physical);
+        let mut type_index = None;
+        for index in 0..memory_props.memory_type_count {
+            if requirements.memory_type_bits & (1 << index) == 0 {
+                continue;
+            }
+            let flags = memory_props.memory_types[index as usize].property_flags;
+            if type_index.is_none() || flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                type_index = Some(index);
+            }
+        }
+        let Some(type_index) = type_index else {
+            raw_device.destroy_buffer(raw_buffer, None);
+            return Err("no memory type for the AHB dma-buf".into());
+        };
+        let mut import = vk::ImportMemoryFdInfoKHR::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+            .fd(fd);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(raw_buffer);
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(type_index)
+            .push_next(&mut import)
+            .push_next(&mut dedicated);
+        let memory = match raw_device.allocate_memory(&allocate, None) {
+            Ok(memory) => memory,
+            Err(error) => {
+                raw_device.destroy_buffer(raw_buffer, None);
+                return Err(format!("vkAllocateMemory(dma-buf): {error:?}"));
+            }
+        };
+        if let Err(error) = raw_device.bind_buffer_memory(raw_buffer, memory, 0) {
+            raw_device.free_memory(memory, None);
+            raw_device.destroy_buffer(raw_buffer, None);
+            return Err(format!("vkBindBufferMemory(dma-buf): {error:?}"));
+        }
+        let hal_buffer =
+            hal::vulkan::Buffer::from_raw_managed(raw_buffer, memory, 0, requirements.size);
+        return Ok(device.create_buffer_from_hal::<hal::api::Vulkan>(
+            hal_buffer,
+            &wgpu::BufferDescriptor {
+                label: Some("ahb-output-dmabuf"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        ));
     }
     let ahb_loader = ash::android::external_memory_android_hardware_buffer::Device::new(
         raw_instance,
