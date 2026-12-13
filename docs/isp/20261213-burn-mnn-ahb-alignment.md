@@ -7,7 +7,9 @@ Status: analysis + plan, 2026-12-13. Companion to
 The goal is one display contract for both engines: the GPU writes the frame
 into the output AHB, the presenter hands that AHB to SurfaceFlinger (Path B),
 and a CPU window remains only as a fallback. This doc records where each path
-stands and what is left to align.
+stands and what is left to align. The concrete steps for bringing MNN onto the
+Burn contract are in
+[`20261213-mnn-ahb-convergence-plan.md`](20261213-mnn-ahb-convergence-plan.md).
 
 ## 1. MNN path today (verified in `cam-rust/cam-isp/src/mnnengine.rs`)
 
