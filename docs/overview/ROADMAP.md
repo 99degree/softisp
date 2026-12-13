@@ -282,18 +282,54 @@
   `warp_shading` / `with_lens_shading`, which would duplicate the
   vignetting block if ever enabled together; no current code path enables
   both, so that one is latent only.
-- **TODO — burn zero-copy output (pre-allocated AHB, like MNN)**: the
-  MNN path runs `zero_copy = p.output_buffer.is_some()` — the GPU
-  writes straight into the pre-allocated AHardwareBuffer and the frame
-  needs no readback (`mnnengine.rs`, measured 0.8 ms handoff); burn
-  instead reads the f32 RGB tensor back every frame (**23.6 ms**
-  measured). Check whether the burn framework supports this buffer
-  management: wgpu-hal 30 enables `VK_KHR_external_memory_fd` but
-  wgpu-core exposes no import API, and burn has no external-buffer
-  concept — likely needs upstream wgpu/burn work or a cubecl-level
-  escape hatch (input side likewise: burn requires a mapped
-  `input_buffer`, while MNN imports AHB via `ahb_import_available`).
-  Findings doc, Diagnosis 6.
+- **TODO (2026-12-13) — burn output zero-copy: import the output AHB as the
+  GPU output buffer**: the MNN path runs `zero_copy = p.output_buffer.is_some()`
+  and the GPU writes straight into the pre-allocated AHardwareBuffer, while
+  burn reads the f32 RGB tensor back to the host every frame (**23.6 ms**
+  measured) and only then writes the decoded bytes into the locked AHB. The
+  readback is the cost; the final copy is not (the direct-write into
+  `output_buffer` landed in `7480ffcd` and already removes the extra host
+  Vec/copy).
+  Verified 2026-12-13: with `burn-vulkan` enabled, `cubecl-wgpu/spirv` *is*
+  compiled (`burn-wgpu/vulkan → cubecl/vulkan → wgpu-spirv`) and
+  `cubecl-wgpu/src/backend/vulkan.rs::create_storage_buffer` already imports
+  its buffers into wgpu via `wgpu::hal::vulkan::Buffer::from_raw_managed` +
+  `Device::create_buffer_from_hal`. But it always allocates its own
+  device-local `VkDeviceMemory`, and no cubecl/wgpu public API accepts an
+  externally allocated buffer (cubecl #1749, wgpu #7819/#11208). In the
+  default `burn-wgpu` build the `spirv` path is not compiled at all.
+  Options considered:
+  1. **Wait for upstream** cubecl foreign-handle API (cubecl #1749 Option A:
+     borrowed device memory, `Arc<dyn Any>` keep-alive, backend-neutral) plus
+     a wgpu buffer-import API. Zero local effort, **no timeline** (issue
+     unassigned, no PR, no milestone).
+  2. **Patch/vendor `cubecl-wgpu`**: add an opt-in external-allocation hook to
+     `WgpuStorage` and expose a storage handle for a caller-provided AHB,
+     importing it as a `VkBuffer` (AHB handle via
+     `VK_ANDROID_external_memory_android_hardware_buffer` — must be added to
+     the device's enabled extensions, wgpu-hal does not request it — or the
+     native fd via `VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf`,
+     enabled where supported: Turnip yes, the Adreno vendor HAL no) and
+     wrapping with `create_buffer_from_hal`. Real zero-copy; medium effort;
+     fork maintenance + fence/lifetime risk.
+  3. **Reach into burn/cubecl internals from softisp without a fork** to call
+     `create_buffer_from_hal`. Avoids a fork, but burn exposes no buffer or
+     device handle, so it is as invasive as (2) and version-fragile.
+  4. **Back cubecl's staging memory with the AHB**: removes the final host
+     copy, not the GPU→CPU readback (the dominant cost). Small win.
+  5. **Keep the readback and present the AHB through Path B**: already the
+     current behaviour; no further win on the readback.
+  6. **Move the display tail (or all inference) to softisp's `direct_vulkan`
+     C++ path**, which already imports/exports AHB. Largest effort; gives up
+     Burn for that stage.
+  7. **Overlap the readback with presentation** (double-buffer the output
+     AHB). Hides latency instead of removing it; no fork; bounded by the
+     presenter's cost.
+  **Decision: (2)**, shaped as an upstream contribution following cubecl
+  #1749 Option A so it can land upstream rather than stay a fork. Rationale:
+  it is the only option that removes the readback, reuses hal-import
+  machinery cubecl already runs, and matches the design upstream has already
+  sketched. Do (4)/(7) opportunistically meanwhile; (1) is the long-term exit.
 - **TODO — burn_vulkan pipeline path (on-device)**: burn_vulkan exists
   only behind the build-time `burn-vulkan` feature
   (`ENGINE_NAME = "burn_vulkan"` in `anw/src/app.rs`); the shipped
