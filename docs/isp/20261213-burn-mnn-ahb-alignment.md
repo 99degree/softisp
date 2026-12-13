@@ -61,6 +61,9 @@ Burn contract are in
   re-opened only for the fallback. This follows the AHB contract that a
   mapping must not stay open across a GPU write; MNN keeps its mapping open
   because it also needs it for the fallback and diagnostics.
+- **A bound slot is always released.** If the frame is not presented through
+  the AHB (engine error or failed pack), the worker marks the slot free
+  instead of leaving it busy, which would stall the next frame.
 
 ## 3. Differences that matter
 
@@ -93,7 +96,10 @@ Ordered by value per unit of risk.
    it does not fit, instead of discovering it in the pack.
 4. **Keep a real fallback.** If import or pack fails after the GPU window was
    opened, re-lock the CPU window and write the frame there. Today that frame
-   is dropped with a warning. MNN never drops it.
+   is released and dropped with a warning. MNN never drops it. (Burn's import
+   happens before inference, so a post-import failure is a bug rather than a
+   lost binding; a full CPU fallback would need a second pipeline run
+   because the display tensor was not packed.)
 5. **Decide the CPU-mapping policy once.** Either follow the contract and keep
    closing the mapping for GPU writes (Burn), or document why MNN keeps it for
    fallback/diagnostics and apply the same rule to both.
