@@ -505,11 +505,13 @@ pub(crate) struct BurnPipeline {
     /// instead of 24.9 MB f32, mirroring MNN's in-graph u8 handoff).
     /// Only the wgpu backend benefits; NdArray keeps the host conversion.
     quantize_on_gpu: bool,
-    /// Batched statistics tensor from the last decoded frame, not yet read
-    /// back. `process_frame` takes it at the start of the next frame (see
-    /// [`Self::take_pending_stats`]) so the blocking GPU sync happens after
-    /// the display frame was handed to the presenter.
-    pending_stats: Mutex<Option<PendingStats>>,
+    /// Statistics readbacks run on short-lived reader threads: this receives
+    /// their parsed results and the flag keeps at most one in flight. The
+    /// worker drains the channel at the start of the next frame, so the GPU
+    /// sync never blocks the frame loop.
+    stats_rx: Mutex<std::sync::mpsc::Receiver<PipelineStats>>,
+    stats_tx: std::sync::mpsc::Sender<PipelineStats>,
+    stats_inflight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Display tensor kept alive on the GPU for the caller's AHB pack pass.
     #[cfg(feature = "wgpu")]
     gpu_display: Mutex<Option<GpuDisplay>>,
@@ -705,13 +707,16 @@ impl BurnPipeline {
                 PipelineModel::Fused(Box::new(pipeline_fused::Model::from_embedded(&device)))
             }
         };
+        let (stats_tx, stats_rx) = std::sync::mpsc::channel();
         Ok(Self {
             device,
             inputs,
             model,
             rotate_mode,
             quantize_on_gpu,
-            pending_stats: Mutex::new(None),
+            stats_rx: Mutex::new(stats_rx),
+            stats_tx,
+            stats_inflight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "wgpu")]
             gpu_display: Mutex::new(None),
             stats_stride: AtomicUsize::new(1),
@@ -996,23 +1001,26 @@ impl BurnPipeline {
         self.stats_stride.store(stride.max(1), Ordering::Relaxed);
     }
 
-    /// Read back and parse the statistics batched by the previous [`Self::run`].
-    /// Called at the start of the next frame, after that frame was presented,
-    /// so the blocking GPU sync no longer sits on the display critical path.
-    /// Returns `None` when nothing is pending (the first frame of a pipeline).
+    /// Drain the statistics parsed by background reader threads.
+    ///
+    /// Non-blocking: returns the newest result available, or `None` when no
+    /// readback finished since the last call. `process_frame` calls it at the
+    /// start of each frame.
     pub(crate) fn take_pending_stats(&self) -> IspResult<Option<PipelineStats>> {
         let started = Instant::now();
-        let pending = {
-            let mut slot = self
-                .pending_stats
+        let mut latest = None;
+        {
+            let rx = self
+                .stats_rx
                 .lock()
-                .map_err(|_| IspError::Config("Burn pending stats mutex poisoned".into()))?;
-            slot.take()
-        };
-        let stats = pending.map(parse_stats).transpose()?;
+                .map_err(|_| IspError::Config("Burn stats channel mutex poisoned".into()))?;
+            while let Ok(stats) = rx.try_recv() {
+                latest = Some(stats);
+            }
+        }
         self.last_stats_ns
             .store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        Ok(stats)
+        Ok(latest)
     }
 
     /// Take the display tensor staged for the caller's AHB pack pass.
@@ -1286,22 +1294,29 @@ impl BurnPipeline {
                 parts.push(tensor.reshape([1, layout.histogram_n.unwrap_or(0)]));
             }
             let batched = Tensor::cat(parts, 1);
-            // Keep the stats for the next frame instead of blocking here: the
-            // display readback above already synchronised the queue, so the
-            // readback of this tensor is cheap and off the visible path.
-            let mut slot = self
-                .pending_stats
-                .lock()
-                .map_err(|_| IspError::Config("Burn pending stats mutex poisoned".into()))?;
-            if slot.is_some() {
-                return Err(IspError::Config(
-                    "Burn stats from the previous frame were not taken before the next run".into(),
-                ));
+            // Parse off the worker thread: `into_data()` synchronises the GPU
+            // queue, and the worker must stay free to submit the next frame.
+            // At most one readback is in flight; a frame that arrives while
+            // the previous one is still running is skipped.
+            if self.stats_inflight.swap(true, Ordering::AcqRel) {
+                log::debug!("Burn stats readback still in flight; skipping this frame");
+            } else {
+                let tx = self.stats_tx.clone();
+                let inflight = std::sync::Arc::clone(&self.stats_inflight);
+                let pending = PendingStats {
+                    tensor: batched,
+                    layout,
+                };
+                std::thread::spawn(move || {
+                    match parse_stats(pending) {
+                        Ok(stats) => {
+                            let _ = tx.send(stats);
+                        }
+                        Err(error) => log::warn!("Burn stats readback failed: {error}"),
+                    }
+                    inflight.store(false, Ordering::Release);
+                });
             }
-            *slot = Some(PendingStats {
-                tensor: batched,
-                layout,
-            });
         }
         let external = match (written, params.output_buffer) {
             (Some(len), Some((ptr, _))) => Some(ExternalBuffer { ptr, len }),
@@ -2098,8 +2113,19 @@ mod tests {
         params.output_format = format;
         let controller = Mutex::new(IspController::new());
         let output = pipeline.run(&params, &IspParams::identity(), &controller)?;
-        let stats = pipeline.take_pending_stats()?;
+        let stats = wait_stats(&pipeline);
         Ok((output, stats))
+    }
+
+    /// Drain stats for up to a second: readbacks run on reader threads now.
+    fn wait_stats(pipeline: &BurnPipeline) -> Option<PipelineStats> {
+        for _ in 0..1000 {
+            if let Some(stats) = pipeline.take_pending_stats().expect("take stats") {
+                return Some(stats);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        None
     }
 
     #[test]
@@ -2415,18 +2441,7 @@ mod tests {
         pipeline
             .run(&params, &IspParams::identity(), &controller)
             .expect("first run");
-        // A second run before the readback must fail loudly instead of
-        // overwriting (and silently dropping) the pending statistics.
-        assert!(
-            pipeline
-                .run(&params, &IspParams::identity(), &controller)
-                .is_err(),
-            "unconsumed stats must not be overwritten"
-        );
-        let stats = pipeline
-            .take_pending_stats()
-            .expect("readback")
-            .expect("pending stats");
+        let stats = wait_stats(&pipeline).expect("pending stats");
         assert!(stats.calibration.is_some());
         assert!(pipeline
             .take_pending_stats()
@@ -2447,7 +2462,7 @@ mod tests {
         pipeline
             .run(&params, &IspParams::identity(), &controller)
             .expect("first run");
-        assert!(pipeline.take_pending_stats().expect("readback").is_some());
+        assert!(wait_stats(&pipeline).is_some());
         // Frame 1 is skipped: its stats tensors are dropped, not read back.
         pipeline
             .run(&params, &IspParams::identity(), &controller)
@@ -2457,7 +2472,7 @@ mod tests {
         pipeline
             .run(&params, &IspParams::identity(), &controller)
             .expect("third run");
-        assert!(pipeline.take_pending_stats().expect("readback").is_some());
+        assert!(wait_stats(&pipeline).is_some());
     }
 
     #[test]
@@ -2473,7 +2488,7 @@ mod tests {
         pipeline
             .run(&params, &IspParams::identity(), &controller)
             .expect("first run");
-        assert!(pipeline.take_pending_stats().expect("readback").is_some());
+        assert!(wait_stats(&pipeline).is_some());
 
         // Frame 1 would be skipped by the 100-frame cadence, but the
         // controller's scene-change flag forces a measurement.
@@ -2481,7 +2496,7 @@ mod tests {
         pipeline
             .run(&params, &IspParams::identity(), &controller)
             .expect("second run");
-        assert!(pipeline.take_pending_stats().expect("readback").is_some());
+        assert!(wait_stats(&pipeline).is_some());
 
         // Frame 2 is steady again: the cadence skips it.
         params.scene_change = 0.0;
