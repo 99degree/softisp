@@ -330,6 +330,22 @@
   it is the only option that removes the readback, reuses hal-import
   machinery cubecl already runs, and matches the design upstream has already
   sketched. Do (4)/(7) opportunistically meanwhile; (1) is the long-term exit.
+  **Amendment (2026-12-13, after checking driver support)**: a cubecl fork is
+  *not* required on this device. The extension matrix
+  (`docs/isp/20261128-hotpath-optimization.md`) is: the Adreno vendor ICD
+  exposes `VK_ANDROID_external_memory_android_hardware_buffer` but not
+  `VK_EXT_external_memory_dma_buf`; Mesa Turnip is the opposite. wgpu-hal
+  already enables the fd/dma_buf extensions where supported (Turnip), and the
+  AHB extension is the only missing one on Adreno. Since `WgpuSetup` is
+  public, softisp can build the device itself (replicating cubecl's
+  `request_device` with `ExtendedFeatures` + the AHB extension) and
+  `init_device(setup)` it, then import the output AHB as a `wgpu::Buffer`
+  through `create_buffer_from_hal` and GPU-copy the display tensor into it.
+  That route needs `ash` in `anw` (already in the tree via wgpu-hal), device
+  injection into `BurnEngine`, and access to the output `CubeTensor` handle.
+  Payoff is bounded: the output readback is 23.6 ms of an ~800 ms wgpu frame
+  (~3%), versus the 287 ms stats readback. So decide the added complexity
+  against that number before wiring it in.
 - **TODO — burn_vulkan pipeline path (on-device)**: burn_vulkan exists
   only behind the build-time `burn-vulkan` feature
   (`ENGINE_NAME = "burn_vulkan"` in `anw/src/app.rs`); the shipped
