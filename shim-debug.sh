@@ -11,6 +11,9 @@ export ANDROID_NDK_ROOT="$HOME/android-sdk/ndk/29.0.14206865"
 export ANDROID_HOME="$HOME/android-sdk"
 cd "$(dirname "$0")"
 export RUSTC_WRAPPER="$PWD/scripts/libsoftisp-rustc-wrapper.sh"
+# Parallelism for the core build. The apk2 path hardcodes -j1; this direct
+# cargo path uses the value below (2 by default, override with the env var).
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 
 COMPONENT="com.softisp.camera/com.softisp.camera.ShimActivity"
 ACTION="com.softisp.camera.action.CONTROL"
