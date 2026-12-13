@@ -131,6 +131,8 @@ tensor instead of reading it back:
 
 If the AHB import is unavailable, `anw` falls back to the host path by
 locking the AHB CPU window and passing `output_buffer`.
+`SOFTISP_BURN_GPU_AHB_OFF` (or `/sdcard/download/softisp-burn-gpu-ahb-off`)
+forces that fallback for field debugging even when the import works.
 
 Why the same device matters: Vulkan memory is not shareable across devices
 unless it was allocated with an export handle type. Burn's tensors live on
