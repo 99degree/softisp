@@ -162,7 +162,13 @@ static void report_physical_devices(PFN_vkGetInstanceProcAddr gipa, VkInstance i
     for (uint32_t i = 0; i < found; ++i) {
         VkPhysicalDeviceProperties props;
         get_props(devices[i], &props);
+        // Extensions the zero-copy paths hinge on. AHB import needs the
+        // Android AHB extension; CubeCL's native path wants buffer device
+        // address; dma_buf is the Turnip-style alternative.
         bool has_bda = false;
+        bool has_ahb = false;
+        bool has_dma_buf = false;
+        bool has_external_fd = false;
         if (enum_ext != nullptr) {
             uint32_t ext_count = 0;
             if (enum_ext(devices[i], nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -172,6 +178,17 @@ static void report_physical_devices(PFN_vkGetInstanceProcAddr gipa, VkInstance i
                         if (std::strcmp(ext.extensionName,
                                         VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0) {
                             has_bda = true;
+                        } else if (std::strcmp(
+                                       ext.extensionName,
+                                       "VK_ANDROID_external_memory_android_hardware_buffer") ==
+                                   0) {
+                            has_ahb = true;
+                        } else if (std::strcmp(ext.extensionName,
+                                               "VK_EXT_external_memory_dma_buf") == 0) {
+                            has_dma_buf = true;
+                        } else if (std::strcmp(ext.extensionName,
+                                               "VK_KHR_external_memory_fd") == 0) {
+                            has_external_fd = true;
                         }
                     }
                 }
@@ -179,10 +196,12 @@ static void report_physical_devices(PFN_vkGetInstanceProcAddr gipa, VkInstance i
         }
         fprintf(stderr,
                 "[softisp-vulkan] %s device %u: %s api=%u.%u.%u vendor=0x%04x device=0x%04x "
-                "driver=%u buffer_device_address=%s\n",
+                "driver=%u bda=%s ahb=%s dma_buf=%s external_fd=%s\n",
                 label, i, props.deviceName, VK_VERSION_MAJOR(props.apiVersion),
                 VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion),
-                props.vendorID, props.deviceID, props.driverVersion, has_bda ? "yes" : "no");
+                props.vendorID, props.deviceID, props.driverVersion, has_bda ? "yes" : "no",
+                has_ahb ? "yes" : "no", has_dma_buf ? "yes" : "no",
+                has_external_fd ? "yes" : "no");
     }
 }
 

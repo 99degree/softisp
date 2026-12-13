@@ -101,14 +101,18 @@ before the loader commits to it:
 
 ```
 [softisp-vulkan] built-in Adreno (app-private) device 0: Adreno (TM) 618
-  api=1.1.128 vendor=0x5143 device=0x6010800 driver=2149539840 buffer_device_address=yes
+  api=1.1.128 vendor=0x5143 device=0x6010800 driver=2149539840
+  bda=yes ahb=yes dma_buf=no external_fd=yes
 ```
 
 `api` is the physical device's `apiVersion` (a driver may be Vulkan 1.1 yet
-still advertise `VK_KHR_buffer_device_address`, as the Adreno 618 does), and
-`buffer_device_address` reports that extension. The probe creates and destroys
-a temporary instance, so it is opt-in and off the default path. It is the first
-thing to run when a Vulkan backend fails during device or buffer setup.
+still advertise `VK_KHR_buffer_device_address`, as the Adreno 618 does). The
+extension flags report `VK_KHR_buffer_device_address` (`bda`),
+`VK_ANDROID_external_memory_android_hardware_buffer` (`ahb`),
+`VK_EXT_external_memory_dma_buf` (`dma_buf`) and `VK_KHR_external_memory_fd`
+(`external_fd`). The probe creates and destroys a temporary instance, so it is
+opt-in and off the default path. It is the first thing to run when a Vulkan
+backend fails during device or buffer setup.
 
 ## Scope
 
