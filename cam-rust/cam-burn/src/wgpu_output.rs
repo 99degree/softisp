@@ -1,11 +1,11 @@
-//! Access to the wgpu buffer behind Burn's display tensor.
+//! Access to the wgpu buffer behind Burn's display and input tensors.
 //!
 //! Burn 0.22 erases the backend at the tensor type (`BridgeTensor` →
 //! `DispatchTensor`). The `extension` feature exposes that bridge, and this
 //! module walks it down to the `CubeTensor` so a caller can reach the real
 //! `wgpu::Buffer` without this crate leaking wgpu types.
 
-use burn::prelude::Tensor;
+use burn::prelude::{Int, Tensor};
 use burn_dispatch::DispatchKindConversion;
 use burn_wgpu::{CubeTensor, WgpuRuntime};
 use cubecl::__private::Runtime;
@@ -19,14 +19,7 @@ pub struct WgpuTensorBuffer {
     pub size: u64,
 }
 
-/// The wgpu buffer backing `tensor`, if it runs on the wgpu backend.
-pub fn wgpu_tensor_buffer(tensor: Tensor<4>) -> Option<WgpuTensorBuffer> {
-    let dispatch = tensor.into_dispatch();
-    let backend = <burn::tensor::DispatchTensor as DispatchKindConversion<
-        burn_dispatch::backends::Cube,
-    >>::try_into_backend(dispatch)
-    .ok()?;
-    let cube: CubeTensor = backend.float();
+fn cube_buffer(cube: CubeTensor) -> Option<WgpuTensorBuffer> {
     let resource = cube
         .client
         .get_resource::<<WgpuRuntime as Runtime>::Server>(cube.handle.clone())
@@ -37,4 +30,24 @@ pub fn wgpu_tensor_buffer(tensor: Tensor<4>) -> Option<WgpuTensorBuffer> {
         offset: resource.offset,
         size: resource.size,
     })
+}
+
+/// The wgpu buffer backing `tensor`, if it runs on the wgpu backend.
+pub fn wgpu_tensor_buffer(tensor: Tensor<4>) -> Option<WgpuTensorBuffer> {
+    let dispatch = tensor.into_dispatch();
+    let backend = <burn::tensor::DispatchTensor as DispatchKindConversion<
+        burn_dispatch::backends::Cube,
+    >>::try_into_backend(dispatch)
+    .ok()?;
+    cube_buffer(backend.float())
+}
+
+/// The wgpu buffer backing an integer `tensor`, if it runs on the wgpu backend.
+pub fn wgpu_tensor_buffer_int(tensor: Tensor<4, Int>) -> Option<WgpuTensorBuffer> {
+    let dispatch = tensor.into_dispatch();
+    let backend = <burn::tensor::DispatchTensor as DispatchKindConversion<
+        burn_dispatch::backends::Cube,
+    >>::try_into_backend(dispatch)
+    .ok()?;
+    cube_buffer(backend.int())
 }

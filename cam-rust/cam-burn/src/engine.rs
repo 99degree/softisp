@@ -177,6 +177,31 @@ impl BurnEngine {
         self.pipeline.as_ref()?.take_gpu_display()
     }
 
+    /// Stage the next input on the GPU and return the wgpu buffer to fill.
+    ///
+    /// The caller imports the camera AHB as a `wgpu::Buffer` on this device,
+    /// de-interleaves it into the returned buffer, and the next `process` call
+    /// uses that tensor as its frame input.
+    #[cfg(feature = "wgpu")]
+    pub fn begin_gpu_input(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> IspResult<crate::wgpu_output::WgpuTensorBuffer> {
+        self.pipeline
+            .as_ref()
+            .ok_or_else(|| IspError::Config("Burn pixel pipeline is not built".into()))?
+            .begin_gpu_input(width, height)
+    }
+
+    /// Abandon a staged GPU input because the caller's pass failed.
+    #[cfg(feature = "wgpu")]
+    pub fn cancel_gpu_input(&self) {
+        if let Some(pipeline) = self.pipeline.as_ref() {
+            pipeline.cancel_gpu_input();
+        }
+    }
+
     /// The device for this backend, creating the wgpu runtime once.
     fn backend_device(&mut self) -> IspResult<Device> {
         match self.backend {

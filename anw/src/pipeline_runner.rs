@@ -303,6 +303,15 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
     #[cfg(feature = "burn-wgpu")]
     let mut gpu_ahb_disabled = std::env::var_os("SOFTISP_BURN_GPU_AHB_OFF").is_some()
         || std::path::Path::new("/sdcard/download/softisp-burn-gpu-ahb-off").exists();
+    // Input counterpart: de-interleave the camera AHB into Burn's input tensor
+    // on the GPU. Same off switches, `-input-` in the name.
+    #[cfg(feature = "burn-wgpu")]
+    let mut gpu_input: Option<crate::wgpu_input::DeinterleavePipeline> = None;
+    #[cfg(feature = "burn-wgpu")]
+    let mut gpu_input_disabled = std::env::var_os("SOFTISP_BURN_GPU_INPUT_OFF").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-burn-gpu-input-off").exists();
+    #[cfg(feature = "burn-wgpu")]
+    let mut gpu_input_warned = false;
     #[cfg(feature = "direct_vulkan")]
     let direct = engine.as_any().downcast_ref::<DirectVulkanEngine>();
     #[cfg(feature = "direct_vulkan")]
@@ -658,23 +667,116 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
             }
             if let Some(ahb) = camera_ahb {
                 if burn_active {
-                    // Lock only around inference: the camera mutex is already
-                    // released and the presenter never touches this buffer.
-                    match CameraAhbLock::acquire(ahb, frame.width, frame.height) {
-                        Ok(lock) => {
-                            params.input_buffer = Some((lock.ptr, lock.len));
-                            params.input_row_stride = lock.row_stride as u32;
-                            input_lock = Some(lock);
-                        }
-                        Err(e) => {
-                            if !camera_lock_warned {
-                                camera_lock_warned = true;
-                                log::warn!(
-                                    "camera AHB lock failed: {e}; falling back to the host copy"
-                                );
+                    #[cfg(feature = "burn-wgpu")]
+                    let mut gpu_input_used = false;
+                    #[cfg(not(feature = "burn-wgpu"))]
+                    let gpu_input_used = false;
+                    // Import the camera AHB into wgpu and let Burn's
+                    // de-interleave pass fill the persistent input tensor on
+                    // the GPU. Falls back to the CPU mapping below.
+                    #[cfg(feature = "burn-wgpu")]
+                    if !gpu_input_disabled {
+                        if let Some(engine) = burn_wgpu_engine {
+                            if let Some(setup) = engine.wgpu_setup() {
+                                let mut desc: ndk_sys::AHardwareBuffer_Desc =
+                                    unsafe { std::mem::zeroed() };
+                                unsafe { ndk_sys::AHardwareBuffer_describe(ahb, &mut desc) };
+                                // `desc.stride` is in pixels for RAW16.
+                                let row_stride = desc.stride.max(frame.width) as usize * 2;
+                                let size = row_stride.saturating_mul(frame.height as usize);
+                                if size > 0 {
+                                    match unsafe {
+                                        crate::wgpu_ahb::import_ahb_buffer(
+                                            &setup.device,
+                                            ahb,
+                                            size as u64,
+                                        )
+                                    } {
+                                        Ok(buffer) => {
+                                            match engine.begin_gpu_input(frame.width, frame.height)
+                                            {
+                                                Ok(dst) => {
+                                                    let (dst_offset, dst_size) =
+                                                        (dst.offset, dst.size);
+                                                    // SAFETY: cam-burn handed
+                                                    // over one boxed buffer
+                                                    // clone; reclaim it once.
+                                                    let dst = unsafe {
+                                                        *Box::from_raw(dst.raw as *mut wgpu::Buffer)
+                                                    };
+                                                    let pass =
+                                                        gpu_input.get_or_insert_with(|| {
+                                                            crate::wgpu_input::DeinterleavePipeline::new(
+                                                                &setup.device,
+                                                            )
+                                                        });
+                                                    match pass.deinterleave(
+                                                        &setup.device,
+                                                        &setup.queue,
+                                                        &buffer,
+                                                        size as u64,
+                                                        &dst,
+                                                        dst_offset,
+                                                        dst_size,
+                                                        frame.width,
+                                                        frame.height,
+                                                        row_stride as u32,
+                                                    ) {
+                                                        Ok(()) => gpu_input_used = true,
+                                                        Err(e) => {
+                                                            engine.cancel_gpu_input();
+                                                            if !gpu_input_warned {
+                                                                gpu_input_warned = true;
+                                                                log::warn!(
+                                                                    "AHB GPU input pass failed: {e}; using the CPU mapping"
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    if !gpu_input_warned {
+                                                        gpu_input_warned = true;
+                                                        log::warn!(
+                                                            "AHB GPU input tensor unavailable: {e}; using the CPU mapping"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            gpu_input_disabled = true;
+                                            if !gpu_input_warned {
+                                                gpu_input_warned = true;
+                                                log::warn!(
+                                                    "AHB GPU input import unavailable: {e}; using the CPU mapping"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            // Let the next capture de-stride on the CPU again.
-                            crate::ahb_input::set_raw_ahb_input(false);
+                        }
+                    }
+                    if !gpu_input_used {
+                        // Lock only around inference: the camera mutex is already
+                        // released and the presenter never touches this buffer.
+                        match CameraAhbLock::acquire(ahb, frame.width, frame.height) {
+                            Ok(lock) => {
+                                params.input_buffer = Some((lock.ptr, lock.len));
+                                params.input_row_stride = lock.row_stride as u32;
+                                input_lock = Some(lock);
+                            }
+                            Err(e) => {
+                                if !camera_lock_warned {
+                                    camera_lock_warned = true;
+                                    log::warn!(
+                                        "camera AHB lock failed: {e}; falling back to the host copy"
+                                    );
+                                }
+                                // Let the next capture de-stride on the CPU again.
+                                crate::ahb_input::set_raw_ahb_input(false);
+                            }
                         }
                     }
                 } else {
@@ -982,13 +1084,22 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                             engine_inference_ns = out.inference_duration_ns;
                             (out.data, out.width, out.height, kind, None)
                         }
-                        Err(e) => (
-                            Vec::new(),
-                            frame.width,
-                            frame.height,
-                            FrameKind::Bgra,
-                            Some(e.to_string()),
-                        ),
+                        Err(e) => {
+                            // The run may have failed before consuming the
+                            // staged input; clear it so the next frame does
+                            // not inherit a stale tensor (no-op otherwise).
+                            #[cfg(feature = "burn-wgpu")]
+                            if let Some(engine) = burn_wgpu_engine {
+                                engine.cancel_gpu_input();
+                            }
+                            (
+                                Vec::new(),
+                                frame.width,
+                                frame.height,
+                                FrameKind::Bgra,
+                                Some(e.to_string()),
+                            )
+                        }
                     }
                 }
             }

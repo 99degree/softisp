@@ -5,7 +5,7 @@
 //! plus BurnPack weights; `onnx-import` only regenerates them.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -515,6 +515,13 @@ pub(crate) struct BurnPipeline {
     /// Display tensor kept alive on the GPU for the caller's AHB pack pass.
     #[cfg(feature = "wgpu")]
     gpu_display: Mutex<Option<GpuDisplay>>,
+    /// Input tensor kept on the GPU so the caller can fill it from the camera
+    /// AHB with a compute pass instead of a host de-interleave and upload.
+    #[cfg(feature = "wgpu")]
+    gpu_input: Mutex<Option<GpuInput>>,
+    /// Whether the caller staged [`Self::gpu_input`] for the next run.
+    #[cfg(feature = "wgpu")]
+    gpu_input_pending: AtomicBool,
     /// Run the statistics readback only every `stats_stride`-th frame
     /// (1 = every frame, the default). The graph still computes the stats
     /// branch; only the host readback is skipped. A frame the 3A controller
@@ -662,6 +669,17 @@ pub struct GpuDisplay {
     pub height: u32,
 }
 
+/// An input tensor kept on the GPU across frames.
+///
+/// The caller's de-interleave pass writes the wgpu buffer each frame; holding
+/// the tensor keeps cubecl's allocation bound so the pool cannot reuse it.
+#[cfg(feature = "wgpu")]
+struct GpuInput {
+    tensor: Tensor<4, Int>,
+    width: u32,
+    height: u32,
+}
+
 impl BurnPipeline {
     pub(crate) fn new(
         head: &dyn IspBlock,
@@ -719,6 +737,10 @@ impl BurnPipeline {
             stats_inflight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "wgpu")]
             gpu_display: Mutex::new(None),
+            #[cfg(feature = "wgpu")]
+            gpu_input: Mutex::new(None),
+            #[cfg(feature = "wgpu")]
+            gpu_input_pending: AtomicBool::new(false),
             stats_stride: AtomicUsize::new(1),
             stats_frame: AtomicUsize::new(0),
             last_prep_ns: AtomicU64::new(0),
@@ -1064,6 +1086,63 @@ impl BurnPipeline {
         Ok((Vec::new(), None, width, height, None))
     }
 
+    /// Stage the next input on the GPU and return the wgpu buffer to fill.
+    ///
+    /// The returned buffer belongs to a persistent `[1, 2, H, W/2]` i32 tensor
+    /// that the next [`Self::run`] uses as its frame input instead of reading
+    /// `ProcessParams::input_buffer`. The caller writes the de-interleaved
+    /// Bayer planes into it with a compute pass before calling `run`.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn begin_gpu_input(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> IspResult<crate::wgpu_output::WgpuTensorBuffer> {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) {
+            return Err(IspError::Unsupported(format!(
+                "Burn GPU input needs even, non-zero dimensions; got {width}x{height}"
+            )));
+        }
+        let mut slot = self
+            .gpu_input
+            .lock()
+            .map_err(|_| IspError::Config("Burn GPU input mutex poisoned".into()))?;
+        let matches = slot
+            .as_ref()
+            .is_some_and(|input| input.width == width && input.height == height);
+        if !matches {
+            let tensor = Tensor::<4, Int>::zeros(
+                [1, 2, height as usize, (width / 2) as usize],
+                &self.device,
+            );
+            // Materialise the allocation now: a fill left queued behind the
+            // caller's pass would run after it and overwrite the frame.
+            let _ = tensor.clone().into_data();
+            *slot = Some(GpuInput {
+                tensor,
+                width,
+                height,
+            });
+        }
+        let buffer = crate::wgpu_output::wgpu_tensor_buffer_int(
+            slot.as_ref().expect("input slot set above").tensor.clone(),
+        )
+        .ok_or_else(|| {
+            IspError::Unsupported(
+                "Burn input tensor is not on the wgpu backend; cannot fill it from the camera AHB"
+                    .into(),
+            )
+        })?;
+        self.gpu_input_pending.store(true, Ordering::Relaxed);
+        Ok(buffer)
+    }
+
+    /// Abandon a staged GPU input because the caller's pass failed.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn cancel_gpu_input(&self) {
+        self.gpu_input_pending.store(false, Ordering::Relaxed);
+    }
+
     fn context(
         &self,
         params: &ProcessParams<'_>,
@@ -1165,6 +1244,17 @@ impl BurnPipeline {
     }
 
     fn frame_tensor(&self, params: &ProcessParams<'_>) -> IspResult<Tensor<4, Int>> {
+        // The app filled the persistent input tensor from the camera AHB on
+        // the GPU; use it instead of de-interleaving and uploading the host
+        // mapping (or the captured bytes).
+        #[cfg(feature = "wgpu")]
+        if self.gpu_input_pending.swap(false, Ordering::Relaxed) {
+            if let Ok(slot) = self.gpu_input.lock() {
+                if let Some(input) = slot.as_ref() {
+                    return Ok(input.tensor.clone());
+                }
+            }
+        }
         if params.width == 0 || params.height == 0 || !params.width.is_multiple_of(2) {
             return Err(IspError::Unsupported(format!(
                 "Burn pipeline needs even, non-zero frame dimensions; got {}x{}",
