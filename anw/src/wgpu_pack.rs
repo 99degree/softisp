@@ -123,26 +123,15 @@ impl PackPipeline {
         height: u32,
     ) -> Result<(), String> {
         let alignment = device.limits().min_storage_buffer_offset_alignment as u64;
-        if !src_offset.is_multiple_of(alignment) {
-            return Err(format!(
-                "display tensor offset {src_offset} is not {alignment}-aligned"
-            ));
-        }
-        if src_offset + src_size > src.size() {
-            return Err(format!(
-                "display tensor range {src_offset}+{src_size} exceeds buffer {}",
-                src.size()
-            ));
-        }
-        let pixels = width as u64 * height as u64;
-        if pixels * 4 > dst.size() || pixels * 12 > src_size {
-            return Err(format!(
-                "pack {width}x{height} needs {} output bytes of {} and {} input bytes of {src_size}",
-                pixels * 4,
-                dst.size(),
-                pixels * 12
-            ));
-        }
+        check_pack(
+            src_offset,
+            src_size,
+            src.size(),
+            dst.size(),
+            width,
+            height,
+            alignment,
+        )?;
 
         queue.write_buffer(
             &self.dims,
@@ -189,5 +178,92 @@ impl PackPipeline {
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|error| format!("waiting for the AHB pack: {error}"))?;
         Ok(())
+    }
+}
+
+/// Validate the byte ranges the pack pass will touch before any GPU work.
+///
+/// The shader writes `width * height` words and reads three f32 planes, so the
+/// destination must hold the words and the source binding must hold the
+/// planes. The source binding also has to respect the device's storage-buffer
+/// offset alignment.
+#[allow(clippy::too_many_arguments)]
+fn check_pack(
+    src_offset: u64,
+    src_size: u64,
+    src_capacity: u64,
+    dst_size: u64,
+    width: u32,
+    height: u32,
+    alignment: u64,
+) -> Result<(), String> {
+    if alignment == 0 || !src_offset.is_multiple_of(alignment) {
+        return Err(format!(
+            "display tensor offset {src_offset} is not {alignment}-aligned"
+        ));
+    }
+    let end = src_offset
+        .checked_add(src_size)
+        .ok_or_else(|| format!("display tensor range {src_offset}+{src_size} overflows"))?;
+    if end > src_capacity {
+        return Err(format!(
+            "display tensor range {src_offset}+{src_size} exceeds buffer {src_capacity}"
+        ));
+    }
+    let pixels = width as u64 * height as u64;
+    if pixels * 4 > dst_size || pixels * 12 > src_size {
+        return Err(format!(
+            "pack {width}x{height} needs {} output bytes of {dst_size} and {} input bytes of {src_size}",
+            pixels * 4,
+            pixels * 12
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_pack;
+
+    const ALIGN: u64 = 256;
+
+    #[test]
+    fn accepts_aligned_fitting_ranges() {
+        assert!(check_pack(0, 12, 12, 4, 1, 1, ALIGN).is_ok());
+        assert!(check_pack(
+            256,
+            3 * 1920 * 1080 * 4,
+            256 + 3 * 1920 * 1080 * 4,
+            1920 * 1080 * 4,
+            1920,
+            1080,
+            ALIGN
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn rejects_unaligned_offset() {
+        assert!(check_pack(128, 12, 140, 4, 1, 1, ALIGN).is_err());
+    }
+
+    #[test]
+    fn rejects_range_past_the_buffer() {
+        assert!(check_pack(0, 13, 12, 4, 1, 1, ALIGN).is_err());
+    }
+
+    #[test]
+    fn rejects_undersized_destination() {
+        assert!(check_pack(0, 12, 12, 3, 1, 1, ALIGN).is_err());
+    }
+
+    #[test]
+    fn rejects_undersized_source() {
+        assert!(check_pack(0, 11, 11, 4, 1, 1, ALIGN).is_err());
+    }
+
+    #[test]
+    fn rejects_overflowing_range() {
+        assert!(check_pack(u64::MAX - 1, 4, u64::MAX, 4, 1, 1, ALIGN).is_err());
     }
 }
