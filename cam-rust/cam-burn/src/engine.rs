@@ -105,6 +105,10 @@ pub struct BurnEngine {
     rectifier_frame: AtomicUsize,
     /// Raw (pre-gatekeeper) rectifier output from the last actual inference.
     cached_rectifier: Mutex<Option<RectifierOutput>>,
+    /// The wgpu device and its setup, created once. The setup carries the
+    /// `wgpu::Device`/`Queue`/`Instance` handles the AHB output import needs.
+    #[cfg(feature = "wgpu")]
+    wgpu: Option<(Device, burn_wgpu::WgpuSetup)>,
 }
 
 impl BurnEngine {
@@ -121,6 +125,41 @@ impl BurnEngine {
             rectifier_stride: AtomicUsize::new(rectifier_stride_from_env()),
             rectifier_frame: AtomicUsize::new(0),
             cached_rectifier: Mutex::new(None),
+            #[cfg(feature = "wgpu")]
+            wgpu: None,
+        }
+    }
+
+    /// The wgpu handles behind the display tensor, once the engine is built.
+    ///
+    /// The caller imports the output AHB as a `wgpu::Buffer` on this device,
+    /// so the GPU writes the frame where the presenter reads it.
+    #[cfg(feature = "wgpu")]
+    pub fn wgpu_setup(&self) -> Option<&burn_wgpu::WgpuSetup> {
+        self.wgpu.as_ref().map(|(_, setup)| setup)
+    }
+
+    /// Take the display tensor staged for the caller's AHB pack pass.
+    #[cfg(feature = "wgpu")]
+    pub fn take_gpu_display(&self) -> Option<crate::GpuDisplay> {
+        self.pipeline.as_ref()?.take_gpu_display()
+    }
+
+    /// The device for this backend, creating the wgpu runtime once.
+    fn backend_device(&mut self) -> IspResult<Device> {
+        match self.backend {
+            #[cfg(feature = "wgpu")]
+            BurnBackend::Wgpu => {
+                if self.wgpu.is_none() {
+                    let (device, setup) =
+                        Device::wgpu_options().init_with_setup().map_err(|error| {
+                            to_isp_error(BurnEngineError::Backend(error.to_string()))
+                        })?;
+                    self.wgpu = Some((device, setup));
+                }
+                Ok(self.wgpu.as_ref().expect("wgpu device set above").0.clone())
+            }
+            backend => Ok(backend.device()),
         }
     }
 
@@ -504,16 +543,15 @@ impl IspEngine for BurnEngine {
         for block in &mut aux_blocks {
             block.set_opset_mode(BlockOpsetMode::Primitive);
         }
+        let device = self.backend_device()?;
         let pipeline = BurnPipeline::new(
             pipeline_head.as_ref(),
             &aux_blocks,
-            self.backend.device(),
+            device.clone(),
             opset_version,
             self.backend.quantize_on_gpu(),
         )?;
-        let config = RectifierConfig {
-            device: self.backend.device(),
-        };
+        let config = RectifierConfig { device };
         self.pipeline = Some(pipeline);
         self.model = Some(IspRectifier::new(config));
         // A rebuilt model invalidates any cached rectifier prediction.

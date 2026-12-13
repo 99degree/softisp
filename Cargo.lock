@@ -1313,10 +1313,13 @@ name = "cam-burn"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "burn-dispatch",
  "burn-onnx",
  "burn-store",
+ "burn-wgpu",
  "cam-isp",
  "cam-types",
+ "cubecl",
  "log",
  "thiserror 2.0.21",
 ]
