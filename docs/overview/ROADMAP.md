@@ -370,6 +370,13 @@
   not re-exported by `burn`/`burn-wgpu`, so cam-burn needs direct
   `burn-wgpu`/`burn-dispatch`/`cubecl` dependencies (all already in the lock)
   to name it. That wiring is the next step.
+  **Dead end found (2026-12-13)**: even with `burn/extension`, the `Cube`
+  dispatch variant is `burn_fusion::Fusion<CubeBackend>` whenever
+  `burn-cubecl/fusion` is on (it is, pulled by other workspace deps), and
+  `FusionTensor` exposes no way to get its materialized inner tensor without a
+  readback. So the wgpu buffer cannot be reached through the public bridge;
+  doing this needs a `burn-fusion` patch as well. The attempted cam-burn
+  extraction was reverted (it did not compile for that reason).
 - **TODO — burn_vulkan pipeline path (on-device)**: burn_vulkan exists
   only behind the build-time `burn-vulkan` feature
   (`ENGINE_NAME = "burn_vulkan"` in `anw/src/app.rs`); the shipped
