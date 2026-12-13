@@ -24,7 +24,9 @@ impl IspController {
     ///
     /// `tone_stats` = [mean_luminance, min_luminance, max_luminance]
     pub fn update_tone_stats(&mut self, tone_stats: &[f32; 3]) {
-        let alpha = self.tone_alpha();
+        // A scene change raises the alpha so tone coefficients follow the cut
+        // on the same frame instead of easing in at the steady-state rate.
+        let alpha = self.response_alpha(self.tone_alpha());
 
         // Update running averages
         self.avg_lum_mean += (tone_stats[0] - self.avg_lum_mean) * alpha;

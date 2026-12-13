@@ -80,10 +80,20 @@ function arguments (see `AGENTS.md` §8.2).
 The stats branch outputs (calibration, channel means, zone grid, tone,
 histogram) are concatenated into one tensor and stored in `pending_stats`
 instead of being read back immediately. `parse_stats` runs at the start of the
-next frame. This keeps the readback (measured at ~287 ms on device for the
-full stats set) off the display critical path, at the cost of one frame of
-lag in the controller's measurements (the controller itself is updated before
-prediction, so it is not lagged).
+next frame. This keeps the readback's GPU synchronisation off the display
+critical path, at the cost of one frame of lag in the controller's
+measurements (the controller itself is updated before prediction, so it is
+not lagged). The readback is not payload-bound: the fixed wgpu round trip
+dominates, which is why the cadence and scene-change tracking matter more
+than shrinking the stats tensor (see `docs/isp/20261213-burn-stats-readback.md`).
+
+Scene change also drives coefficient response: `IspController::scene_change`
+(the channel-mean trend, 0..1) acts as a floor on the AWB and tone smoothing
+alphas (`response_alpha` in `controller_awb.rs`), so a cut snaps the frame's
+CCM/WB/tone metadata to the new scene instead of easing in at the
+steady-state rate. `BurnEngine` forwards the same value into
+`ProcessParams::scene_change`, where a high value also forces a statistics
+measurement (`SCENE_CHANGE_THRESHOLD`).
 
 ## 6. Display output and AHB
 
