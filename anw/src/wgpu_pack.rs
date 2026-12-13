@@ -15,13 +15,15 @@ const PACK_SHADER: &str = r#"
 @group(0) @binding(1) var<storage, read_write> out: array<u32>;
 @group(0) @binding(2) var<uniform> dims: vec2<u32>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    let n = dims.x * dims.y;
-    if (idx >= n) {
+    let x = gid.x;
+    let y = gid.y;
+    if (x >= dims.x || y >= dims.y) {
         return;
     }
+    let idx = y * dims.x + x;
+    let n = dims.x * dims.y;
     let r = clamp(floor(rgb[idx] * 255.0), 0.0, 255.0);
     let g = clamp(floor(rgb[n + idx] * 255.0), 0.0, 255.0);
     let b = clamp(floor(rgb[2u * n + idx] * 255.0), 0.0, 255.0);
@@ -180,7 +182,7 @@ impl PackPipeline {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups((pixels as u32).div_ceil(64), 1, 1);
+            pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
         }
         queue.submit(Some(encoder.finish()));
         device
