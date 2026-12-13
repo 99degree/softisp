@@ -585,6 +585,33 @@ mod tests {
     }
 
     #[test]
+    fn scene_change_accelerates_coefficient_response() {
+        let mut fast = IspController::new();
+        let mut steady = IspController::new();
+        for _ in 0..30 {
+            fast.update_channel_stats(&[0.5, 0.5, 0.5]);
+            steady.update_channel_stats(&[0.5, 0.5, 0.5]);
+        }
+        let fast_before = fast.awb_gains;
+        let steady_before = steady.awb_gains;
+
+        // A cut (large channel-mean jump) versus a calm frame.
+        fast.update_channel_stats(&[0.9, 0.5, 0.1]);
+        steady.update_channel_stats(&[0.52, 0.5, 0.48]);
+
+        assert!(fast.scene_change > 0.5, "cut = {}", fast.scene_change);
+        assert!(steady.scene_change < 0.1, "calm = {}", steady.scene_change);
+        let fast_move =
+            (fast.awb_gains[0] - fast_before[0]).abs() + (fast.awb_gains[2] - fast_before[2]).abs();
+        let steady_move = (steady.awb_gains[0] - steady_before[0]).abs()
+            + (steady.awb_gains[2] - steady_before[2]).abs();
+        assert!(
+            fast_move > steady_move * 2.0,
+            "cut moved {fast_move}, calm moved {steady_move}"
+        );
+    }
+
+    #[test]
     fn test_ccm_composition() {
         let mut ctrl = IspController::new();
         // Simulate a scene to get CCT estimated

@@ -22,6 +22,15 @@ impl IspController {
         }
     }
 
+    /// Smoothing alpha raised by a scene change.
+    ///
+    /// `scene_change` is the 0..1 channel-mean trend, so it acts as a floor on
+    /// the alpha: a cut snaps the coefficients to the new scene instead of
+    /// easing into it at the steady-state rate.
+    pub(crate) fn response_alpha(&self, base: f32) -> f32 {
+        base.max(self.scene_change).clamp(0.0, 1.0)
+    }
+
     // ── Prior CCT estimation ──
 
     /// Compute prior R/G ratio for a given CCT (quadratic).
@@ -86,7 +95,7 @@ impl IspController {
         self.frame_count += 1;
 
         // Running averages
-        let alpha = 1.0 / self.frame_count.min(30) as f32;
+        let alpha = self.response_alpha(1.0 / self.frame_count.min(30) as f32);
         self.avg_r += (r - self.avg_r) * alpha;
         self.avg_g += (g - self.avg_g) * alpha;
         self.avg_b += (b - self.avg_b) * alpha;
@@ -96,7 +105,7 @@ impl IspController {
         let b_gain = (g * self.target_b / b).clamp(0.5, 3.0);
 
         // Exponential smoothing
-        let alpha_awb = self.awb_alpha();
+        let alpha_awb = self.response_alpha(self.awb_alpha());
         self.awb_gains[0] += (r_gain - self.awb_gains[0]) * alpha_awb;
         self.awb_gains[2] += (b_gain - self.awb_gains[2]) * alpha_awb;
 
