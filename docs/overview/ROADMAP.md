@@ -362,6 +362,14 @@
   `burn-vulkan`. Next: reach the output tensor's wgpu buffer through Burn's
   `extension` feature (`Tensor::into_dispatch` + a `backend_extension`
   trait), import the AHB as a `wgpu::Buffer`, and GPU-copy into it.
+  **API map (2026-12-13)**: with `burn/extension`, `Tensor::into_dispatch()`
+  yields a public `DispatchTensor`, and `burn_dispatch::DispatchKindConversion
+  ::<Cube>::try_into_backend` returns `BackendTensor<Cube>` whose `.float()` is
+  the `CubeTensor` (public `client`/`handle`). `client.get_resource::<S>` then
+  yields the `wgpu::Buffer`, but `S` (the `WgpuServer<AutoCompiler>` alias) is
+  not re-exported by `burn`/`burn-wgpu`, so cam-burn needs direct
+  `burn-wgpu`/`burn-dispatch`/`cubecl` dependencies (all already in the lock)
+  to name it. That wiring is the next step.
 - **TODO — burn_vulkan pipeline path (on-device)**: burn_vulkan exists
   only behind the build-time `burn-vulkan` feature
   (`ENGINE_NAME = "burn_vulkan"` in `anw/src/app.rs`); the shipped
