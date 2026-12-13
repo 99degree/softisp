@@ -136,8 +136,8 @@ impl SurfacePresenter {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
-            width: 1,
-            height: 1,
+            width: window_width(window),
+            height: window_height(window),
             present_mode: capabilities.present_modes[0],
             desired_maximum_frame_latency: 2,
             alpha_mode: capabilities.alpha_modes[0],
@@ -227,6 +227,8 @@ impl SurfacePresenter {
         if self.config.width == width && self.config.height == height {
             return;
         }
+        // wgpu refuses to reconfigure while submitted work is still running.
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(device, &self.config);
@@ -368,9 +370,7 @@ pub(crate) fn present(
             failed: false,
         })
     });
-    let mut state = state
-        .lock()
-        .map_err(|_| "surface presenter mutex poisoned".to_string())?;
+    let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
     if state.failed {
         return Ok(false);
     }
@@ -398,15 +398,7 @@ pub(crate) fn present(
     // it. Using the frame size here stretched non-matching aspect ratios.
     let window = cam_isp::native_window();
     if !window.is_null() {
-        let (win_w, win_h) = unsafe {
-            (
-                ndk_sys::ANativeWindow_getWidth(window as *mut ndk_sys::ANativeWindow),
-                ndk_sys::ANativeWindow_getHeight(window as *mut ndk_sys::ANativeWindow),
-            )
-        };
-        if win_w > 0 && win_h > 0 {
-            presenter.resize(device, win_w as u32, win_h as u32);
-        }
+        presenter.resize(device, window_width(window), window_height(window));
     }
     {
         // One line with the geometry the shader works from.
@@ -424,6 +416,16 @@ pub(crate) fn present(
         }
     }
     presenter.present(device, queue, src, offset, size, width, height, rotate)
+}
+
+fn window_width(window: *mut std::ffi::c_void) -> u32 {
+    let width = unsafe { ndk_sys::ANativeWindow_getWidth(window as *mut ndk_sys::ANativeWindow) };
+    width.max(1) as u32
+}
+
+fn window_height(window: *mut std::ffi::c_void) -> u32 {
+    let height = unsafe { ndk_sys::ANativeWindow_getHeight(window as *mut ndk_sys::ANativeWindow) };
+    height.max(1) as u32
 }
 
 fn as_bytes(dims: &Dims) -> &[u8] {
