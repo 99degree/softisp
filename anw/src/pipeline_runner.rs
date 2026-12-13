@@ -618,6 +618,11 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         let mut input_lock: Option<CameraAhbLock> = None;
         #[cfg(feature = "burn-wgpu")]
         let mut gpu_ahb_written = false;
+        // The Burn engine wrote this frame into the caller's AHB (GPU pack, or
+        // the CPU window fallback), so the presenter must consume the handle -
+        // the same signal MNN raises through `external_data`.
+        #[cfg(feature = "burn")]
+        let mut burn_ahb_written = false;
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
             prepared = None;
             (
@@ -959,6 +964,14 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                             } else {
                                 FrameKind::Bgra
                             };
+                            #[cfg(feature = "burn")]
+                            {
+                                burn_ahb_written = out.external_data.is_some();
+                            }
+                            #[cfg(feature = "burn-wgpu")]
+                            {
+                                burn_ahb_written |= gpu_ahb_written;
+                            }
                             engine_inference_ns = out.inference_duration_ns;
                             (out.data, out.width, out.height, kind, None)
                         }
@@ -977,9 +990,9 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         // to the presenter.
         drop(input_lock);
 
-        #[cfg(feature = "burn-wgpu")]
-        let gpu_pixels_in_ahb = gpu_ahb_written;
-        #[cfg(not(feature = "burn-wgpu"))]
+        #[cfg(feature = "burn")]
+        let gpu_pixels_in_ahb = burn_ahb_written;
+        #[cfg(not(feature = "burn"))]
         let gpu_pixels_in_ahb = false;
 
         let done = Done {
