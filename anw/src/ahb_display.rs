@@ -85,7 +85,9 @@ pub struct SurfaceControlLoader {
     pub txn_release: PfnAsurfaceTransactionRelease,
     pub txn_set_buffer: PfnAsurfaceTransactionSetBuffer,
     pub txn_apply: PfnAsurfaceTransactionApply,
+    /// The opened libraries, kept alive while the entry points are used.
     pub handle: *mut c_void,
+    pub extra: *mut c_void,
 }
 
 unsafe impl Send for SurfaceControlLoader {}
@@ -98,23 +100,38 @@ impl SurfaceControlLoader {
     ///
     /// Must be called on Android where `libnativewindow.so` is present.
     pub unsafe fn open() -> Result<Self, String> {
-        let name = CString::new("libnativewindow.so").unwrap();
-        let handle = libc::dlopen(name.as_ptr(), libc::RTLD_NOW);
-        if handle.is_null() {
-            // Fall back to libandroid.so on older NDKs.
-            let name = CString::new("libandroid.so").unwrap();
-            let handle = libc::dlopen(name.as_ptr(), libc::RTLD_NOW);
-            if handle.is_null() {
-                return Err("dlopen libnativewindow.so/libandroid.so failed".to_string());
-            }
+        // The ASurfaceControl entry points are in libandroid.so on current
+        // Android, but some NDK versions put them in libnativewindow.so. Open
+        // both and resolve across them: picking one up front silently missed
+        // them when libnativewindow.so existed but did not export them.
+        let mut handles = [std::ptr::null_mut(); 2];
+        for (slot, name) in handles
+            .iter_mut()
+            .zip(["libnativewindow.so", "libandroid.so"])
+        {
+            let name = CString::new(name).unwrap();
+            *slot = libc::dlopen(name.as_ptr(), libc::RTLD_NOW);
+        }
+        let opened: Vec<*mut c_void> = handles
+            .into_iter()
+            .filter(|handle| !handle.is_null())
+            .collect();
+        if opened.is_empty() {
+            return Err("dlopen libnativewindow.so/libandroid.so failed".to_string());
         }
         let sym = |s: &str| -> *const c_void {
             let c = CString::new(s).unwrap();
-            libc::dlsym(handle, c.as_ptr())
+            opened
+                .iter()
+                .map(|&handle| libc::dlsym(handle, c.as_ptr()))
+                .find(|&pointer| !pointer.is_null())
+                .unwrap_or(std::ptr::null_mut())
         };
         let missing = missing_symbols(sym);
         if !missing.is_empty() {
-            libc::dlclose(handle);
+            for handle in opened {
+                libc::dlclose(handle);
+            }
             return Err(missing_api_message(&missing));
         }
         // `missing_symbols` just proved every one of these resolves, so the
@@ -150,15 +167,18 @@ impl SurfaceControlLoader {
                     "ASurfaceTransaction_apply",
                 ))
             },
-            handle,
+            handle: opened[0],
+            extra: opened.get(1).copied().unwrap_or(std::ptr::null_mut()),
         })
     }
 }
 
 impl Drop for SurfaceControlLoader {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
-            unsafe { libc::dlclose(self.handle) };
+        for handle in [self.handle, self.extra] {
+            if !handle.is_null() {
+                unsafe { libc::dlclose(handle) };
+            }
         }
     }
 }
