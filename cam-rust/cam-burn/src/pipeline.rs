@@ -5,7 +5,7 @@
 //! plus BurnPack weights; `onnx-import` only regenerates them.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -509,6 +509,11 @@ pub(crate) struct BurnPipeline {
     /// Display tensor kept alive on the GPU for the caller's AHB pack pass.
     #[cfg(feature = "wgpu")]
     gpu_display: Mutex<Option<GpuDisplay>>,
+    /// Run the statistics readback only every `stats_stride`-th frame
+    /// (1 = every frame, the default). The graph still computes the stats
+    /// branch; only the host readback is skipped.
+    stats_stride: AtomicUsize,
+    stats_frame: AtomicUsize,
     /// Timing of the last `run()`, split for `FramePhaseTimings`:
     /// context/upload prep, forward (GPU dispatch + small tensor uploads),
     /// decode (display readback + pixel conversion), and the deferred
@@ -704,6 +709,8 @@ impl BurnPipeline {
             pending_stats: Mutex::new(None),
             #[cfg(feature = "wgpu")]
             gpu_display: Mutex::new(None),
+            stats_stride: AtomicUsize::new(1),
+            stats_frame: AtomicUsize::new(0),
             last_prep_ns: AtomicU64::new(0),
             last_forward_ns: AtomicU64::new(0),
             last_decode_ns: AtomicU64::new(0),
@@ -979,6 +986,11 @@ impl BurnPipeline {
         ]
     }
 
+    /// Set the statistics readback cadence (`1` = every frame).
+    pub(crate) fn set_stats_stride(&self, stride: usize) {
+        self.stats_stride.store(stride.max(1), Ordering::Relaxed);
+    }
+
     /// Read back and parse the statistics batched by the previous [`Self::run`].
     /// Called at the start of the next frame, after that frame was presented,
     /// so the blocking GPU sync no longer sits on the display critical path.
@@ -1245,23 +1257,29 @@ impl BurnPipeline {
         // the layout before `cat` flattens it. The five stats tensors are
         // batched into one transfer: each `into_data()` costs a full wgpu
         // queue round trip (~4.5 ms on device).
-        let layout = StatsLayout::new(&tensors, params.bayer_pattern);
-        let mut parts = vec![
-            tensors.calibration.reshape([1, layout.cal_n]),
-            tensors.channel.reshape([1, layout.channel_n]),
-            tensors.zone.reshape([1, layout.zone_n]),
-        ];
-        if let Some(tensor) = tensors.tone {
-            parts.push(tensor.reshape([1, layout.tone_n.unwrap_or(0)]));
-        }
-        if let Some(tensor) = tensors.histogram {
-            parts.push(tensor.reshape([1, layout.histogram_n.unwrap_or(0)]));
-        }
-        let batched = Tensor::cat(parts, 1);
-        // Keep the stats for the next frame instead of blocking here: the
-        // display readback above already synchronised the queue, so the
-        // readback of this tensor is cheap and off the visible path.
-        {
+        //
+        // Cadence: on frames that are not measured the tensors are dropped
+        // instead of queued, so no host readback is paid. The graph still
+        // computed them; only the transfer is skipped.
+        let stride = self.stats_stride.load(Ordering::Relaxed).max(1);
+        let frame_idx = self.stats_frame.fetch_add(1, Ordering::Relaxed);
+        if stride == 1 || frame_idx.is_multiple_of(stride) {
+            let layout = StatsLayout::new(&tensors, params.bayer_pattern);
+            let mut parts = vec![
+                tensors.calibration.reshape([1, layout.cal_n]),
+                tensors.channel.reshape([1, layout.channel_n]),
+                tensors.zone.reshape([1, layout.zone_n]),
+            ];
+            if let Some(tensor) = tensors.tone {
+                parts.push(tensor.reshape([1, layout.tone_n.unwrap_or(0)]));
+            }
+            if let Some(tensor) = tensors.histogram {
+                parts.push(tensor.reshape([1, layout.histogram_n.unwrap_or(0)]));
+            }
+            let batched = Tensor::cat(parts, 1);
+            // Keep the stats for the next frame instead of blocking here: the
+            // display readback above already synchronised the queue, so the
+            // readback of this tensor is cheap and off the visible path.
             let mut slot = self
                 .pending_stats
                 .lock()
@@ -2405,6 +2423,32 @@ mod tests {
             .take_pending_stats()
             .expect("empty readback")
             .is_none());
+    }
+
+    #[test]
+    fn stats_cadence_skips_unmeasured_frames() {
+        let pipeline = build_pipeline(PipelineKind::Lite);
+        pipeline.set_stats_stride(2);
+        let raw = raw_frame();
+        let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+        params.sensor_max = 4095.0;
+        let controller = Mutex::new(IspController::new());
+
+        // Frame 0 is measured.
+        pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("first run");
+        assert!(pipeline.take_pending_stats().expect("readback").is_some());
+        // Frame 1 is skipped: its stats tensors are dropped, not read back.
+        pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("second run");
+        assert!(pipeline.take_pending_stats().expect("readback").is_none());
+        // Frame 2 is measured again.
+        pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("third run");
+        assert!(pipeline.take_pending_stats().expect("readback").is_some());
     }
 
     #[test]
