@@ -389,7 +389,21 @@ pub(crate) fn present(
         }
     }
     let presenter = state.presenter.as_mut().expect("presenter set above");
-    presenter.resize(device, width, height);
+    // Configure the swapchain at the window's real extent, not the ISP
+    // output size: the shader letterboxes the (possibly rotated) frame into
+    // it. Using the frame size here stretched non-matching aspect ratios.
+    let window = cam_isp::native_window();
+    if !window.is_null() {
+        let (win_w, win_h) = unsafe {
+            (
+                ndk_sys::ANativeWindow_getWidth(window as *mut ndk_sys::ANativeWindow),
+                ndk_sys::ANativeWindow_getHeight(window as *mut ndk_sys::ANativeWindow),
+            )
+        };
+        if win_w > 0 && win_h > 0 {
+            presenter.resize(device, win_w as u32, win_h as u32);
+        }
+    }
     presenter.present(device, queue, src, offset, size, width, height, rotate)
 }
 
