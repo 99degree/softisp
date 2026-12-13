@@ -49,14 +49,13 @@ measurement; the next on-device run should confirm it from the
    every frame). The graph still computes the stats branch; only the host
    transfer is skipped. Mirrors MNN's `stats_interval`. Quality cost: the 3A
    controller sees fewer measurements.
-   **Adaptive tracking (landed).** Skipping is only safe while the scene is
-   steady. After each readback the channel means are compared with the
-   previous ones; a relative change above `stats_track_delta` re-arms
-   per-frame measurement for `stats_track_hold` frames
-   (`stats_track_until`). While the trend keeps moving the window keeps
-   refreshing, so a rapid change is followed at full rate and the cadence
-   resumes once it settles. `ProcessParams::scene_change > 0` also forces a
-   measurement.
+   **Driven by the existing scene-change signal.** Skipping is only safe
+   while the scene is steady, so `BurnPipeline` measures every frame when
+   `ProcessParams::scene_change` exceeds `SCENE_CHANGE_THRESHOLD` (0.1).
+   That value is the 3A controller's own channel-mean trend
+   (`IspController::scene_change`, computed in `controller_awb.rs`), which
+   `BurnEngine` now copies into the tuned params instead of duplicating the
+   comparison in the Burn decode. No new detector was added.
 2. **Asynchronous readback on a reader thread.** Submit the copy at the end
    of the frame and parse it on a worker thread, applying the result with
    `try_recv` at the start of a later frame. Removes the worker stall
@@ -75,18 +74,44 @@ measurement; the next on-device run should confirm it from the
 Recommendation: confirm the current cost on device first. If it is still
 large, do (2), then evaluate (3).
 
-## 5. How to check
+## 5. Can the rectifier help?
+
+The rectifier (`IspRectifier` in `cam-rust/cam-burn/src/model.rs`) is the GPU
+neural controller: it runs every `rectifier_stride` frames on features built
+from `ProcessParams` and the 3A controller, and its output is cached between
+runs. Three places it could contribute:
+
+1. **As a change signal (cheap).** The delta between consecutive rectifier
+   outputs (CCM, WB, tone) is a semantic scene-change measure available
+   *before* the stats readback. It could supplement
+   `IspController::scene_change`. The controller signal already covers this
+   for the cost of three channel means, so only add it if cadence experiments
+   show missed transitions.
+2. **Consuming the stats on device (the real fit).** The stats tensors are
+   already GPU tensors in the same graph. If the rectifier graph took them as
+   inputs, the 3A update could stay on the GPU and only the small parameter
+   vector would come back - the readback would disappear instead of being
+   skipped. This needs a graph/model change (and training or a ported
+   controller), with the rule-based controller kept as fallback. That is the
+   "heavy calculation" the neural controller is suited for: reduction over
+   the frame on the GPU.
+3. **Computing scene change inside the model.** An output head or a latent
+   distance would need training and buys little over channel means unless
+   (2) removes the readback.
+
+What not to do: route the stats through the rectifier just to avoid the
+readback. The readback's cost is the synchronisation, not the arithmetic, so
+the fix is either fewer readbacks (cadence) or no readback (option 2).
+
+## 6. How to check
 
 ```
 # every frame (default)
 SOFTISP_BURN_STATS_STRIDE=1
 
 # read stats every 3rd frame while the scene is steady
+# (a scene change always measures)
 SOFTISP_BURN_STATS_STRIDE=3
-
-# follow a rapid change for 6 frames once channel means move by 15%
-SOFTISP_BURN_STATS_TRACK_DELTA=0.15
-SOFTISP_BURN_STATS_TRACK_HOLD=6
 ```
 
 Watch `burn phases: stats X (deferred)` in the log, and compare with the
