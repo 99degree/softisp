@@ -45,22 +45,6 @@ fn stats_stride_from_env() -> usize {
         .max(1)
 }
 
-/// Rapid-change tracking for the statistics cadence:
-/// `SOFTISP_BURN_STATS_TRACK_DELTA` is the relative channel-mean change that
-/// switches to per-frame measurement (default 0.15) and
-/// `SOFTISP_BURN_STATS_TRACK_HOLD` how many frames it holds (default 6).
-fn stats_tracking_from_env() -> (f32, usize) {
-    let delta = std::env::var("SOFTISP_BURN_STATS_TRACK_DELTA")
-        .ok()
-        .and_then(|value| value.trim().parse::<f32>().ok())
-        .unwrap_or(0.15);
-    let hold = std::env::var("SOFTISP_BURN_STATS_TRACK_HOLD")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(6);
-    (delta.max(0.0), hold.max(1))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BurnBackend {
     Cpu,
@@ -292,7 +276,7 @@ impl BurnEngine {
         predicted: &RectifierOutput,
         isp_params: &'a cam_isp::isp_params::IspParams,
     ) -> ProcessParams<'a> {
-        let (controller_ccm, controller_awb, controller_tone) = self
+        let (controller_ccm, controller_awb, controller_tone, controller_scene) = self
             .controller
             .lock()
             .map(|controller| {
@@ -300,12 +284,14 @@ impl BurnEngine {
                     controller.get_ccm(),
                     controller.get_awb_gains(),
                     controller.get_tone_params(),
+                    controller.scene_change,
                 )
             })
             .unwrap_or((
                 [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
                 [1.0; 3],
                 cam_types::ToneParams::default(),
+                0.0,
             ));
 
         let mut tuned_isp = predicted.to_isp_params(isp_params);
@@ -357,7 +343,7 @@ impl BurnEngine {
             awb_gains: Some(wb),
             bayer_pattern: params.bayer_pattern,
             analog_gain: params.analog_gain,
-            scene_change: params.scene_change,
+            scene_change: params.scene_change.max(controller_scene),
             lsc_gains: params.lsc_gains,
             blc_values: params.blc_values,
             warp_grid: params.warp_grid,
@@ -580,8 +566,6 @@ impl IspEngine for BurnEngine {
         )?;
         let config = RectifierConfig { device };
         pipeline.set_stats_stride(stats_stride_from_env());
-        let (track_delta, track_hold) = stats_tracking_from_env();
-        pipeline.set_stats_tracking(track_delta, track_hold);
         self.pipeline = Some(pipeline);
         self.model = Some(IspRectifier::new(config));
         // A rebuilt model invalidates any cached rectifier prediction.
