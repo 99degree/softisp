@@ -34,6 +34,17 @@ fn rectifier_stride_from_env() -> usize {
         .unwrap_or(1)
 }
 
+/// `SOFTISP_BURN_STATS_STRIDE` — read ISP statistics every N frames. The graph
+/// still computes them; only the host readback is skipped. Values `< 1` fall
+/// back to 1 (every frame).
+fn stats_stride_from_env() -> usize {
+    std::env::var("SOFTISP_BURN_STATS_STRIDE")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BurnBackend {
     Cpu,
@@ -552,6 +563,7 @@ impl IspEngine for BurnEngine {
             self.backend.quantize_on_gpu(),
         )?;
         let config = RectifierConfig { device };
+        pipeline.set_stats_stride(stats_stride_from_env());
         self.pipeline = Some(pipeline);
         self.model = Some(IspRectifier::new(config));
         // A rebuilt model invalidates any cached rectifier prediction.
