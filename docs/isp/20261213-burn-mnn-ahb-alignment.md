@@ -120,7 +120,6 @@ Ordered by value per unit of risk.
 - Deferred, batched statistics readback (both engines).
 
 ## 6. Risks / open questions
-
 - Importing the AHB inside `cam-burn` means the Android-specific import code
   has to move or be exposed from a shared crate (`cam-native-android` is the
   natural home); `cam-burn` must not grow `ndk-sys`/`ash` dependencies.
@@ -130,4 +129,26 @@ Ordered by value per unit of risk.
 - `device.poll(Wait)` every frame serializes the pack. It is the same cost
   class as the readback it replaces (and far smaller), but it is not free.
 - The payoff is bounded: the output readback was ~23.6 ms of an ~800 ms wgpu
-  frame; the larger readback is the 287 ms statistics set, which remains.
+  frame; the statistics readback remains the larger host synchronisation.
+
+## 7. On-device test checklist
+
+1. With the shim APK installed, run `./shim-debug.sh deploy` (builds the core,
+   pushes it, reloads the app).
+2. Watch `/sdcard/download/softisp-app.log`:
+   - `Burn output AHB GPU pack on` - the GPU pack is bound.
+   - `AHB GPU import unavailable: ...` - CPU window fallback; record the
+     reason.
+   - `AHB GPU pack failed: ...` - a bug; capture the full warning.
+   - `burn phases: stats ...` - compare across frames; the worker should no
+     longer stall on it.
+3. Visual: preview is not black, colours match the CPU path, no tearing or
+   flicker on a fast pan.
+4. Kill-switch comparison: create `/sdcard/download/softisp-burn-gpu-ahb-off`
+   (or launch with `SOFTISP_BURN_GPU_AHB_OFF=1`), redeploy, and confirm the
+   preview is still correct through the CPU window.
+5. Cadence: `SOFTISP_BURN_STATS_STRIDE` is read from the app process's
+   environment. Until a marker-file equivalent exists, test it by launching
+   the activity from a shell that exports it (`shim-debug.sh` does not forward
+   it), then wave quickly at the camera: the scene-change signal should force
+   measurements and the preview should not lag behind the motion.
