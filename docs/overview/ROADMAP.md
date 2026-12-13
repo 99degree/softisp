@@ -1,6 +1,21 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-12-12. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+> Last updated: 2026-12-14. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+
+## Status (2026-12-14) — Burn input AHB on the GPU
+
+- **Driver probe**: the Adreno 618 advertises
+  `VK_ANDROID_external_memory_android_hardware_buffer` (`ahb=yes`,
+  `external_fd=yes`, `dma_buf=no`); `SOFTISP_VULKAN_PROBE=1` prints it
+  (`docs/guides/SOFTISP_VULKAN_LOADER.md`).
+- **Input zero-copy**: `anw` imports the camera AHB as a wgpu buffer and runs a
+  de-interleave compute pass into a persistent Burn input tensor
+  (`anw/src/wgpu_input.rs`); `cam-burn` reuses that tensor in `frame_tensor`
+  instead of the CPU de-interleave + upload (`BurnEngine::begin_gpu_input`).
+- **Fallback**: any import/pass failure takes the existing CPU mapping;
+  `SOFTISP_BURN_GPU_INPUT_OFF` or the `softisp-burn-gpu-input-off` marker
+  disables it.
+- Findings: `docs/isp/20261213-burn-input-ahb-gpu.md`.
 
 ## Status (2026-12-12) — Burn GPU: native Vulkan rejected, wgpu/WGSL runs
 

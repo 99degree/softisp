@@ -27,6 +27,8 @@ pub mod proximity;
 pub mod storage;
 pub mod wgpu_ahb;
 #[cfg(feature = "burn")]
+pub mod wgpu_input;
+#[cfg(feature = "burn")]
 pub mod wgpu_pack;
 
 pub(crate) mod app;
