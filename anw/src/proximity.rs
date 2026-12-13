@@ -342,9 +342,9 @@ impl SensorSource {
             if manager.is_null() {
                 return None;
             }
-            let proximity = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_PROXIMITY as i32);
-            let gyro = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_GYROSCOPE as i32);
-            let accel = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_ACCELEROMETER as i32);
+            let proximity = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_PROXIMITY);
+            let gyro = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_GYROSCOPE);
+            let accel = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_ACCELEROMETER);
             if proximity.is_null() && gyro.is_null() && accel.is_null() {
                 return None;
             }
@@ -393,9 +393,9 @@ impl SensorSource {
                     break;
                 }
                 for event in buf.iter().take(n as usize) {
-                    if event.type_ == ASENSOR_TYPE_PROXIMITY as i32 {
+                    if event.type_ == ASENSOR_TYPE_PROXIMITY {
                         out.proximity = Some(event.__bindgen_anon_1.__bindgen_anon_1.distance);
-                    } else if event.type_ == ASENSOR_TYPE_GYROSCOPE as i32 {
+                    } else if event.type_ == ASENSOR_TYPE_GYROSCOPE {
                         let v = event
                             .__bindgen_anon_1
                             .__bindgen_anon_1
@@ -408,7 +408,7 @@ impl SensorSource {
                             y: v[1],
                             z: v[2],
                         });
-                    } else if event.type_ == ASENSOR_TYPE_ACCELEROMETER as i32 {
+                    } else if event.type_ == ASENSOR_TYPE_ACCELEROMETER {
                         let v = event
                             .__bindgen_anon_1
                             .__bindgen_anon_1
