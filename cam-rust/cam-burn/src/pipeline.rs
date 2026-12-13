@@ -1394,6 +1394,34 @@ fn rotate_frame<T: Copy + Default>(
     (current, height, width)
 }
 
+/// Pack the 3-plane float display tensor into one BGRA word per pixel on the
+/// GPU, matching the fused `isp.display_uint32_bgra` layout MNN presents.
+///
+/// The word is `B | G<<8 | R<<16 | 0xFF<<24` (little-endian bytes = BGRA), so
+/// the readback is 4 bytes/pixel instead of 12 and the presenter consumes it
+/// unchanged.
+fn pack_display_words(rgb: Tensor<4>) -> Tensor<4, Int> {
+    let [_, _, height, width] = rgb.dims();
+    let quantized = rgb
+        .mul_scalar(255.0)
+        .clamp(0.0, 255.0)
+        .floor()
+        .cast(IntDType::I32);
+    let plane = |channel: usize| {
+        quantized
+            .clone()
+            .slice([0..1, channel..channel + 1])
+            .reshape([height, width])
+    };
+    let red = plane(0);
+    let green = plane(1);
+    let blue = plane(2);
+    blue.bitwise_or(green.bitwise_left_shift_scalar(8i32))
+        .bitwise_or(red.bitwise_left_shift_scalar(16i32))
+        .bitwise_or_scalar(0xFF00_0000u32 as i32)
+        .reshape([1, 1, height, width])
+}
+
 fn decode_rgb(
     tensor: Tensor<4>,
     format: OutputFormat,
@@ -1409,6 +1437,32 @@ fn decode_rgb(
     }
     let (height, width) = (dims[2], dims[3]);
     let plane = height * width;
+
+    // PackedRgb is one BGRA word per pixel, exactly what the fused
+    // `isp.display_uint32_bgra` shader emits and what the presenter consumes.
+    // Pack it on the GPU so the readback is 4 bytes/pixel instead of the
+    // 12 bytes/pixel of the three f32 planes.
+    if format == OutputFormat::PackedRgb {
+        let words = pack_display_words(tensor).into_data();
+        let values = words.as_slice::<i32>().map_err(|error| {
+            IspError::Unsupported(format!("Burn packed display output is not i32: {error}"))
+        })?;
+        let (values, height, width) = match rotate_mode {
+            Some(mode) if mode != 0 => rotate_frame(values, height, width, mode),
+            _ => (values.to_vec(), height, width),
+        };
+        if let Some(out) = out {
+            let needed = values.len() * 4;
+            if out.len() >= needed {
+                for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(values.iter()) {
+                    *chunk = word.to_le_bytes();
+                }
+                return Ok((Vec::new(), None, width, height, Some(needed)));
+            }
+        }
+        let bytes = values.iter().flat_map(|word| word.to_le_bytes()).collect();
+        return Ok((bytes, None, width, height, None));
+    }
 
     // u8 handoff on the GPU: quantize (mul -> clamp -> floor -> cast) so the
     // readback carries 1 byte/element (6.2 MB at 1080p) instead of f32
@@ -1571,7 +1625,7 @@ fn decode_rgb(
 fn packed_u8_len(format: OutputFormat, width: usize, height: usize) -> usize {
     let plane = width * height;
     match format {
-        OutputFormat::PackedRgb => (width / 2) * height * 4,
+        OutputFormat::PackedRgb => plane * 4,
         OutputFormat::Bgra | OutputFormat::Rgba | OutputFormat::Argb | OutputFormat::Abgr => {
             plane * 4
         }
@@ -1602,14 +1656,13 @@ fn pack_u8_into(
     let mut offset = 0;
     match format {
         OutputFormat::PackedRgb => {
-            for row in 0..height {
-                for x in (0..width).step_by(2) {
-                    let even = row * width + x;
-                    let odd = if x + 1 < width { even + 1 } else { even };
-                    let word = (r[even] as u32) * 65_536 + (g[even] as u32) * 256 + b[odd] as u32;
-                    out[offset..offset + 4].copy_from_slice(&(word as i32).to_le_bytes());
-                    offset += 4;
-                }
+            for index in 0..plane {
+                let word = (b[index] as u32)
+                    | ((g[index] as u32) << 8)
+                    | ((r[index] as u32) << 16)
+                    | (255u32 << 24);
+                out[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+                offset += 4;
             }
         }
         OutputFormat::Bgra
@@ -2142,6 +2195,23 @@ mod tests {
             assert_eq!(kind.outputs().len(), outputs);
             assert!(kind.inputs().contains(&kind.frame_input()));
         }
+    }
+
+    #[test]
+    fn packed_display_word_is_bgra() {
+        // One pixel, r=1.0 g=0.5 b=0.25: the packed word must be
+        // B|G<<8|R<<16|0xFF<<24, i.e. little-endian bytes [b, g, r, 255] =
+        // [63, 127, 255, 255], the layout the fused shader and the window use.
+        let tensor = Tensor::from_data(
+            TensorData::new(vec![1.0f32, 0.5, 0.25], [1, 3, 1, 1]),
+            &ndarray(),
+        );
+        let (bytes, floats, width, height, written) =
+            decode_rgb(tensor, OutputFormat::PackedRgb, None, false, None).unwrap();
+        assert_eq!((width, height), (1, 1));
+        assert!(floats.is_none());
+        assert_eq!(written, None);
+        assert_eq!(bytes, vec![63, 127, 255, 255]);
     }
 
     #[test]

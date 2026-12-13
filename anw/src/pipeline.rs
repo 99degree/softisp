@@ -23,14 +23,11 @@ pub const OUTPUT_FORMAT: OutputFormat = OutputFormat::PackedRgb;
 
 /// Format the engine is asked to decode for the camera preview.
 ///
-/// `PackedRgb` is right for MNN: its fused `isp.display_uint32_bgra` shader
-/// writes one BGRA word per pixel and the host presents the words directly.
-/// Burn decodes on the host instead, and the window blit wants interleaved
-/// BGRA bytes, so it is asked for `Bgra` (4 bytes/pixel) rather than the
-/// primitive two-pixels-per-word packing.
-#[cfg(feature = "burn")]
-pub const ENGINE_OUTPUT_FORMAT: OutputFormat = OutputFormat::Bgra;
-#[cfg(not(feature = "burn"))]
+/// Both engines now emit the same layout: `PackedRgb`, one BGRA word per
+/// pixel (4 bytes), which is exactly what the fused
+/// `isp.display_uint32_bgra` shader writes and what `present()` consumes.
+/// Burn packs it on the GPU at runtime so its readback is 4 bytes/pixel
+/// instead of the 12 bytes/pixel of the three f32 planes.
 pub const ENGINE_OUTPUT_FORMAT: OutputFormat = OUTPUT_FORMAT;
 
 /// Description of the sensor the pipeline is being driven from.
