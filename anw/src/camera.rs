@@ -664,8 +664,12 @@ impl CameraSession {
         // Every path below drops the guard, which closes the image exactly once.
         let guard = ImageGuard(image);
 
+        // The Burn worker sets `raw_ahb_input` when it can map the camera AHB
+        // directly, so the expensive de-stride copy is skipped automatically.
+        // The env/file switches stay as a manual opt-in for experiments.
         let skip_cpu = self.raw
-            && (std::env::var_os("SOFTISP_RAW_AHB_SKIP_CPU").is_some()
+            && (crate::ahb_input::raw_ahb_input()
+                || std::env::var_os("SOFTISP_RAW_AHB_SKIP_CPU").is_some()
                 || std::path::Path::new("/sdcard/download/softisp-raw-ahb-skip-cpu").exists());
         if skip_cpu {
             let mut width = 0i32;
@@ -682,10 +686,21 @@ impl CameraSession {
                     == sys::media_status_t::AMEDIA_OK
                 && !candidate.is_null()
                 && Self::direct_ahb_usable(guard.0, width as u32, height as u32, candidate);
+            // The Burn worker reads this AHB through `AHardwareBuffer_lock`
+            // with `CPU_READ_OFTEN`; skipping the copy for a buffer that was
+            // not created with that usage would leave the frame with no host
+            // data at all (a black frame) when the lock fails. Only take the
+            // zero-copy path when the mapping the runner will ask for is
+            // actually permitted, otherwise fall through to the host copy.
+            let mut desc: sys::AHardwareBuffer_Desc = unsafe { std::mem::zeroed() };
             if ahb_ok {
-                unsafe { sys::AHardwareBuffer_acquire(candidate) };
-                let mut desc: sys::AHardwareBuffer_Desc = unsafe { std::mem::zeroed() };
                 unsafe { sys::AHardwareBuffer_describe(candidate, &mut desc) };
+            }
+            let cpu_readable = desc.usage
+                & sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0
+                != 0;
+            if ahb_ok && cpu_readable {
+                unsafe { sys::AHardwareBuffer_acquire(candidate) };
                 let tight = (width as usize).saturating_mul(height as usize);
                 let padded = (desc.stride as usize).saturating_mul(height as usize);
                 let mut ts = 0i64;

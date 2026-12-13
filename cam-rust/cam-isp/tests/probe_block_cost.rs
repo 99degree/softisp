@@ -39,6 +39,7 @@ fn measure(label: &str, mut profile: PipelineProfile) -> Option<f64> {
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: w,

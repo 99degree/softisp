@@ -167,6 +167,7 @@ fn render(opset_mode: i32) -> Result<(f64, f64, f64), String> {
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: w,

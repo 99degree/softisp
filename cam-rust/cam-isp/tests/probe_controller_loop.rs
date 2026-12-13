@@ -101,6 +101,7 @@ fn controller_loop_is_closed() {
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: w,

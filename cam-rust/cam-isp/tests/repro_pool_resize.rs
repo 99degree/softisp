@@ -49,6 +49,7 @@ fn run(
         width: run_w,
         height: run_h,
         stride_width: run_w,
+        input_row_stride: (run_w) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: run_w,

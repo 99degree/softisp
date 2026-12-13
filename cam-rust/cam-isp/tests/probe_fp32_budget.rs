@@ -42,6 +42,7 @@ fn try_pool(pool: usize, w: u32, h: u32) -> Result<String, String> {
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: w,

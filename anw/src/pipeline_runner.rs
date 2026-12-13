@@ -308,6 +308,9 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         std::env::var_os("SOFTISP_INPUT_AHB_OFF").is_some()
             || std::path::Path::new("/sdcard/download/softisp-input-ahb-off").exists(),
     );
+    // Burn can read the camera AHB through a CPU mapping, so capture may skip
+    // its de-stride copy. Cleared again below if a lock ever fails.
+    crate::ahb_input::set_raw_ahb_input(burn_active && !input_ahb_off);
     // Proximity-gated gyro/IMU stabilization for the warp block. Opt-in: it
     // builds a full-resolution `[1, H, W, 2]` grid per frame, which is only
     // worth paying for when the warp block is actually in the chain.
@@ -344,6 +347,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
     let mut frames_captured: u64 = 0;
     let mut empty_polls: u64 = 0;
     let mut capture_errors: u64 = 0;
+    let mut camera_lock_warned = false;
 
     while !stop.load(Ordering::Acquire) {
         // The AHB output only pays off when the presenter hands the buffer to
@@ -564,15 +568,12 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
         // into Vulkan and the shader follows its row stride. Drivers without
         // that extension still need the stable BLOB input slot and its single
         // de-stride copy.
-        // Burn reads the pooled, CPU-mapped staging AHB; it cannot consume the
-        // camera's AHB handle directly (that needs a GPU import).
-        let camera_ahb = if !input_ahb_ok || burn_active || (direct_active && !direct_fd_input) {
+        // Burn consumes the camera AHB through a CPU mapping (locked below),
+        // so it keeps the handle instead of dropping to the host copy.
+        let camera_ahb = if !input_ahb_ok || (direct_active && !direct_fd_input) {
             None
         } else {
-            frame
-                .ahb
-                .as_ref()
-                .map(|ahb| ahb.ptr() as *mut std::ffi::c_void)
+            frame.ahb.as_ref().map(|ahb| ahb.ptr())
         };
         // The `u16` samples are already little-endian bytes in memory; expose
         // them without a second widening pass. A camera AHB is bound directly
@@ -600,6 +601,9 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
 
         let mut engine_inference_ns = 0u64;
         let mut stage_ns = 0u64;
+        // Holds the camera AHB CPU mapping for exactly one inference. Dropping
+        // it unlocks the buffer on every exit path.
+        let mut input_lock: Option<CameraAhbLock> = None;
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
             prepared = None;
             (
@@ -629,14 +633,37 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                 }
             }
             if let Some(ahb) = camera_ahb {
-                // MediaNDK owns the frame AHB; `AhbRef` keeps it alive through
-                // inference. `run_prepared` rebinds when this pointer changes.
-                let capacity = frame.data.len().saturating_mul(2);
-                params.input_ahb = Some(cam_types::AhbBinding::new(
-                    ahb,
-                    capacity,
-                    cam_types::AhbFenceTokens::new(-1, -1, 0),
-                ));
+                if burn_active {
+                    // Lock only around inference: the camera mutex is already
+                    // released and the presenter never touches this buffer.
+                    match CameraAhbLock::acquire(ahb, frame.width, frame.height) {
+                        Ok(lock) => {
+                            params.input_buffer = Some((lock.ptr, lock.len));
+                            params.input_row_stride = lock.row_stride as u32;
+                            input_lock = Some(lock);
+                        }
+                        Err(e) => {
+                            if !camera_lock_warned {
+                                camera_lock_warned = true;
+                                log::warn!(
+                                    "camera AHB lock failed: {e}; falling back to the host copy"
+                                );
+                            }
+                            // Let the next capture de-stride on the CPU again.
+                            crate::ahb_input::set_raw_ahb_input(false);
+                        }
+                    }
+                } else {
+                    // MediaNDK owns the frame AHB; `AhbRef` keeps it alive
+                    // through inference. `run_prepared` rebinds when this
+                    // pointer changes.
+                    let capacity = frame.data.len().saturating_mul(2);
+                    params.input_ahb = Some(cam_types::AhbBinding::new(
+                        ahb as *mut std::ffi::c_void,
+                        capacity,
+                        cam_types::AhbFenceTokens::new(-1, -1, 0),
+                    ));
+                }
             } else if pooled_ahb_staged {
                 if let Some(slot) = input_ahb_slot
                     .as_ref()
@@ -842,6 +869,9 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                 }
             }
         };
+        // Inference is done: release the camera AHB before the frame is handed
+        // to the presenter.
+        drop(input_lock);
 
         let done = Done {
             seq: s,
@@ -875,6 +905,69 @@ const AHARDWAREBUFFER_FORMAT_RAW16: u32 = 0x20;
 /// unusable, so they must stay on the host-upload path.
 fn mnn_input_ahb_supported(format: u32) -> bool {
     format != AHARDWAREBUFFER_FORMAT_RAW16
+}
+
+/// CPU mapping of the camera AHB held for the duration of one inference.
+///
+/// `Drop` unlocks the buffer, so the success, engine-error and early-continue
+/// paths all release it exactly once.
+struct CameraAhbLock {
+    ahb: *mut ndk_sys::AHardwareBuffer,
+    ptr: *mut u8,
+    len: usize,
+    row_stride: usize,
+}
+
+impl CameraAhbLock {
+    fn acquire(
+        ahb: *mut ndk_sys::AHardwareBuffer,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        if ahb.is_null() {
+            return Err("camera AHB is null".into());
+        }
+        let mut desc: ndk_sys::AHardwareBuffer_Desc = unsafe { std::mem::zeroed() };
+        unsafe { ndk_sys::AHardwareBuffer_describe(ahb, &mut desc) };
+        // `desc.stride` is in pixels for RAW16; the unpack wants bytes.
+        let row_stride = (desc.stride as usize).max(width as usize) * 2;
+        let len = row_stride.saturating_mul(height as usize);
+        if len == 0 {
+            return Err(format!("camera AHB {width}x{height} has an empty mapping"));
+        }
+        let mut ptr = std::ptr::null_mut();
+        // `-1` waits on the producer fence the reader set when it queued the
+        // frame, so the mapping observes the completed capture.
+        let rc = unsafe {
+            ndk_sys::AHardwareBuffer_lock(
+                ahb,
+                ndk_sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0,
+                -1,
+                std::ptr::null(),
+                &mut ptr,
+            )
+        };
+        if rc != 0 || ptr.is_null() {
+            return Err(format!("AHardwareBuffer_lock(camera) failed: rc={rc}"));
+        }
+        Ok(Self {
+            ahb,
+            ptr: ptr as *mut u8,
+            len,
+            row_stride,
+        })
+    }
+}
+
+impl Drop for CameraAhbLock {
+    fn drop(&mut self) {
+        if !self.ahb.is_null() {
+            // The ISP only read through the mapping, so there is no consumer
+            // fence to hand back.
+            unsafe { ndk_sys::AHardwareBuffer_unlock(self.ahb, std::ptr::null_mut()) };
+            self.ahb = std::ptr::null_mut();
+        }
+    }
 }
 
 /// Describe an AHB and return its pixel format (0 when it is null).

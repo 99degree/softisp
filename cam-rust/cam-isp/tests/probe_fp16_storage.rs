@@ -52,6 +52,7 @@ fn run(profile: PipelineProfile, fp16: bool, w: u32, h: u32) -> Option<Stats> {
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &buf,
         sensor_max: 1023.0,
         target_width: w,

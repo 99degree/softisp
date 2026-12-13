@@ -167,6 +167,7 @@ fn render(profile: PipelineProfile, raw: &[u8], pattern: i32) -> Option<Frame> {
         width: W,
         height: H,
         stride_width: W,
+        input_row_stride: (W) * 2,
         buf: raw,
         sensor_max: 1023.0,
         target_width: W,

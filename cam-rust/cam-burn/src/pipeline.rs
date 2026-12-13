@@ -1084,33 +1084,40 @@ impl BurnPipeline {
                 params.width, params.height
             )));
         }
-        let stride = params.stride_width.max(params.width);
-        let row_bytes = stride as usize * 2;
-        let needed = row_bytes * params.height as usize;
-        let bytes = if let Some((ptr, len)) = params.input_buffer {
+        let width = params.width as usize;
+        let height = params.height as usize;
+        // A locked AHB (or any caller-supplied mapping) carries its own byte
+        // row stride; the packed host slice stays on `stride_width`.
+        let (bytes, row_bytes) = if let Some((ptr, len)) = params.input_buffer {
+            let row_bytes = (params.input_row_stride as usize).max(width * 2);
+            let needed = row_bytes.saturating_mul(height);
             if ptr.is_null() || len < needed {
                 return Err(IspError::Unsupported(format!(
                     "Burn input_buffer is {len} bytes (needs {needed})"
                 )));
             }
-            unsafe { std::slice::from_raw_parts(ptr, needed) }
+            (
+                unsafe { std::slice::from_raw_parts(ptr, needed) },
+                row_bytes,
+            )
         } else {
+            let row_bytes = params.stride_width.max(params.width) as usize * 2;
+            let needed = row_bytes.saturating_mul(height);
             if params.buf.len() < needed {
                 return Err(IspError::Unsupported(format!(
                     "Burn frame buffer is {} bytes (needs {needed})",
                     params.buf.len()
                 )));
             }
-            &params.buf[..needed]
+            (&params.buf[..needed], row_bytes)
         };
 
-        let width = params.width as usize;
-        let height = params.height as usize;
         let half_width = width / 2;
         let mut even = Vec::with_capacity(height * half_width);
         let mut odd = Vec::with_capacity(height * half_width);
-        for row in bytes.chunks_exact(row_bytes).take(height) {
-            for (x, pixel) in row[..width * 2].as_chunks::<2>().0.iter().enumerate() {
+        for y in 0..height {
+            let row = &bytes[y * row_bytes..y * row_bytes + width * 2];
+            for (x, pixel) in row.as_chunks::<2>().0.iter().enumerate() {
                 let value = i32::from(u16::from_le_bytes(*pixel));
                 if x % 2 == 0 {
                     even.push(value);
@@ -1882,6 +1889,45 @@ mod tests {
             floats.iter().any(|value| *value > 0.2),
             "normalised BLC must not zero the frame"
         );
+    }
+
+    #[test]
+    fn input_buffer_unpacks_with_row_stride() {
+        // A locked camera AHB is row-padded. The unpack must follow
+        // `input_row_stride` instead of assuming the rows are packed, or every
+        // row after the first skews by the padding.
+        let pipeline = build_pipeline(PipelineKind::Fused);
+        let raw = raw_frame();
+        let params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+        let packed = pipeline
+            .frame_tensor(&params)
+            .expect("packed rows")
+            .into_data()
+            .as_slice::<i64>()
+            .expect("int tensor")
+            .to_vec();
+
+        let padding = 6usize;
+        let stride = WIDTH as usize * 2 + padding;
+        let mut padded = vec![0xA5u8; stride * HEIGHT as usize];
+        for y in 0..HEIGHT as usize {
+            let src = y * WIDTH as usize * 2;
+            padded[y * stride..y * stride + WIDTH as usize * 2]
+                .copy_from_slice(&raw[src..src + WIDTH as usize * 2]);
+        }
+        let ptr = padded.as_mut_ptr();
+        let mut strided = ProcessParams::new(WIDTH, HEIGHT, &[]);
+        strided.input_buffer = Some((ptr, padded.len()));
+        strided.input_row_stride = stride as u32;
+        let strided = pipeline
+            .frame_tensor(&strided)
+            .expect("strided rows")
+            .into_data()
+            .as_slice::<i64>()
+            .expect("int tensor")
+            .to_vec();
+
+        assert_eq!(packed, strided);
     }
 
     #[test]

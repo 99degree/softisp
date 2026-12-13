@@ -98,6 +98,7 @@ fn run_probe(
         width: w,
         height: h,
         stride_width: w,
+        input_row_stride: (w) * 2,
         buf: &raw,
         sensor_max: 1023.0,
         target_width: w,

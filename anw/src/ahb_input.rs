@@ -7,11 +7,29 @@
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cam_types::{AhbBinding, AhbFenceTokens};
 use ndk_sys as sys;
 
 use crate::camera::RawFrame;
+
+/// Whether the active engine wants RAW camera frames delivered as an AHB
+/// without the host de-stride copy.
+///
+/// Set once by the pipeline runner when the worker's engine can consume a
+/// CPU-mapped camera AHB (Burn). The camera keeps its own env/file opt-in on
+/// top of this, and the runner clears it again if a lock ever fails so the
+/// next frame falls back to the packed host copy.
+static RAW_AHB_INPUT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_raw_ahb_input(wanted: bool) {
+    RAW_AHB_INPUT.store(wanted, Ordering::Relaxed);
+}
+
+pub(crate) fn raw_ahb_input() -> bool {
+    RAW_AHB_INPUT.load(Ordering::Relaxed)
+}
 
 /// One CPU-mapped AHB bound to a worker's frame input tensor.
 ///
