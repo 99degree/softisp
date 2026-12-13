@@ -1013,7 +1013,13 @@ impl BurnPipeline {
     /// Stage the display tensor for the AHB pack pass instead of reading it back.
     #[cfg(feature = "wgpu")]
     fn stage_gpu_display(&self, tensor: Tensor<4>) -> IspResult<DecodedDisplay> {
-        let [_, _, height, width] = tensor.dims();
+        let dims = tensor.dims();
+        if dims.len() != 4 || dims[0] != 1 || dims[1] != 3 {
+            return Err(IspError::Unsupported(format!(
+                "Burn RGB pipeline output has unexpected shape {dims:?}; expected [1,3,H,W]"
+            )));
+        }
+        let [_, _, height, width] = dims;
         let buffer = crate::wgpu_output::wgpu_tensor_buffer(tensor.clone()).ok_or_else(|| {
             IspError::Unsupported(
                 "Burn display tensor is not on the wgpu backend; cannot share it with the AHB output"
