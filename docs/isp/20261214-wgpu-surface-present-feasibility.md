@@ -1,6 +1,6 @@
 # Presenting Burn output through a wgpu surface (feasibility)
 
-Status: feasibility, 2026-12-14. Related:
+Status: validated on device, 2026-12-14. Related:
 [`20261213-burn-mnn-ahb-alignment.md`](20261213-burn-mnn-ahb-alignment.md),
 [`20261213-output-ahb-sharing-methods.md`](20261213-output-ahb-sharing-methods.md),
 [`../architecture/BURN_FRAMEWORK.md`](../architecture/BURN_FRAMEWORK.md).
@@ -102,3 +102,23 @@ Test plan on device:
 This is the only output-sharing route with no driver-matrix blocker. It is
 more work than the AHB experiments, but it is the one that can actually
 present a Burn frame without a CPU read of the display buffer.
+
+## 7. Result (2026-12-14)
+
+Implemented in `anw/src/wgpu_present.rs` and validated on device: the
+preview shows live, correctly oriented frames with the surface path active
+(`present 0.0 ms`, no app-side present). The path is enabled by
+`/sdcard/download/softisp-burn-surface` (or `SOFTISP_BURN_SURFACE`) and is
+skipped otherwise.
+
+Fixes found while bringing it up, worth remembering:
+
+- The surface must be configured with the `ANativeWindow` extent, not the ISP
+  output size, or the image stretches.
+- `Surface::configure` panics if GPU work is in flight; configure at creation
+  and poll the device before any reconfigure.
+- The rotation mapping must be derived as destination -> source from
+  `rotate_frame`'s transpose/flip steps; modes 1 and 3 swap x/y.
+- The display tensor's stream must be flushed (`ComputeClient::flush`)
+  before its buffer is read outside Burn, or the surface samples zeros (a
+  black frame). The CPU path hid this because `into_data()` synchronises.
