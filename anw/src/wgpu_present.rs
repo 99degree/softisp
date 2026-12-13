@@ -11,7 +11,7 @@
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
 
-use wgpu::rwh::{AndroidNdkWindowHandle, RawWindowHandle};
+use wgpu::rwh::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 
 /// Uniform: display size plus the letterbox transform computed on the host.
 #[repr(C)]
@@ -110,10 +110,11 @@ impl SurfacePresenter {
     ) -> Result<Self, String> {
         let handle = NonNull::new(window).ok_or("null ANativeWindow")?;
         let raw_window_handle = RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(handle));
+        let raw_display_handle = RawDisplayHandle::Android(AndroidDisplayHandle::new());
         // SAFETY: the caller keeps the window alive for the surface's lifetime.
         let surface = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: None,
+                raw_display_handle: Some(raw_display_handle),
                 raw_window_handle,
             })
         }
