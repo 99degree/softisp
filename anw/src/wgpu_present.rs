@@ -143,7 +143,7 @@ impl SurfacePresenter {
             alpha_mode: capabilities.alpha_modes[0],
             view_formats: Vec::new(),
         };
-        surface.configure(device, &config);
+        configure_surface(&surface, device, &config)?;
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("surface-pack"),
@@ -228,11 +228,13 @@ impl SurfacePresenter {
         if self.config.width == width && self.config.height == height {
             return;
         }
-        // wgpu refuses to reconfigure while submitted work is still running.
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(device, &self.config);
+        let mut config = self.config.clone();
+        config.width = width;
+        config.height = height;
+        match configure_surface(&self.surface, device, &config) {
+            Ok(()) => self.config = config,
+            Err(error) => log::warn!("surface resize failed: {error}"),
+        }
     }
 
     /// Pack `src[offset..offset + size]` into the next swapchain image.
@@ -284,7 +286,9 @@ impl SurfacePresenter {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(device, &self.config);
+                if configure_surface(&self.surface, device, &self.config).is_err() {
+                    return Ok(false);
+                }
                 match self.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(texture)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
@@ -432,6 +436,30 @@ pub(crate) fn present(
         }
     }
     presenter.present(device, queue, src, offset, size, width, height, rotate)
+}
+
+/// Configure the surface while other threads keep submitting GPU work.
+///
+/// wgpu raises a validation panic when the device is not idle; one
+/// `poll(Wait)` cannot guarantee idleness with cubecl's worker and rectifier
+/// threads submitting concurrently, so the configure is retried under a
+/// caught panic.
+fn configure_surface(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) -> Result<(), String> {
+    for attempt in 0..5 {
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            surface.configure(device, config);
+        }));
+        if result.is_ok() {
+            return Ok(());
+        }
+        log::debug!("surface configure raced with a GPU submission (attempt {attempt})");
+    }
+    Err("surface configure kept racing with GPU submissions".into())
 }
 
 fn window_width(window: *mut std::ffi::c_void) -> u32 {
