@@ -574,32 +574,6 @@ impl BlockOpsetMode {
     }
 }
 
-/// Helper to build a chain of blocks as a Vec.
-pub struct PipelineBuilder {
-    pub blocks: Vec<Box<dyn IspBlock>>,
-}
-
-impl Default for PipelineBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PipelineBuilder {
-    pub fn new() -> Self {
-        Self { blocks: Vec::new() }
-    }
-
-    pub fn add_block(mut self, block: Box<dyn IspBlock>) -> Self {
-        self.blocks.push(block);
-        self
-    }
-
-    pub fn build(self) -> Option<Box<dyn IspBlock>> {
-        self.blocks.into_iter().next()
-    }
-}
-
 // =========================================================================
 // GraphComposer — merges block graph fragments into a single ONNX model
 // Ported from com.camcore.isp.graph.GraphComposer
