@@ -213,6 +213,8 @@ pub struct GpuDisplay {
     pub buffer: crate::wgpu_output::WgpuTensorBuffer,
     pub width: u32,
     pub height: u32,
+    /// Sensor-orientation permutation the presenter must replay.
+    pub rotate: i32,
 }
 
 /// An input tensor kept on the GPU across frames.
@@ -628,6 +630,7 @@ impl BurnPipeline {
             buffer,
             width: width as u32,
             height: height as u32,
+            rotate: self.rotate_mode.unwrap_or(0),
         });
         Ok((Vec::new(), None, width, height, None))
     }
@@ -882,7 +885,6 @@ impl BurnPipeline {
         let gpu_output = if params.output_ahb.is_some()
             && params.output_buffer.is_none()
             && params.output_format == OutputFormat::PackedRgb
-            && self.rotate_mode.is_none_or(|mode| mode == 0)
         {
             Some(self.stage_gpu_display(rgb.clone())?)
         } else {

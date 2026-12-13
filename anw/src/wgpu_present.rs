@@ -18,19 +18,23 @@ use wgpu::rwh::{AndroidNdkWindowHandle, RawWindowHandle};
 #[derive(Clone, Copy, Default)]
 struct Dims {
     display: [u32; 2],
+    rotate: u32,
+    _pad0: u32,
     scale: f32,
     off_x: f32,
     off_y: f32,
-    _pad: f32,
+    _pad1: f32,
 }
 
 const SHADER: &str = r#"
 struct Dims {
     display: vec2<u32>,
+    rotate: u32,
+    _pad0: u32,
     scale: f32,
     off_x: f32,
     off_y: f32,
-    _pad: f32,
+    _pad1: f32,
 };
 @group(0) @binding(0) var<storage, read> rgb: array<f32>;
 @group(0) @binding(1) var<uniform> dims: Dims;
@@ -46,17 +50,40 @@ fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let black = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    let w = dims.display.x;
+    let h = dims.display.y;
+    let swapped = dims.rotate == 1u || dims.rotate == 3u;
+    let dst_w = select(w, h, swapped);
+    let dst_h = select(h, w, swapped);
     let p = pos.xy - vec2<f32>(dims.off_x, dims.off_y);
     if (p.x < 0.0 || p.y < 0.0) {
         return black;
     }
-    let sx = u32(p.x / dims.scale);
-    let sy = u32(p.y / dims.scale);
-    if (sx >= dims.display.x || sy >= dims.display.y) {
+    let dx = u32(p.x / dims.scale);
+    let dy = u32(p.y / dims.scale);
+    if (dx >= dst_w || dy >= dst_h) {
         return black;
     }
-    let index = sy * dims.display.x + sx;
-    let n = dims.display.x * dims.display.y;
+    var sx = dx;
+    var sy = dy;
+    if (dims.rotate == 1u) {
+        sx = h - 1u - dx;
+        sy = dy;
+    } else if (dims.rotate == 2u) {
+        sx = w - 1u - dx;
+        sy = h - 1u - dy;
+    } else if (dims.rotate == 3u) {
+        sx = dx;
+        sy = w - 1u - dy;
+    } else if (dims.rotate == 4u) {
+        sx = w - 1u - dx;
+        sy = dy;
+    } else if (dims.rotate == 5u) {
+        sx = dx;
+        sy = h - 1u - dy;
+    }
+    let index = sy * w + sx;
+    let n = w * h;
     let r = clamp(rgb[index], 0.0, 1.0);
     let g = clamp(rgb[n + index], 0.0, 1.0);
     let b = clamp(rgb[2u * n + index], 0.0, 1.0);
@@ -214,6 +241,7 @@ impl SurfacePresenter {
         size: u64,
         width: u32,
         height: u32,
+        rotate: i32,
     ) -> Result<bool, String> {
         if width == 0 || height == 0 {
             return Err("empty display frame".into());
@@ -229,13 +257,18 @@ impl SurfacePresenter {
 
         let surface_w = self.config.width as f32;
         let surface_h = self.config.height as f32;
-        let scale = (surface_w / width as f32).min(surface_h / height as f32);
+        let swapped = rotate == 1 || rotate == 3;
+        let dst_w = if swapped { height } else { width };
+        let dst_h = if swapped { width } else { height };
+        let scale = (surface_w / dst_w as f32).min(surface_h / dst_h as f32);
         let dims = Dims {
             display: [width, height],
+            rotate: rotate.max(0) as u32,
+            _pad0: 0,
             scale,
-            off_x: (surface_w - width as f32 * scale) * 0.5,
-            off_y: (surface_h - height as f32 * scale) * 0.5,
-            _pad: 0.0,
+            off_x: (surface_w - dst_w as f32 * scale) * 0.5,
+            off_y: (surface_h - dst_h as f32 * scale) * 0.5,
+            _pad1: 0.0,
         };
         queue.write_buffer(&self.dims, 0, as_bytes(&dims));
 
@@ -317,6 +350,7 @@ pub(crate) fn present(
     size: u64,
     width: u32,
     height: u32,
+    rotate: i32,
 ) -> Result<bool, String> {
     struct State {
         presenter: Option<SurfacePresenter>,
@@ -355,7 +389,7 @@ pub(crate) fn present(
     }
     let presenter = state.presenter.as_mut().expect("presenter set above");
     presenter.resize(device, width, height);
-    presenter.present(device, queue, src, offset, size, width, height)
+    presenter.present(device, queue, src, offset, size, width, height, rotate)
 }
 
 fn as_bytes(dims: &Dims) -> &[u8] {

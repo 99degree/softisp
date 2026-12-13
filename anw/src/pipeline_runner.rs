@@ -1078,6 +1078,7 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
                                                 display.buffer.size,
                                                 display.width,
                                                 display.height,
+                                                display.rotate,
                                             ) {
                                                 Ok(presented) => surface_presented = presented,
                                                 Err(e) => log::warn!(
