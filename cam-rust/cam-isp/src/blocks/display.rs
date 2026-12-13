@@ -60,6 +60,13 @@ pub struct DisplayBlock {
 }
 
 impl DisplayBlock {
+    /// Bit shifts that place G and R into the ARGB8888 word (B is bit 0).
+    /// Shared with the Burn runtime pack so both paths cannot drift.
+    pub const PACKED_RGB_SHIFT_G: u32 = 8;
+    pub const PACKED_RGB_SHIFT_R: u32 = 16;
+    /// Alpha byte in the top 8 bits, as the signed word an INT32 cast yields.
+    pub const PACKED_RGB_ALPHA: i32 = (255u32 << 24) as i32;
+
     pub fn new(target_width: u32) -> Self {
         Self {
             id: "display".into(),
@@ -638,7 +645,7 @@ impl IspBlock for DisplayBlock {
         if self.output_format == OutputFormat::PackedRgb && !self.can_pack_two_pixels() {
             out.push(Proto::tensor_proto_int32_scalar(
                 &format!("{}/alpha", self.tensor_ns()),
-                (255u32 << 24) as i32,
+                Self::PACKED_RGB_ALPHA,
             ));
         }
         // The Conv(1×1) permutation must be a constant: MNN's Vulkan backend
@@ -771,10 +778,14 @@ impl IspBlock for DisplayBlock {
                 } else if !self.can_pack_two_pixels() {
                     defaults.push((
                         format!("{}/pack_w", ns).to_string(),
-                        [65536.0f32, 256.0f32, 1.0f32]
-                            .iter()
-                            .flat_map(|v| v.to_ne_bytes())
-                            .collect::<Vec<u8>>(),
+                        [
+                            (1u32 << Self::PACKED_RGB_SHIFT_R) as f32,
+                            (1u32 << Self::PACKED_RGB_SHIFT_G) as f32,
+                            1.0f32,
+                        ]
+                        .iter()
+                        .flat_map(|v| v.to_ne_bytes())
+                        .collect::<Vec<u8>>(),
                     ));
                 }
             }
