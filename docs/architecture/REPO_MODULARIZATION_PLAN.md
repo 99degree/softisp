@@ -1,6 +1,6 @@
 # Repo modularization plan (intra-unit)
 
-Status: proposal · owner: architecture · created 2026-12-12
+Status: in progress · owner: architecture · created 2026-12-12
 
 This plan covers **modularization inside units** — splitting god files into
 small modules with explicit responsibilities. It complements, and does not
@@ -666,3 +666,11 @@ AGENTS §3.
 | date | change |
 |---|---|
 | 2026-12-12 | Plan created from a measured survey of the largest units; intra-unit scope defined against the existing crate-level plans. |
+| 2026-12-14 | §2.1 (`mnnengine/`), §2.2 (`profile/` + `chain/`), §2.3 (`pipeline/types/`), §2.4 step 2 (`control/` with old paths aliased) and §2.6 (`cam-burn/pipeline/`) landed as move-only commits. Remaining: the §2.1 `ParamWriter` family peel (step 5), §2.4 sub-state composition (steps 3–5), and §2.5. §2.5 is blocked locally: `cam-isp`'s build script compiles `mnn_wrapper.cpp`, and the Termux `$HOME/MNN` source checkout is gone, so `softisp-anw`/`cam-ipa` cannot be built here. |
+
+When MNN is absent, `mnn`-gated Rust can still be type-checked without the C++ tree (no linking):
+
+```bash
+cargo rustc -p cam-isp --lib --features rectifier -- \
+  --cfg 'feature="mnn"' --cfg 'feature="mnn_buffer"'
+```
