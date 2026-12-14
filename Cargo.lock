@@ -1317,9 +1317,11 @@ dependencies = [
  "burn-onnx",
  "burn-store",
  "burn-wgpu",
+ "bytes",
  "cam-isp",
  "cam-types",
  "cubecl",
+ "libc",
  "log",
  "thiserror 2.0.21",
 ]
