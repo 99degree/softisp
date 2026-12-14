@@ -659,8 +659,7 @@ impl CameraSession {
         // The env/file switches stay as a manual opt-in for experiments.
         let skip_cpu = self.raw
             && (crate::ahb_input::raw_ahb_input()
-                || std::env::var_os("SOFTISP_RAW_AHB_SKIP_CPU").is_some()
-                || std::path::Path::new("/sdcard/download/softisp-raw-ahb-skip-cpu").exists());
+                || crate::runtime_config::RAW_AHB_SKIP_CPU.enabled());
         if skip_cpu {
             let mut width = 0i32;
             let mut height = 0i32;

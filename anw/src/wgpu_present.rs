@@ -359,8 +359,7 @@ impl SurfacePresenter {
 
 /// Whether the surface presentation path is enabled by env or marker file.
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("SOFTISP_BURN_SURFACE").is_some()
-        || std::path::Path::new("/sdcard/download/softisp-burn-surface").exists()
+    crate::runtime_config::BURN_SURFACE.enabled()
 }
 
 /// Pack `src` into the shared window surface, creating it on first use.
