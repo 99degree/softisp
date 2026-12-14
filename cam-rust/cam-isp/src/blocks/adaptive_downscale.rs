@@ -42,7 +42,7 @@
 //! IspController for scene-adaptive tolerance (edge density feedback).
 
 use crate::onnx::proto::Proto;
-use crate::pipeline::IspBlock;
+use crate::pipeline::{BlockOpsetMode, IspBlock};
 
 #[derive(Debug)]
 pub struct AdaptiveDownscaleBlock {
@@ -68,6 +68,11 @@ pub struct AdaptiveDownscaleBlock {
     /// Concrete input dimensions (set via with_concrete_dims).
     pub in_h: Option<i64>,
     pub in_w: Option<i64>,
+    /// Opset override. `MnnIspMin` selects the fused `isp.downscale`
+    /// dispatch when the geometry is exactly what its shader implements
+    /// (fit, no EIS margin, no codec alignment); every other configuration
+    /// keeps the primitive Slice/Resize/Pad form.
+    pub forced_mode: Option<BlockOpsetMode>,
 }
 
 impl AdaptiveDownscaleBlock {
@@ -98,6 +103,7 @@ impl AdaptiveDownscaleBlock {
             margin: 0.0,
             in_h: None,
             in_w: None,
+            forced_mode: None,
         }
     }
 
@@ -114,6 +120,30 @@ impl AdaptiveDownscaleBlock {
     pub fn with_margin(mut self, margin: f64) -> Self {
         self.margin = margin.max(0.0);
         self
+    }
+
+    /// Select the opset. `MnnIspMin` emits the fused `isp.downscale` dispatch
+    /// when [`Self::fused`] holds.
+    pub fn with_opset_mode(mut self, mode: BlockOpsetMode) -> Self {
+        self.forced_mode = Some(mode);
+        self
+    }
+
+    /// Whether this configuration is emitted as the fused `isp.downscale`.
+    ///
+    /// The shader is LINEAR FIT + LETTERBOX: it always writes exactly
+    /// `target_w x target_h`, padding the margins with black. The primitive
+    /// form ends at the fitted content size instead (no bars), and it is the
+    /// only form that understands `crop`, an EIS margin or codec alignment -
+    /// so those configurations stay primitive even when the MNN opset is
+    /// requested.
+    pub fn fused(&self) -> bool {
+        self.forced_mode == Some(BlockOpsetMode::MnnIspMin)
+            && self.aspect_mode == "fit"
+            && self.margin <= 0.001
+            && self.codec_align <= 0
+            && self.in_h.is_some()
+            && self.in_w.is_some()
     }
 
     // ── Internal parameter computation ──
@@ -303,6 +333,30 @@ impl IspBlock for AdaptiveDownscaleBlock {
         vec![self.frame_tensor.clone()]
     }
 
+    fn opset_mode(&self) -> BlockOpsetMode {
+        self.forced_mode.unwrap_or(BlockOpsetMode::Primitive)
+    }
+
+    fn set_opset_mode(&mut self, mode: BlockOpsetMode) {
+        self.forced_mode = Some(mode);
+    }
+
+    fn custom_op_types(&self) -> Option<&[&str]> {
+        if self.fused() {
+            Some(&["isp.downscale"])
+        } else {
+            None
+        }
+    }
+
+    fn custom_opsets(&self) -> Vec<(String, i64)> {
+        if self.fused() {
+            vec![("isp".to_string(), 1)]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn input_value_info(&self) -> Option<Vec<u8>> {
         let ns = self.tensor_ns();
         match (self.in_h, self.in_w) {
@@ -330,7 +384,13 @@ impl IspBlock for AdaptiveDownscaleBlock {
     }
 
     fn output_value_info(&self) -> Option<Vec<u8>> {
-        let (oh, ow) = self.out_dims();
+        // The fused shader always writes exactly the target size (it pads the
+        // margins), while the primitive form ends at the fitted content size.
+        let (oh, ow) = if self.fused() {
+            (self.target_h, self.target_w)
+        } else {
+            self.out_dims()
+        };
         Some(Proto::value_info(
             &self.frame_tensor,
             &[
@@ -345,6 +405,20 @@ impl IspBlock for AdaptiveDownscaleBlock {
 
     fn nodes(&self) -> Vec<Vec<u8>> {
         let ns = self.tensor_ns();
+        if self.fused() {
+            // One dispatch: linear fit + letterbox into the target size. The
+            // params tensor is a graph input so the engine can write the real
+            // source geometry each frame instead of baking it here.
+            return vec![Proto::node_with_domain(
+                "isp.downscale",
+                "isp",
+                &[&self.input_source, &format!("{}/hw", ns)],
+                &[&self.frame_tensor],
+                // Not `elementwise`: the output size differs from the input, so
+                // VulkanFuse must not size the dispatch from the input.
+                &[],
+            )];
+        }
         let needs_aspect = self.aspect_adjust().is_some();
         let (_apt, _apb, _apl, _apr) = self.align_pad();
         let needs_align = _apb > 0 || _apr > 0;
@@ -472,6 +546,9 @@ impl IspBlock for AdaptiveDownscaleBlock {
     }
 
     fn initializers(&self) -> Vec<Vec<u8>> {
+        if self.fused() {
+            return Vec::new();
+        }
         // Both Resize inputs that describe the output geometry must be
         // constants, not graph inputs.
         //
@@ -502,6 +579,10 @@ impl IspBlock for AdaptiveDownscaleBlock {
 
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         let ns = self.tensor_ns();
+        if self.fused() {
+            // binding 5 — {W, H, outW, outH}
+            return vec![(format!("{}/hw", ns), 1, vec![4])];
+        }
         let mut inputs = Vec::new();
         let (_sh, _sw) = match (self.in_h, self.in_w) {
             (Some(h), Some(w)) => (h, w),
@@ -550,6 +631,18 @@ impl IspBlock for AdaptiveDownscaleBlock {
 
     fn extra_input_defaults(&self) -> Vec<(String, Vec<u8>)> {
         let ns = self.tensor_ns();
+        if self.fused() {
+            let params = [
+                self.in_w.unwrap_or(0) as f32,
+                self.in_h.unwrap_or(0) as f32,
+                self.target_w as f32,
+                self.target_h as f32,
+            ];
+            return vec![(
+                format!("{}/hw", ns),
+                params.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            )];
+        }
         let mut defaults = Vec::new();
         let (sh, sw) = match (self.in_h, self.in_w) {
             (Some(h), Some(w)) => (h, w),
@@ -787,6 +880,65 @@ mod tests {
         let n = b.nodes().len();
         // Should have resize + pad + maybe identity
         assert!(n >= 1, "At least Resize");
+    }
+
+    #[test]
+    fn fused_form_is_one_downscale_dispatch() {
+        let b = AdaptiveDownscaleBlock::new(720, 1280, 0, "edge", "fit")
+            .with_concrete_dims(1080, 1920)
+            .with_opset_mode(BlockOpsetMode::MnnIspMin);
+        assert!(b.fused(), "fit without margin or align is representable");
+        assert_eq!(b.nodes().len(), 1, "one isp.downscale node");
+        assert_eq!(b.custom_op_types(), Some(&["isp.downscale"][..]));
+        assert_eq!(b.custom_opsets(), vec![("isp".to_string(), 1)]);
+        let extra = b.extra_inputs();
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].0, "AdaptiveDownscaleBlock/hw");
+        assert_eq!(extra[0].2, vec![4], "{{W, H, outW, outH}}");
+        assert!(b.initializers().is_empty(), "no Resize constants");
+    }
+
+    #[test]
+    fn fused_node_takes_the_geometry_as_an_input() {
+        // 4:3 source into a 9:16 target: the primitive form stops at the
+        // fitted content size, the fused shader pads to the target.
+        let mut b = AdaptiveDownscaleBlock::new(720, 1280, 0, "edge", "fit")
+            .with_concrete_dims(1940, 2592)
+            .with_opset_mode(BlockOpsetMode::MnnIspMin);
+        b.set_input_source("in/frame");
+        let (_, _, oh, ow) = b.scale_out_dims();
+        // Wider source → fit width: full target width, letterboxed height.
+        assert_eq!(ow, b.target_w, "width is the limiting axis");
+        assert!(oh < b.target_h, "content is shorter than the target");
+        // `out_dims` reproduces MNN's float-multiply-then-floor, so it can sit
+        // one pixel under the rounded fit - it is always within the target.
+        let (dh, dw) = b.out_dims();
+        assert!(dh.abs_diff(oh) <= 1 && dw.abs_diff(ow) <= 1, "{dh}x{dw}");
+        assert!(dw <= b.target_w && dh <= b.target_h);
+        let nodes = b.nodes();
+        assert_eq!(
+            node_inputs(&nodes[0]),
+            vec![
+                "in/frame".to_string(),
+                "AdaptiveDownscaleBlock/hw".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn margin_and_crop_stay_primitive() {
+        for b in [
+            AdaptiveDownscaleBlock::new(720, 1280, 0, "edge", "fit")
+                .with_concrete_dims(1080, 1920)
+                .with_margin(0.05),
+            AdaptiveDownscaleBlock::new(720, 1280, 0, "edge", "crop")
+                .with_concrete_dims(1080, 1920),
+        ] {
+            let b = b.with_opset_mode(BlockOpsetMode::MnnIspMin);
+            assert!(!b.fused(), "shader cannot express margin or crop");
+            assert!(b.nodes().len() >= 1);
+            assert_eq!(b.custom_op_types(), None);
+        }
     }
 
     fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
