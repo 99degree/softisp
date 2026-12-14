@@ -462,7 +462,11 @@ The hot-loaded core is fixed for the life of the process: a newly deployed
 | `softisp-output-ahb-off` | Disable the AHB output window (host/Burn surface paths). |
 | `softisp-burn-surface` | Present Burn frames through a wgpu surface on the window (no AHB). |
 | `softisp-burn-surface-test` | Replace the frame with a coordinate gradient and run the on-device mapping self-check. |
-| `softisp-burn-surface-dump` | One-shot dump of the display tensor to `/sdcard/download/burn_display_tensor.bin`. |
+| `softisp-burn-surface-dump` | One-shot dump of the display tensor to `/sdcard/download/burn_display_tensor.bin` (delete the file to re-arm). |
+| `softisp-raw-dump` | One-shot dump of the raw Bayer frame to `/sdcard/download/raw_frame_WxH.bin` (delete to re-arm). |
+| `softisp-frame-dump` | One-shot dump of the presented frame to `/sdcard/download/presented_frame_WxH_KIND.bin` (delete to re-arm). |
+| `softisp-synth-input` | Replace camera pixels with the known `synth_bayer::bayer_maze` pattern, scaled to the sensor range. |
+| `softisp-burn-rectifier-off` | Bypass the neural controller prediction; the classical 3A controller drives CCM/AWB/tone. |
 | `softisp-ahb-cpu-heap` | Allocate the output AHB from the system heap (import experiment). |
 | `softisp-burn-gpu-ahb-off` | Force the Burn CPU output window even when the AHB import works. |
 
