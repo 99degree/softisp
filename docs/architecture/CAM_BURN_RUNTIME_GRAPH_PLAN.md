@@ -124,6 +124,13 @@ If a Rust JIT ever becomes available (or the graph is shipped to a build
 server), the op table is the seam where generated code can replace the
 indirect call. That stays a research option, not a phase in this plan.
 
+**Decision (2026-12-14): do not touch Burn's internal IR.** The runtime
+program is our own small IR with an op table. If that turns out to be too
+much, R1–R3 stand on their own: the launch-time memfd artifact and the weight
+loader still remove the static `include_bytes!` weights and give `build()` a
+runtime model source, while the graph keeps running through the committed
+generated code.
+
 ## 6. Runtime IR and executor
 
 The ISP graphs only need a small op set (inventory from the four committed
@@ -178,7 +185,7 @@ generated path.
 | R1 | plumbing | `model_source.rs`: `ModelSource`, once-installed global, memfd helper (`memfd_create`, seal, mmap). No graph change yet. | unit tests on host (bytes path), Android smoke |
 | R2 | plumbing | Write the **existing** `.bpk` payload into a memfd at launch and load it with `BurnpackStore::from_bytes` instead of `from_static`. | identical output for all 4 profiles |
 | R3 | container | Manifest writer/parser with bounds checks, version, CRC. Weights section holds the BurnPack payload for now. | fuzz a truncated/oversized manifest |
-| R4 | IR | ONNX → IR lowering for the op set of `pipeline_lite`; executor for that subset. Feature-gated `burn-runtime-graph`. | `pipeline_lite` output matches the generated model |
+| R4 (optional) | IR | ONNX → IR lowering for the op set of `pipeline_lite`; op-table executor for that subset. Feature-gated `burn-runtime-graph`. Skipped if R1–R3 already satisfy the runtime-artifact goal. | `pipeline_lite` output matches the generated model |
 | R5 | IR | Extend to `med`, `heavy`, `fused`, including the stats outputs and orientation replay. | all 4 profiles match |
 | R6 | perf | Interpreter overhead measurement (host ns/op, frame time wgpu vs generated). Optimize the dispatch (pre-resolved op table, arena of tensors). | within noise of the generated path |
 | R7 | switch | Default `burn_runtime_graph=1` when the artifact validates; keep the generated models behind a fallback feature for one release. | on-device shim cycle |
