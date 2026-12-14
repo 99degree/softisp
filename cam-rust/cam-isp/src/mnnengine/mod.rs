@@ -33,25 +33,6 @@ struct ControllerState {
     exposure_gain: f32,
 }
 
-/// Output tensor facts fixed once the session has been resized.
-///
-/// Derived in `prepare()` so `run_prepared()` does not pay for another tensor
-/// lookup, FFI shape read or packing decision on the visible path.
-#[cfg(any(feature = "mnn", test))]
-#[derive(Debug, Clone, Copy)]
-struct OutputLayout {
-    out_type: i32,
-    out_h: usize,
-    out_w: usize,
-    graph_channels: usize,
-    pixels: usize,
-    graph_elem: usize,
-    packed_u32: bool,
-    packed_display: bool,
-    is_raw_output: bool,
-    channel_mismatch: bool,
-}
-
 /// Result of the deferred statistics phase.
 #[derive(Debug, Clone, Copy)]
 pub struct StagedFinish {
@@ -62,58 +43,6 @@ pub struct StagedFinish {
     /// Time spent inside `finish()` itself — the deferred readback cost, which
     /// staged callers pay after the frame has already been presented.
     pub readback_ns: u64,
-}
-
-#[cfg(feature = "mnn")]
-pub(crate) struct PreparedMeta {
-    w: u32,
-    h: u32,
-    target_width: u32,
-    target_height: u32,
-    sensor_max: f32,
-    bayer_pattern: i32,
-    output_format: OutputFormat,
-    mode: InputMode,
-    shape: Vec<i32>,
-    output_name: String,
-    output_name_c: CString,
-    layout: OutputLayout,
-    out_ptr: *mut f32,
-    max_out: i32,
-    buf_id: Option<usize>,
-    zero_copy: bool,
-    /// The output tensor was bound to a caller-owned AHB before `resizeSession`,
-    /// so inference must skip `copyToHostTensor` and read from the AHB mapping.
-    output_ahb: bool,
-    input_generation: u64,
-    /// Exact AHB pointer bound before resize. Camera frames change this every
-    /// capture, so `run_prepared()` must rebind and force tensor re-acquisition.
-    input_ahb_ptr: *mut std::ffi::c_void,
-    output_generation: u64,
-    prep_setup_ns: u64,
-    prep_tensors_ns: u64,
-}
-
-/// Where a finished frame's pixels can be read from.
-#[cfg(feature = "mnn")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OutputHome {
-    /// The GPU wrote the frame into the caller's AHB; host memory is empty.
-    Ahb,
-    /// The caller supplied a host-mapped output buffer, but the AHB binding
-    /// was unusable, so MNN ran the zero-copy path into that buffer.
-    CallerBuffer,
-    /// The engine's own pool buffer holds the frame.
-    PoolBuffer,
-}
-
-#[cfg(feature = "mnn")]
-fn output_home(output_ahb: bool, caller_buffer: bool) -> OutputHome {
-    match (output_ahb, caller_buffer) {
-        (true, _) => OutputHome::Ahb,
-        (false, true) => OutputHome::CallerBuffer,
-        (false, false) => OutputHome::PoolBuffer,
-    }
 }
 
 /// A session reserved before the frame arrives.
@@ -271,35 +200,10 @@ impl MnnBackend {
 pub(crate) use crate::mnn_session_pool::SessionGuard;
 pub(crate) use crate::mnn_session_pool::SessionPool;
 
-// ── Engine ──────────────────────────────────────────────────────────────
+mod layout;
+use layout::*;
 
-/// How the engine feeds the model's input tensor. Inferred at build() from
-/// the MNN model's declared input shape (channels) and element type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InputMode {
-    /// `[1,2,H,W/2]` INT32 — packed u16 pairs split into even/odd i32 lanes
-    /// on CPU (the packed-INT32 convention).
-    SplitInt32,
-    /// `[1,2,H,W/2]` INT16 — packed u16 pairs split into even/odd **i16**
-    /// lanes on CPU. The graph input was declared INT16 and MNN kept the
-    /// width, so the split stays 16-bit: half the scratch memory of
-    /// [`Self::SplitInt32`] and no widening pass.
-    SplitInt16,
-    /// `[1,2,H,W/2]` FLOAT32 — the same two lanes, widened to f32 on the host.
-    ///
-    /// Reached only when the converted model really declares a float input with
-    /// two channels. The width the graph ends up with is decided by the block's
-    /// ONNX `value_info` (INT16 stays INT16 / INT32 stays INT32), not by the
-    /// converter widening anything, so a two-lane float model is a deliberate
-    /// declaration rather than an accidental upcast.
-    SplitFloat,
-    /// `[1,1,H,W]` FLOAT32 — native int16 buffer converted to f32 on CPU
-    /// (unpack_blc16 / UnpackCfa-style heads).
-    RawFloat,
-    /// `[1,1,H,W]` integer — caller buffer passed through as-is, at the
-    /// width the graph declared (INT16 or INT32).
-    RawInt,
-}
+// ── Engine ──────────────────────────────────────────────────────────────
 
 pub struct MnnEngine {
     backend: MnnBackend,
@@ -478,60 +382,6 @@ impl MnnEngine {
                         "0" | "false" | "off" | "no"
                     )
                 }),
-        }
-    }
-
-    #[cfg(any(feature = "mnn", test))]
-    fn derive_output_layout(
-        shape: &[i32],
-        out_type: i32,
-        output_format: OutputFormat,
-        has_fused_display: bool,
-        target_width: u32,
-        target_height: u32,
-    ) -> OutputLayout {
-        let is_raw_output = output_format.is_raw_output();
-        let mut out_h = target_height as usize;
-        let mut out_w = target_width as usize;
-        let mut graph_channels = output_format.channel_count();
-        let mut channel_mismatch = false;
-
-        if shape.len() == 4 && shape[2] > 0 && shape[3] > 0 {
-            graph_channels = shape[1].max(1) as usize;
-            out_h = shape[2] as usize;
-            out_w = shape[3] as usize;
-            let packed_u8_tail = !is_raw_output
-                && !matches!(output_format, OutputFormat::PackedRgb)
-                && graph_channels == 1
-                && (out_type != 4 || has_fused_display);
-            let expected = if packed_u8_tail {
-                1
-            } else {
-                output_format.channel_count()
-            };
-            channel_mismatch = graph_channels != expected;
-        }
-
-        let packed_word_tail = !is_raw_output && graph_channels == 1;
-        let packed_display_by_type = packed_word_tail && out_type != 4;
-        let packed_u32 =
-            matches!(output_format, OutputFormat::PackedRgb) && matches!(out_type, 5 | 6);
-        let is_u8_format = !is_raw_output && !matches!(output_format, OutputFormat::PackedRgb);
-        let packed_display = packed_u32
-            || packed_display_by_type
-            || (has_fused_display && is_u8_format && packed_word_tail);
-
-        OutputLayout {
-            out_type,
-            out_h,
-            out_w,
-            graph_channels,
-            pixels: out_h * out_w,
-            graph_elem: if output_format.is_fp16() { 2 } else { 4 },
-            packed_u32,
-            packed_display,
-            is_raw_output,
-            channel_mismatch,
         }
     }
 
