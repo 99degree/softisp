@@ -124,6 +124,11 @@ impl AdaptiveDownscaleBlock {
 
     /// Select the opset. `MnnIspMin` emits the fused `isp.downscale` dispatch
     /// when [`Self::fused`] holds.
+    ///
+    /// The geometry is a build-time value: the shader reads `{W, H, outW,
+    /// outH}` from a runtime tensor, but MNN fixes the dispatch extent at the
+    /// first encode and the output tensor's shape at session creation, so a
+    /// runtime value may only *shrink* the target.
     pub fn with_opset_mode(mut self, mode: BlockOpsetMode) -> Self {
         self.forced_mode = Some(mode);
         self
@@ -580,7 +585,7 @@ impl IspBlock for AdaptiveDownscaleBlock {
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         let ns = self.tensor_ns();
         if self.fused() {
-            // binding 5 — {W, H, outW, outH}
+            // binding 3 (extra input 1) — {W, H, outW, outH}
             return vec![(format!("{}/hw", ns), 1, vec![4])];
         }
         let mut inputs = Vec::new();

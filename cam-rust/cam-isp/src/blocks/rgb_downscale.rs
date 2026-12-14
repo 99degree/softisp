@@ -187,7 +187,7 @@ impl IspBlock for RgbDownscaleBlock {
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         let ns = self.tensor_ns();
         if self.opset_mode() == BlockOpsetMode::MnnIspMin {
-            // binding 5 — {W, H, outW, outH}
+            // binding 3 (extra input 1) — {W, H, outW, outH}
             return vec![(format!("{}/hw", ns), 1, vec![4])];
         }
         vec![(format!("{}/sizes", ns), 7, vec![4])]
