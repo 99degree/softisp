@@ -111,33 +111,7 @@ impl MnnEngine {
     ) {
         let mut binder = TensorBinder::new(cache);
 
-        // ── Block-provided defaults (formerly baked Const initializers) ──
-        // Queue raw tensor bytes from each block's `extra_input_defaults()`.
-        // These are queued FIRST so the per-frame writes below take precedence.
-        //
-        // `input_scale` is 1.0 unless the pipeline deferred the divide: then
-        // the frame is still in raw counts, so the display Conv — whose weights
-        // carry the [0,1] to [0,255] scaling — must be divided by the same
-        // factor or every pixel saturates on the first clamp.
-        let defaults = self.default_inputs.lock().unwrap();
-        for (name, data) in defaults.iter() {
-            if input_scale != 1.0 && name == "DisplayBlock/conv_w" {
-                let scaled: Vec<u8> = data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|b| {
-                        (f32::from_le_bytes(*b) / input_scale)
-                            .to_le_bytes()
-                            .to_vec()
-                    })
-                    .collect();
-                binder.write_raw(name, &scaled);
-                continue;
-            }
-            binder.write_raw(name, data);
-        }
-        drop(defaults);
+        self.write_block_defaults(&mut binder, input_scale);
 
         // DEMOSAICCCMBLOCK/W [3,4,1,1] — fused CCM × demosaic weights
         //
@@ -656,6 +630,35 @@ impl MnnEngine {
 }
 
 impl MnnEngine {
+    /// Queue raw tensor bytes from each block's `extra_input_defaults()`.
+    ///
+    /// These are queued FIRST so the per-frame writes take precedence.
+    ///
+    /// `input_scale` is 1.0 unless the pipeline deferred the divide: then the
+    /// frame is still in raw counts, so the display Conv — whose weights carry
+    /// the [0,1] to [0,255] scaling — must be divided by the same factor or
+    /// every pixel saturates on the first clamp.
+    fn write_block_defaults(&self, binder: &mut TensorBinder, input_scale: f32) {
+        let defaults = self.default_inputs.lock().unwrap();
+        for (name, data) in defaults.iter() {
+            if input_scale != 1.0 && name == "DisplayBlock/conv_w" {
+                let scaled: Vec<u8> = data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|b| {
+                        (f32::from_le_bytes(*b) / input_scale)
+                            .to_le_bytes()
+                            .to_vec()
+                    })
+                    .collect();
+                binder.write_raw(name, &scaled);
+                continue;
+            }
+            binder.write_raw(name, data);
+        }
+    }
+
     /// Warp grid + shading LUT (runtime extra_inputs).
     ///
     /// These are declared as graph inputs (not initializers) to prevent MNN
