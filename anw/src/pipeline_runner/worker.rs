@@ -29,6 +29,48 @@ struct WorkerState<'a> {
     gpu_input_warned: bool,
 }
 
+/// Keep the worker's output AHB slot in sync with the wanted geometry.
+///
+/// One AHB per worker, allocated once the geometry is known and reused for the
+/// session lifetime. Rebinding would leave MNN's imported VkBuffer pointing at
+/// the old buffer, so a size change drops and recreates the slot (and
+/// invalidates any staged prepare).
+fn refresh_output_slot(
+    state: &mut WorkerState<'_>,
+    ahb_wanted: bool,
+    direct_active: bool,
+    mnn_present: bool,
+) {
+    if !ahb_wanted {
+        state.ahb_slot = None;
+        return;
+    }
+    let Some((w, h)) = state.geometry else { return };
+    #[cfg(not(feature = "direct_vulkan"))]
+    let _ = (direct_active, mnn_present);
+    let stale = state
+        .ahb_slot
+        .as_ref()
+        .is_none_or(|s| s.width() != w || s.height() != h);
+    if stale {
+        #[cfg(feature = "direct_vulkan")]
+        let created = if direct_active && !mnn_present && crate::ahb_display::available() {
+            AhbOutputSlot::new_graphics(w, h, 0)
+        } else {
+            AhbOutputSlot::new(w, h, 0)
+        };
+        #[cfg(not(feature = "direct_vulkan"))]
+        let created = AhbOutputSlot::new(w, h, 0);
+        match created {
+            Ok(slot) => {
+                state.ahb_slot = Some(slot);
+                state.prepared = None;
+            }
+            Err(e) => log::warn!("AHB output slot unavailable: {e}"),
+        }
+    }
+}
+
 pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) {
     let WorkerShared {
         camera,
@@ -172,39 +214,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 }
             );
         }
-        if !ahb_wanted && state.ahb_slot.is_some() {
-            state.ahb_slot = None;
-        }
-        // One AHB per worker, allocated once the state.geometry is known and reused
-        // for the session lifetime. Rebinding would leave MNN's imported
-        // VkBuffer pointing at the old buffer, so a size change drops and
-        // recreates the slot (and invalidates any staged prepare).
-        if ahb_wanted {
-            if let Some((w, h)) = state.geometry {
-                let stale = state
-                    .ahb_slot
-                    .as_ref()
-                    .is_none_or(|s| s.width() != w || s.height() != h);
-                if stale {
-                    #[cfg(feature = "direct_vulkan")]
-                    let created =
-                        if direct_active && mnn.is_none() && crate::ahb_display::available() {
-                            AhbOutputSlot::new_graphics(w, h, 0)
-                        } else {
-                            AhbOutputSlot::new(w, h, 0)
-                        };
-                    #[cfg(not(feature = "direct_vulkan"))]
-                    let created = AhbOutputSlot::new(w, h, 0);
-                    match created {
-                        Ok(slot) => {
-                            state.ahb_slot = Some(slot);
-                            state.prepared = None;
-                        }
-                        Err(e) => log::warn!("AHB output slot unavailable: {e}"),
-                    }
-                }
-            }
-        }
+        refresh_output_slot(&mut state, ahb_wanted, direct_active, mnn.is_some());
 
         // MNN caches the imported AHB for a tensor/state.geometry, so the input slot
         // must stay stable until the state.geometry changes. A new slot invalidates
