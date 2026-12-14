@@ -45,6 +45,17 @@ fn rectifier_stride_from_env() -> usize {
         .unwrap_or(1)
 }
 
+/// Whether to bypass the neural controller prediction.
+///
+/// `SOFTISP_BURN_RECTIFIER_OFF` (or the `softisp-burn-rectifier-off` marker)
+/// keeps the classical 3A controller in charge of CCM, AWB and tone. Useful
+/// when isolating a colour problem: the neural prediction and the rule-based
+/// path can then be compared on the same frame.
+fn rectifier_disabled() -> bool {
+    std::env::var_os("SOFTISP_BURN_RECTIFIER_OFF").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-burn-rectifier-off").exists()
+}
+
 /// `SOFTISP_BURN_STATS_STRIDE` — read ISP statistics every N frames. The graph
 /// still computes them; only the host readback is skipped. Values `< 1` fall
 /// back to 1 (every frame).
@@ -407,7 +418,14 @@ impl BurnEngine {
             ));
 
         let mut tuned_isp = predicted.to_isp_params(isp_params);
-        let (ccm, wb, process_tone) = match validated_ccm(&predicted.ccm) {
+        // The bypass switch feeds the controller branch below, which replaces
+        // the predicted CCM, AWB and tone with the rule-based ones.
+        let neural = if rectifier_disabled() {
+            None
+        } else {
+            validated_ccm(&predicted.ccm)
+        };
+        let (ccm, wb, process_tone) = match neural {
             Some(ccm) => {
                 tuned_isp.tone = predicted.to_isp_tone_params(&isp_params.tone);
                 (
@@ -418,12 +436,14 @@ impl BurnEngine {
             }
             None => {
                 static WARNED: Once = Once::new();
-                WARNED.call_once(|| {
-                    log::warn!(
-                        "neural CCM {:?} is not neutral-preserving; using the controller CCM, AWB and tone",
-                        predicted.ccm
-                    );
-                });
+                if !rectifier_disabled() {
+                    WARNED.call_once(|| {
+                        log::warn!(
+                            "neural CCM {:?} is not neutral-preserving; using the controller CCM, AWB and tone",
+                            predicted.ccm
+                        );
+                    });
+                }
                 tuned_isp.tone = cam_isp::isp_params::ToneParams {
                     contrast: controller_tone.contrast,
                     brightness: controller_tone.brightness,

@@ -510,7 +510,7 @@ impl BurnPipeline {
         isp_params: &IspParams,
         controller: &Mutex<IspController>,
     ) -> IspResult<RuntimeContext> {
-        let (ctrl_ccm, ctrl_awb, exposure, lsc_strength, ae) = {
+        let (ctrl_ccm, ctrl_awb, exposure, lsc_strength, ae, means) = {
             let state = controller.lock().map_err(|_| {
                 IspError::Config("Burn controller mutex poisoned while feeding tensors".into())
             })?;
@@ -525,6 +525,7 @@ impl BurnPipeline {
                     state.highlight_ratio,
                     state.avg_lum_mean,
                 ),
+                state.prev_channel_means.unwrap_or([0.0; 3]),
             )
         };
         let awb = params.awb_gains.unwrap_or(ctrl_awb);
@@ -542,7 +543,7 @@ impl BurnPipeline {
             log::info!(
                 "burn context: exposure={:.4} ae=[gain {:.2} hist {:.2} hl {:.3} lum {:.3}] tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
                  {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}] rowsums=[{:.3},{:.3},{:.3}] \
-                 bayer=[{:.3},{:.3},{:.3},{:.3}] sensor_max={:.1}",
+                 bayer=[{:.3},{:.3},{:.3},{:.3}] means=[{:.4},{:.4},{:.4}] sensor_max={:.1}",
                 exposure,
                 ae.0,
                 ae.1,
@@ -567,13 +568,16 @@ impl BurnPipeline {
                 params.bayer_gains.unwrap_or([1.0; 4])[1],
                 params.bayer_gains.unwrap_or([1.0; 4])[2],
                 params.bayer_gains.unwrap_or([1.0; 4])[3],
+                means[0],
+                means[1],
+                means[2],
                 params.sensor_max,
             );
         } else {
             log::debug!(
                 "burn context: exposure={:.4} ae=[gain {:.2} hist {:.2} hl {:.3} lum {:.3}] tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
                  {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}] rowsums=[{:.3},{:.3},{:.3}] \
-                 bayer=[{:.3},{:.3},{:.3},{:.3}] sensor_max={:.1}",
+                 bayer=[{:.3},{:.3},{:.3},{:.3}] means=[{:.4},{:.4},{:.4}] sensor_max={:.1}",
                 exposure,
                 ae.0,
                 ae.1,
@@ -598,6 +602,9 @@ impl BurnPipeline {
                 params.bayer_gains.unwrap_or([1.0; 4])[1],
                 params.bayer_gains.unwrap_or([1.0; 4])[2],
                 params.bayer_gains.unwrap_or([1.0; 4])[3],
+                means[0],
+                means[1],
+                means[2],
                 params.sensor_max,
             );
         }
