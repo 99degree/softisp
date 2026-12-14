@@ -11,6 +11,8 @@ replace, the crate-level plans:
 - [`BACKEND_EXTRACTION_PLAN.md`](BACKEND_EXTRACTION_PLAN.md) — M5/M8/M9
   backend sequencing.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — current overview.
+- [`REPO_MODULARIZATION_TASKS.md`](REPO_MODULARIZATION_TASKS.md) — the remaining
+  work cut into small, independently committable tasks.
 - [`PLATFORM_ISOLATION.md`](PLATFORM_ISOLATION.md) — platform/feature split.
 
 All line counts and ranges below were measured with `wc -l` / `grep -n` on the
