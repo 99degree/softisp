@@ -95,7 +95,36 @@ BurnEngine::build()
 - Failure at any step logs and falls back to the embedded generated model when
   the `burn-generated-fallback` feature is on.
 
-## 5. Runtime IR and executor
+## 5. Runtime Rust codegen vs. IR dispatch
+
+The alternative to a serialized IR is to generate Rust source at launch,
+compile it in memory, and run it exactly like the committed generated code.
+It is not practical in this APK for three reasons:
+
+1. **No Rust compiler on the device.** `rustc` is not shipped in the APK, and
+   embedding one (or a Rust-aware JIT) is far larger than the ISP itself.
+   `cranelift`/LLVM can emit machine code, but neither knows Rust's type system,
+   so the generated source would still have to be Rust-typed before lowering.
+2. **Burn's internal IR is not a stable API.** The fusion IR is private and
+   changes with the Burn version. The committed generated code does not wire
+   into it either: it calls the public tensor API and lets the backend fuse.
+3. **The artifact stops being data.** A code string compiled at launch cannot
+   be validated with the bounds checks in §3, and a JIT bug becomes a crash in
+   the camera process instead of a rejected artifact.
+
+The recommended middle ground keeps the user's goal (no build-time codegen)
+without a compiler on the device: an **op table**. The launch-time "compiler"
+lowers ONNX to IR nodes and resolves each node to a precompiled, monomorphized
+Rust function (`conv::<4>`, `add::<4>`, …) selected by opcode, dtype and rank.
+The executor then walks a `Vec<OpFn>` with a small tensor arena. The hot path is
+an indirect call per op, the same code the generated model would have called,
+and no source is compiled at runtime.
+
+If a Rust JIT ever becomes available (or the graph is shipped to a build
+server), the op table is the seam where generated code can replace the
+indirect call. That stays a research option, not a phase in this plan.
+
+## 6. Runtime IR and executor
 
 The ISP graphs only need a small op set (inventory from the four committed
 models: elementwise, matmul/conv, pooling, reshape/transpose/slice, concat,
@@ -119,7 +148,7 @@ struct Program { ops: Vec<Op>, constants: HashMap<TensorId, Value> }
 - Ops that Burn cannot express generically stay as small custom closures, not
   as codegen.
 
-## 6. Integration with `build()`
+## 7. Integration with `build()`
 
 `IspEngine::build` keeps its signature (AGENTS §8: the engine boundary is a
 trait object). The model source is process-level input, like the existing
@@ -139,7 +168,7 @@ pub fn install(source: ModelSource);          // OnceLock, called by anw before 
 This avoids touching the `IspEngine` trait and keeps the CPU/MNN/direct engines
 unaffected.
 
-## 7. Phases and tasks
+## 8. Phases and tasks
 
 Each phase is independently shippable and byte-comparable against the
 generated path.
@@ -159,7 +188,7 @@ Suggested first step: R1+R2, because they prove the memfd → `build()` →
 Burnpack path with zero graph risk and give the artifact container its first
 real consumer.
 
-## 8. Risks and open questions
+## 9. Risks and open questions
 
 - **Rank erasure.** Burn tensors carry their rank in the type. The IR keeps a
   `Value` enum over the ranks the graphs actually use; a new op with a new rank
