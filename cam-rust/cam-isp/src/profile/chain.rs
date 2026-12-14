@@ -7,6 +7,7 @@
 mod display;
 mod head;
 mod post;
+mod tone;
 
 use crate::blocks::PipelineAllBlock;
 use crate::blocks::*;
@@ -296,25 +297,7 @@ impl PipelineProfile {
             (rgb_w, rgb_h)
         };
 
-        if self.use_warp {
-            blocks.push(Box::new(CcmBlock::with_instance("warp")));
-        }
-
-        let tone_mode = self.tone_opset_mode();
-        if tone_mode == BlockOpsetMode::MnnIspMin {
-            info!("  tone: isp.tone (fused)");
-        }
-        let tone_gamma = if self.use_gamma { 2.2 } else { 1.0 };
-        blocks.push(Box::new(
-            ToneBlock::new()
-                .with_opset_mode(tone_mode)
-                .with_gamma(tone_gamma),
-        ));
-
-        // Tap point: tone stats read `aux_hook_out/out`.
-        blocks.push(Box::new(
-            crate::blocks::IdentityBlock::new("aux_hook_out").with_tap("aux_hook_out/out"),
-        ));
+        self.push_tone_stage(&mut blocks);
 
         self.push_post_ops(&mut blocks, tail_w, tail_h);
         self.push_display(&mut blocks, tail_w, tail_h);
