@@ -473,3 +473,39 @@ The hot-loaded core is fixed for the life of the process: a newly deployed
 These are read at runtime, so they can be toggled between launches without
 rebuilding. The equivalent env vars (`SOFTISP_*`) only work when the app
 process inherits them, which `am start` does not do.
+
+### 10.2 Comparing the screen with the dumped tensor
+
+`scripts/screen_vs_dump.py` checks the whole presentation path end to end: the
+screenshot (what the compositor shows) against the display tensor (what the
+surface shader reads). With a correct downscale, letterbox and rotation they
+agree pixel by pixel up to 8-bit rounding.
+
+1. Use a static scene so consecutive frames are identical - the synthetic
+   input is ideal: `touch /sdcard/download/softisp-synth-input`.
+2. Arm the tensor dump: `touch /sdcard/download/softisp-burn-surface-dump`
+   (and delete any old `/sdcard/download/burn_display_tensor.bin` to re-arm).
+3. Let 3A settle for a few seconds, then take a screenshot (power +
+   volume-down). It lands in `/sdcard/Pictures/Screenshots/`.
+4. Read the geometry from the log:
+   `grep "surface pack:" /sdcard/download/softisp-app.log | tail -1`
+   - it prints `display WxH` and `rotate N`.
+5. Compare:
+
+   ```bash
+   python3 scripts/screen_vs_dump.py \
+       /sdcard/download/burn_display_tensor.bin 1296 970 latest 3
+   ```
+
+   (`latest` picks the newest screenshot; pass a path to be explicit.)
+
+The report prints the expected/actual channel means, the absolute-error
+percentiles and a permutation table - a channel swap shows up as a small mean
+delta under `bgr`/`grb` and a large one under `rgb`. The window origin inside
+the screenshot is recovered from the image rect, so the status bar does not
+matter.
+
+A large error with matching means usually means the screenshot is of a
+different (or stale) frame: the surface keeps the last presented image, so
+take the screenshot while the preview is live. Both files are captured
+imagery - analyze them locally and delete them afterwards (AGENTS.md §6).

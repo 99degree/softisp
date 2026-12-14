@@ -1,0 +1,201 @@
+"""Compare a dumped display tensor with a device screenshot, pixel by pixel.
+
+The display tensor is what the surface shader reads; the screenshot is what
+the screen shows. If the downscale/letterbox/rotation are correct the two agree
+(up to the shader's clamp and the swapchain's 8-bit rounding), so this is the
+end-to-end check for the presentation path.
+
+Usage:
+  python3 scripts/screen_vs_dump.py DUMP.bin TENSOR_W TENSOR_H SHOT.png ROTATE
+
+DUMP.bin   NCHW f32 display tensor from the `softisp-burn-surface-dump` marker.
+TENSOR_W/H tensor size, from `surface pack: ... display WxH` in the app log.
+SHOT.png   full-window screenshot, or `latest` for the newest one on the device.
+ROTATE     rotation mode, from the same `surface pack:` line.
+
+The surface shader clamps each tensor value to [0,1], maps it through the
+letterbox transform and the rotation, and writes it to an Rgba8Unorm swapchain
+(no gamma), so the expected screen value is round(clamp(v) * 255) for the
+source pixel the shader indexes. The window origin inside the screenshot is
+recovered from the image rect, so a status bar does not matter.
+
+Everything runs locally: the screenshot and the tensor are captured imagery
+and are never uploaded (AGENTS.md section 6).
+"""
+
+import struct
+import sys
+import zlib
+
+
+def read_png(path):
+    """Decode an 8-bit non-interlaced PNG into (width, height, channels, bytes)."""
+    data = open(path, "rb").read()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+    pos = 8
+    idat = b""
+    width = height = depth = ctype = None
+    while pos < len(data):
+        (length,) = struct.unpack(">I", data[pos:pos + 4])
+        ctag = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if ctag == b"IHDR":
+            width, height, depth, ctype, _, _, inter = struct.unpack(">IIBBBBB", chunk)
+            assert depth == 8 and inter == 0, (depth, inter)
+        elif ctag == b"IDAT":
+            idat += chunk
+        elif ctag == b"IEND":
+            break
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
+    raw = zlib.decompress(idat)
+    stride = width * channels
+    out = bytearray(height * stride)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(height):
+        f = raw[p]
+        p += 1
+        line = bytearray(raw[p:p + stride])
+        p += stride
+        for i in range(stride):
+            a = line[i - channels] if i >= channels else 0
+            b = prev[i]
+            c = prev[i - channels] if i >= channels else 0
+            if f == 1:
+                line[i] = (line[i] + a) & 255
+            elif f == 2:
+                line[i] = (line[i] + b) & 255
+            elif f == 3:
+                line[i] = (line[i] + (a + b) // 2) & 255
+            elif f == 4:
+                pp = a + b - c
+                pa, pb, pc_ = abs(pp - a), abs(pp - b), abs(pp - c)
+                pr = a if (pa <= pb and pa <= pc_) else (b if pb <= pc_ else c)
+                line[i] = (line[i] + pr) & 255
+        out[y * stride:(y + 1) * stride] = line
+        prev = line
+    return width, height, channels, out
+
+
+def pixel(buf, channels, width, x, y):
+    i = (y * width + x) * channels
+    return buf[i], buf[i + 1], buf[i + 2]
+
+
+def latest_screenshot():
+    import glob
+    import os
+
+    candidates = []
+    for pattern in (
+        "/sdcard/Pictures/Screenshots/*.png",
+        "/sdcard/DCIM/Screenshots/*.png",
+        "/data/data/com.termux/files/home/downloads/*.png",
+    ):
+        candidates.extend(glob.glob(pattern))
+    if not candidates:
+        raise SystemExit("no screenshot found; pass its path explicitly")
+    return max(candidates, key=os.path.getmtime)
+
+
+def main():
+    if len(sys.argv) != 6:
+        raise SystemExit(__doc__)
+    dump_path, tw, th, shot_path, rotate = sys.argv[1:6]
+    tw, th, rotate = int(tw), int(th), int(rotate)
+
+    data = open(dump_path, "rb").read()
+    vals = struct.unpack("<%df" % (len(data) // 4), data)
+    n = tw * th
+    if len(vals) != 3 * n:
+        raise SystemExit(f"dump has {len(vals)} floats, expected {3 * n}")
+    planes = [vals[i * n:(i + 1) * n] for i in range(3)]
+
+    if shot_path == "latest":
+        shot_path = latest_screenshot()
+    sw, sh, channels, shot = read_png(shot_path)
+    print(f"dump {tw}x{th} ({dump_path}), screenshot {sw}x{sh} ({shot_path}), rotate {rotate}")
+
+    # Image rect: every screenshot column/row with non-black content.
+    minx, miny, maxx, maxy = sw, sh, -1, -1
+    for y in range(sh):
+        for x in range(sw):
+            r, g, b = pixel(shot, channels, sw, x, y)
+            if r > 8 or g > 8 or b > 8:
+                minx, maxx = min(minx, x), max(maxx, x)
+                miny, maxy = min(miny, y), max(maxy, y)
+    print(f"image rect in screenshot x[{minx},{maxx}] y[{miny},{maxy}]")
+
+    swapped = rotate in (1, 3)
+    dst_w = th if swapped else tw
+    dst_h = tw if swapped else th
+    rect_w = maxx - minx + 1
+    rect_h = maxy - miny + 1
+    scale = min(rect_w / dst_w, rect_h / dst_h)
+    off_x = minx + (rect_w - dst_w * scale) / 2
+    off_y = miny + (rect_h - dst_h * scale) / 2
+    print(f"dst {dst_w}x{dst_h} scale {scale:.4f} off ({off_x:.1f},{off_y:.1f})")
+
+    def source(dx, dy):
+        """Same index math as the surface fragment shader."""
+        if rotate == 1:
+            return dy, th - 1 - dx
+        if rotate == 2:
+            return tw - 1 - dx, th - 1 - dy
+        if rotate == 3:
+            return tw - 1 - dy, dx
+        if rotate == 4:
+            return tw - 1 - dx, dy
+        if rotate == 5:
+            return dx, th - 1 - dy
+        return dx, dy
+
+    expected_sum = [0.0, 0.0, 0.0]
+    actual_sum = [0.0, 0.0, 0.0]
+    errors = []
+    samples = 0
+    step = max(1, min(rect_w, rect_h) // 120)
+    for sy in range(int(off_y), int(off_y + dst_h * scale), step):
+        for sx in range(int(off_x), int(off_x + dst_w * scale), step):
+            dx = int((sx - off_x) / scale)
+            dy = int((sy - off_y) / scale)
+            if not (0 <= dx < dst_w and 0 <= dy < dst_h):
+                continue
+            src_x, src_y = source(dx, dy)
+            if not (0 <= src_x < tw and 0 <= src_y < th):
+                continue
+            idx = src_y * tw + src_x
+            expected = [min(max(planes[c][idx], 0.0), 1.0) * 255.0 for c in range(3)]
+            actual = list(pixel(shot, channels, sw, sx, sy))
+            for c in range(3):
+                expected_sum[c] += expected[c]
+                actual_sum[c] += actual[c]
+                errors.append(abs(expected[c] - actual[c]))
+            samples += 1
+
+    if samples == 0:
+        raise SystemExit("no overlapping samples; is the screenshot of this frame?")
+    exp_mean = [s / samples for s in expected_sum]
+    act_mean = [s / samples for s in actual_sum]
+    print(f"samples {samples}")
+    print(f"expected mean rgb [{exp_mean[0]:.1f},{exp_mean[1]:.1f},{exp_mean[2]:.1f}]")
+    print(f"actual   mean rgb [{act_mean[0]:.1f},{act_mean[1]:.1f},{act_mean[2]:.1f}]")
+    errors.sort()
+    print(
+        "abs error per channel: mean {:.1f} median {:.1f} p90 {:.1f} max {:.1f}".format(
+            sum(errors) / len(errors),
+            errors[len(errors) // 2],
+            errors[int(len(errors) * 0.9)],
+            errors[-1],
+        )
+    )
+    # A channel permutation shows up as a large mean delta, the correct
+    # mapping as a small one.
+    for name, perm in (("rgb", (0, 1, 2)), ("bgr", (2, 1, 0)), ("grb", (1, 0, 2))):
+        delta = sum(abs(act_mean[i] - exp_mean[perm[i]]) for i in range(3))
+        print(f"mean match as {name}: total |delta| {delta:.1f}")
+
+
+if __name__ == "__main__":
+    main()
