@@ -14,8 +14,8 @@ pub(super) fn android_main(app: AndroidApp) {
     // File first: the logger forwards into it, so the path has to be resolved
     // before any record is emitted or the early lines would be dropped.
     crashlog::install(fallback.as_deref());
-    crate::runtime_config::log_resolved();
     init_logger();
+    crate::runtime_config::log_resolved();
 
     // Register the ISP engines and builtin blocks before anything selects one.
     // The registry starts empty: without this call `select_engine_by_name`
