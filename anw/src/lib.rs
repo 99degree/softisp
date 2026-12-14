@@ -34,6 +34,7 @@ pub mod wgpu_pack;
 pub mod wgpu_present;
 
 pub(crate) mod app;
+pub(crate) mod debug_capture;
 mod frame_stats;
 mod geometry;
 mod present;
@@ -138,6 +139,28 @@ pub extern "C" fn softisp_anw_cancel_pipeline() {
 #[no_mangle]
 pub extern "C" fn softisp_anw_pipeline_cancelled() -> i32 {
     i32::from(pipeline_cancel_requested())
+}
+
+/// Runtime debug switches for the external debug loop.
+///
+/// `capture` arms a one-shot pair of dumps taken from the same frame: the
+/// display tensor and the exact pixels presented to the surface. The shim's
+/// `softisp_cmd=capture` control intent calls this, so no shell permission is
+/// involved.
+///
+/// # Safety
+///
+/// `cmd` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn softisp_anw_debug_command(cmd: *const std::os::raw::c_char) {
+    if cmd.is_null() {
+        return;
+    }
+    let cmd = unsafe { std::ffi::CStr::from_ptr(cmd) }.to_string_lossy();
+    match cmd.trim() {
+        "capture" => debug_capture::arm(1),
+        other => log::warn!("unknown debug command '{other}'"),
+    }
 }
 
 /// Present an RGBA buffer to the ANativeWindow.

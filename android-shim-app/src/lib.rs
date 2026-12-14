@@ -1133,6 +1133,37 @@ fn spawn_control_watcher(
                     }
                 }
             }
+            "capture" | "dump" => {
+                log.line("INFO", "shim", "control intent: arm a frame capture");
+                let handle = core_handle.load(Ordering::Relaxed);
+                if handle == 0 {
+                    log.line("WARN", "shim", "core not loaded yet; capture ignored");
+                } else {
+                    unsafe { dlerror() };
+                    let symbol = unsafe {
+                        dlsym(handle as *mut c_void, c"softisp_anw_debug_command".as_ptr())
+                    };
+                    if symbol.is_null() {
+                        log.line(
+                            "WARN",
+                            "shim",
+                            &format!(
+                                "softisp_anw_debug_command not found: {}",
+                                dlerror_text()
+                            ),
+                        );
+                    } else {
+                        let command: unsafe extern "C" fn(*const core::ffi::c_char) =
+                            unsafe { std::mem::transmute::<*mut c_void, _>(symbol) };
+                        unsafe { command(c"capture".as_ptr()) };
+                        log.line(
+                            "INFO",
+                            "shim",
+                            "capture armed (display tensor + presented surface)",
+                        );
+                    }
+                }
+            }
             "log" => {
                 log.line(
                     "INFO",
