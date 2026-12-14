@@ -1,6 +1,25 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-12-14. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+> Last updated: 2026-12-15. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+
+## Status (2026-12-15) — neural tone no longer crushes the Burn frame
+
+- **Bug**: `cam-burn` mapped the rectifier's 7 tone outputs to
+  contrast/brightness/gamma (`to_isp_tone_params`) *and* to the ToneLut curve.
+  The sigmoid maps brightness to [-0.5, 0.5] while the rule-based controller
+  bounds it to +-0.03, so a predicted `tone[1]` of 0.11 became brightness
+  -0.39 and clipped most of the frame to black (on-device stats: raw mean 87.8
+  of 1023 in, `non-black 0.1%` out).
+- **Fix**: the neural tone now keeps the parametric stage neutral (1/0/1) and
+  carries only `curve_lut`, matching the MNN/CPU neural path
+  (`neural.rs::params_from_optimized`).
+- **Shim**: `android_dlopen_ext` takes ownership of `library_fd`; the shim
+  closed the memfd a second time and fdsan aborted the process. It now passes
+  a `dup` and keeps the memfd in `LoadedLibrary`.
+- **Runtime flags**: all feature switches resolve through
+  `runtime_config::Flag` (env -> Android property -> marker file), so a
+  `setprop debug.softisp.<name> 1` configures the next launch; see
+  `docs/guides/RUNTIME_CONFIG.md`.
 
 ## Status (2026-12-14) — Burn input AHB on the GPU
 
