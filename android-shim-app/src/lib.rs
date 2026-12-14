@@ -28,6 +28,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 #[cfg(target_os = "android")]
 use std::os::fd::FromRawFd;
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -779,14 +780,18 @@ fn memfd_library(path: &Path, source: &mut File, log: &ShimLog) -> Option<File> 
 }
 
 #[cfg(target_os = "android")]
-fn dlopen_fd(path: &Path, identity: &Path, file: &File, log: &ShimLog) -> Option<*mut c_void> {
+fn dlopen_fd(path: &Path, identity: &Path, fd: RawFd, log: &ShimLog) -> Option<*mut c_void> {
     let name = CString::new(identity.to_string_lossy().as_bytes()).ok()?;
     let info = AndroidDlextInfo {
         flags: ANDROID_DLEXT_USE_LIBRARY_FD | ANDROID_DLEXT_FORCE_LOAD,
         reserved_addr: std::ptr::null_mut(),
         reserved_size: 0,
         relro_fd: -1,
-        library_fd: file.as_raw_fd(),
+        // The linker `fdopen`s this descriptor and closes it with the file, so
+        // it must be a private dup: handing over the memfd itself made our
+        // `File` close the same number again, and by then Java could have
+        // reused it (fdsan abort at shutdown).
+        library_fd: fd,
         library_fd_offset: 0,
         library_namespace: std::ptr::null_mut(),
     };
@@ -830,7 +835,20 @@ fn load_library(path: &Path, identity: &Path, log: &ShimLog) -> Option<LoadedLib
     {
         let mut source = file;
         let memfd = memfd_library(path, &mut source, log)?;
-        let handle = dlopen_fd(path, identity, &memfd, log)?;
+        let link_fd = unsafe { libc::dup(memfd.as_raw_fd()) };
+        if link_fd < 0 {
+            log.line(
+                "FATAL",
+                "shim",
+                &format!(
+                    "cannot dup {} for loading: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ),
+            );
+            return None;
+        }
+        let handle = dlopen_fd(path, identity, link_fd, log)?;
         Some(LoadedLibrary {
             _file: Some(memfd),
             handle,
