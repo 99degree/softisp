@@ -15,16 +15,20 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-// On-device switches for the colour-cast investigation. The marker files live
-// in the public Download directory so the APK can be toggled without a rebuild;
-// host probes use the equivalent env vars. Dedup defaults to off: the prior
-// incident falsified tensor residency on reused sessions.
-const TRACE_ENV: &str = "SOFTISP_CACHE_TRACE";
-const ENABLE_ENV: &str = "SOFTISP_CACHE_ON";
-#[cfg(target_os = "android")]
-const TRACE_MARKER: &str = "/sdcard/download/softisp-cache-trace";
-#[cfg(target_os = "android")]
-const ENABLE_MARKER: &str = "/sdcard/download/softisp-cache-on";
+// On-device switches for the colour-cast investigation. Read through
+// `runtime_config::Flag`, so each one can be set by env var, Android system
+// property (`setprop debug.softisp.cache_on 1`) or marker file. Dedup defaults
+// to off: the prior incident falsified tensor residency on reused sessions.
+const TRACE_FLAG: crate::runtime_config::Flag = crate::runtime_config::Flag::new(
+    "SOFTISP_CACHE_TRACE",
+    "debug.softisp.cache_trace",
+    Some("/sdcard/download/softisp-cache-trace"),
+);
+const ENABLE_FLAG: crate::runtime_config::Flag = crate::runtime_config::Flag::new(
+    "SOFTISP_CACHE_ON",
+    "debug.softisp.cache_on",
+    Some("/sdcard/download/softisp-cache-on"),
+);
 
 static TRACE: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -32,20 +36,11 @@ static SWITCHES: OnceLock<()> = OnceLock::new();
 
 fn init_switches() {
     SWITCHES.get_or_init(|| {
-        if std::env::var_os(TRACE_ENV).is_some() {
+        if TRACE_FLAG.enabled() {
             TRACE.store(true, Ordering::Relaxed);
         }
-        if std::env::var_os(ENABLE_ENV).is_some() {
+        if ENABLE_FLAG.enabled() {
             ENABLED.store(true, Ordering::Relaxed);
-        }
-        #[cfg(target_os = "android")]
-        {
-            if std::path::Path::new(TRACE_MARKER).exists() {
-                TRACE.store(true, Ordering::Relaxed);
-            }
-            if std::path::Path::new(ENABLE_MARKER).exists() {
-                ENABLED.store(true, Ordering::Relaxed);
-            }
         }
     });
 }
