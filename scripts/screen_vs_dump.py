@@ -185,9 +185,12 @@ def main():
     actual_sum = [0.0, 0.0, 0.0]
     errors = []
     samples = 0
-    step = max(1, int(min(dst_w, dst_h) * scale) // 120)
-    for sy in range(int(off_y), int(off_y + dst_h * scale), step):
-        for sx in range(int(off_x), int(off_x + dst_w * scale), step):
+    # Every column of every 7th row. A fixed step on both axes aliases a
+    # periodic artifact whose period divides it (the 10 px stripe seen on
+    # device matched the old ~9 px step almost exactly), while 7 is coprime
+    # with plausible periods and every column is sampled anyway.
+    for sy in range(int(off_y), int(off_y + dst_h * scale), 7):
+        for sx in range(int(off_x), int(off_x + dst_w * scale)):
             # @builtin(position) is the pixel centre, and the shader blends
             # bilinearly: mirror both here or a high-frequency image reports a
             # huge per-pixel error despite correct means.
