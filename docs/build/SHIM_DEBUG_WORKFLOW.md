@@ -426,3 +426,46 @@ Vulkan driver may not support the features MNN needs. Try:
    on host to isolate driver vs. graph issues.
 
 ---
+
+## 10. Fast loop (2026-12-14): swap only the core, relaunch with `am`
+
+After the shim APK is installed once, every iteration changes only
+`libsoftisp.so`:
+
+```bash
+./shim-debug.sh deploy          # build core, push to /sdcard/download, reload
+am start -n com.softisp.camera/com.softisp.camera.ShimActivity
+```
+
+`am start` on a backgrounded app resumes the task; the app logs the full
+lifecycle (`[event] InitWindow -> GainedFocus`), rebuilds the camera, workers
+and wgpu surface, and starts a fresh pipeline. `am start` does nothing if the
+activity is already in front - bring the app to the background first
+(Home) if the log shows no `InitWindow`.
+
+The app also tears down and rebuilds itself on focus loss/regain, so
+minimizing and returning is equivalent to a relaunch (handy when `am` is
+blocked by the keyguard):
+
+```
+LostFocus -> TerminateWindow -> Stop -> SaveState     (teardown)
+Resume -> InitWindow -> GainedFocus                   (rebuild)
+```
+
+The hot-loaded core is fixed for the life of the process: a newly deployed
+`libsoftisp.so` only takes effect after the process restarts.
+
+### 10.1 Marker files in `/sdcard/download` (runtime switches)
+
+| Marker | Effect |
+| --- | --- |
+| `softisp-output-ahb-off` | Disable the AHB output window (host/Burn surface paths). |
+| `softisp-burn-surface` | Present Burn frames through a wgpu surface on the window (no AHB). |
+| `softisp-burn-surface-test` | Replace the frame with a coordinate gradient and run the on-device mapping self-check. |
+| `softisp-burn-surface-dump` | One-shot dump of the display tensor to `/sdcard/download/burn_display_tensor.bin`. |
+| `softisp-ahb-cpu-heap` | Allocate the output AHB from the system heap (import experiment). |
+| `softisp-burn-gpu-ahb-off` | Force the Burn CPU output window even when the AHB import works. |
+
+These are read at runtime, so they can be toggled between launches without
+rebuilding. The equivalent env vars (`SOFTISP_*`) only work when the app
+process inherits them, which `am start` does not do.
