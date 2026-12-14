@@ -150,7 +150,7 @@ initializers** as input. `build()` receives that data (through the
 `ModelSource` in §8), lowers it to our own IR and runs it. burn-onnx stays a
 build-time tool for the reference models; it is not a runtime dependency.
 
-## 6. Runtime IR and executor
+## 7. Runtime IR and executor
 
 The ISP graphs only need a small op set (inventory from the four committed
 models: elementwise, matmul/conv, pooling, reshape/transpose/slice, concat,
