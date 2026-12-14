@@ -1,0 +1,869 @@
+//! Pipeline execution: model construction, per-frame run, frame input
+//! assembly, display decode and the GPU input/output handoff. Split out of
+//! `pipeline/mod.rs`.
+
+use super::*;
+
+impl BurnPipeline {
+    pub(crate) fn new(
+        head: &dyn IspBlock,
+        aux: &[Box<dyn IspBlock>],
+        device: Device,
+        opset_version: i64,
+        quantize_on_gpu: bool,
+    ) -> IspResult<Self> {
+        if opset_version != 21 {
+            return Err(IspError::Unsupported(format!(
+                "Burn pipeline models are generated for opset 21, got {opset_version}"
+            )));
+        }
+        let (kind, rotate_mode) = detect_kind(head, aux)?;
+        let mut chain: Vec<&dyn IspBlock> = Vec::new();
+        let mut current = Some(head);
+        while let Some(block) = current {
+            chain.push(block);
+            current = block.next().map(|next| next.as_ref());
+        }
+        chain.extend(aux.iter().map(|block| block.as_ref()));
+        if chain.iter().any(|block| {
+            block.custom_op_types().is_some() && block.opset_mode() != BlockOpsetMode::Primitive
+        }) {
+            return Err(IspError::Unsupported(
+                "Burn pixel pipeline requires every block to emit primitive ONNX ops; custom or MNN opsets are not supported"
+                    .into(),
+            ));
+        }
+        let blocks = canonical_blocks(kind);
+        let inputs = Inputs::from_blocks(&blocks, kind)?;
+        let model = match kind {
+            PipelineKind::Lite => {
+                PipelineModel::Lite(Box::new(pipeline_lite::Model::from_embedded(&device)))
+            }
+            PipelineKind::Med => {
+                PipelineModel::Med(Box::new(pipeline_med::Model::from_embedded(&device)))
+            }
+            PipelineKind::Heavy => {
+                PipelineModel::Heavy(Box::new(pipeline_heavy::Model::from_embedded(&device)))
+            }
+            PipelineKind::Fused => {
+                PipelineModel::Fused(Box::new(pipeline_fused::Model::from_embedded(&device)))
+            }
+        };
+        let (stats_tx, stats_rx) = std::sync::mpsc::channel();
+        Ok(Self {
+            device,
+            inputs,
+            model,
+            rotate_mode,
+            quantize_on_gpu,
+            stats_rx: Mutex::new(stats_rx),
+            stats_tx,
+            stats_inflight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(feature = "wgpu")]
+            gpu_display: Mutex::new(None),
+            #[cfg(feature = "wgpu")]
+            gpu_input: Mutex::new(None),
+            #[cfg(feature = "wgpu")]
+            gpu_input_pending: AtomicBool::new(false),
+            stats_stride: AtomicUsize::new(1),
+            stats_frame: AtomicUsize::new(0),
+            last_prep_ns: AtomicU64::new(0),
+            last_forward_ns: AtomicU64::new(0),
+            last_decode_ns: AtomicU64::new(0),
+            last_stats_ns: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn run(
+        &self,
+        params: &ProcessParams<'_>,
+        isp_params: &IspParams,
+        controller: &Mutex<IspController>,
+    ) -> IspResult<PipelineOutput> {
+        if params.input_ahb.is_some() && params.input_buffer.is_none() {
+            return Err(IspError::Unsupported(
+                "Burn engine cannot read an AHardwareBuffer input without a mapped input_buffer"
+                    .into(),
+            ));
+        }
+        #[cfg(not(feature = "wgpu"))]
+        if params.output_ahb.is_some() && params.output_buffer.is_none() {
+            return Err(IspError::Unsupported(
+                "Burn engine cannot write an AHardwareBuffer output without a mapped output_buffer"
+                    .into(),
+            ));
+        }
+        if params.warp_grid.is_some() || params.warp_shading.is_some() {
+            return Err(IspError::Unsupported(
+                "Burn primitive pipeline graph has no WarpGrid inputs; use the GDC warp block with MNN"
+                    .into(),
+            ));
+        }
+
+        let prep_started = Instant::now();
+        let context = self.context(params, isp_params, controller)?;
+        let mut inputs = self.inputs.clone();
+        apply_runtime_inputs(&mut inputs, &context);
+
+        let frame = self.frame_tensor(params)?;
+        self.last_prep_ns
+            .store(prep_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let forward_started = Instant::now();
+        let runtime = RuntimeInputs {
+            inputs: &inputs,
+            device: &self.device,
+        };
+        let (tensors, rgb) = match &self.model {
+            PipelineModel::Lite(model) => {
+                let (calibration, rgb, zone, channel) = model.forward(
+                    frame,
+                    runtime.f32::<1>("normalize_block_max_val")?,
+                    runtime.f32::<4>("cfa_block_packed_w")?,
+                    runtime.f32::<1>("cfa_block_packed_b")?,
+                    runtime.f32::<4>("blc_block_blc_vals")?,
+                    runtime.scalar("blc_block_zero")?,
+                    runtime.scalar("blc_block_one")?,
+                    runtime.f32::<4>("demosaic_block_w")?,
+                    runtime.f32::<1>("demosaic_block_b")?,
+                    runtime.f32::<4>("ccmblock_ccm_matrix")?,
+                    runtime.f32::<1>("ccmblock_ccm_bias")?,
+                    runtime.scalar("ccm_block_ccm_zero")?,
+                    runtime.scalar("ccm_block_ccm_one")?,
+                    runtime.i32::<1>("rgb_downscale_block_sizes")?,
+                    runtime.f32::<1>("tone_block_contrast")?,
+                    runtime.f32::<1>("tone_block_brightness")?,
+                    runtime.f32::<1>("tone_block_exposure")?,
+                    runtime.scalar("tone_block_zero")?,
+                    runtime.scalar("tone_block_one")?,
+                    runtime.f32::<1>("tone_block_inv_gamma")?,
+                    runtime.scalar("calibration_block_eps")?,
+                );
+                (
+                    OutputTensors {
+                        calibration,
+                        zone,
+                        channel,
+                        tone: None,
+                        histogram: None,
+                    },
+                    rgb,
+                )
+            }
+            PipelineModel::Med(model) => {
+                let (calibration, rgb, zone, channel, tone_stats) = model.forward(
+                    frame,
+                    runtime.f32::<1>("normalize_block_max_val")?,
+                    runtime.f32::<4>("cfa_block_packed_w")?,
+                    runtime.f32::<1>("cfa_block_packed_b")?,
+                    runtime.f32::<4>("blc_block_dpc_blc_vals")?,
+                    runtime.scalar("blc_block_dpc_zero")?,
+                    runtime.scalar("blc_block_dpc_one")?,
+                    runtime.f32::<4>("blc_block_blc_vals")?,
+                    runtime.scalar("blc_block_zero")?,
+                    runtime.scalar("blc_block_one")?,
+                    runtime.f32::<4>("demosaic_block_w")?,
+                    runtime.f32::<1>("demosaic_block_b")?,
+                    runtime.f32::<4>("ccmblock_ccm_matrix")?,
+                    runtime.f32::<1>("ccmblock_ccm_bias")?,
+                    runtime.scalar("ccm_block_ccm_zero")?,
+                    runtime.scalar("ccm_block_ccm_one")?,
+                    runtime.f32::<1>("tone_block_contrast")?,
+                    runtime.f32::<1>("tone_block_brightness")?,
+                    runtime.f32::<1>("tone_block_exposure")?,
+                    runtime.scalar("tone_block_zero")?,
+                    runtime.scalar("tone_block_one")?,
+                    runtime.f32::<1>("tone_block_inv_gamma")?,
+                    runtime.f32::<4>("ee_block_kernel_ee")?,
+                    runtime.f32::<1>("ee_block_bias_ee")?,
+                    runtime.f32::<4>("saturation_scale")?,
+                    runtime.f32::<4>("tone_stats_block_luma_w")?,
+                    runtime.f32::<1>("tone_stats_block_luma_b")?,
+                    runtime.scalar("tone_stats_block_clip_thresh")?,
+                    runtime.scalar("tone_stats_block_shadow_thresh")?,
+                    runtime.scalar("calibration_block_eps")?,
+                );
+                (
+                    OutputTensors {
+                        calibration,
+                        zone,
+                        channel,
+                        tone: Some(tone_stats),
+                        histogram: None,
+                    },
+                    rgb,
+                )
+            }
+            PipelineModel::Heavy(model) => {
+                let (calibration, rgb, zone, channel, tone_stats, histogram) = model.forward(
+                    frame,
+                    runtime.f32::<1>("normalize_block_max_val")?,
+                    runtime.f32::<4>("cfa_block_packed_w")?,
+                    runtime.f32::<1>("cfa_block_packed_b")?,
+                    runtime.f32::<4>("blc_block_dpc_blc_vals")?,
+                    runtime.scalar("blc_block_dpc_zero")?,
+                    runtime.scalar("blc_block_dpc_one")?,
+                    runtime.f32::<4>("blc_block_blc_vals")?,
+                    runtime.scalar("blc_block_zero")?,
+                    runtime.scalar("blc_block_one")?,
+                    runtime.f32::<4>("vignetting_lsc_gain_map")?,
+                    runtime.f32::<4>("demosaic_block_w")?,
+                    runtime.f32::<1>("demosaic_block_b")?,
+                    runtime.f32::<4>("ccmblock_ccm_matrix")?,
+                    runtime.f32::<1>("ccmblock_ccm_bias")?,
+                    runtime.scalar("ccm_block_ccm_zero")?,
+                    runtime.scalar("ccm_block_ccm_one")?,
+                    runtime.f32::<1>("tone_block_contrast")?,
+                    runtime.f32::<1>("tone_block_brightness")?,
+                    runtime.f32::<1>("tone_block_exposure")?,
+                    runtime.scalar("tone_block_zero")?,
+                    runtime.scalar("tone_block_one")?,
+                    runtime.f32::<1>("tone_block_inv_gamma")?,
+                    runtime.f32::<4>("fcs_block_gain")?,
+                    runtime.f32::<4>("fcs_block_bias")?,
+                    runtime.f32::<1>("ldci_block_strength")?,
+                    runtime.f32::<4>("ee_block_kernel_ee")?,
+                    runtime.f32::<1>("ee_block_bias_ee")?,
+                    runtime.f32::<1>("sharpen_strength")?,
+                    runtime.f32::<4>("tone_stats_block_luma_w")?,
+                    runtime.f32::<1>("tone_stats_block_luma_b")?,
+                    runtime.scalar("tone_stats_block_clip_thresh")?,
+                    runtime.scalar("tone_stats_block_shadow_thresh")?,
+                    runtime.f32::<4>("coarse_histogram_block_luma_w")?,
+                    runtime.f32::<1>("coarse_histogram_block_luma_b")?,
+                    runtime.scalar("coarse_histogram_block_e1")?,
+                    runtime.scalar("coarse_histogram_block_e2")?,
+                    runtime.scalar("coarse_histogram_block_e3")?,
+                    runtime.scalar("coarse_histogram_block_e4")?,
+                    runtime.scalar("coarse_histogram_block_e5")?,
+                    runtime.scalar("coarse_histogram_block_e6")?,
+                    runtime.scalar("coarse_histogram_block_e7")?,
+                    runtime.scalar("coarse_histogram_block_e8")?,
+                    runtime.scalar("coarse_histogram_block_e9")?,
+                    runtime.scalar("coarse_histogram_block_e10")?,
+                    runtime.scalar("coarse_histogram_block_e11")?,
+                    runtime.scalar("coarse_histogram_block_e12")?,
+                    runtime.scalar("coarse_histogram_block_e13")?,
+                    runtime.scalar("coarse_histogram_block_e14")?,
+                    runtime.scalar("coarse_histogram_block_e15")?,
+                    runtime.scalar("calibration_block_eps")?,
+                );
+                (
+                    OutputTensors {
+                        calibration,
+                        zone,
+                        channel,
+                        tone: Some(tone_stats),
+                        histogram: Some(histogram),
+                    },
+                    rgb,
+                )
+            }
+            PipelineModel::Fused(model) => {
+                let (calibration, rgb, zone, channel, tone_stats, histogram) = model.forward(
+                    frame,
+                    runtime.f32::<4>("isp_unpack32_blc_blc_vals")?,
+                    runtime.f32::<1>("isp_unpack32_blc_max_val")?,
+                    runtime.f32::<4>("isp_unpack32_blc_cfa_w")?,
+                    runtime.f32::<1>("isp_unpack32_blc_cfa_b")?,
+                    runtime.f32::<4>("vignetting_lsc_gain_map")?,
+                    runtime.f32::<4>("demosaicccmblock_w")?,
+                    runtime.f32::<1>("demosaicccmblock_b")?,
+                    runtime.scalar("demosaic_ccm_block_zero")?,
+                    runtime.scalar("demosaic_ccm_block_one")?,
+                    runtime.f32::<1>("tone_block_contrast")?,
+                    runtime.f32::<1>("tone_block_brightness")?,
+                    runtime.f32::<1>("tone_block_exposure")?,
+                    runtime.scalar("tone_block_zero")?,
+                    runtime.scalar("tone_block_one")?,
+                    runtime.f32::<1>("tone_block_inv_gamma")?,
+                    runtime.f32::<4>("ee_block_kernel_ee")?,
+                    runtime.f32::<1>("ee_block_bias_ee")?,
+                    runtime.f32::<4>("saturation_scale")?,
+                    runtime.f32::<4>("tone_stats_block_luma_w")?,
+                    runtime.f32::<1>("tone_stats_block_luma_b")?,
+                    runtime.scalar("tone_stats_block_clip_thresh")?,
+                    runtime.scalar("tone_stats_block_shadow_thresh")?,
+                    runtime.f32::<4>("coarse_histogram_block_luma_w")?,
+                    runtime.f32::<1>("coarse_histogram_block_luma_b")?,
+                    runtime.scalar("coarse_histogram_block_e1")?,
+                    runtime.scalar("coarse_histogram_block_e2")?,
+                    runtime.scalar("coarse_histogram_block_e3")?,
+                    runtime.scalar("coarse_histogram_block_e4")?,
+                    runtime.scalar("coarse_histogram_block_e5")?,
+                    runtime.scalar("coarse_histogram_block_e6")?,
+                    runtime.scalar("coarse_histogram_block_e7")?,
+                    runtime.scalar("coarse_histogram_block_e8")?,
+                    runtime.scalar("coarse_histogram_block_e9")?,
+                    runtime.scalar("coarse_histogram_block_e10")?,
+                    runtime.scalar("coarse_histogram_block_e11")?,
+                    runtime.scalar("coarse_histogram_block_e12")?,
+                    runtime.scalar("coarse_histogram_block_e13")?,
+                    runtime.scalar("coarse_histogram_block_e14")?,
+                    runtime.scalar("coarse_histogram_block_e15")?,
+                    runtime.scalar("calibration_block_eps")?,
+                );
+                (
+                    OutputTensors {
+                        calibration,
+                        zone,
+                        channel,
+                        tone: Some(tone_stats),
+                        histogram: Some(histogram),
+                    },
+                    rgb,
+                )
+            }
+        };
+
+        self.last_forward_ns.store(
+            forward_started.elapsed().as_nanos() as u64,
+            Ordering::Relaxed,
+        );
+        let decode_started = Instant::now();
+        let output = self.decode(tensors, rgb, params);
+        self.last_decode_ns.store(
+            decode_started.elapsed().as_nanos() as u64,
+            Ordering::Relaxed,
+        );
+        output
+    }
+
+    /// Phase timings recorded by the last [`Self::run`] call, in order:
+    /// prep (context + input clone + frame deinterleave/upload), forward
+    /// (GPU dispatch + runtime tensor uploads), decode (display readback +
+    /// copy), and the deferred statistics readback resolved by
+    /// [`Self::take_pending_stats`] at the start of the next frame.
+    pub(crate) fn last_phase_ns(&self) -> [u64; 4] {
+        [
+            self.last_prep_ns.load(Ordering::Relaxed),
+            self.last_forward_ns.load(Ordering::Relaxed),
+            self.last_decode_ns.load(Ordering::Relaxed),
+            self.last_stats_ns.load(Ordering::Relaxed),
+        ]
+    }
+
+    /// Set the statistics readback cadence (`1` = every frame).
+    pub(crate) fn set_stats_stride(&self, stride: usize) {
+        self.stats_stride.store(stride.max(1), Ordering::Relaxed);
+    }
+
+    /// Drain the statistics parsed by background reader threads.
+    ///
+    /// Non-blocking: returns the newest result available, or `None` when no
+    /// readback finished since the last call. `process_frame` calls it at the
+    /// start of each frame.
+    pub(crate) fn take_pending_stats(&self) -> IspResult<Option<PipelineStats>> {
+        let started = Instant::now();
+        let mut latest = None;
+        {
+            let rx = self
+                .stats_rx
+                .lock()
+                .map_err(|_| IspError::Config("Burn stats channel mutex poisoned".into()))?;
+            while let Ok(stats) = rx.try_recv() {
+                latest = Some(stats);
+            }
+        }
+        self.last_stats_ns
+            .store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Ok(latest)
+    }
+
+    /// Take the display tensor staged for the caller's AHB pack pass.
+    ///
+    /// The guard keeps the tensor's GPU allocation bound until it is dropped;
+    /// the caller must finish reading the buffer first.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn take_gpu_display(&self) -> Option<GpuDisplay> {
+        self.gpu_display
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    /// Stage the display tensor for the AHB pack pass instead of reading it back.
+    #[cfg(feature = "wgpu")]
+    fn stage_gpu_display(&self, tensor: Tensor<4>) -> IspResult<DecodedDisplay> {
+        let dims = tensor.dims();
+        if dims.len() != 4 || dims[0] != 1 || dims[1] != 3 {
+            return Err(IspError::Unsupported(format!(
+                "Burn RGB pipeline output has unexpected shape {dims:?}; expected [1,3,H,W]"
+            )));
+        }
+        // The surface shader indexes the planes as tightly packed NCHW rows.
+        // A tensor with padded or permuted strides would tile/shear the image,
+        // so materialize a contiguous copy (a no-op value-wise elementwise op).
+        let tensor = tensor.add_scalar(0.0);
+        let [_, _, height, width] = dims;
+        let buffer = crate::wgpu_output::wgpu_tensor_buffer(tensor.clone()).ok_or_else(|| {
+            IspError::Unsupported(
+                "Burn display tensor is not on the wgpu backend; cannot share it with the AHB output"
+                    .into(),
+            )
+        })?;
+        let mut slot = self
+            .gpu_display
+            .lock()
+            .map_err(|_| IspError::Config("Burn GPU display mutex poisoned".into()))?;
+        *slot = Some(GpuDisplay {
+            _tensor: tensor,
+            buffer,
+            width: width as u32,
+            height: height as u32,
+            rotate: self.rotate_mode.unwrap_or(0),
+        });
+        Ok((Vec::new(), None, width, height, None))
+    }
+
+    /// Stage the next input on the GPU and return the wgpu buffer to fill.
+    ///
+    /// The returned buffer belongs to a persistent `[1, 2, H, W/2]` i32 tensor
+    /// that the next [`Self::run`] uses as its frame input instead of reading
+    /// `ProcessParams::input_buffer`. The caller writes the de-interleaved
+    /// Bayer planes into it with a compute pass before calling `run`.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn begin_gpu_input(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> IspResult<crate::wgpu_output::WgpuTensorBuffer> {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) {
+            return Err(IspError::Unsupported(format!(
+                "Burn GPU input needs even, non-zero dimensions; got {width}x{height}"
+            )));
+        }
+        let mut slot = self
+            .gpu_input
+            .lock()
+            .map_err(|_| IspError::Config("Burn GPU input mutex poisoned".into()))?;
+        let matches = slot
+            .as_ref()
+            .is_some_and(|input| input.width == width && input.height == height);
+        if !matches {
+            let tensor = Tensor::<4, Int>::zeros(
+                [1, 2, height as usize, (width / 2) as usize],
+                &self.device,
+            );
+            // Materialise the allocation now: a fill left queued behind the
+            // caller's pass would run after it and overwrite the frame.
+            let _ = tensor.clone().into_data();
+            *slot = Some(GpuInput {
+                tensor,
+                width,
+                height,
+            });
+        }
+        let buffer = crate::wgpu_output::wgpu_tensor_buffer_int(
+            slot.as_ref().expect("input slot set above").tensor.clone(),
+        )
+        .ok_or_else(|| {
+            IspError::Unsupported(
+                "Burn input tensor is not on the wgpu backend; cannot fill it from the camera AHB"
+                    .into(),
+            )
+        })?;
+        self.gpu_input_pending.store(true, Ordering::Relaxed);
+        Ok(buffer)
+    }
+
+    /// Abandon a staged GPU input because the caller's pass failed.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn cancel_gpu_input(&self) {
+        self.gpu_input_pending.store(false, Ordering::Relaxed);
+    }
+
+    fn context(
+        &self,
+        params: &ProcessParams<'_>,
+        isp_params: &IspParams,
+        controller: &Mutex<IspController>,
+    ) -> IspResult<RuntimeContext> {
+        let (ctrl_ccm, ctrl_awb, exposure, lsc_strength, ae) = {
+            let state = controller.lock().map_err(|_| {
+                IspError::Config("Burn controller mutex poisoned while feeding tensors".into())
+            })?;
+            (
+                state.get_ccm(),
+                state.get_awb_gains(),
+                state.get_effective_exposure_gain(),
+                state.get_lsc_strength(),
+                (
+                    state.exposure_gain,
+                    state.hist_constrained_gain,
+                    state.highlight_ratio,
+                    state.avg_lum_mean,
+                ),
+            )
+        };
+        let awb = params.awb_gains.unwrap_or(ctrl_awb);
+        let bayer = params
+            .bayer_gains
+            .unwrap_or_else(|| gains_by_plane(&awb, params.bayer_pattern));
+        let ccm = params.ccm_matrix.unwrap_or(ctrl_ccm);
+        // Applied per-frame parameters (exposure/tone/CCM/WB) are the
+        // diagnosis channel for colour divergence on device, where debug
+        // logging is off: emit them at info for the first frames and then
+        // every 10th, keep the full cadence at debug.
+        static CONTEXT_LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = CONTEXT_LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if seq < 3 || seq.is_multiple_of(10) {
+            log::info!(
+                "burn context: exposure={:.4} ae=[gain {:.2} hist {:.2} hl {:.3} lum {:.3}] tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
+                 {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}] rowsums=[{:.3},{:.3},{:.3}] \
+                 bayer=[{:.3},{:.3},{:.3},{:.3}] sensor_max={:.1}",
+                exposure,
+                ae.0,
+                ae.1,
+                ae.2,
+                ae.3,
+                isp_params.tone.contrast,
+                isp_params.tone.brightness,
+                isp_params.tone.gamma,
+                ccm[0],
+                ccm[1],
+                ccm[2],
+                ccm[3],
+                ccm[4],
+                ccm[5],
+                ccm[6],
+                ccm[7],
+                ccm[8],
+                ccm[0] + ccm[1] + ccm[2],
+                ccm[3] + ccm[4] + ccm[5],
+                ccm[6] + ccm[7] + ccm[8],
+                params.bayer_gains.unwrap_or([1.0; 4])[0],
+                params.bayer_gains.unwrap_or([1.0; 4])[1],
+                params.bayer_gains.unwrap_or([1.0; 4])[2],
+                params.bayer_gains.unwrap_or([1.0; 4])[3],
+                params.sensor_max,
+            );
+        } else {
+            log::debug!(
+                "burn context: exposure={:.4} ae=[gain {:.2} hist {:.2} hl {:.3} lum {:.3}] tone=[c={:.4} b={:.4} g={:.4}] ccm=[{:.4},{:.4},{:.4} | \
+                 {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}] rowsums=[{:.3},{:.3},{:.3}] \
+                 bayer=[{:.3},{:.3},{:.3},{:.3}] sensor_max={:.1}",
+                exposure,
+                ae.0,
+                ae.1,
+                ae.2,
+                ae.3,
+                isp_params.tone.contrast,
+                isp_params.tone.brightness,
+                isp_params.tone.gamma,
+                ccm[0],
+                ccm[1],
+                ccm[2],
+                ccm[3],
+                ccm[4],
+                ccm[5],
+                ccm[6],
+                ccm[7],
+                ccm[8],
+                ccm[0] + ccm[1] + ccm[2],
+                ccm[3] + ccm[4] + ccm[5],
+                ccm[6] + ccm[7] + ccm[8],
+                params.bayer_gains.unwrap_or([1.0; 4])[0],
+                params.bayer_gains.unwrap_or([1.0; 4])[1],
+                params.bayer_gains.unwrap_or([1.0; 4])[2],
+                params.bayer_gains.unwrap_or([1.0; 4])[3],
+                params.sensor_max,
+            );
+        }
+        Ok(RuntimeContext {
+            bayer_pattern: params.bayer_pattern,
+            sensor_max: params.sensor_max,
+            blc_values: params.blc_values,
+            width: params.width,
+            height: params.height,
+            isp_tone: isp_params.tone.clone(),
+            isp_saturation: isp_params.saturation.factor,
+            isp_sharpen: isp_params.sharpen.amount,
+            bayer,
+            ccm,
+            exposure,
+            lsc_strength,
+            ldci_strength: isp_params.sharpen.radius.max(0.1),
+        })
+    }
+
+    pub(super) fn frame_tensor(&self, params: &ProcessParams<'_>) -> IspResult<Tensor<4, Int>> {
+        // The app filled the persistent input tensor from the camera AHB on
+        // the GPU; use it instead of de-interleaving and uploading the host
+        // mapping (or the captured bytes).
+        #[cfg(feature = "wgpu")]
+        if self.gpu_input_pending.swap(false, Ordering::Relaxed) {
+            if let Ok(slot) = self.gpu_input.lock() {
+                if let Some(input) = slot.as_ref() {
+                    return Ok(input.tensor.clone());
+                }
+            }
+        }
+        if params.width == 0 || params.height == 0 || !params.width.is_multiple_of(2) {
+            return Err(IspError::Unsupported(format!(
+                "Burn pipeline needs even, non-zero frame dimensions; got {}x{}",
+                params.width, params.height
+            )));
+        }
+        let width = params.width as usize;
+        let height = params.height as usize;
+        // A locked AHB (or any caller-supplied mapping) carries its own byte
+        // row stride; the packed host slice stays on `stride_width`.
+        let (bytes, row_bytes) = if let Some((ptr, len)) = params.input_buffer {
+            let row_bytes = (params.input_row_stride as usize).max(width * 2);
+            let needed = row_bytes.saturating_mul(height);
+            if ptr.is_null() || len < needed {
+                return Err(IspError::Unsupported(format!(
+                    "Burn input_buffer is {len} bytes (needs {needed})"
+                )));
+            }
+            (
+                unsafe { std::slice::from_raw_parts(ptr, needed) },
+                row_bytes,
+            )
+        } else {
+            let row_bytes = params.stride_width.max(params.width) as usize * 2;
+            let needed = row_bytes.saturating_mul(height);
+            if params.buf.len() < needed {
+                return Err(IspError::Unsupported(format!(
+                    "Burn frame buffer is {} bytes (needs {needed})",
+                    params.buf.len()
+                )));
+            }
+            (&params.buf[..needed], row_bytes)
+        };
+
+        let half_width = width / 2;
+        let mut even = Vec::with_capacity(height * half_width);
+        let mut odd = Vec::with_capacity(height * half_width);
+        for y in 0..height {
+            let row = &bytes[y * row_bytes..y * row_bytes + width * 2];
+            for (x, pixel) in row.as_chunks::<2>().0.iter().enumerate() {
+                let value = i32::from(u16::from_le_bytes(*pixel));
+                if x % 2 == 0 {
+                    even.push(value);
+                } else {
+                    odd.push(value);
+                }
+            }
+        }
+        even.extend(odd);
+        Ok(Tensor::from_data(
+            TensorData::new(even, [1, 2, height, half_width]),
+            &self.device,
+        ))
+    }
+
+    fn decode(
+        &self,
+        tensors: OutputTensors,
+        rgb: Tensor<4>,
+        params: &ProcessParams<'_>,
+    ) -> IspResult<PipelineOutput> {
+        // Decode the display tensor first: it is the frame the presenter
+        // needs, and it must not sit behind any statistics work in the queue.
+        // When the caller mapped an output buffer (the locked AHB window), the
+        // u8 pack writes straight into it instead of allocating a host Vec.
+        let output_slice = params.output_buffer.and_then(|(ptr, len)| {
+            if ptr.is_null() || len == 0 {
+                None
+            } else {
+                // SAFETY: the caller owns and keeps `output_buffer` alive for
+                // the returned frame's lifetime (same contract as MNN).
+                Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+            }
+        });
+        // GPU display handoff: the caller imported the output AHB on this
+        // device and asked for the raw display tensor instead of a readback.
+        // Keep the tensor alive (allocation bound) until its pack pass ran.
+        #[cfg(feature = "wgpu")]
+        let gpu_output = if params.output_ahb.is_some()
+            && params.output_buffer.is_none()
+            && params.output_format == OutputFormat::PackedRgb
+        {
+            Some(self.stage_gpu_display(rgb.clone())?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "wgpu"))]
+        let gpu_output: Option<DecodedDisplay> = None;
+
+        let (data, float_data, width, height, written) = match gpu_output {
+            Some(output) => output,
+            None => decode_rgb(
+                rgb,
+                params.output_format,
+                self.rotate_mode,
+                self.quantize_on_gpu,
+                output_slice,
+            )?,
+        };
+
+        // Shapes come from tensor metadata, which needs no GPU sync; capture
+        // the layout before `cat` flattens it. The five stats tensors are
+        // batched into one transfer: each `into_data()` costs a full wgpu
+        // queue round trip (~4.5 ms on device).
+        //
+        // Cadence: on frames that are not measured the tensors are dropped
+        // instead of queued, so no host readback is paid. The graph still
+        // computed them; only the transfer is skipped.
+        let stride = self.stats_stride.load(Ordering::Relaxed).max(1);
+        let frame_idx = self.stats_frame.fetch_add(1, Ordering::Relaxed);
+        // `scene_change` is the 3A controller's channel-mean trend (0..1):
+        // measure every frame while it is above the noise floor so a rapid
+        // change is followed, and let the cadence skip steady frames.
+        let forced = params.scene_change > SCENE_CHANGE_THRESHOLD;
+        if forced || stride == 1 || frame_idx.is_multiple_of(stride) {
+            let layout = StatsLayout::new(&tensors, params.bayer_pattern);
+            let mut parts = vec![
+                tensors.calibration.reshape([1, layout.cal_n]),
+                tensors.channel.reshape([1, layout.channel_n]),
+                tensors.zone.reshape([1, layout.zone_n]),
+            ];
+            if let Some(tensor) = tensors.tone {
+                parts.push(tensor.reshape([1, layout.tone_n.unwrap_or(0)]));
+            }
+            if let Some(tensor) = tensors.histogram {
+                parts.push(tensor.reshape([1, layout.histogram_n.unwrap_or(0)]));
+            }
+            let batched = Tensor::cat(parts, 1);
+            // Parse off the worker thread: `into_data()` synchronises the GPU
+            // queue, and the worker must stay free to submit the next frame.
+            // At most one readback is in flight; a frame that arrives while
+            // the previous one is still running is skipped.
+            if self.stats_inflight.swap(true, Ordering::AcqRel) {
+                log::debug!("Burn stats readback still in flight; skipping this frame");
+            } else {
+                let tx = self.stats_tx.clone();
+                let inflight = std::sync::Arc::clone(&self.stats_inflight);
+                let pending = PendingStats {
+                    tensor: batched,
+                    layout,
+                };
+                std::thread::spawn(move || {
+                    match parse_stats(pending) {
+                        Ok(stats) => {
+                            let _ = tx.send(stats);
+                        }
+                        Err(error) => log::warn!("Burn stats readback failed: {error}"),
+                    }
+                    inflight.store(false, Ordering::Release);
+                });
+            }
+        }
+        let external = match (written, params.output_buffer) {
+            (Some(len), Some((ptr, _))) => Some(ExternalBuffer { ptr, len }),
+            (_, Some((ptr, len))) => {
+                if ptr.is_null() || len < data.len() {
+                    return Err(IspError::Unsupported(format!(
+                        "Burn output_buffer is {len} bytes (needs {})",
+                        data.len()
+                    )));
+                }
+                if !data.is_empty() {
+                    // SAFETY: the caller owns and keeps `output_buffer` alive
+                    // for the returned frame's lifetime (same contract as MNN).
+                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+                }
+                Some(ExternalBuffer {
+                    ptr,
+                    len: data.len(),
+                })
+            }
+            (_, None) => None,
+        };
+
+        Ok(PipelineOutput {
+            width: width as u32,
+            height: height as u32,
+            data,
+            float_data,
+            external,
+        })
+    }
+}
+
+/// Read back one pending stats tensor and decode its concatenated sections.
+fn parse_stats(pending: PendingStats) -> IspResult<PipelineStats> {
+    let PendingStats { tensor, layout } = pending;
+    let data = tensor.into_data();
+    let values = data
+        .as_slice::<f32>()
+        .map_err(|error| IspError::Unsupported(format!("Burn stats tensor is not f32: {error}")))?;
+    if values.len() < layout.total {
+        return Err(IspError::Unsupported(format!(
+            "Burn stats readback has {} values, needs {}",
+            values.len(),
+            layout.total
+        )));
+    }
+
+    let mut calibration = [0.0f32; 24];
+    let n = layout.cal_n.min(24);
+    calibration[..n].copy_from_slice(&values[..n]);
+
+    let channel_values = &values[layout.channel_off..layout.channel_off + layout.channel_n];
+    let channel_means = match channel_values.len() {
+        3 => Some([channel_values[0], channel_values[1], channel_values[2]]),
+        4 => Some(planes_to_rgb(
+            &[
+                channel_values[0],
+                channel_values[1],
+                channel_values[2],
+                channel_values[3],
+            ],
+            layout.bayer_pattern,
+        )),
+        other => {
+            return Err(IspError::Unsupported(format!(
+                "Burn channel-means output has {other} values (expected 3 or 4); dims {:?}",
+                layout.channel_dims
+            )));
+        }
+    };
+
+    let zone_values = &values[layout.zone_off..layout.zone_off + layout.zone_n];
+    if layout.zone_dims.len() != 4 || layout.zone_dims[1] < 3 {
+        return Err(IspError::Unsupported(format!(
+            "Burn zone-stats output has unexpected shape {:?}",
+            layout.zone_dims
+        )));
+    }
+    let rows = layout.zone_dims[2];
+    let cols = layout.zone_dims[3];
+    let zones = rows * cols;
+    if zone_values.len() < zones * 3 {
+        return Err(IspError::Unsupported(format!(
+            "Burn zone-stats output has {} values, needs {}",
+            zone_values.len(),
+            zones * 3
+        )));
+    }
+    let mut zone_stats = Vec::with_capacity(zones * 3);
+    for zone in 0..zones {
+        zone_stats.push(zone_values[zone * 3]);
+        zone_stats.push(zone_values[zone * 3 + 1]);
+        zone_stats.push(zone_values[zone * 3 + 2]);
+    }
+
+    let tone_stats = layout.tone_n.map(|tone_len| {
+        let mut stats = [0.0f32; 6];
+        let n = tone_len.min(6);
+        stats[..n].copy_from_slice(&values[layout.tone_off..layout.tone_off + n]);
+        stats
+    });
+    let histogram = layout.histogram_n.map(|hist_len| {
+        let mut bins = [0.0f32; 16];
+        let n = hist_len.min(16);
+        bins[..n].copy_from_slice(&values[layout.histogram_off..layout.histogram_off + n]);
+        bins
+    });
+
+    Ok(PipelineStats {
+        calibration: Some(calibration),
+        channel_means,
+        tone_stats,
+        histogram,
+        zone_stats: Some(zone_stats),
+        zone_dims: Some((rows, cols)),
+    })
+}
