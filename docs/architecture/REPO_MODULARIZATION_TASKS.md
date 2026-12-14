@@ -10,7 +10,7 @@ Snapshot 2026-12-14 (line counts from `wc -l`; ✅ = landed):
 |---|---|---|
 | `mnnengine/` | `mod` 1037, `staged` 1311, `tensors` 918, `session_build` 343, `layout` 157, `tests` 150, `params` 99, `probes` 70, `output` 26 | structure + family writers done; `tensors` file split open |
 | `anw app/` | `mod` 392, `preview` 614, `activity` 305, `engine_select` 55 | done |
-| `anw camera/` | `mod` 1100, `metadata` 101, `callbacks` 79, `frame` 66 | capture/session split open |
+| `anw camera/` | `mod` 1065, `metadata` 101, `callbacks` 79, `frame` 66, `sensor` 37 | capture/session split open |
 | `anw pipeline_runner/` | `worker` 1006, `mod` 632, `reorder` 48, `ahb_format` 21, `ahb` 20 | worker loop staged; capture/dispatch split open |
 | `control/` | `ccm_engine` 820, `isp` 757, `neural` 624, `af` 586, `analyzer` 347, `awb` 287, `ae` 254, `zone` 180, `tone` 178, `scene` 139, `exposure` 118, `smoothing` 13, `mod` 15 | move done; sub-state composition open |
 
@@ -107,15 +107,29 @@ read by smoothing code in `postprocess`/`deshake`. Migrate the AWB group first.
 
 | id | task | status |
 |---|---|---|
-| D1 | `camera/sensor.rs`: `SensorInfo`, `CaptureSize`, capabilities. | open |
+| D1 | `camera/sensor.rs`: `SensorInfo`, `CaptureSize`, capabilities. | ✅ |
 | D2 | `camera/session.rs`: `CameraSession` lifecycle + `Drop` (keep field order). | open |
 | D3 | `camera/capture.rs`: `start_capture`, `next_frame`, `copy_pixels`, `direct_ahb_usable`. | open |
 | D4 | `app/engine_select.rs`: `ENGINE_NAME` consts + `engine_needs_ahb_output` + `disable_ahb_output_after_presenter_failure`. | ✅ |
 | D5 | `app/activity.rs`: `android_main` + `storage_note` (app/mod.rs 743 → 392). | ✅ |
+
+## E. Runtime configurator
+
+Goal: main code never reads `std::env` or marker files for a feature switch;
+it asks a `Flag`. On Android the same flag is settable with `setprop`.
+
+| id | task | status |
+|---|---|---|
+| E1 | `cam_isp::runtime_config::Flag` (`env` → Android property → marker) and the `__system_property_get` reader. | ✅ |
+| E2 | `anw/src/runtime_config.rs`: the app flag table, startup dump, and migration of the AHB/EIS/surface/camera switches. | ✅ |
+| E3 | Migrate the cam-isp flags (`cache_on`, `cache_trace`, `mnn_ahb_input`, `direct_vulkan_mode`) and the cam-burn stride flags. | ✅ |
+| E4 | `docs/guides/RUNTIME_CONFIG.md` with the full flag/property table. | ✅ |
+| E5 | Snapshot every flag once in the shim startup and pass the snapshot to workers (instead of each consumer resolving lazily). | open — semantics are already startup-stable because consumers cache the first read |
 
 ## Suggested order next session
 
 1. A7 (split `tensors.rs` into a directory) to cash in the family writers.
 2. B3–B6 with a shim smoke after each (`./shim-debug.sh cycle`).
 3. C4 + C5 for the AWB group, then the remaining groups.
-4. D1–D3 (camera capture/session) once the worker loop is stable.
+4. D2/D3 (camera session/capture) now that the sensor types are out.
+5. E5 if a live-toggle config becomes a requirement.
