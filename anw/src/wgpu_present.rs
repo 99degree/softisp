@@ -446,13 +446,14 @@ pub(crate) fn present(
         static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         if LOGGED.set(()).is_ok() {
             log::info!(
-                "surface pack: format {:?}, window {}x{}, display {}x{}, rotate {}",
+                "surface pack: format {:?}, window {}x{}, display {}x{}, rotate {}, test {}",
                 presenter.config.format,
                 presenter.config.width,
                 presenter.config.height,
                 width,
                 height,
-                rotate
+                rotate,
+                u32::from(test_requested())
             );
         }
     }
