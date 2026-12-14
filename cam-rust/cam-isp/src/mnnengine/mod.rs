@@ -2150,61 +2150,10 @@ impl MnnEngine {
             frames: c.frame_count,
             exposure_gain: c.get_effective_exposure_gain(),
         });
-        // CFA planes are in physical quad order, so [R,G,B] must be mapped by
-        // the sensor pattern; writing them straight would colour-cast GRBG.
-        let ctrl_bayer: [f32; 4] = match &ctrl {
-            Some(c) => crate::bayer_planes::gains_by_plane(&c.awb, bayer_pattern),
-            None => [1.0; 4],
-        };
-        let bayer_src: Option<&[f32; 4]> = p.bayer_gains.as_ref().or(Some(&ctrl_bayer));
-        let ccm_src: Option<&[f32; 9]> = p.ccm_matrix.as_ref().or(ctrl.as_ref().map(|c| &c.ccm));
-        let tone_base: &cam_types::ToneParams = match &ctrl {
-            Some(c) if c.frames > 0 => &c.tone,
-            _ => &p.tone_params,
-        };
-        let awb = p.awb_gains.as_ref();
-
-        // Without NormalizeBlock the graph stays in raw counts, so additive
-        // brightness must be scaled here; contrast is scale-invariant.
-        let input_scale = if self.normalizes_at_input || smax <= 1.0 {
-            1.0
-        } else {
-            smax
-        };
-
-        let mut isp_plane_gains = [1.0f32; 4];
-        let (override_ccm, override_tone) = if let Some(ref params) = p.isp_params {
-            let tone = cam_types::ToneParams {
-                contrast: params.tone.contrast,
-                brightness: params.tone.brightness,
-                gamma: params.tone.gamma,
-                ..Default::default()
-            };
-            (Some(&params.ccm.matrix), Some(tone))
-        } else {
-            (None, None)
-        };
-        let scaled_tone;
-        let tone = if self.normalizes_at_input {
-            override_tone.as_ref().unwrap_or(tone_base)
-        } else {
-            let base = override_tone.as_ref().unwrap_or(tone_base);
-            scaled_tone = cam_types::ToneParams {
-                contrast: base.contrast,
-                brightness: base.brightness * input_scale,
-                gamma: base.gamma,
-                ..*base
-            };
-            &scaled_tone
-        };
-        if let Some(wb) = p.isp_params.as_ref() {
-            isp_plane_gains =
-                crate::bayer_planes::gains_by_plane(&[wb.wb.r, wb.wb.g, wb.wb.b], bayer_pattern);
+        let params = FrameParamsBuilder {
+            normalizes_at_input: self.normalizes_at_input,
         }
-        let override_bayer = p.isp_params.as_ref().map(|_| &isp_plane_gains);
-        let ccm = override_ccm.or(ccm_src);
-        let tone = override_tone.as_ref().unwrap_or(tone);
-        let bayer = override_bayer.or(bayer_src);
+        .resolve(ctrl.as_ref(), p);
 
         if !self.initialized {
             return Err(crate::error::IspError::Config("not init".into()));
@@ -2391,18 +2340,18 @@ impl MnnEngine {
         self.set_extra_inputs(
             tensors,
             cache,
-            ccm,
-            tone,
-            bayer,
-            awb,
+            params.ccm.as_ref(),
+            &params.tone,
+            params.bayer.as_ref(),
+            params.awb.as_ref(),
             bayer_pattern,
             p.isp_params.as_ref(),
             p.warp_grid,
             p.warp_shading,
-            input_scale,
+            params.input_scale,
             smax,
             p.blc_values.as_ref(),
-            ctrl.as_ref().map_or(1.0, |c| c.exposure_gain),
+            params.exposure_gain,
         );
         let prep_tensors_ns = (Instant::now() - t_tensor_before).as_nanos() as u64;
         debug!(
