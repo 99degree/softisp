@@ -684,6 +684,16 @@ impl MnnEngine {
             write_f32_array(&mut pending, cache, "WarpGrid/shading_lut", lut);
         }
 
+        self.flush_pending(pending, pool, cache);
+    }
+
+    /// Upload every queued tensor once and report the names the session lacks.
+    fn flush_pending(
+        &self,
+        pending: Pending,
+        pool: &[(String, crate::mnn_sys::MnnTensorSafe)],
+        cache: &mut UploadCache,
+    ) {
         // One upload per tensor, using the value that won. A fused/converted
         // graph legitimately lacks many primitive-sink names: warn once per
         // build (with the reason) instead of paying a file write per frame.
