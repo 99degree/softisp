@@ -216,9 +216,16 @@ impl RectifierOutput {
 
     pub fn to_isp_tone_params(&self, base: &ToneParams) -> ToneParams {
         let mut tone = base.clone();
-        tone.contrast = 0.5 + self.tone[0];
-        tone.brightness = self.tone[1] - 0.5;
-        tone.gamma = 0.5 + self.tone[2];
+        // The seven values are the ToneLut curve control points, applied
+        // exactly by ToneLutBlock. Reinterpreting the first three as
+        // contrast/brightness/gamma applies the curve twice, and the
+        // brightness one is fatal: the sigmoid maps to [-0.5, 0.5] while the
+        // rule-based controller bounds brightness to +-0.03, so a low value
+        // clips most of the frame to black. The MNN/CPU neural path keeps the
+        // parametric tone neutral for the same reason (`neural.rs`).
+        tone.contrast = 1.0;
+        tone.brightness = 0.0;
+        tone.gamma = 1.0;
         tone.curve_lut = self.tone.to_vec();
         tone
     }
@@ -280,6 +287,24 @@ mod tests {
         assert!(out.ccm.iter().all(|value| (-3.0..=3.0).contains(value)));
         assert!(out.tone.iter().all(|value| (0.0..=1.0).contains(value)));
         assert_eq!(out.zoom, 4.0);
+    }
+
+    #[test]
+    fn tone_outputs_stay_on_the_curve_not_in_the_parametric_stage() {
+        // tone[1] near 0.1 used to become brightness -0.39 and crush the
+        // frame; the curve is the only tone mapping the neural path owns.
+        let out = RectifierOutput::from_raw(
+            &[0.0; 3],
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            &[0.3, 0.1, 0.9, 0.5, 0.5, 0.5, 0.5],
+            &[0.0],
+        )
+        .unwrap();
+        let tone = out.to_isp_tone_params(&ToneParams::default());
+        assert_eq!(tone.contrast, 1.0);
+        assert_eq!(tone.brightness, 0.0);
+        assert_eq!(tone.gamma, 1.0);
+        assert_eq!(tone.curve_lut, out.tone.to_vec());
     }
 
     #[test]
