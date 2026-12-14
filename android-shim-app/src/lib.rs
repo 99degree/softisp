@@ -1147,10 +1147,7 @@ fn spawn_control_watcher(
                         log.line(
                             "WARN",
                             "shim",
-                            &format!(
-                                "softisp_anw_debug_command not found: {}",
-                                dlerror_text()
-                            ),
+                            &format!("softisp_anw_debug_command not found: {}", dlerror_text()),
                         );
                     } else {
                         let command: unsafe extern "C" fn(*const core::ffi::c_char) =
