@@ -276,7 +276,7 @@ mod tests {
         // The factor must divide both RGB edges exactly. (The Resize path now
         // also survives an inexact ratio, but an exact one keeps the declared
         // and computed shapes identical instead of relying on that.)
-        let (w, h) = post_ccm_downscale(2320, 1736);
+        let (w, h) = post_ccm_downscale(2320, 1736, TAIL_MAX_EDGE);
         assert_eq!((w, h), (1160, 868));
         assert_eq!(2320 % 2, 0);
         assert_eq!(1736 % 2, 0);
@@ -289,24 +289,24 @@ mod tests {
     fn post_ccm_downscale_prefers_the_mildest_factor_that_fits() {
         // 4640x3472 Bayer is 2320x1736 RGB; /2 is the first exact factor that
         // brings it under the cap.
-        assert_eq!(post_ccm_downscale(2320, 1736), (1160, 868));
+        assert_eq!(post_ccm_downscale(2320, 1736, TAIL_MAX_EDGE), (1160, 868));
         // 3268x2448 Bayer is 1634x1224 RGB, which already fits -> no resample.
-        assert_eq!(post_ccm_downscale(1634, 1224), (0, 0));
+        assert_eq!(post_ccm_downscale(1634, 1224, TAIL_MAX_EDGE), (0, 0));
     }
 
     #[test]
     fn post_ccm_downscale_skips_sensors_with_no_exact_factor() {
         // 1921 is prime-ish with the height: no factor brings it under the cap
         // without inventing a size, so the tail stays full-resolution.
-        assert_eq!(post_ccm_downscale(4000, 3001), (0, 0));
+        assert_eq!(post_ccm_downscale(4000, 3001, TAIL_MAX_EDGE), (0, 0));
     }
 
     #[test]
     fn post_ccm_downscale_is_off_when_the_sensor_already_fits() {
         // Resampling a frame that already fits would cost detail for nothing.
-        assert_eq!(post_ccm_downscale(1920, 1080), (0, 0));
-        assert_eq!(post_ccm_downscale(1280, 720), (0, 0));
-        assert_eq!(post_ccm_downscale(1920, 1920), (0, 0));
+        assert_eq!(post_ccm_downscale(1920, 1080, TAIL_MAX_EDGE), (0, 0));
+        assert_eq!(post_ccm_downscale(1280, 720, TAIL_MAX_EDGE), (0, 0));
+        assert_eq!(post_ccm_downscale(1920, 1920, TAIL_MAX_EDGE), (0, 0));
     }
 
     #[test]
@@ -314,8 +314,8 @@ mod tests {
         // Portrait frame: the cap applies to the longer (vertical) edge.
         // 1940x2592 RGB shares only small factors with the cap, so this stays
         // full-size rather than inventing a geometry.
-        assert_eq!(post_ccm_downscale(1940, 2592), (970, 1296));
-        let (w, h) = post_ccm_downscale(1940, 2592);
+        assert_eq!(post_ccm_downscale(1940, 2592, TAIL_MAX_EDGE), (970, 1296));
+        let (w, h) = post_ccm_downscale(1940, 2592, TAIL_MAX_EDGE);
         assert!(w <= super::TAIL_MAX_EDGE && h <= super::TAIL_MAX_EDGE);
     }
 
