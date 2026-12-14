@@ -292,6 +292,10 @@ impl SurfacePresenter {
         };
         queue.write_buffer(&self.dims, 0, as_bytes(&dims));
 
+        if dump_requested() {
+            dump_source(device, queue, src, offset, size, width, height);
+        }
+
         if dims.test == 1 {
             static VERIFIED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if VERIFIED.set(()).is_ok() {
@@ -661,6 +665,58 @@ fn configure_surface(
         log::debug!("surface configure raced with a GPU submission (attempt {attempt})");
     }
     Err("surface configure kept racing with GPU submissions".into())
+}
+
+/// Whether a one-shot display tensor dump is requested.
+fn dump_requested() -> bool {
+    std::env::var_os("SOFTISP_BURN_SURFACE_DUMP").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-burn-surface-dump").exists()
+}
+
+/// Copy the display tensor to host memory once and write it to
+/// `/sdcard/download/burn_display_tensor.bin` for offline analysis.
+#[allow(clippy::too_many_arguments)]
+fn dump_source(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    src: &wgpu::Buffer,
+    offset: u64,
+    size: u64,
+    width: u32,
+    height: u32,
+) {
+    static DUMPED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if DUMPED.set(()).is_err() {
+        return;
+    }
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("surface-dump"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("surface-dump"),
+    });
+    encoder.copy_buffer_to_buffer(src, offset, &staging, 0, size);
+    queue.submit(Some(encoder.finish()));
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    if rx.recv().ok().and_then(|result| result.ok()).is_some() {
+        if let Ok(data) = slice.get_mapped_range() {
+            let path = "/sdcard/download/burn_display_tensor.bin";
+            match std::fs::write(path, &*data) {
+                Ok(()) => log::info!("dumped display tensor {width}x{height} ({size}B) to {path}"),
+                Err(error) => log::warn!("display tensor dump failed: {error}"),
+            }
+            drop(data);
+        }
+    }
+    staging.unmap();
 }
 
 fn window_width(window: *mut std::ffi::c_void) -> u32 {
