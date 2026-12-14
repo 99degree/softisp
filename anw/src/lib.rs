@@ -34,6 +34,9 @@ pub mod wgpu_pack;
 pub mod wgpu_present;
 
 pub(crate) mod app;
+mod frame_stats;
+mod geometry;
+mod present;
 
 use pipeline_runner::PipelineHandle;
 use presentation::WindowTarget;

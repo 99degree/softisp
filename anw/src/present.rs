@@ -1,0 +1,62 @@
+//! Frame presentation helpers. Split out of `app.rs`.
+
+use crate::app::FrameKind;
+use crate::presentation::WindowTarget;
+
+/// AHB-presented frames are handed to SurfaceFlinger by buffer handle; the
+/// presenter never needs a CPU view of their pixels.
+pub(crate) fn cpu_bytes_for_presentation(ahb_presented: bool, host: &[u8]) -> &[u8] {
+    if ahb_presented {
+        &[]
+    } else {
+        host
+    }
+}
+/// Which copy of a finished frame actually holds the pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentSource {
+    /// Pixels are in host memory and must be blitted.
+    Host,
+    /// The GPU wrote the frame into the worker's AHB.
+    Ahb,
+}
+/// A non-empty host buffer always wins: it is the only copy the presenter can
+/// prove was written. The AHB is used only when the engine left no host data,
+/// which is exactly the true zero-copy case.
+pub(crate) fn present_source(host_bytes: usize, ahb_present: bool) -> PresentSource {
+    if host_bytes > 0 || !ahb_present {
+        PresentSource::Host
+    } else {
+        PresentSource::Ahb
+    }
+}
+/// SurfaceFlinger keeps the last buffer after `ASurfaceTransaction_apply`.
+/// Replaying the same transaction on every idle event-loop turn floods its
+/// queue and eventually blocks the presenter.
+pub(crate) fn repaint_allowed(ahb_display: bool) -> bool {
+    !ahb_display
+}
+/// Present a frame regardless of how it is encoded.
+pub(crate) fn present_frame(
+    target: &WindowTarget<'_>,
+    data: &[u8],
+    w: u32,
+    h: u32,
+    kind: FrameKind,
+) -> Result<usize, String> {
+    match kind {
+        FrameKind::Bgra => target.present(data, w, h),
+        FrameKind::PlanarRgbF32 => {
+            // Reinterpret the f32 payload without copying: the caller owns a
+            // Vec<u8> whose alignment is only 1, so decode through
+            // `from_le_bytes` rather than casting a slice.
+            let floats: Vec<f32> = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            target.present_planar_rgb(&floats, w, h)
+        }
+    }
+}
