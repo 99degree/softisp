@@ -28,9 +28,13 @@ use cam_isp::tensor_names::{
 
 // burn-onnx emits one positional argument per ONNX input. The generated code is
 // machine-written, so its arity is outside the project's normal style rules.
+mod chain;
 mod decode;
+mod kind;
 mod spec;
+use chain::*;
 use decode::*;
+use kind::*;
 use spec::*;
 #[allow(clippy::too_many_arguments)]
 #[path = "../generated/pipeline_fused.rs"]
@@ -66,63 +70,6 @@ const ALL_OUTPUT_FORMATS: [OutputFormat; 11] = [
     OutputFormat::Rgb,
     OutputFormat::Bgr,
 ];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PipelineKind {
-    Lite,
-    Med,
-    Heavy,
-    Fused,
-}
-
-impl PipelineKind {
-    const ALL: [Self; 4] = [Self::Lite, Self::Med, Self::Heavy, Self::Fused];
-
-    fn profile(self) -> PipelineProfile {
-        match self {
-            Self::Lite => PipelineProfile::LITE,
-            Self::Med => PipelineProfile::MED,
-            Self::Heavy => PipelineProfile::HEAVY,
-            Self::Fused => PipelineProfile::FUSED,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Lite => "LITE",
-            Self::Med => "MED",
-            Self::Heavy => "HEAVY",
-            Self::Fused => "FUSED",
-        }
-    }
-
-    fn inputs(self) -> &'static [&'static str] {
-        match self {
-            Self::Lite => pipeline_meta::PIPELINE_LITE_INPUTS,
-            Self::Med => pipeline_meta::PIPELINE_MED_INPUTS,
-            Self::Heavy => pipeline_meta::PIPELINE_HEAVY_INPUTS,
-            Self::Fused => pipeline_meta::PIPELINE_FUSED_INPUTS,
-        }
-    }
-
-    fn frame_input(self) -> &'static str {
-        if self == Self::Fused {
-            "raw_frame"
-        } else {
-            "raw_input_packed_block_frame"
-        }
-    }
-
-    #[cfg(test)]
-    fn outputs(self) -> &'static [&'static str] {
-        match self {
-            Self::Lite => pipeline_meta::PIPELINE_LITE_OUTPUTS,
-            Self::Med => pipeline_meta::PIPELINE_MED_OUTPUTS,
-            Self::Heavy => pipeline_meta::PIPELINE_HEAVY_OUTPUTS,
-            Self::Fused => pipeline_meta::PIPELINE_FUSED_OUTPUTS,
-        }
-    }
-}
 
 struct RuntimeInputs<'a> {
     inputs: &'a Inputs,
@@ -163,83 +110,6 @@ impl RuntimeInputs<'_> {
             self.device,
         ))
     }
-}
-
-fn chain_blocks<'a>(head: &'a dyn IspBlock, aux: &'a [Box<dyn IspBlock>]) -> Vec<&'a dyn IspBlock> {
-    let mut blocks = Vec::new();
-    let mut current = Some(head);
-    while let Some(block) = current {
-        blocks.push(block);
-        current = block.next().map(|next| next.as_ref());
-    }
-    blocks.extend(aux.iter().map(|block| block.as_ref()));
-    blocks
-}
-
-fn chain_ids(head: &dyn IspBlock, aux: &[Box<dyn IspBlock>]) -> Vec<String> {
-    chain_blocks(head, aux)
-        .iter()
-        .map(|block| block.id().to_string())
-        .collect()
-}
-
-fn canonical_blocks(kind: PipelineKind) -> Vec<Box<dyn IspBlock>> {
-    let profile = kind.profile();
-    let mut blocks = profile.build_blocks(64, 64, 0);
-    blocks.extend(profile.build_aux_blocks(64, 64));
-    for block in &mut blocks {
-        block.set_opset_mode(BlockOpsetMode::Primitive);
-    }
-    blocks
-}
-
-/// Canonical chain ids for LITE, MED, HEAVY and FUSED, in `PipelineKind::ALL`
-/// order. Built once: composing a profile wires blocks and logs every stage,
-/// and both engines call detection during startup.
-fn canonical_chain_ids() -> &'static [Vec<String>; 4] {
-    static IDS: OnceLock<[Vec<String>; 4]> = OnceLock::new();
-    IDS.get_or_init(|| {
-        std::array::from_fn(|index| {
-            let blocks = canonical_blocks(PipelineKind::ALL[index]);
-            chain_ids(blocks[0].as_ref(), &blocks[1..])
-        })
-    })
-}
-
-fn detect_kind(
-    head: &dyn IspBlock,
-    aux: &[Box<dyn IspBlock>],
-) -> IspResult<(PipelineKind, Option<i32>)> {
-    // The committed models are generated from canonical chains built at a
-    // fixed size. The app adds two stages that depend on the real sensor:
-    // a RotateBlock for the orientation and, above the stats downscale limit,
-    // a StatsDownscaleBlock. Neither exists in the generated graph, so strip
-    // them from the structural match; the orientation is replayed on the host.
-    let mut rotate_mode = None;
-    let mut actual = Vec::new();
-    for block in chain_blocks(head, aux) {
-        if block.is_stats_preprocess() {
-            continue;
-        }
-        if let Some(mode) = block.rotate_mode() {
-            if rotate_mode.replace(mode).is_some() {
-                return Err(IspError::Unsupported(
-                    "Burn engine chain has more than one orientation block".into(),
-                ));
-            }
-            continue;
-        }
-        actual.push(block.id().to_string());
-    }
-    for (index, expected) in canonical_chain_ids().iter().enumerate() {
-        if *expected == actual {
-            return Ok((PipelineKind::ALL[index], rotate_mode));
-        }
-    }
-    Err(IspError::Unsupported(format!(
-        "Burn engine only supports the LITE, MED, HEAVY and FUSED primitive profile chains; got [{}]",
-        actual.join(", ")
-    )))
 }
 
 // Boxed: the generated models differ a lot in size and the enum is built

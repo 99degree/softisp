@@ -1,0 +1,119 @@
+//! Pipeline kinds: the profile chain variants and their tensor
+//! metadata. Split out of `pipeline/mod.rs`.
+
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipelineKind {
+    Lite,
+    Med,
+    Heavy,
+    Fused,
+}
+
+impl PipelineKind {
+    pub(crate) const ALL: [Self; 4] = [Self::Lite, Self::Med, Self::Heavy, Self::Fused];
+
+    pub(crate) fn profile(self) -> PipelineProfile {
+        match self {
+            Self::Lite => PipelineProfile::LITE,
+            Self::Med => PipelineProfile::MED,
+            Self::Heavy => PipelineProfile::HEAVY,
+            Self::Fused => PipelineProfile::FUSED,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Lite => "LITE",
+            Self::Med => "MED",
+            Self::Heavy => "HEAVY",
+            Self::Fused => "FUSED",
+        }
+    }
+
+    pub(crate) fn inputs(self) -> &'static [&'static str] {
+        match self {
+            Self::Lite => pipeline_meta::PIPELINE_LITE_INPUTS,
+            Self::Med => pipeline_meta::PIPELINE_MED_INPUTS,
+            Self::Heavy => pipeline_meta::PIPELINE_HEAVY_INPUTS,
+            Self::Fused => pipeline_meta::PIPELINE_FUSED_INPUTS,
+        }
+    }
+
+    pub(crate) fn frame_input(self) -> &'static str {
+        if self == Self::Fused {
+            "raw_frame"
+        } else {
+            "raw_input_packed_block_frame"
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outputs(self) -> &'static [&'static str] {
+        match self {
+            Self::Lite => pipeline_meta::PIPELINE_LITE_OUTPUTS,
+            Self::Med => pipeline_meta::PIPELINE_MED_OUTPUTS,
+            Self::Heavy => pipeline_meta::PIPELINE_HEAVY_OUTPUTS,
+            Self::Fused => pipeline_meta::PIPELINE_FUSED_OUTPUTS,
+        }
+    }
+}
+pub(super) fn canonical_blocks(kind: PipelineKind) -> Vec<Box<dyn IspBlock>> {
+    let profile = kind.profile();
+    let mut blocks = profile.build_blocks(64, 64, 0);
+    blocks.extend(profile.build_aux_blocks(64, 64));
+    for block in &mut blocks {
+        block.set_opset_mode(BlockOpsetMode::Primitive);
+    }
+    blocks
+}
+
+/// Canonical chain ids for LITE, MED, HEAVY and FUSED, in `PipelineKind::ALL`
+/// order. Built once: composing a profile wires blocks and logs every stage,
+/// and both engines call detection during startup.
+fn canonical_chain_ids() -> &'static [Vec<String>; 4] {
+    static IDS: OnceLock<[Vec<String>; 4]> = OnceLock::new();
+    IDS.get_or_init(|| {
+        std::array::from_fn(|index| {
+            let blocks = canonical_blocks(PipelineKind::ALL[index]);
+            chain_ids(blocks[0].as_ref(), &blocks[1..])
+        })
+    })
+}
+
+pub(super) fn detect_kind(
+    head: &dyn IspBlock,
+    aux: &[Box<dyn IspBlock>],
+) -> IspResult<(PipelineKind, Option<i32>)> {
+    // The committed models are generated from canonical chains built at a
+    // fixed size. The app adds two stages that depend on the real sensor:
+    // a RotateBlock for the orientation and, above the stats downscale limit,
+    // a StatsDownscaleBlock. Neither exists in the generated graph, so strip
+    // them from the structural match; the orientation is replayed on the host.
+    let mut rotate_mode = None;
+    let mut actual = Vec::new();
+    for block in chain_blocks(head, aux) {
+        if block.is_stats_preprocess() {
+            continue;
+        }
+        if let Some(mode) = block.rotate_mode() {
+            if rotate_mode.replace(mode).is_some() {
+                return Err(IspError::Unsupported(
+                    "Burn engine chain has more than one orientation block".into(),
+                ));
+            }
+            continue;
+        }
+        actual.push(block.id().to_string());
+    }
+    for (index, expected) in canonical_chain_ids().iter().enumerate() {
+        if *expected == actual {
+            return Ok((PipelineKind::ALL[index], rotate_mode));
+        }
+    }
+    Err(IspError::Unsupported(format!(
+        "Burn engine only supports the LITE, MED, HEAVY and FUSED primitive profile chains; got [{}]",
+        actual.join(", ")
+    )))
+}
