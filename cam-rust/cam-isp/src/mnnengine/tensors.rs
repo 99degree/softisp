@@ -295,7 +295,7 @@ impl MnnEngine {
         // gains are folded into whichever demosaic/CCM tensor exists instead,
         // so 3A feedback still reaches the picture.
         for name in tensor_names::BAYER_WB_GAINS_ALIASES {
-            binder.write_array(name, &wb_gains);
+            binder.write_array(name, wb_gains);
         }
         // DemosaicBlock/w + b [3,4,1,1]/[3] — production demosaic conv weights
         // (depend on the sensor Bayer pattern). When WB has no block of its own
@@ -316,7 +316,7 @@ impl MnnEngine {
         // demosaic sink exists. Each output colour's rows from the demosaic
         // table touch same-colour sites, so their weighted WB gain is the right
         // per-colour scale for the CCM column. Legacy instances are written too.
-        let mut ccm_mat = ccm_base;
+        let mut ccm_mat = *ccm_base;
         if wb_folded && !fused_ccm_sink && !primitive_demosaic_sink {
             for i in 0..3 {
                 for k in 0..3 {
