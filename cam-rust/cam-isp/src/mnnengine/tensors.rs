@@ -300,39 +300,8 @@ impl MnnEngine {
                 }
             }
         }
-        // SaturationBlock/scale [3] — per-channel saturation, from the tone
-        // controller. Its `tone_saturation` was previously ignored here, so the
-        // stage always ran at 1.0 and the controller's tuning never reached the
-        // picture.
-        let sat = tone.saturation.clamp(0.0, 2.0);
-        binder.write_array("saturation/scale", &[sat; 3]);
-        // ToneBlock/exposure [1] — AE gain, applied before contrast/brightness.
-        binder.write_f32("ToneBlock/exposure", exposure_gain.max(0.05));
-        // Sharpen/strength [1] — sharpening strength
-        binder.write_f32("Sharpen/strength", 1.0);
-        // LdciBlock/strength [1] — local contrast strength
-        binder.write_f32("LdciBlock/strength", 1.0);
-        // FcsBlock/gain [3] — per-channel gain (default: identity)
-        binder.write_array("FcsBlock/gain", &[1.0f32; 3]);
-        // FcsBlock/bias [3] — per-channel bias (default: zero)
-        binder.write_array("FcsBlock/bias", &[0.0f32; 3]);
-        // NormalizeBlock/max_val [1] — the divisor that maps sensor counts to
-        // [0,1].
-        //
-        // This used to be a fixed 65535. A 10-bit sensor reports a white level
-        // of 1023, so a fully exposed pixel arrived at 1023/65535 = 0.0156 and
-        // the display — whose Conv carries the [0,1]→[0,255] scale — handed
-        // back 4/255. Every frame rendered essentially black while every stage
-        // reported success, which is exactly what the log showed.
-        //
-        // `input_scale` is 1.0 when the pipeline defers the divide (no
-        // NormalizeBlock then), so `white_level` is the sensor's own scale.
-        let divisor = if input_scale > 1.0 {
-            input_scale
-        } else {
-            white_level
-        };
-        binder.write_f32("NormalizeBlock/max_val", divisor.max(1.0));
+        self.write_stage_defaults(&mut binder, tone, exposure_gain, input_scale, white_level);
+
         // GammaBlock / AutoContrastBlock / DisplayBlock — always write
         // defaults so pure-input tensors are never left uninitialized when
         // no isp_params are supplied; the isp_params branch below overrides.
@@ -378,6 +347,50 @@ impl MnnEngine {
 }
 
 impl MnnEngine {
+    /// Baseline values for the tone/sharpen/saturation stages before overrides.
+    fn write_stage_defaults(
+        &self,
+        binder: &mut TensorBinder,
+        tone: &ToneParams,
+        exposure_gain: f32,
+        input_scale: f32,
+        white_level: f32,
+    ) {
+        // SaturationBlock/scale [3] — per-channel saturation, from the tone
+        // controller. Its `tone_saturation` was previously ignored here, so the
+        // stage always ran at 1.0 and the controller's tuning never reached the
+        // picture.
+        let sat = tone.saturation.clamp(0.0, 2.0);
+        binder.write_array("saturation/scale", &[sat; 3]);
+        // ToneBlock/exposure [1] — AE gain, applied before contrast/brightness.
+        binder.write_f32("ToneBlock/exposure", exposure_gain.max(0.05));
+        // Sharpen/strength [1] — sharpening strength
+        binder.write_f32("Sharpen/strength", 1.0);
+        // LdciBlock/strength [1] — local contrast strength
+        binder.write_f32("LdciBlock/strength", 1.0);
+        // FcsBlock/gain [3] — per-channel gain (default: identity)
+        binder.write_array("FcsBlock/gain", &[1.0f32; 3]);
+        // FcsBlock/bias [3] — per-channel bias (default: zero)
+        binder.write_array("FcsBlock/bias", &[0.0f32; 3]);
+        // NormalizeBlock/max_val [1] — the divisor that maps sensor counts to
+        // [0,1].
+        //
+        // This used to be a fixed 65535. A 10-bit sensor reports a white level
+        // of 1023, so a fully exposed pixel arrived at 1023/65535 = 0.0156 and
+        // the display — whose Conv carries the [0,1]→[0,255] scale — handed
+        // back 4/255. Every frame rendered essentially black while every stage
+        // reported success, which is exactly what the log showed.
+        //
+        // `input_scale` is 1.0 when the pipeline defers the divide (no
+        // NormalizeBlock then), so `white_level` is the sensor's own scale.
+        let divisor = if input_scale > 1.0 {
+            input_scale
+        } else {
+            white_level
+        };
+        binder.write_f32("NormalizeBlock/max_val", divisor.max(1.0));
+    }
+
     /// Per-frame overrides for every block that reads an `IspParams` value.
     fn write_isp_overrides(
         &self,
