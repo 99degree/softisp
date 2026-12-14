@@ -468,6 +468,7 @@ The hot-loaded core is fixed for the life of the process: a newly deployed
 | `softisp-synth-input` | Replace camera pixels with the known `synth_bayer::bayer_maze` pattern, scaled to the sensor range. |
 | `softisp-burn-rectifier-off` | Bypass the neural controller prediction; the classical 3A controller drives CCM/AWB/tone. |
 | `softisp-capture-on-start` | Arm the paired capture (display tensor + presented surface) 10 s after the pipeline starts, no intent needed. |
+| `softisp-freeze-on-capture` | With the capture above, keep the captured frame on screen (freeze). Off by default: a capture leaves the preview live. |
 | `softisp-tail-downscale` | File contents `WxH` override the RGB tail downscale target (MNN engine only; the Burn models are fixed-shape). |
 | `softisp-ahb-cpu-heap` | Allocate the output AHB from the system heap (import experiment). |
 | `softisp-burn-gpu-ahb-off` | Force the Burn CPU output window even when the AHB import works. |
@@ -505,7 +506,9 @@ agree pixel by pixel up to 8-bit rounding.
    `burn_display_tensor.bin` (delete the file to re-arm).
 3. For the compositor path (optional), take a screenshot (power +
    volume-down) while the preview is live; it lands in
-   `/sdcard/Pictures/Screenshots/`.
+   `/sdcard/Pictures/Screenshots/`. To hold exactly the captured frame on
+   screen instead, also `touch /sdcard/download/softisp-freeze-on-capture`
+   before the launch and screenshot at leisure.
 4. Read the geometry from the log:
    `grep "surface pack:" /sdcard/download/softisp-app.log | tail -1`
    - it prints `display WxH` and `rotate N`.
