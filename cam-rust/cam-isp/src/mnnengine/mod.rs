@@ -66,53 +66,6 @@ impl<'a> PreparedFrame<'a> {
     }
 }
 
-/// Set once the graph's channel count disagrees with the requested format.
-///
-/// The condition holds for every frame, so it is reported exactly once.
-static CHANNEL_MISMATCH_REPORTED: AtomicBool = AtomicBool::new(false);
-
-/// Set once the resolved output layout is logged.
-///
-/// The layout decides how many bytes the host copy takes and whether the
-/// display tensor is packed words or one value per element; a wrong guess here
-/// turns real pixels into a buffer the presenter reads as black.
-static OUTPUT_LAYOUT_REPORTED: AtomicBool = AtomicBool::new(false);
-
-/// Set once the first frame's upload buffer is sampled.
-///
-/// An all-black preview is either an empty upload or a graph that zeroes real
-/// input. Sampling the source buffer separates the two before any shader runs.
-static INPUT_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
-
-/// Set once the fused demosaic+CCM coefficients are logged.
-///
-/// A fused CCM whose weights never reach the session multiplies the frame by
-/// zero; the tone stage then has nothing to lift and the display packs opaque
-/// black words. The values themselves are the evidence.
-static CCM_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
-
-/// Set once the intermediate stage tensors are sampled.
-///
-/// Reading `DemosaicCcmBlock/frame`, `ToneBlock/frame` and `RotateBlock/frame`
-/// after the first inference names the stage that first goes to zero instead of
-/// blaming the display shader for every upstream loss.
-static STAGE_PROBE_REPORTED: AtomicBool = AtomicBool::new(false);
-
-/// Set once the first frame's display words are decoded.
-///
-/// A non-black guard only proves the output is not all zero. The pack Conv
-/// writes INT32 words whose byte layout encodes the pixel channels, so
-/// printing the first few decoded words distinguishes a correct pack from a
-/// merely non-zero one — and from a buffer that holds some other tensor.
-static OUTPUT_WORDS_REPORTED: AtomicBool = AtomicBool::new(false);
-
-/// Set once the frame input's device-memory binding is reported.
-///
-/// The run helpers skip the host upload when the input tensor is
-/// AHardwareBuffer-backed, so this flag decides whether the graph sees the
-/// caller's buffer or an imported one that may never have been filled.
-static INPUT_MEMORY_REPORTED: AtomicBool = AtomicBool::new(false);
-
 /// Read MNN's last C++ error string into an owned value for diagnostics.
 #[cfg(feature = "mnn")]
 fn mnn_last_error_string() -> String {
@@ -179,7 +132,9 @@ pub(crate) use crate::mnn_session_pool::SessionPool;
 mod layout;
 use layout::*;
 mod output;
+mod probes;
 use output::*;
+use probes::*;
 
 // ── Engine ──────────────────────────────────────────────────────────────
 
@@ -1157,7 +1112,7 @@ impl MnnEngine {
             for name in tensor_names::DEMOSAIC_CCM_B_ALIASES {
                 write_f32_array(&mut pending, cache, name, &demosaic_bias);
             }
-            if !CCM_PROBE_REPORTED.swap(true, Ordering::Relaxed) {
+            CCM_PROBE.report(|| {
                 info!(
                     "fused CCM probe: w0=[{:.4},{:.4},{:.4},{:.4}] ccm0=[{:.4},{:.4},{:.4}] \
                      wb=[{:.3},{:.3},{:.3},{:.3}] bias=[{:.3},{:.3},{:.3}] tone_stage={} \
@@ -1185,12 +1140,14 @@ impl MnnEngine {
                     white_level,
                     input_scale
                 );
-            }
-        } else if !CCM_PROBE_REPORTED.swap(true, Ordering::Relaxed) {
-            warn!(
-                "fused CCM sink missing: the session exposes no DEMOSAICCCMBLOCK/W, so \
+            });
+        } else {
+            CCM_PROBE.report(|| {
+                warn!(
+                    "fused CCM sink missing: the session exposes no DEMOSAICCCMBLOCK/W, so \
                  CCM/WB overrides cannot reach the graph (tone_stage={tone_stage_present})"
-            );
+                );
+            });
         }
 
         // ── Coefficient buffers for the fused isp.* ops ──
@@ -2476,17 +2433,19 @@ impl MnnEngine {
             p.target_width,
             p.target_height,
         );
-        if layout.channel_mismatch && !CHANNEL_MISMATCH_REPORTED.swap(true, Ordering::Relaxed) {
-            warn!(
-                "output channel mismatch: graph produced {} channels, {:?} expects {}. \
+        if layout.channel_mismatch {
+            CHANNEL_MISMATCH.report(|| {
+                warn!(
+                    "output channel mismatch: graph produced {} channels, {:?} expects {}. \
                  The profile's `output_format` and `ProcessParams::output_format` \
                  must agree, or every plane lands in the wrong place.",
-                layout.graph_channels,
-                p.output_format,
-                p.output_format.channel_count()
-            );
+                    layout.graph_channels,
+                    p.output_format,
+                    p.output_format.channel_count()
+                );
+            });
         }
-        if !OUTPUT_LAYOUT_REPORTED.swap(true, Ordering::Relaxed) {
+        OUTPUT_LAYOUT.report(|| {
             info!(
                 "output layout: name='{}' type={} shape={:?} pixels={} channels={} elem={} \
                  packed_u32={} packed_display={} raw={}",
@@ -2500,7 +2459,7 @@ impl MnnEngine {
                 layout.packed_display,
                 layout.is_raw_output
             );
-        }
+        });
         let t_prep_end = Instant::now();
         debug!(
             "pipeline timer prepare_total={:?}",
@@ -2698,26 +2657,28 @@ impl MnnEngine {
             }
         }
         let sess = &slot.sess;
-        if !INPUT_MEMORY_REPORTED.swap(true, Ordering::Relaxed) && !frame_name_ptr.is_null() {
-            let flags = unsafe {
-                crate::mnn_sys::mnn_input_memory_flags(
-                    interp.as_ptr(),
-                    sess.as_ptr(),
-                    frame_name_ptr,
-                )
-            };
-            // MNN_MEMORY_AHARDWAREBUFFER (0x2000) makes both run helpers skip
-            // the host upload; anything else means `p.buf` is uploaded.
-            info!(
-                "input binding: flags=0x{flags:x} ahb_backed={} frame_ahb={:p} bound_ahb={:p} \
+        INPUT_MEMORY.report(|| {
+            if !frame_name_ptr.is_null() {
+                let flags = unsafe {
+                    crate::mnn_sys::mnn_input_memory_flags(
+                        interp.as_ptr(),
+                        sess.as_ptr(),
+                        frame_name_ptr,
+                    )
+                };
+                // MNN_MEMORY_AHARDWAREBUFFER (0x2000) makes both run helpers skip
+                // the host upload; anything else means `p.buf` is uploaded.
+                info!(
+                    "input binding: flags=0x{flags:x} ahb_backed={} frame_ahb={:p} bound_ahb={:p} \
                  ahb_import_available={} host_buf={}B",
-                flags == 0x2000,
-                frame_input_ptr,
-                meta.input_ahb_ptr,
-                self.ahb_import_available.load(Ordering::Relaxed),
-                p.buf.len()
-            );
-        }
+                    flags == 0x2000,
+                    frame_input_ptr,
+                    meta.input_ahb_ptr,
+                    self.ahb_import_available.load(Ordering::Relaxed),
+                    p.buf.len()
+                );
+            }
+        });
         if meta.zero_copy {
             let (ptr, len) = p.output_buffer.ok_or(crate::error::IspError::Config(
                 "prepared zero-copy frame lost its output buffer".into(),
@@ -2758,37 +2719,39 @@ impl MnnEngine {
         let max_out = meta.max_out;
         let mode = meta.mode;
 
-        if !INPUT_PROBE_REPORTED.swap(true, Ordering::Relaxed) && p.buf.len() >= 2 {
-            let u16s: &[u16] = unsafe {
-                std::slice::from_raw_parts(p.buf.as_ptr() as *const u16, p.buf.len() / 2)
-            };
-            let step = (u16s.len() / 4096).max(1);
-            let (mut min, mut max, mut sum, mut count) = (u16::MAX, 0u16, 0u64, 0usize);
-            for &v in u16s.iter().step_by(step) {
-                min = min.min(v);
-                max = max.max(v);
-                sum += v as u64;
-                count += 1;
-            }
-            let first = u16s
-                .iter()
-                .take(4)
-                .map(|v| format!("{v:04x}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            info!(
-                "input probe: mode={:?} {}x{} buf={}B samples={} min={} max={} mean={:.1} \
+        INPUT_PROBE.report(|| {
+            if p.buf.len() >= 2 {
+                let u16s: &[u16] = unsafe {
+                    std::slice::from_raw_parts(p.buf.as_ptr() as *const u16, p.buf.len() / 2)
+                };
+                let step = (u16s.len() / 4096).max(1);
+                let (mut min, mut max, mut sum, mut count) = (u16::MAX, 0u16, 0u64, 0usize);
+                for &v in u16s.iter().step_by(step) {
+                    min = min.min(v);
+                    max = max.max(v);
+                    sum += v as u64;
+                    count += 1;
+                }
+                let first = u16s
+                    .iter()
+                    .take(4)
+                    .map(|v| format!("{v:04x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                info!(
+                    "input probe: mode={:?} {}x{} buf={}B samples={} min={} max={} mean={:.1} \
                  first=[{first}]",
-                mode,
-                w,
-                h,
-                p.buf.len(),
-                u16s.len(),
-                min,
-                max,
-                sum as f64 / count.max(1) as f64
-            );
-        }
+                    mode,
+                    w,
+                    h,
+                    p.buf.len(),
+                    u16s.len(),
+                    min,
+                    max,
+                    sum as f64 / count.max(1) as f64
+                );
+            }
+        });
 
         let split_scratch_i32: Option<std::sync::MutexGuard<'_, Vec<i32>>>;
         let split_scratch_16: Option<std::sync::MutexGuard<'_, Vec<i16>>>;
@@ -3060,7 +3023,7 @@ impl MnnEngine {
             };
             return Err(crate::error::IspError::Mnn(reason));
         }
-        if !STAGE_PROBE_REPORTED.swap(true, Ordering::Relaxed) {
+        STAGE_PROBE.report(|| {
             // Stage tensors live at the pipeline (input) resolution, which can
             // be far larger than the output layout — a layout-sized buffer makes
             // MNN return -5 (buffer too small) and hides where zeros appear.
@@ -3105,7 +3068,7 @@ impl MnnEngine {
                     None => info!("stage probe {name}: not readable"),
                 }
             }
-        }
+        });
         debug!(
             "pipeline stage=infer_done path={} ({}x{} -> {} elts) infer={:?}",
             path_str,
@@ -3160,39 +3123,41 @@ impl MnnEngine {
         };
         let t_output_copy = Instant::now();
 
-        if !OUTPUT_WORDS_REPORTED.swap(true, Ordering::Relaxed) && !narrow && data_out.len() >= 32 {
-            let words: Vec<i32> = data_out[..32]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| i32::from_le_bytes(*b))
-                .collect();
-            let mut probe = vec![0f32; (ow * oh * graph_channels).max(8)];
-            let n = interp.read_output_floats(sess, "DisplayBlock/frame", &mut probe);
-            let direct: Vec<i32> = probe.iter().take(8).map(|v| v.to_bits() as i32).collect();
-            info!(
-                "output words: data_out[0..8]={:?} tensor[0..8]={:?} (read n={:?}, {} words)",
-                &words[..8],
-                direct,
-                n,
-                data_out.len() / 4
-            );
-            for iname in ["DisplayBlock/pack_pair_w", "DisplayBlock/pack_pair_b"] {
-                if let Some(t) = interp.get_input(sess, iname) {
-                    let p = unsafe { crate::mnn_sys::mnn_tensor_get_host_data(t.handle()) };
-                    if !p.is_null() {
-                        let vals: Vec<String> = (0..8)
-                            .map(|i| format!("{:.0}", unsafe { *p.add(i) }))
-                            .collect();
-                        info!("input {iname} host[0..8]: [{}]", vals.join(", "));
+        OUTPUT_WORDS.report(|| {
+            if !narrow && data_out.len() >= 32 {
+                let words: Vec<i32> = data_out[..32]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| i32::from_le_bytes(*b))
+                    .collect();
+                let mut probe = vec![0f32; (ow * oh * graph_channels).max(8)];
+                let n = interp.read_output_floats(sess, "DisplayBlock/frame", &mut probe);
+                let direct: Vec<i32> = probe.iter().take(8).map(|v| v.to_bits() as i32).collect();
+                info!(
+                    "output words: data_out[0..8]={:?} tensor[0..8]={:?} (read n={:?}, {} words)",
+                    &words[..8],
+                    direct,
+                    n,
+                    data_out.len() / 4
+                );
+                for iname in ["DisplayBlock/pack_pair_w", "DisplayBlock/pack_pair_b"] {
+                    if let Some(t) = interp.get_input(sess, iname) {
+                        let p = unsafe { crate::mnn_sys::mnn_tensor_get_host_data(t.handle()) };
+                        if !p.is_null() {
+                            let vals: Vec<String> = (0..8)
+                                .map(|i| format!("{:.0}", unsafe { *p.add(i) }))
+                                .collect();
+                            info!("input {iname} host[0..8]: [{}]", vals.join(", "));
+                        } else {
+                            info!("input {iname}: host data null");
+                        }
                     } else {
-                        info!("input {iname}: host data null");
+                        info!("input {iname}: not found");
                     }
-                } else {
-                    info!("input {iname}: not found");
                 }
             }
-        }
+        });
 
         if !data_out.is_empty() {
             let step = (data_out.len() / 128).max(1) | 1;
