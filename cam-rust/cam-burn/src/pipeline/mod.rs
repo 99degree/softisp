@@ -31,11 +31,13 @@ use cam_isp::tensor_names::{
 mod chain;
 mod decode;
 mod kind;
+mod model;
 mod runtime;
 mod spec;
 use chain::*;
 use decode::*;
 use kind::*;
+use model::*;
 pub(crate) use runtime::PipelineStats;
 use runtime::*;
 use spec::*;
@@ -73,15 +75,6 @@ const ALL_OUTPUT_FORMATS: [OutputFormat; 11] = [
     OutputFormat::Rgb,
     OutputFormat::Bgr,
 ];
-
-// Boxed: the generated models differ a lot in size and the enum is built
-// once per engine, so the indirection is free and keeps the variants small.
-enum PipelineModel {
-    Lite(Box<pipeline_lite::Model>),
-    Med(Box<pipeline_med::Model>),
-    Heavy(Box<pipeline_heavy::Model>),
-    Fused(Box<pipeline_fused::Model>),
-}
 
 /// Channel-mean trend above which a frame counts as a scene change and is
 /// always measured. The controller reports `scene_change` in `0..=1`.
