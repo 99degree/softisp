@@ -1,13 +1,14 @@
-//! ISP Controller — analyzes frames and drives pipeline parameters.
+//! Frame analyzer - reads an `IspFrame` and produces pipeline parameters.
 //!
-//! The controller makes all decisions about image processing,
-//! while the pipeline blocks remain pure parameterized functions.
+//! Distinct from `controller::IspController`, which owns the 3A state the
+//! engines drive; this is the rule-based `ControllerApi` implementation, so
+//! the pipeline blocks stay pure parameterized functions.
 
 use crate::isp_params::*;
 use crate::pipeline::IspFrame;
 
-/// ISP Controller — analyzes frames and generates parameters.
-pub struct IspController {
+/// Rule-based controller: analyzes a frame and generates parameters.
+pub struct FrameAnalyzer {
     /// Current parameters.
     params: IspParams,
     /// Target brightness (0.0-1.0).
@@ -20,7 +21,7 @@ pub struct IspController {
     prev_stats: Option<FrameStats>,
 }
 
-impl IspController {
+impl FrameAnalyzer {
     /// Create a new controller.
     pub fn new() -> Self {
         Self {
@@ -276,13 +277,13 @@ impl IspController {
     }
 }
 
-impl Default for IspController {
+impl Default for FrameAnalyzer {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl crate::controller_api::ControllerApi for IspController {
+impl crate::controller_api::ControllerApi for FrameAnalyzer {
     fn analyze_and_update(&mut self, frame: &IspFrame) -> IspParams {
         self.analyze_and_update(frame).clone()
     }
@@ -298,34 +299,34 @@ mod tests {
 
     #[test]
     fn test_controller_creation() {
-        let controller = IspController::new();
+        let controller = FrameAnalyzer::new();
         assert_eq!(controller.target_brightness, 0.5);
     }
 
     #[test]
     fn test_controller_with_targets() {
-        let controller = IspController::with_targets(0.6, 5000.0);
+        let controller = FrameAnalyzer::with_targets(0.6, 5000.0);
         assert_eq!(controller.target_brightness, 0.6);
         assert_eq!(controller.target_color_temp, 5000.0);
     }
 
     #[test]
     fn test_controller_params() {
-        let controller = IspController::new();
+        let controller = FrameAnalyzer::new();
         let params = controller.params();
         assert_eq!(params.wb.r, 1.0);
     }
 
     #[test]
     fn test_controller_set_brightness() {
-        let mut controller = IspController::new();
+        let mut controller = FrameAnalyzer::new();
         controller.set_target_brightness(0.7);
         assert_eq!(controller.target_brightness, 0.7);
     }
 
     #[test]
     fn test_controller_analyze_empty_frame() {
-        let mut controller = IspController::new();
+        let mut controller = FrameAnalyzer::new();
         let frame = IspFrame {
             params: IspParams::default(),
             width: 100,

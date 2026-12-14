@@ -1,7 +1,7 @@
 //! Neural Controller — ISP parameter prediction via distilled model.
 //!
 //! Wraps `isp_rectifier::OptimizedInference` with automatic fallback
-//! to the rule-based `IspController` when the model is unavailable or fails.
+//! to the rule-based `FrameAnalyzer` when the model is unavailable or fails.
 //!
 //! Multiple pre-trained ONNX model variants are supported. The default
 //! production model is `fusedispcontroller_light_int8.onnx` (INT8, fastest),
@@ -11,7 +11,7 @@
 
 #[cfg(feature = "rectifier")]
 use crate::error::IspResult;
-use crate::isp_controller::IspController;
+use crate::isp_controller::FrameAnalyzer;
 use crate::isp_params::*;
 use crate::pipeline::IspFrame;
 #[cfg(feature = "rectifier")]
@@ -24,7 +24,7 @@ pub struct NeuralController {
     rectifier: Option<isp_rectifier::OptimizedInference>,
 
     /// Fallback: rule-based controller
-    fallback: IspController,
+    fallback: FrameAnalyzer,
 
     /// Last good parameters (for temporal smoothing)
     last_params: Option<IspParams>,
@@ -36,7 +36,7 @@ impl NeuralController {
         Self {
             #[cfg(feature = "rectifier")]
             rectifier: None,
-            fallback: IspController::new(),
+            fallback: FrameAnalyzer::new(),
             last_params: None,
         }
     }
@@ -90,7 +90,7 @@ impl NeuralController {
 
         Ok(Self {
             rectifier: Some(rectifier),
-            fallback: IspController::new(),
+            fallback: FrameAnalyzer::new(),
             last_params: None,
         })
     }
@@ -114,7 +114,7 @@ impl NeuralController {
 
         Self {
             rectifier,
-            fallback: IspController::new(),
+            fallback: FrameAnalyzer::new(),
             last_params: None,
         }
     }
@@ -401,7 +401,7 @@ impl NeuralController {
         // Ask the rule-based controller to compute the remaining fields
         // (BLC, denoise, sharpen, saturation, parametric tone contrast/brightness/
         // gamma, lens) while SKIPPING white-balance and tone — those would be
-        // recomputed by IspController only to be immediately overwritten by the
+        // recomputed by FrameAnalyzer only to be immediately overwritten by the
         // neural values below. This avoids wasted compute on coefficients that get
         // dropped.
         let mut params = self
