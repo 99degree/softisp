@@ -97,7 +97,7 @@ do_launch() {
 do_control() {
     local cmd="$1"
     case "$cmd" in
-        ping|cancel|clean|log|log_on|log_off|debug_on|debug_off|stop|kill|quit|exit) ;;
+        ping|cancel|capture|dump|clean|log|log_on|log_off|debug_on|debug_off|stop|kill|quit|exit) ;;
         *) echo "ERROR: unknown control command '$cmd'" >&2; usage >&2; exit 2 ;;
     esac
     am start -a "$ACTION" -n "$COMPONENT" --es "$EXTRA" "$cmd" >/dev/null

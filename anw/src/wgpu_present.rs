@@ -26,6 +26,29 @@ struct Dims {
     _pad1: f32,
 }
 
+/// Fit the (possibly rotated) display frame into the surface, centered.
+///
+/// The frame keeps its aspect ratio: the limiting axis fills the surface and
+/// the other axis gets equal bars on both sides - letterbox (bars above and
+/// below) when the frame is wider than the window, pillarbox (bars left and
+/// right) when it is taller. `rotate` 1 and 3 transpose the frame first, so
+/// they swap the roles of the two axes.
+fn layout(surface_w: f32, surface_h: f32, width: u32, height: u32, rotate: i32) -> Dims {
+    let swapped = rotate == 1 || rotate == 3;
+    let dst_w = if swapped { height } else { width };
+    let dst_h = if swapped { width } else { height };
+    let scale = (surface_w / dst_w as f32).min(surface_h / dst_h as f32);
+    Dims {
+        display: [width, height],
+        rotate: rotate.max(0) as u32,
+        test: 0,
+        scale,
+        off_x: (surface_w - dst_w as f32 * scale) * 0.5,
+        off_y: (surface_h - dst_h as f32 * scale) * 0.5,
+        _pad1: 0.0,
+    }
+}
+
 const SHADER: &str = r#"
 struct Dims {
     display: vec2<u32>,
@@ -142,8 +165,14 @@ impl SurfacePresenter {
             .find(|format| !format.is_srgb())
             .or_else(|| capabilities.formats.first().copied())
             .ok_or("surface has no supported format")?;
+        // COPY_SRC lets an intent-armed capture read back the exact pixels
+        // handed to the compositor; not every surface supports it.
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if capabilities.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: window_width(window),
@@ -275,34 +304,49 @@ impl SurfacePresenter {
             ));
         }
 
-        let surface_w = self.config.width as f32;
-        let surface_h = self.config.height as f32;
-        let swapped = rotate == 1 || rotate == 3;
-        let dst_w = if swapped { height } else { width };
-        let dst_h = if swapped { width } else { height };
-        let scale = (surface_w / dst_w as f32).min(surface_h / dst_h as f32);
-        let dims = Dims {
-            display: [width, height],
-            rotate: rotate.max(0) as u32,
-            test: u32::from(test_requested()),
-            scale,
-            off_x: (surface_w - dst_w as f32 * scale) * 0.5,
-            off_y: (surface_h - dst_h as f32 * scale) * 0.5,
-            _pad1: 0.0,
-        };
+        let mut dims = layout(
+            self.config.width as f32,
+            self.config.height as f32,
+            width,
+            height,
+            rotate,
+        );
+        dims.test = u32::from(test_requested());
         queue.write_buffer(&self.dims, 0, as_bytes(&dims));
 
-        if dump_requested() {
-            dump_source(device, queue, src, offset, size, width, height);
+        // An intent-armed capture dumps the tensor and the presented pixels
+        // from this same frame; the marker-file dump stays one-shot.
+        let capture = crate::debug_capture::take();
+        if capture {
+            dump_source(
+                device,
+                queue,
+                src,
+                offset,
+                size,
+                width,
+                height,
+                crate::debug_capture::DISPLAY_PATH,
+            );
+        } else if dump_requested()
+            && !std::path::Path::new("/sdcard/download/burn_display_tensor.bin").exists()
+        {
+            dump_source(
+                device,
+                queue,
+                src,
+                offset,
+                size,
+                width,
+                height,
+                "/sdcard/download/burn_display_tensor.bin",
+            );
         }
 
         if dims.test == 1 {
             static VERIFIED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if VERIFIED.set(()).is_ok() {
-                match self.verify(device, queue, &dims, src, offset, size) {
-                    Ok(()) => log::info!("surface mapping verify: PASS"),
-                    Err(error) => log::warn!("surface mapping verify: FAIL ({error})"),
-                }
+                self.verify_layouts(device, queue, dims, src, offset, size);
             }
         }
 
@@ -345,6 +389,28 @@ impl SurfacePresenter {
                 },
             ],
         });
+        // Readback target for the presented pixels, kept alive until after the
+        // poll below. `padded` is the row pitch the copy requires.
+        let capture_target = if capture {
+            if self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
+                let padded = (self.config.width * 4)
+                    .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+                Some((
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("surface-capture"),
+                        size: padded as u64 * self.config.height as u64,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }),
+                    padded,
+                ))
+            } else {
+                log::warn!("surface capture unavailable: the swapchain lacks COPY_SRC");
+                None
+            }
+        } else {
+            None
+        };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("surface-pack"),
         });
@@ -369,6 +435,29 @@ impl SurfacePresenter {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        if let Some((buffer, padded)) = capture_target.as_ref() {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(*padded),
+                        rows_per_image: Some(self.config.height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: self.config.width,
+                    height: self.config.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         queue.submit(Some(encoder.finish()));
         queue.present(texture);
         // The caller drops the source tensor as soon as this returns; wait for
@@ -377,7 +466,59 @@ impl SurfacePresenter {
         device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|error| format!("waiting for the surface pass: {error}"))?;
+        if let Some((buffer, padded)) = capture_target {
+            write_surface_capture(&buffer, padded, self.config.width, self.config.height);
+        }
         Ok(true)
+    }
+
+    /// Verify the mapping for the live geometry and for uneven aspect ratios.
+    ///
+    /// The device window only exercises one geometry, and its aspect happens
+    /// to produce a letterbox. A frame taller than the window (or a rotation
+    /// that transposes it) must pillarbox instead, so the same GPU check runs
+    /// for synthetic display sizes as well: the proof pattern depends only on
+    /// the letterbox transform, never on the source tensor, so the real
+    /// buffer stays bound for every case.
+    fn verify_layouts(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        live: Dims,
+        src: &wgpu::Buffer,
+        offset: u64,
+        size: u64,
+    ) {
+        let surface_w = self.config.width as f32;
+        let surface_h = self.config.height as f32;
+        let mut cases = vec![("live", live)];
+        for (label, display_w, display_h, rotate) in [
+            ("pillar-tall", 500u32, 2000u32, 0i32),
+            ("letter-wide", 2000, 500, 0),
+            ("square", 1000, 1000, 0),
+            ("pillar-rotated", 500, 2000, 1),
+        ] {
+            let mut case = layout(surface_w, surface_h, display_w, display_h, rotate);
+            case.test = 1;
+            cases.push((label, case));
+        }
+        let mut failures = 0;
+        for (label, case) in cases {
+            match self.verify(device, queue, &case, src, offset, size) {
+                Ok(()) => log::info!("surface mapping verify [{label}]: PASS"),
+                Err(error) => {
+                    failures += 1;
+                    log::warn!("surface mapping verify [{label}]: FAIL ({error})");
+                }
+            }
+        }
+        // Restore the live transform: the present pass that follows reads it.
+        queue.write_buffer(&self.dims, 0, as_bytes(&live));
+        if failures == 0 {
+            log::info!("surface mapping verify: PASS");
+        } else {
+            log::warn!("surface mapping verify: {failures} case(s) FAILED");
+        }
     }
 
     /// Render the proof pattern offscreen and check sampled pixels against the
@@ -397,6 +538,10 @@ impl SurfacePresenter {
         let format = self.config.format;
         let bytes_per_pixel = 4u32;
         let padded = (width * bytes_per_pixel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        // The shader reads the transform from the uniform, not from this
+        // argument, so the case being verified has to be uploaded before the
+        // pass below is submitted.
+        queue.write_buffer(&self.dims, 0, as_bytes(dims));
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("surface-verify"),
             size: wgpu::Extent3d {
@@ -673,8 +818,8 @@ fn dump_requested() -> bool {
         || std::path::Path::new("/sdcard/download/softisp-burn-surface-dump").exists()
 }
 
-/// Copy the display tensor to host memory once and write it to
-/// `/sdcard/download/burn_display_tensor.bin` for offline analysis.
+/// Copy the display tensor to host memory and write it to `path` for offline
+/// analysis.
 #[allow(clippy::too_many_arguments)]
 fn dump_source(
     device: &wgpu::Device,
@@ -684,11 +829,8 @@ fn dump_source(
     size: u64,
     width: u32,
     height: u32,
+    path: &str,
 ) {
-    static DUMPED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if DUMPED.set(()).is_err() {
-        return;
-    }
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("surface-dump"),
         size,
@@ -708,7 +850,6 @@ fn dump_source(
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
     if rx.recv().ok().and_then(|result| result.ok()).is_some() {
         if let Ok(data) = slice.get_mapped_range() {
-            let path = "/sdcard/download/burn_display_tensor.bin";
             match std::fs::write(path, &*data) {
                 Ok(()) => log::info!("dumped display tensor {width}x{height} ({size}B) to {path}"),
                 Err(error) => log::warn!("display tensor dump failed: {error}"),
@@ -717,6 +858,44 @@ fn dump_source(
         }
     }
     staging.unmap();
+}
+
+/// Write the presented surface pixels to [`crate::debug_capture::SURFACE_PATH`].
+///
+/// Layout: `SSPC`, width u32 LE, height u32 LE, then width*height RGBA bytes.
+/// Rows are de-padded from the copy's row pitch. `scripts/screen_vs_dump.py`
+/// reads this file directly.
+fn write_surface_capture(buffer: &wgpu::Buffer, padded: u32, width: u32, height: u32) {
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    if rx.recv().ok().and_then(|result| result.ok()).is_none() {
+        log::warn!("surface capture map failed");
+        buffer.unmap();
+        return;
+    }
+    if let Ok(view) = slice.get_mapped_range() {
+        let row = width as usize * 4;
+        let mut out = Vec::with_capacity(12 + row * height as usize);
+        out.extend_from_slice(b"SSPC");
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        for y in 0..height as usize {
+            let start = y * padded as usize;
+            out.extend_from_slice(&view[start..start + row]);
+        }
+        match std::fs::write(crate::debug_capture::SURFACE_PATH, &out) {
+            Ok(()) => log::info!(
+                "captured presented surface {width}x{height} to {}",
+                crate::debug_capture::SURFACE_PATH
+            ),
+            Err(error) => log::warn!("surface capture write failed: {error}"),
+        }
+        drop(view);
+    }
+    buffer.unmap();
 }
 
 fn window_width(window: *mut std::ffi::c_void) -> u32 {

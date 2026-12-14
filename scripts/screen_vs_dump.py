@@ -83,6 +83,26 @@ def pixel(buf, channels, width, x, y):
     return buf[i], buf[i + 1], buf[i + 2]
 
 
+def read_surface_capture(path):
+    """Decode the app's presented-surface capture (magic 'SSPC' + w,h u32)."""
+    data = open(path, "rb").read()
+    if data[:4] != b"SSPC":
+        raise SystemExit(f"{path} is neither a PNG nor a surface capture")
+    width, height = struct.unpack("<II", data[4:12])
+    pixels = data[12:]
+    if len(pixels) != width * height * 4:
+        raise SystemExit(
+            f"surface capture has {len(pixels)} bytes, expected {width * height * 4}"
+        )
+    return width, height, 4, bytearray(pixels)
+
+
+def read_image(path):
+    if path.endswith(".bin"):
+        return read_surface_capture(path)
+    return read_png(path)
+
+
 def latest_screenshot():
     import glob
     import os
@@ -114,7 +134,7 @@ def main():
 
     if shot_path == "latest":
         shot_path = latest_screenshot()
-    sw, sh, channels, shot = read_png(shot_path)
+    sw, sh, channels, shot = read_image(shot_path)
     print(f"dump {tw}x{th} ({dump_path}), screenshot {sw}x{sh} ({shot_path}), rotate {rotate}")
 
     # Image rect: every screenshot column/row with non-black content.
