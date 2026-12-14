@@ -314,6 +314,7 @@ A concentrated list. If you are about to do any of these, stop and ask.
 * Do **not** bypass or weaken the anti-avoidance / zero-passivity rules in §1 (no workarounds, no mocking away errors).
 * Do **not** edit a file without reading it in full first (§1.1).
 * Do **not** write API keys to config files or commit `.env`, secrets, or session transcripts. Env vars only.
+* Do **not** upload, commit or share camera frames, screenshots, display-tensor dumps, or any log containing captured imagery. Analyze them locally with tools, keep them outside the repository, and delete tensor dumps when the analysis is done.
 * Do **not** break the three-stage ONNX→MNN isolation: no `MNNConvertDeps` in the inference path; no persistent ONNX/MNN files written in release builds.
 * Do **not** introduce a central tool/block `enum` where a trait object (`IspBlock` / `IspEngine`) is the established pattern.
 * Do **not** add `rustfmt.toml` or `clippy.toml` without discussion.
