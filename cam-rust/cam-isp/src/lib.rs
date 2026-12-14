@@ -94,6 +94,7 @@ pub mod optimizer;
 pub mod predictor;
 pub mod regression;
 pub mod rolling_stats;
+pub mod runtime_config;
 pub mod serializer;
 pub mod simd;
 pub mod stats;
