@@ -241,36 +241,49 @@ mod tests {
 
     #[test]
     fn channel_order_survives_the_fused_chain() {
-        // A flat RGGB quad with R < G < B must keep that ordering: the
-        // demosaic's CFA-plane → RGB permutation is the one place a red/blue
-        // swap could hide, and a monotonic tone curve cannot reorder channels.
-        let mut raw = Vec::new();
-        for y in 0..HEIGHT {
-            for x in 0..WIDTH {
-                let value: u16 = match (y & 1, x & 1) {
-                    (0, 0) => 1000,          // R
-                    (0, 1) | (1, 0) => 2000, // G
-                    _ => 3000,               // B
-                };
-                raw.extend_from_slice(&value.to_le_bytes());
+        // A flat CFA quad with R < G < B must keep that ordering for every
+        // Bayer phase: the demosaic's plane → RGB permutation is the one place
+        // a red/blue swap could hide, and a monotonic tone curve cannot reorder
+        // channels. The device sensor is GBRG, so testing only RGGB would miss
+        // exactly the phase that runs on hardware.
+        for pattern in 0..4 {
+            let channels = cam_isp::bayer_planes::plane_channels(pattern);
+            let value = |channel: usize| -> u16 {
+                match channel {
+                    0 => 1000, // R
+                    1 => 2000, // G
+                    _ => 3000, // B
+                }
+            };
+            let mut raw = Vec::new();
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let plane = ((y & 1) * 2 + (x & 1)) as usize;
+                    raw.extend_from_slice(&value(channels[plane]).to_le_bytes());
+                }
             }
+            let pipeline = build_pipeline(PipelineKind::Fused);
+            let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+            params.sensor_max = 4095.0;
+            params.bayer_pattern = pattern;
+            params.output_format = OutputFormat::FloatRgb;
+            let controller = Mutex::new(IspController::new());
+            let output = pipeline
+                .run(&params, &IspParams::identity(), &controller)
+                .expect("run");
+            let _ = wait_stats(&pipeline);
+            let floats = output.float_data.expect("float output");
+            // Demosaic halves both edges, so the RGB tail is a quarter of the
+            // sensor's pixels - take the plane from the tensor, not the input.
+            let plane = floats.len() / 3;
+            let mean =
+                |p: usize| floats[p * plane..(p + 1) * plane].iter().sum::<f32>() / plane as f32;
+            let (r, g, b) = (mean(0), mean(1), mean(2));
+            assert!(
+                r < g && g < b,
+                "pattern {pattern}: channel order changed: R {r} G {g} B {b}"
+            );
         }
-        let pipeline = build_pipeline(PipelineKind::Fused);
-        let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
-        params.sensor_max = 4095.0;
-        params.output_format = OutputFormat::FloatRgb;
-        let controller = Mutex::new(IspController::new());
-        let output = pipeline
-            .run(&params, &IspParams::identity(), &controller)
-            .expect("run");
-        let _ = wait_stats(&pipeline);
-        let floats = output.float_data.expect("float output");
-        // Demosaic halves both edges, so the RGB tail is a quarter of the
-        // sensor's pixels - take the plane from the tensor, not the input.
-        let plane = floats.len() / 3;
-        let mean = |p: usize| floats[p * plane..(p + 1) * plane].iter().sum::<f32>() / plane as f32;
-        let (r, g, b) = (mean(0), mean(1), mean(2));
-        assert!(r < g && g < b, "channel order changed: R {r} G {g} B {b}");
     }
 
     #[test]
