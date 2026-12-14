@@ -3,6 +3,32 @@
 
 use super::*;
 
+/// Loop-carried state of one pipeline worker.
+struct WorkerState<'a> {
+    geometry: Option<(u32, u32)>,
+    prepared: Option<PreparedFrame<'a>>,
+    ahb_slot: Option<AhbOutputSlot>,
+    input_ahb_slot: Option<AhbInputSlot>,
+    ahb_wanted_last: bool,
+    mnn_input_ahb_ok: bool,
+    frames_captured: u64,
+    empty_polls: u64,
+    capture_errors: u64,
+    camera_lock_warned: bool,
+    stabilizer: WarpStabilizer,
+    reading: SensorReading,
+    #[cfg(feature = "burn-wgpu")]
+    gpu_ahb: Option<GpuAhbTarget>,
+    #[cfg(feature = "burn-wgpu")]
+    gpu_ahb_disabled: bool,
+    #[cfg(feature = "burn-wgpu")]
+    gpu_input: Option<crate::wgpu_input::DeinterleavePipeline>,
+    #[cfg(feature = "burn-wgpu")]
+    gpu_input_disabled: bool,
+    #[cfg(feature = "burn-wgpu")]
+    gpu_input_warned: bool,
+}
+
 pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) {
     let WorkerShared {
         camera,
@@ -30,21 +56,14 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         .downcast_ref::<cam_burn::BurnEngine>()
         .filter(|engine| engine.wgpu_setup().is_some());
     #[cfg(feature = "burn-wgpu")]
-    let mut gpu_ahb: Option<GpuAhbTarget> = None;
     // Escape hatch for field debugging: force the CPU output window even
     // when the AHB import works. `SOFTISP_BURN_GPU_AHB_OFF` or the marker file.
     #[cfg(feature = "burn-wgpu")]
-    let mut gpu_ahb_disabled = std::env::var_os("SOFTISP_BURN_GPU_AHB_OFF").is_some()
-        || std::path::Path::new("/sdcard/download/softisp-burn-gpu-ahb-off").exists();
     // Input counterpart: de-interleave the camera AHB into Burn's input tensor
     // on the GPU. Same off switches, `-input-` in the name.
     #[cfg(feature = "burn-wgpu")]
-    let mut gpu_input: Option<crate::wgpu_input::DeinterleavePipeline> = None;
     #[cfg(feature = "burn-wgpu")]
-    let mut gpu_input_disabled = std::env::var_os("SOFTISP_BURN_GPU_INPUT_OFF").is_some()
-        || std::path::Path::new("/sdcard/download/softisp-burn-gpu-input-off").exists();
     #[cfg(feature = "burn-wgpu")]
-    let mut gpu_input_warned = false;
     #[cfg(feature = "direct_vulkan")]
     let direct = engine.as_any().downcast_ref::<DirectVulkanEngine>();
     #[cfg(feature = "direct_vulkan")]
@@ -78,8 +97,6 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
     } else {
         None
     };
-    let mut stabilizer = WarpStabilizer::new();
-    let mut reading = SensorReading::default();
     // Active input configuration for this worker, logged once up front: every
     // frame in the loop below is gated on these flags.
     log::info!(
@@ -89,23 +106,39 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         direct_active,
         mnn.is_some()
     );
-    let mut geometry: Option<(u32, u32)> = None;
-    let mut prepared: Option<PreparedFrame<'_>> = None;
-    let mut ahb_slot: Option<AhbOutputSlot> = None;
-    let mut input_ahb_slot: Option<AhbInputSlot> = None;
-    let mut ahb_wanted_last = false;
     // Latched from the first camera frame: RAW16 camera AHBs cannot back the
     // packed-int32 MNN input, so the MNN worker must not offer one. Direct
     // Vulkan has its own RAW16 shader and keeps the AHB.
-    let mut mnn_input_ahb_ok = true;
     // Capture diagnostics: both the empty and the error arm of the capture
     // match swallow their outcome, so a frame source that dies would
     // otherwise leave no trace in the log at all.
-    let mut frames_captured: u64 = 0;
-    let mut empty_polls: u64 = 0;
-    let mut capture_errors: u64 = 0;
-    let mut camera_lock_warned = false;
 
+    let mut state = WorkerState {
+        geometry: None,
+        prepared: None,
+        ahb_slot: None,
+        input_ahb_slot: None,
+        ahb_wanted_last: false,
+        mnn_input_ahb_ok: true,
+        frames_captured: 0,
+        empty_polls: 0,
+        capture_errors: 0,
+        camera_lock_warned: false,
+        stabilizer: WarpStabilizer::new(),
+        reading: SensorReading::default(),
+        #[cfg(feature = "burn-wgpu")]
+        gpu_ahb: None,
+        #[cfg(feature = "burn-wgpu")]
+        gpu_ahb_disabled: std::env::var_os("SOFTISP_BURN_GPU_AHB_OFF").is_some()
+            || std::path::Path::new("/sdcard/download/softisp-burn-gpu-ahb-off").exists(),
+        #[cfg(feature = "burn-wgpu")]
+        gpu_input: None,
+        #[cfg(feature = "burn-wgpu")]
+        gpu_input_disabled: std::env::var_os("SOFTISP_BURN_GPU_INPUT_OFF").is_some()
+            || std::path::Path::new("/sdcard/download/softisp-burn-gpu-input-off").exists(),
+        #[cfg(feature = "burn-wgpu")]
+        gpu_input_warned: false,
+    };
     while !stop.load(Ordering::Acquire) {
         // The AHB output only pays off when the presenter hands the buffer to
         // the compositor (Path B). A CPU blit reads the AHB through its CPU
@@ -123,12 +156,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             && uses_ahb
             && !surface_frame
             && (mnn.is_none() || ahb_present.load(Ordering::Acquire));
-        if ahb_wanted != ahb_wanted_last {
-            // A prepared frame captured the previous binding mode; reusing it
+        if ahb_wanted != state.ahb_wanted_last {
+            // A state.prepared frame captured the previous binding mode; reusing it
             // would pair an AHB-bound run with a host-bound prepare (or the
             // reverse) and could leave the slot busy forever.
-            prepared = None;
-            ahb_wanted_last = ahb_wanted;
+            state.prepared = None;
+            state.ahb_wanted_last = ahb_wanted;
             log::info!(
                 "worker {worker}: output AHB {} (presenter {})",
                 if ahb_wanted { "on" } else { "off" },
@@ -139,16 +172,17 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 }
             );
         }
-        if !ahb_wanted && ahb_slot.is_some() {
-            ahb_slot = None;
+        if !ahb_wanted && state.ahb_slot.is_some() {
+            state.ahb_slot = None;
         }
-        // One AHB per worker, allocated once the geometry is known and reused
+        // One AHB per worker, allocated once the state.geometry is known and reused
         // for the session lifetime. Rebinding would leave MNN's imported
         // VkBuffer pointing at the old buffer, so a size change drops and
         // recreates the slot (and invalidates any staged prepare).
         if ahb_wanted {
-            if let Some((w, h)) = geometry {
-                let stale = ahb_slot
+            if let Some((w, h)) = state.geometry {
+                let stale = state
+                    .ahb_slot
                     .as_ref()
                     .is_none_or(|s| s.width() != w || s.height() != h);
                 if stale {
@@ -163,8 +197,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     let created = AhbOutputSlot::new(w, h, 0);
                     match created {
                         Ok(slot) => {
-                            ahb_slot = Some(slot);
-                            prepared = None;
+                            state.ahb_slot = Some(slot);
+                            state.prepared = None;
                         }
                         Err(e) => log::warn!("AHB output slot unavailable: {e}"),
                     }
@@ -172,31 +206,33 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             }
         }
 
-        // MNN caches the imported AHB for a tensor/geometry, so the input slot
-        // must stay stable until the geometry changes. A new slot invalidates
-        // the prepared session; the binding is reinstalled before its resize.
+        // MNN caches the imported AHB for a tensor/state.geometry, so the input slot
+        // must stay stable until the state.geometry changes. A new slot invalidates
+        // the state.prepared session; the binding is reinstalled before its resize.
         //
         // The camera AHB import is opt-in for MNN because its acquire fence is
         // not waited and MNN skips the host upload when the input tensor is
         // AHB-backed (9e9f67ba), inferring on zeros. The direct Vulkan worker
         // is exempt: its engine has no host input path at all — `process`
         // requires `input_ahb` — so gating it on the MNN switch left
-        // `input_ahb_slot` permanently None and the warmup guard below
+        // `state.input_ahb_slot` permanently None and the warmup guard below
         // dropped every captured frame at debug level.
-        let input_ahb_ok = (!input_ahb_off || direct_active) && (mnn.is_none() || mnn_input_ahb_ok);
+        let input_ahb_ok =
+            (!input_ahb_off || direct_active) && (mnn.is_none() || state.mnn_input_ahb_ok);
         if uses_ahb && input_ahb_ok {
-            if let Some((w, h)) = geometry {
-                let stale = input_ahb_slot
+            if let Some((w, h)) = state.geometry {
+                let stale = state
+                    .input_ahb_slot
                     .as_ref()
                     .is_none_or(|slot| !slot.matches(w, h));
                 if stale {
                     match AhbInputSlot::new(w, h, 0) {
                         Ok(slot) => {
-                            input_ahb_slot = Some(slot);
-                            prepared = None;
+                            state.input_ahb_slot = Some(slot);
+                            state.prepared = None;
                         }
                         Err(e) => {
-                            input_ahb_slot = None;
+                            state.input_ahb_slot = None;
                             log::warn!("AHB input slot unavailable: {e}; using host staging");
                         }
                     }
@@ -207,21 +243,21 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // Prep the next frame while the camera is still filling its buffer.
         // The controller already holds the values this frame will consume, so
         // no sensor pixels are needed for the tensor uploads or session resize.
-        if prepared.is_none() {
-            if let (Some(mnn), Some((w, h))) = (mnn, geometry) {
+        if state.prepared.is_none() {
+            if let (Some(mnn), Some((w, h))) = (mnn, state.geometry) {
                 let mut prepare_params = config.params(w, h, &[], 0);
-                if let Some(slot) = input_ahb_slot.as_ref().filter(|s| s.matches(w, h)) {
+                if let Some(slot) = state.input_ahb_slot.as_ref().filter(|s| s.matches(w, h)) {
                     let (binding, buf) = slot.buffers();
                     prepare_params.input_buffer = Some(buf);
                     prepare_params.input_ahb = Some(binding);
                 }
-                if let Some(slot) = ahb_slot.as_ref() {
+                if let Some(slot) = state.ahb_slot.as_ref() {
                     let (binding, buf) = slot.buffers();
                     prepare_params.output_buffer = Some(buf);
                     prepare_params.output_ahb = Some(binding);
                 }
                 let prep_t0 = Instant::now();
-                prepared = mnn.prepare(&prepare_params).ok();
+                state.prepared = mnn.prepare(&prepare_params).ok();
                 let _ = prep_t0.elapsed().as_nanos() as u64; // engine-internal timing in PreparedMeta
             }
         }
@@ -250,10 +286,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
 
         let frame: RawFrame = match captured {
             Ok(Some(frame)) => {
-                frames_captured += 1;
-                if frames_captured == 1 || frames_captured.is_multiple_of(100) {
+                state.frames_captured += 1;
+                if state.frames_captured == 1 || state.frames_captured.is_multiple_of(100) {
                     log::info!(
-                        "worker {worker}: captured frame {frames_captured} ({}x{})",
+                        "worker {worker}: captured frame {} ({}x{})",
+                        state.frames_captured,
                         frame.width,
                         frame.height
                     );
@@ -261,9 +298,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 frame
             }
             Ok(None) => {
-                empty_polls += 1;
-                if empty_polls.is_multiple_of(1000) {
-                    log::info!("worker {worker}: {empty_polls} polls with no frame");
+                state.empty_polls += 1;
+                if state.empty_polls.is_multiple_of(1000) {
+                    log::info!("worker {worker}: {} polls with no frame", state.empty_polls);
                 }
                 if stop.load(Ordering::Acquire) {
                     break;
@@ -272,9 +309,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 continue;
             }
             Err(e) => {
-                capture_errors += 1;
-                if capture_errors <= 3 || capture_errors.is_multiple_of(1000) {
-                    log::warn!("worker {worker}: next_frame error x{capture_errors}: {e}");
+                state.capture_errors += 1;
+                if state.capture_errors <= 3 || state.capture_errors.is_multiple_of(1000) {
+                    log::warn!(
+                        "worker {worker}: next_frame error x{}: {e}",
+                        state.capture_errors
+                    );
                 }
                 if stop.load(Ordering::Acquire) {
                     break;
@@ -283,7 +323,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 continue;
             }
         };
-        geometry = Some((frame.width, frame.height));
+        state.geometry = Some((frame.width, frame.height));
         // The three worker phases must be exclusive or the log's "frame took"
         // sums the same milliseconds two or three times: capture used to
         // include staging and inference, staging included inference.
@@ -293,12 +333,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // them as the packed-int32 input; a rejected rebind leaves the session
         // input unusable, so the MNN worker stays on the host upload. Direct
         // Vulkan reads RAW16 AHBs with its own strided shader and is exempt.
-        if mnn.is_some() && mnn_input_ahb_ok {
+        if mnn.is_some() && state.mnn_input_ahb_ok {
             if let Some(ahb) = frame.ahb.as_ref() {
                 if !mnn_input_ahb_supported(ahb_format(ahb.ptr())) {
-                    mnn_input_ahb_ok = false;
-                    input_ahb_slot = None;
-                    prepared = None;
+                    state.mnn_input_ahb_ok = false;
+                    state.input_ahb_slot = None;
+                    state.prepared = None;
                     log::warn!(
                         "camera AHB is RAW16; MNN input stays on host upload \
                          (direct Vulkan keeps its AHB path)"
@@ -306,15 +346,19 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 }
             }
         }
-        // Re-evaluated: this frame's AHB may have latched `mnn_input_ahb_ok`
+        // Re-evaluated: this frame's AHB may have latched `state.mnn_input_ahb_ok`
         // above. Direct stays exempt from the MNN-oriented opt-out for the
         // same reason as the slot creation — the camera fd binding is the
         // only input `DirectVulkanEngine::process` accepts.
-        let input_ahb_ok = (!input_ahb_off || direct_active) && (mnn.is_none() || mnn_input_ahb_ok);
+        let input_ahb_ok =
+            (!input_ahb_off || direct_active) && (mnn.is_none() || state.mnn_input_ahb_ok);
 
         #[cfg(feature = "direct_vulkan")]
-        if direct_active && mnn.is_none() && (input_ahb_slot.is_none() || ahb_slot.is_none()) {
-            if let Some(slot) = ahb_slot.as_ref() {
+        if direct_active
+            && mnn.is_none()
+            && (state.input_ahb_slot.is_none() || state.ahb_slot.is_none())
+        {
+            if let Some(slot) = state.ahb_slot.as_ref() {
                 slot.mark_free();
             }
             log::debug!("direct Vulkan waiting for AHB slots; dropping warmup frame");
@@ -347,7 +391,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let (staged, pooled_ahb_staged) = if camera_ahb.is_some() {
             (host_bytes, false)
         } else if uses_ahb {
-            match input_ahb_slot
+            match state
+                .input_ahb_slot
                 .as_ref()
                 .filter(|slot| slot.matches(frame.width, frame.height))
             {
@@ -384,7 +429,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // Whether the AHB CPU window is open (CPU-written frame).
         let mut cpu_window_open = false;
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
-            prepared = None;
+            state.prepared = None;
             (
                 raw_to_grayscale_bgra(&frame),
                 frame.width,
@@ -395,19 +440,24 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         } else {
             let mut params = config.params(frame.width, frame.height, staged, frame.timestamp_ns);
             if let Some(sensor) = sensor.as_ref() {
-                sensor.poll(&mut reading);
-                let accel = reading.accel.last().map(|&(_, a)| a);
-                reading.accel.clear();
-                for gyro in reading.gyro.drain(..) {
-                    stabilizer.push_imu(gyro, accel);
+                sensor.poll(&mut state.reading);
+                let accel = state.reading.accel.last().map(|&(_, a)| a);
+                state.reading.accel.clear();
+                for gyro in state.reading.gyro.drain(..) {
+                    state.stabilizer.push_imu(gyro, accel);
                 }
-                stabilizer.update_proximity(reading.proximity.take());
+                state
+                    .stabilizer
+                    .update_proximity(state.reading.proximity.take());
                 // Focal length ≈ frame width (≈ 1 rad horizontal FOV); a
                 // calibrated value would only scale the pixel shift.
                 let focal = frame.width as f32;
-                if let Some(grid) =
-                    stabilizer.update(frame.timestamp_ns as i64, focal, frame.width, frame.height)
-                {
+                if let Some(grid) = state.stabilizer.update(
+                    frame.timestamp_ns as i64,
+                    focal,
+                    frame.width,
+                    frame.height,
+                ) {
                     params.warp_grid = Some(grid);
                 }
             }
@@ -421,7 +471,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     // de-interleave pass fill the persistent input tensor on
                     // the GPU. Falls back to the CPU mapping below.
                     #[cfg(feature = "burn-wgpu")]
-                    if !gpu_input_disabled {
+                    if !state.gpu_input_disabled {
                         if let Some(engine) = burn_wgpu_engine {
                             if let Some(setup) = engine.wgpu_setup() {
                                 let mut desc: ndk_sys::AHardwareBuffer_Desc =
@@ -451,7 +501,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                         *Box::from_raw(dst.raw as *mut wgpu::Buffer)
                                                     };
                                                     let pass =
-                                                        gpu_input.get_or_insert_with(|| {
+                                                        state.gpu_input.get_or_insert_with(|| {
                                                             crate::wgpu_input::DeinterleavePipeline::new(
                                                                 &setup.device,
                                                             )
@@ -471,8 +521,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                         Ok(()) => gpu_input_used = true,
                                                         Err(e) => {
                                                             engine.cancel_gpu_input();
-                                                            if !gpu_input_warned {
-                                                                gpu_input_warned = true;
+                                                            if !state.gpu_input_warned {
+                                                                state.gpu_input_warned = true;
                                                                 log::warn!(
                                                                     "AHB GPU input pass failed: {e}; using the CPU mapping"
                                                                 );
@@ -481,8 +531,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                     }
                                                 }
                                                 Err(e) => {
-                                                    if !gpu_input_warned {
-                                                        gpu_input_warned = true;
+                                                    if !state.gpu_input_warned {
+                                                        state.gpu_input_warned = true;
                                                         log::warn!(
                                                             "AHB GPU input tensor unavailable: {e}; using the CPU mapping"
                                                         );
@@ -491,9 +541,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                             }
                                         }
                                         Err(e) => {
-                                            gpu_input_disabled = true;
-                                            if !gpu_input_warned {
-                                                gpu_input_warned = true;
+                                            state.gpu_input_disabled = true;
+                                            if !state.gpu_input_warned {
+                                                state.gpu_input_warned = true;
                                                 log::warn!(
                                                     "AHB GPU input import unavailable: {e}; using the CPU mapping"
                                                 );
@@ -514,8 +564,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                 input_lock = Some(lock);
                             }
                             Err(e) => {
-                                if !camera_lock_warned {
-                                    camera_lock_warned = true;
+                                if !state.camera_lock_warned {
+                                    state.camera_lock_warned = true;
                                     log::warn!(
                                         "camera AHB lock failed: {e}; falling back to the host copy"
                                     );
@@ -537,7 +587,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     ));
                 }
             } else if pooled_ahb_staged {
-                if let Some(slot) = input_ahb_slot
+                if let Some(slot) = state
+                    .input_ahb_slot
                     .as_ref()
                     .filter(|slot| slot.matches(frame.width, frame.height))
                 {
@@ -547,20 +598,24 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 }
             }
             let mut gpu_ahb_used = false;
-            if let Some(slot) = ahb_slot.as_ref() {
+            if let Some(slot) = state.ahb_slot.as_ref() {
                 // Wait only for this worker's presenter handoff; the other
                 // engine keeps running. Marking busy here prevents the GPU
-                // from overwriting pixels the surface may still be reading.
+                // from overwriting pixels the surface may still be state.reading.
                 slot.wait_free();
                 slot.mark_busy();
                 ahb_bound = true;
                 #[cfg(feature = "burn-wgpu")]
                 if let Some(engine) = burn_wgpu_engine {
                     if let Some(setup) = engine.wgpu_setup() {
-                        if !gpu_ahb_disabled {
+                        if !state.gpu_ahb_disabled {
                             let (binding, _) = slot.buffers();
                             let key = binding.ptr as usize;
-                            if gpu_ahb.as_ref().is_none_or(|target| target.ahb != key) {
+                            if state
+                                .gpu_ahb
+                                .as_ref()
+                                .is_none_or(|target| target.ahb != key)
+                            {
                                 match unsafe {
                                     crate::wgpu_ahb::import_ahb_buffer(
                                         &setup.device,
@@ -569,7 +624,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                     )
                                 } {
                                     Ok(buffer) => {
-                                        gpu_ahb = Some(GpuAhbTarget {
+                                        state.gpu_ahb = Some(GpuAhbTarget {
                                             ahb: key,
                                             buffer,
                                             pack: crate::wgpu_pack::PackPipeline::new(
@@ -579,15 +634,15 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                         log::info!("worker {worker}: Burn output AHB GPU pack on");
                                     }
                                     Err(e) => {
-                                        gpu_ahb_disabled = true;
-                                        gpu_ahb = None;
+                                        state.gpu_ahb_disabled = true;
+                                        state.gpu_ahb = None;
                                         log::warn!(
                                             "AHB GPU import unavailable: {e}; using the CPU output window"
                                         );
                                     }
                                 }
                             }
-                            if gpu_ahb.is_some() {
+                            if state.gpu_ahb.is_some() {
                                 match slot.begin_gpu_window() {
                                     Ok(()) => {
                                         let (binding, _) = slot.buffers();
@@ -598,7 +653,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                         log::warn!(
                                             "AHB output GPU window failed: {e}; using host copy"
                                         );
-                                        prepared = None;
+                                        state.prepared = None;
                                     }
                                 }
                             }
@@ -616,7 +671,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         Err(e) => {
                             log::warn!("AHB output CPU window failed: {e}; using host copy");
                             slot.mark_free();
-                            prepared = None;
+                            state.prepared = None;
                         }
                     }
                 } else if !gpu_ahb_used && !burn_active && mnn.is_none() {
@@ -668,14 +723,14 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             error: None,
                             data: out.data,
                             presented: false,
-                            ahb: ahb_slot.as_ref().map(|slot| slot.view()),
+                            ahb: state.ahb_slot.as_ref().map(|slot| slot.view()),
                             width: out.width,
                             height: out.height,
                             kind,
                         };
                         let ok = tx.send(done).is_ok();
                         if !ok {
-                            if let Some(slot) = ahb_slot.as_ref() {
+                            if let Some(slot) = state.ahb_slot.as_ref() {
                                 slot.mark_free();
                             }
                         }
@@ -685,7 +740,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         continue;
                     }
                     Err(e) => {
-                        if let Some(slot) = ahb_slot.as_ref() {
+                        if let Some(slot) = state.ahb_slot.as_ref() {
                             slot.mark_free();
                         }
                         let done = Done {
@@ -716,7 +771,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
 
             stage_ns = stage_t0.elapsed().as_nanos() as u64;
             let expected = PrepareParams::from(&params);
-            let staged_result = match (mnn, prepared.take()) {
+            let staged_result = match (mnn, state.prepared.take()) {
                 (Some(mnn), Some(prep)) if prep.prepare_params() == expected => {
                     Some(mnn.run_prepared(prep, &params))
                 }
@@ -755,7 +810,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         error: None,
                         data: out.data,
                         presented: false,
-                        ahb: ahb_slot
+                        ahb: state
+                            .ahb_slot
                             .as_ref()
                             .filter(|_| pixels_in_ahb)
                             .map(|s| s.view()),
@@ -768,7 +824,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         let _ = mnn.finish(pending);
                     }
                     if !ok {
-                        if let Some(slot) = ahb_slot.as_ref() {
+                        if let Some(slot) = state.ahb_slot.as_ref() {
                             slot.mark_free();
                         }
                     }
@@ -778,7 +834,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     continue;
                 }
                 Some(Err(e)) => {
-                    if let Some(slot) = ahb_slot.as_ref() {
+                    if let Some(slot) = state.ahb_slot.as_ref() {
                         slot.mark_free();
                     }
                     (
@@ -823,7 +879,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                     "surface present failed: {e}; dropping this frame"
                                                 ),
                                             }
-                                        } else if let Some(target) = gpu_ahb.as_ref() {
+                                        } else if let Some(target) = state.gpu_ahb.as_ref() {
                                             match target.pack.pack(
                                                 &setup.device,
                                                 &setup.queue,
@@ -843,7 +899,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                     }
                                 }
                                 if ahb_bound && !gpu_ahb_written {
-                                    if let Some(slot) = ahb_slot.as_ref() {
+                                    if let Some(slot) = state.ahb_slot.as_ref() {
                                         slot.mark_free();
                                     }
                                 }
@@ -892,7 +948,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // presents the AHB, so close the window now (a GPU-written AHB is
         // already unlocked and this is a no-op).
         if cpu_window_open {
-            if let Some(slot) = ahb_slot.as_ref() {
+            if let Some(slot) = state.ahb_slot.as_ref() {
                 if let Err(e) = slot.view().end_cpu_write() {
                     log::warn!("AHB unlock before present failed: {e}");
                 }
@@ -907,7 +963,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // the frame carries its handle. On an engine error nothing presents
         // it, so release it here or the next frame waits forever.
         if ahb_bound && !gpu_pixels_in_ahb {
-            if let Some(slot) = ahb_slot.as_ref() {
+            if let Some(slot) = state.ahb_slot.as_ref() {
                 slot.mark_free();
             }
         }
@@ -925,7 +981,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             data,
             presented: surface_presented,
             ahb: if gpu_pixels_in_ahb {
-                ahb_slot.as_ref().map(|slot| slot.view())
+                state.ahb_slot.as_ref().map(|slot| slot.view())
             } else {
                 None
             },
