@@ -111,7 +111,7 @@ pub(crate) struct BurnPipeline {
     gpu_input: Mutex<Option<GpuInput>>,
     /// Whether the caller staged [`Self::gpu_input`] for the next run.
     #[cfg(feature = "wgpu")]
-    gpu_input_pending: AtomicBool,
+    gpu_input_pending: std::sync::atomic::AtomicBool,
     /// Run the statistics readback only every `stats_stride`-th frame
     /// (1 = every frame, the default). The graph still computes the stats
     /// branch; only the host readback is skipped. A frame the 3A controller
