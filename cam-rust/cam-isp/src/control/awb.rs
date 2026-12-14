@@ -285,3 +285,26 @@ mod tests {
         assert_eq!(ctrl.estimated_cct, Some(3000));
     }
 }
+
+/// Last gatekeeper for model/ONNX white-balance gains: clamp to the
+/// register range [0.1, 5.0], cap B by CCT, and force the reference
+/// channel G to 1.0 — the invariants the rule-based path maintains
+/// (`IspParams.wb.g = 1.0`). Shared by the ONNX override path and the
+/// neural engines so every model-predicted WB is guarded identically.
+pub fn guard_awb_gains(gains: &[f32; 3], cct: i32) -> [f32; 3] {
+    let raw_r = gains[0].clamp(0.1, 5.0);
+    let mut raw_b = gains[2].clamp(0.1, 5.0);
+    let diff_to_center = cct as f32 - 5250.0;
+    let warm_slope = if diff_to_center < 0.0 { 0.0006 } else { 0.0003 };
+    let max_b = (1.4 + diff_to_center.abs() * warm_slope).clamp(1.4, 2.8);
+    if raw_b > max_b {
+        log::debug!(
+            "AWB: B capped from {:.2} to {:.2} (CCT={})",
+            raw_b,
+            max_b,
+            cct
+        );
+        raw_b = max_b;
+    }
+    [raw_r, 1.0, raw_b]
+}
