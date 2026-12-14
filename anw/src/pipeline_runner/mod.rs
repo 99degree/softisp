@@ -143,6 +143,21 @@ impl PipelineRunner {
         show_raw: Arc<AtomicBool>,
     ) -> Self {
         ahb_output::log_switch_state();
+        // A rebuilt pipeline starts unfrozen even if the previous one was.
+        crate::debug_capture::reset();
+        // Debug loop: arm the paired capture a fixed delay after the pipeline
+        // starts, so a relaunch produces the tensor/surface dumps without an
+        // external intent (the intent needs the activity in front to arrive).
+        if std::env::var_os("SOFTISP_CAPTURE_ON_START").is_some()
+            || std::path::Path::new("/sdcard/download/softisp-capture-on-start").exists()
+        {
+            thread::spawn(|| {
+                thread::sleep(Duration::from_secs(10));
+                crate::debug_capture::arm(1);
+                crate::debug_capture::arm_freeze();
+                log::info!("capture armed 10 s after pipeline start (freezing after it)");
+            });
+        }
         let camera = Arc::new(Mutex::new(camera));
         let handle = PipelineHandle::new(Arc::new(AtomicBool::new(false)));
         let seq = Arc::new(AtomicU64::new(0));
@@ -246,7 +261,13 @@ impl PipelineRunner {
         while let Ok(done) = self.rx.try_recv() {
             self.pending.push(done);
         }
-        self.pending.pop()
+        let done = self.pending.pop();
+        if let Some(frame) = done.as_ref() {
+            if worker::frame_dump_requested() {
+                worker::dump_presented_frame(frame);
+            }
+        }
+        done
     }
 }
 

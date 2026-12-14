@@ -467,6 +467,8 @@ The hot-loaded core is fixed for the life of the process: a newly deployed
 | `softisp-frame-dump` | One-shot dump of the presented frame to `/sdcard/download/presented_frame_WxH_KIND.bin` (delete to re-arm). |
 | `softisp-synth-input` | Replace camera pixels with the known `synth_bayer::bayer_maze` pattern, scaled to the sensor range. |
 | `softisp-burn-rectifier-off` | Bypass the neural controller prediction; the classical 3A controller drives CCM/AWB/tone. |
+| `softisp-capture-on-start` | Arm the paired capture (display tensor + presented surface) 10 s after the pipeline starts, no intent needed. |
+| `softisp-tail-downscale` | File contents `WxH` override the RGB tail downscale target (MNN engine only; the Burn models are fixed-shape). |
 | `softisp-ahb-cpu-heap` | Allocate the output AHB from the system heap (import experiment). |
 | `softisp-burn-gpu-ahb-off` | Force the Burn CPU output window even when the AHB import works. |
 
@@ -483,10 +485,27 @@ agree pixel by pixel up to 8-bit rounding.
 
 1. Use a static scene so consecutive frames are identical - the synthetic
    input is ideal: `touch /sdcard/download/softisp-synth-input`.
-2. Arm the tensor dump: `touch /sdcard/download/softisp-burn-surface-dump`
-   (and delete any old `/sdcard/download/burn_display_tensor.bin` to re-arm).
-3. Let 3A settle for a few seconds, then take a screenshot (power +
-   volume-down). It lands in `/sdcard/Pictures/Screenshots/`.
+2. Arm the capture. Either automatically, 10 s after the pipeline starts:
+
+   ```bash
+   touch /sdcard/download/softisp-capture-on-start
+   ./shim-debug.sh reload        # or am start -W -n ... after backgrounding
+   ```
+
+   or on demand, from the shim control intent (the activity must be in front):
+
+   ```bash
+   ./shim-debug.sh capture
+   ```
+
+   Both write `/sdcard/download/capture_display.bin` (the NCHW f32 display
+   tensor) and `/sdcard/download/capture_surface.bin` (the exact pixels
+   presented to the swapchain, `SSPC` + width + height + RGBA rows) from the
+   *same* frame. `softisp-burn-surface-dump` still dumps only the tensor to
+   `burn_display_tensor.bin` (delete the file to re-arm).
+3. For the compositor path (optional), take a screenshot (power +
+   volume-down) while the preview is live; it lands in
+   `/sdcard/Pictures/Screenshots/`.
 4. Read the geometry from the log:
    `grep "surface pack:" /sdcard/download/softisp-app.log | tail -1`
    - it prints `display WxH` and `rotate N`.
@@ -494,10 +513,12 @@ agree pixel by pixel up to 8-bit rounding.
 
    ```bash
    python3 scripts/screen_vs_dump.py \
-       /sdcard/download/burn_display_tensor.bin 1296 970 latest 3
+       /sdcard/download/capture_display.bin 1296 970 \
+       /sdcard/download/capture_surface.bin 3
    ```
 
-   (`latest` picks the newest screenshot; pass a path to be explicit.)
+   Pass a screenshot path instead of the surface capture to check the
+   compositor step too (`latest` picks the newest screenshot).
 
 The report prints the expected/actual channel means, the absolute-error
 percentiles and a permutation table - a channel swap shows up as a small mean

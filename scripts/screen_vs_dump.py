@@ -137,25 +137,35 @@ def main():
     sw, sh, channels, shot = read_image(shot_path)
     print(f"dump {tw}x{th} ({dump_path}), screenshot {sw}x{sh} ({shot_path}), rotate {rotate}")
 
-    # Image rect: every screenshot column/row with non-black content.
-    minx, miny, maxx, maxy = sw, sh, -1, -1
-    for y in range(sh):
-        for x in range(sw):
-            r, g, b = pixel(shot, channels, sw, x, y)
-            if r > 8 or g > 8 or b > 8:
-                minx, maxx = min(minx, x), max(maxx, x)
-                miny, maxy = min(miny, y), max(maxy, y)
-    print(f"image rect in screenshot x[{minx},{maxx}] y[{miny},{maxy}]")
-
     swapped = rotate in (1, 3)
     dst_w = th if swapped else tw
     dst_h = tw if swapped else th
-    rect_w = maxx - minx + 1
-    rect_h = maxy - miny + 1
-    scale = min(rect_w / dst_w, rect_h / dst_h)
-    off_x = minx + (rect_w - dst_w * scale) / 2
-    off_y = miny + (rect_h - dst_h * scale) / 2
-    print(f"dst {dst_w}x{dst_h} scale {scale:.4f} off ({off_x:.1f},{off_y:.1f})")
+    if shot_path.endswith(".bin"):
+        # Surface capture: it is the whole window, so the exact transform the
+        # shader used can be recomputed instead of guessed from the bars. That
+        # matters for a high-frequency image, where a fraction of a pixel
+        # flips whole samples.
+        scale = min(sw / dst_w, sh / dst_h)
+        off_x = (sw - dst_w * scale) / 2
+        off_y = (sh - dst_h * scale) / 2
+        print(f"window {sw}x{sh} (exact transform)")
+    else:
+        # Screenshot: find the image rect (non-black content) and recover the
+        # window origin from it.
+        minx, miny, maxx, maxy = sw, sh, -1, -1
+        for y in range(sh):
+            for x in range(sw):
+                r, g, b = pixel(shot, channels, sw, x, y)
+                if r > 8 or g > 8 or b > 8:
+                    minx, maxx = min(minx, x), max(maxx, x)
+                    miny, maxy = min(miny, y), max(maxy, y)
+        print(f"image rect in screenshot x[{minx},{maxx}] y[{miny},{maxy}]")
+        rect_w = maxx - minx + 1
+        rect_h = maxy - miny + 1
+        scale = min(rect_w / dst_w, rect_h / dst_h)
+        off_x = minx + (rect_w - dst_w * scale) / 2
+        off_y = miny + (rect_h - dst_h * scale) / 2
+    print(f"dst {dst_w}x{dst_h} scale {scale:.6f} off ({off_x:.3f},{off_y:.3f})")
 
     def source(dx, dy):
         """Same index math as the surface fragment shader."""
@@ -175,18 +185,28 @@ def main():
     actual_sum = [0.0, 0.0, 0.0]
     errors = []
     samples = 0
-    step = max(1, min(rect_w, rect_h) // 120)
+    step = max(1, int(min(dst_w, dst_h) * scale) // 120)
     for sy in range(int(off_y), int(off_y + dst_h * scale), step):
         for sx in range(int(off_x), int(off_x + dst_w * scale), step):
-            dx = int((sx - off_x) / scale)
-            dy = int((sy - off_y) / scale)
-            if not (0 <= dx < dst_w and 0 <= dy < dst_h):
+            # @builtin(position) is the pixel centre, and the shader blends
+            # bilinearly: mirror both here or a high-frequency image reports a
+            # huge per-pixel error despite correct means.
+            fx = (sx + 0.5 - off_x + 0.5) / scale - 0.5
+            fy = (sy + 0.5 - off_y + 0.5) / scale - 0.5
+            fx = min(max(fx, 0.0), dst_w - 1.0)
+            fy = min(max(fy, 0.0), dst_h - 1.0)
+            x0, y0 = int(fx), int(fy)
+            x1, y1 = min(x0 + 1, dst_w - 1), min(y0 + 1, dst_h - 1)
+            tx, ty = fx - x0, fy - y0
+            taps = [source(x0, y0), source(x1, y0), source(x0, y1), source(x1, y1)]
+            if any(not (0 <= s[0] < tw and 0 <= s[1] < th) for s in taps):
                 continue
-            src_x, src_y = source(dx, dy)
-            if not (0 <= src_x < tw and 0 <= src_y < th):
-                continue
-            idx = src_y * tw + src_x
-            expected = [min(max(planes[c][idx], 0.0), 1.0) * 255.0 for c in range(3)]
+            idx = [s[1] * tw + s[0] for s in taps]
+            expected = []
+            for c in range(3):
+                top = planes[c][idx[0]] * (1 - tx) + planes[c][idx[1]] * tx
+                bottom = planes[c][idx[2]] * (1 - tx) + planes[c][idx[3]] * tx
+                expected.append(min(max(top * (1 - ty) + bottom * ty, 0.0), 1.0) * 255.0)
             actual = list(pixel(shot, channels, sw, sx, sy))
             for c in range(3):
                 expected_sum[c] += expected[c]

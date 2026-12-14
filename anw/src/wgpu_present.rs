@@ -70,6 +70,46 @@ fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(x, y, 0.0, 1.0);
 }
 
+/// Destination pixel (dx, dy) in the rotated frame -> source pixel index.
+fn source_index(dx: u32, dy: u32, w: u32, h: u32, rotate: u32) -> u32 {
+    var sx = dx;
+    var sy = dy;
+    if (rotate == 1u) {
+        // transpose then H-flip: dst(y,x) = src(H-1-x, y)
+        sy = h - 1u - dx;
+        sx = dy;
+    } else if (rotate == 2u) {
+        sx = w - 1u - dx;
+        sy = h - 1u - dy;
+    } else if (rotate == 3u) {
+        // transpose then V-flip: dst(y,x) = src(x, W-1-y)
+        sy = dx;
+        sx = w - 1u - dy;
+    } else if (rotate == 4u) {
+        sx = w - 1u - dx;
+        sy = dy;
+    } else if (rotate == 5u) {
+        sx = dx;
+        sy = h - 1u - dy;
+    }
+    return sy * w + sx;
+}
+
+/// Bilinear blend of one plane at the four neighbouring source indices.
+fn plane_sample(
+    offset: u32,
+    i00: u32,
+    i10: u32,
+    i01: u32,
+    i11: u32,
+    tx: f32,
+    ty: f32,
+) -> f32 {
+    let top = mix(rgb[offset + i00], rgb[offset + i10], tx);
+    let bottom = mix(rgb[offset + i01], rgb[offset + i11], tx);
+    return mix(top, bottom, ty);
+}
+
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let black = vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -97,31 +137,26 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             1.0,
         );
     }
-    var sx = dx;
-    var sy = dy;
-    if (dims.rotate == 1u) {
-        // transpose then H-flip: dst(y,x) = src(H-1-x, y)
-        sy = h - 1u - dx;
-        sx = dy;
-    } else if (dims.rotate == 2u) {
-        sx = w - 1u - dx;
-        sy = h - 1u - dy;
-    } else if (dims.rotate == 3u) {
-        // transpose then V-flip: dst(y,x) = src(x, W-1-y)
-        sy = dx;
-        sx = w - 1u - dy;
-    } else if (dims.rotate == 4u) {
-        sx = w - 1u - dx;
-        sy = dy;
-    } else if (dims.rotate == 5u) {
-        sx = dx;
-        sy = h - 1u - dy;
-    }
-    let index = sy * w + sx;
+    // Bilinear in destination space. The rotation is a multiple of 90°, so
+    // blending before the axis permutation equals blending after it. Pixel
+    // centres map at (p + 0.5) / scale - 0.5, so an unscaled present is an
+    // exact copy and a scaled one is smooth instead of nearest-neighbour.
+    let fx = clamp((p.x + 0.5) / dims.scale - 0.5, 0.0, f32(dst_w) - 1.0);
+    let fy = clamp((p.y + 0.5) / dims.scale - 0.5, 0.0, f32(dst_h) - 1.0);
+    let x0 = u32(floor(fx));
+    let y0 = u32(floor(fy));
+    let x1 = min(x0 + 1u, dst_w - 1u);
+    let y1 = min(y0 + 1u, dst_h - 1u);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let i00 = source_index(x0, y0, w, h, dims.rotate);
+    let i10 = source_index(x1, y0, w, h, dims.rotate);
+    let i01 = source_index(x0, y1, w, h, dims.rotate);
+    let i11 = source_index(x1, y1, w, h, dims.rotate);
     let n = w * h;
-    let r = clamp(rgb[index], 0.0, 1.0);
-    let g = clamp(rgb[n + index], 0.0, 1.0);
-    let b = clamp(rgb[2u * n + index], 0.0, 1.0);
+    let r = clamp(plane_sample(0u, i00, i10, i01, i11, tx, ty), 0.0, 1.0);
+    let g = clamp(plane_sample(n, i00, i10, i01, i11, tx, ty), 0.0, 1.0);
+    let b = clamp(plane_sample(2u * n, i00, i10, i01, i11, tx, ty), 0.0, 1.0);
     return vec4<f32>(r, g, b, 1.0);
 }
 "#;
@@ -295,6 +330,12 @@ impl SurfacePresenter {
         if width == 0 || height == 0 {
             return Err("empty display frame".into());
         }
+        // Freeze mode: only the elected worker presents; the rest report the
+        // frame as presented so the caller drops it instead of falling back to
+        // another presenter that would overwrite the frozen image.
+        if crate::debug_capture::freeze_armed() && !crate::debug_capture::claim_present() {
+            return Ok(true);
+        }
         if !offset.is_multiple_of(device.limits().min_storage_buffer_offset_alignment as u64) {
             return Err(format!("display tensor offset {offset} is not aligned"));
         }
@@ -314,8 +355,42 @@ impl SurfacePresenter {
         dims.test = u32::from(test_requested());
         queue.write_buffer(&self.dims, 0, as_bytes(&dims));
 
-        // An intent-armed capture dumps the tensor and the presented pixels
-        // from this same frame; the marker-file dump stays one-shot.
+        if dims.test == 1 {
+            static VERIFIED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if VERIFIED.set(()).is_ok() {
+                self.verify_layouts(device, queue, dims, src, offset, size);
+            }
+        }
+
+        let texture = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                if configure_surface(&self.surface, device, &self.config).is_err() {
+                    crate::debug_capture::release_present();
+                    return Ok(false);
+                }
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(texture)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+                    _ => {
+                        crate::debug_capture::release_present();
+                        return Ok(false);
+                    }
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                crate::debug_capture::release_present();
+                return Ok(false);
+            }
+            status => {
+                crate::debug_capture::release_present();
+                return Err(format!("surface not ready: {status:?}"));
+            }
+        };
+        // With a swapchain image in hand, dump the display tensor and read the
+        // presented pixels back: both then describe a frame that really is
+        // shown. The marker-file dump stays one-shot.
         let capture = crate::debug_capture::take();
         if capture {
             dump_source(
@@ -342,32 +417,6 @@ impl SurfacePresenter {
                 "/sdcard/download/burn_display_tensor.bin",
             );
         }
-
-        if dims.test == 1 {
-            static VERIFIED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            if VERIFIED.set(()).is_ok() {
-                self.verify_layouts(device, queue, dims, src, offset, size);
-            }
-        }
-
-        let texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                if configure_surface(&self.surface, device, &self.config).is_err() {
-                    return Ok(false);
-                }
-                match self.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(texture)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-                    _ => return Ok(false),
-                }
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(false);
-            }
-            status => return Err(format!("surface not ready: {status:?}")),
-        };
         let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -393,8 +442,8 @@ impl SurfacePresenter {
         // poll below. `padded` is the row pitch the copy requires.
         let capture_target = if capture {
             if self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
-                let padded = (self.config.width * 4)
-                    .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+                let padded =
+                    (self.config.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
                 Some((
                     device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("surface-capture"),
@@ -467,7 +516,13 @@ impl SurfacePresenter {
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|error| format!("waiting for the surface pass: {error}"))?;
         if let Some((buffer, padded)) = capture_target {
-            write_surface_capture(&buffer, padded, self.config.width, self.config.height);
+            write_surface_capture(
+                device,
+                &buffer,
+                padded,
+                self.config.width,
+                self.config.height,
+            );
         }
         Ok(true)
     }
@@ -774,14 +829,18 @@ pub(crate) fn present(
         static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         if LOGGED.set(()).is_ok() {
             log::info!(
-                "surface pack: format {:?}, window {}x{}, display {}x{}, rotate {}, test {}",
+                "surface pack: format {:?}, window {}x{}, display {}x{}, rotate {}, test {}, copy_src {}",
                 presenter.config.format,
                 presenter.config.width,
                 presenter.config.height,
                 width,
                 height,
                 rotate,
-                u32::from(test_requested())
+                u32::from(test_requested()),
+                presenter
+                    .config
+                    .usage
+                    .contains(wgpu::TextureUsages::COPY_SRC)
             );
         }
     }
@@ -865,12 +924,21 @@ fn dump_source(
 /// Layout: `SSPC`, width u32 LE, height u32 LE, then width*height RGBA bytes.
 /// Rows are de-padded from the copy's row pitch. `scripts/screen_vs_dump.py`
 /// reads this file directly.
-fn write_surface_capture(buffer: &wgpu::Buffer, padded: u32, width: u32, height: u32) {
+fn write_surface_capture(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    padded: u32,
+    width: u32,
+    height: u32,
+) {
     let slice = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
+    // The map request itself is processed by a poll: the copy already
+    // completed, but the callback is only delivered on the next device tick.
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
     if rx.recv().ok().and_then(|result| result.ok()).is_none() {
         log::warn!("surface capture map failed");
         buffer.unmap();
