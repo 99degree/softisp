@@ -13,8 +13,10 @@ use std::collections::BTreeMap;
 
 mod ahb;
 mod ahb_format;
+mod reorder;
 use ahb::*;
 use ahb_format::*;
+use reorder::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -96,8 +98,7 @@ pub(crate) struct PipelineRunner {
     ahb_present: Arc<AtomicBool>,
     rx: Receiver<Done>,
     workers: Vec<JoinHandle<()>>,
-    next_to_present: u64,
-    pending: BTreeMap<u64, Done>,
+    pending: ReorderQueue,
 }
 
 /// State shared by both workers. Bundled so `worker_loop` stays below the
@@ -174,8 +175,7 @@ impl PipelineRunner {
             ahb_present,
             rx,
             workers,
-            next_to_present: 0,
-            pending: BTreeMap::new(),
+            pending: ReorderQueue::new(),
         }
     }
 
@@ -242,15 +242,9 @@ impl PipelineRunner {
 
     pub(crate) fn poll(&mut self) -> Option<Done> {
         while let Ok(done) = self.rx.try_recv() {
-            self.pending.insert(done.seq, done);
+            self.pending.push(done);
         }
-        match self.pending.remove(&self.next_to_present) {
-            Some(done) => {
-                self.next_to_present += 1;
-                Some(done)
-            }
-            None => None,
-        }
+        self.pending.pop()
     }
 }
 
@@ -1444,30 +1438,27 @@ mod tests {
             PipelineRunner::new(None, [make_engine(), make_engine()], config, show_raw);
         assert!(!restarted.handle().is_cancelled());
         assert!(restarted.poll().is_none());
-        restarted.pending.insert(
-            0,
-            Done {
-                seq: 0,
-                worker: 0,
-                raw: RawStats {
-                    min: 0,
-                    max: 255,
-                    mean: 127.0,
-                },
-                t_capture_ns: 0,
-                t_stage_ns: 0,
-                t_mnn_prepare_ns: 0,
-                t_mnn_inference_ns: 0,
-                t_mnn_output_ns: 0,
-                error: None,
-                data: produced.data.clone(),
-                presented: false,
-                ahb: None,
-                width: produced.width,
-                height: produced.height,
-                kind: FrameKind::Bgra,
+        restarted.pending.push(Done {
+            seq: 0,
+            worker: 0,
+            raw: RawStats {
+                min: 0,
+                max: 255,
+                mean: 127.0,
             },
-        );
+            t_capture_ns: 0,
+            t_stage_ns: 0,
+            t_mnn_prepare_ns: 0,
+            t_mnn_inference_ns: 0,
+            t_mnn_output_ns: 0,
+            error: None,
+            data: produced.data.clone(),
+            presented: false,
+            ahb: None,
+            width: produced.width,
+            height: produced.height,
+            kind: FrameKind::Bgra,
+        });
         let presented = restarted.poll().expect("fresh frame after restart");
         assert_eq!(presented.seq, 0);
         assert!(presented.data.iter().any(|byte| *byte != 0));
@@ -1524,11 +1515,11 @@ mod tests {
             kind: FrameKind::Bgra,
         };
 
-        runner.pending.insert(0, make_done(0));
-        runner.pending.insert(1, make_done(1));
+        runner.pending.push(make_done(0));
+        runner.pending.push(make_done(1));
         assert_eq!(runner.pending_len(), 2);
         for seq in 0..100 {
-            runner.pending.insert(seq + 2, make_done(seq + 2));
+            runner.pending.push(make_done(seq + 2));
             let presented = runner.poll().expect("in-order frame");
             assert_eq!(presented.seq, seq);
             assert!(
