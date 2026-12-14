@@ -4,6 +4,7 @@
 //! construction logic. Each ``PipelineProfile`` can build its block chain
 //! via the methods here.
 
+mod core;
 mod display;
 mod head;
 mod post;
@@ -98,204 +99,14 @@ impl PipelineProfile {
             return blocks;
         }
 
-        // The fused head subtracts the black level itself, on the packed
-        // samples before the quad split — which is where it belongs. Emitting
-        // the BLC blocks as well would subtract it twice.
-        let head_did_blc = self
-            .fuse_stages
-            .allows(self.opset_mode, self.fuse_stages.unpack_blc_normal_cfa);
-        if head_did_blc {
-            info!("  blc: fused into the head (isp.unpack_blc_normal_cfa)");
-        } else {
-            if self.use_bad_pixel {
-                blocks.push(Box::new(BlcBlock::with_instance("dpc")));
-            }
-            blocks.push(Box::new(BlcBlock::new()));
-        }
-
-        // Tap point: the stats blocks read `aux_hook_src/out`, so this identity
-        // must survive elision or the stats branches lose their source.
-        blocks.push(Box::new(
-            crate::blocks::IdentityBlock::new("aux_hook_src").with_tap("aux_hook_src/out"),
-        ));
-
-        let pipeline_factor = if self.pipeline_downscale_target > 0 {
-            let tw = target_width as f32;
-            let target = self.pipeline_downscale_target as f32;
-            if tw > target {
-                Some(target / tw)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(factor) = pipeline_factor {
-            info!(
-                "Pipeline downscale: width={} → {} (factor={:.3})",
-                target_width,
-                (target_width as f32 * factor) as u32,
-                factor
-            );
-            let down_w = (target_width as f64 * factor as f64).round() as i64;
-            let down_h = (target_width as f64 * factor as f64 / 1.5).round() as i64;
-            blocks.push(Box::new(
-                AdaptiveDownscaleBlock::new(down_w.max(1), down_h.max(1), 0, "edge", "pad")
-                    .with_margin(self.eis_margin),
-            ));
-            blocks.push(Box::new(crate::blocks::IdentityBlock::new("aux_hook_ds")));
-        }
-
-        if self.use_lsc {
-            // Lens shading is a radial gain on the raw quad, applied here —
-            // before demosaic, so the four Bayer sites each get corrected at
-            // their own position rather than after they have been mixed.
-            //
-            // The gain map is a runtime graph input (the engine fills it at the
-            // frame's geometry), which is why this is the vignetting block with
-            // a 4-plane map and not a CCM: the previous 4x4 identity Conv here
-            // was a placeholder that did nothing.
-            info!("  lsc: VignettingBlock (4-plane, post-CFA)");
-            blocks.push(Box::new(
-                // The post-CFA quad is the demosaiced geometry: half the
-                // sensor in each axis.
-                crate::blocks::VignettingBlock::new(
-                    (target_width / 2).max(1),
-                    (sensor_height / 2).max(1),
-                    self.lsc_strength,
-                )
-                .with_instance("lsc")
-                .with_channels(4),
-            ));
-        } else {
-            info!("  lsc: IDENTITY");
-            blocks.push(Box::new(crate::blocks::IdentityBlock::new("lsc")));
-        }
-
-        // The fused demosaic+CCM op already multiplies the CFA quad by a 3x4
-        // matrix, so per-plane WB is a scale on that matrix's columns. Whenever
-        // that op is present, do not emit a separate BayerWbBlock: the engine
-        // folds the controller gains into `DEMOSAICCCMBLOCK/W` instead.
-        // `wb_into_demosaic` is kept for compatibility but is not what decides
-        // block presence — a fused chain without the allow bit must still be
-        // able to apply WB.
-        let demosaic_ccm_enabled = self
-            .fuse_stages
-            .allows(self.opset_mode, self.fuse_stages.demosaic_ccm);
-        if demosaic_ccm_enabled {
-            info!("  white balance: folded into isp.demosaic_ccm weights");
-        } else {
-            blocks.push(Box::new(BayerWbBlock::new()));
-        }
-
-        // Demosaic and CCM are one fused op or two primitive ones — never a mix.
-        // `isp.demosaic_ccm` applies `CCM x demosaic` weights, so leaving a
-        // separate CcmBlock behind would apply the colour matrix twice.
-        if demosaic_ccm_enabled {
-            info!("  demosaic+ccm: DemosaicCcmBlock (fused isp.demosaic_ccm)");
-            // UnpackCfaBlock halves both edges, so its output is H/2 × W/2.
-            // DemosaicCcmBlock does 4→3 channels at the SAME spatial resolution.
-            let cfa_h = (concrete_h / 2).max(1);
-            let cfa_w = (full_w / 2).max(1);
-            blocks.push(Box::new(
-                DemosaicCcmBlock::new(bayer_pattern)
-                    .with_concrete_dims(cfa_h, cfa_w)
-                    .with_opset_mode(BlockOpsetMode::MnnIspMin),
-            ));
-        } else {
-            // UnpackCfaBlock (or CfaBlockPacked/CfaBlock) halves both edges.
-            // DemosaicBlock does 4→3 channels at the SAME spatial resolution.
-            let cfa_h = (concrete_h / 2).max(1);
-            let cfa_w = (full_w / 2).max(1);
-            blocks.push(Box::new(
-                DemosaicBlock::new(bayer_pattern).with_concrete_dims(cfa_h, cfa_w),
-            ));
-            // Unique instance names: multiple CcmBlocks share the default
-            // "CcmBlock/applied|frame" tensors, which alias in the ONNX→MNN
-            // converter and silently drop the demosaic chain.
-            //
-            // CCM can emit a fused `isp.ccm` instead of Conv(1x1) + Clip, but
-            // only while its bias is zero — `isp_ccm.comp` has coefficients for
-            // the matrix and none for an offset.
-            let ccm_mode = if self
-                .fuse_stages
-                .allows(self.opset_mode, self.fuse_stages.ccm)
-            {
-                BlockOpsetMode::MnnIspMin
-            } else {
-                BlockOpsetMode::Primitive
-            };
-            blocks.push(Box::new(
-                CcmBlock::with_instance("ccm").with_opset_mode(ccm_mode),
-            ));
-        }
-
-        // Post-CCM downscale: everything from here on is RGB at 3+ channels,
-        // so this is the last point where shrinking the frame is cheap. Bayer
-        // stages above run on mosaics; tone/EE/bilateral/sharpen/display below
-        // all pay per RGB pixel, and the display tensor is the largest
-        // allocation in the graph.
-        //
-        // `tail_*` is the geometry every block below this point sees, so the
-        // ones that declare concrete dims (vignetting gain map, display
-        // output) have to be told the reduced size rather than the sensor's.
-        // Demosaic halves both edges: a 2592x1940 Bayer frame becomes
-        // 1296x970 RGB (the CFA conv is a 2x2 stride-2 extract). Everything
-        // below this point therefore lives in *RGB* coordinates, half the
-        // sensor's, and `post_ccm_downscale` is expressed in those too.
-        let rgb_w = (target_width / 2).max(1);
-        let rgb_h = ((concrete_h as u32) / 2).max(1);
-        // LITE declares its RGB working size with an explicit downscale stage
-        // instead of leaving it implicit in the packed-CFA stride (ROADMAP:
-        // "LITE explicit downscale block"). The reduction is the same one the
-        // CFA/demosaic pair already performs; the block makes the geometry a
-        // property of the chain rather than an artifact of two blocks' strides.
-        let declare_working_size =
-            self.declares_rgb_working_size() && self.post_ccm_downscale == (0, 0);
-        let (ds_w, ds_h) = if declare_working_size {
-            (rgb_w, rgb_h)
-        } else {
-            self.post_ccm_downscale
-        };
-        let (tail_w, tail_h) = if ds_w > 0 && ds_h > 0 && (ds_w != rgb_w || declare_working_size) {
-            info!("  post-CCM downscale: {rgb_w}x{rgb_h} -> {ds_w}x{ds_h}");
-
-            // Fused: one `isp.downscale` dispatch instead of a `Resize` node.
-            //
-            // The shader does bilinear + aspect-fit + letterbox, which is what
-            // this stage wants. `AdaptiveDownscaleBlock` also offers `crop` and
-            // an EIS margin, and the shader understands neither — so those
-            // configurations keep the primitive form rather than quietly
-            // changing the geometry.
-            let fused = self
-                .fuse_stages
-                .allows(self.opset_mode, self.fuse_stages.tail_downscale);
-            if fused || declare_working_size {
-                // `declare_working_size` uses the primitive form: LITE runs
-                // opset 0, and the point is a declared `Resize`, not the fused
-                // shader.
-                let mut ds = RgbDownscaleBlock::new(ds_w as i64, ds_h as i64)
-                    .with_concrete_dims(rgb_h as i64, rgb_w as i64);
-                if !fused {
-                    ds = ds.with_opset_mode(BlockOpsetMode::Primitive);
-                }
-                blocks.push(Box::new(ds));
-                (ds_w, ds_h)
-            } else {
-                let ds = AdaptiveDownscaleBlock::new(ds_w as i64, ds_h as i64, 0, "edge", "fit")
-                    .with_concrete_dims(rgb_h as i64, rgb_w as i64);
-                // Use the block's *own* idea of its output size, not the
-                // requested target: MNN derives the Resize extent as
-                // `scale * input` in float, so an inexact ratio lands a pixel or
-                // two away and every downstream shape check would disagree with
-                // the tensor.
-                let (tail_h_i, tail_w_i) = ds.out_dims();
-                blocks.push(Box::new(ds));
-                (tail_w_i as u32, tail_h_i as u32)
-            }
-        } else {
-            (rgb_w, rgb_h)
-        };
+        let (tail_w, tail_h) = self.push_core_stages(
+            &mut blocks,
+            full_w,
+            concrete_h,
+            bayer_pattern,
+            target_width,
+            sensor_height,
+        );
 
         self.push_tone_stage(&mut blocks);
 
