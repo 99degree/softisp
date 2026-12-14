@@ -289,45 +289,48 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             break;
         }
 
-        let frame: RawFrame = match captured {
-            Ok(Some(frame)) => {
-                state.frames_captured += 1;
-                if state.frames_captured == 1 || state.frames_captured.is_multiple_of(100) {
-                    log::info!(
-                        "worker {worker}: captured frame {} ({}x{})",
-                        state.frames_captured,
-                        frame.width,
-                        frame.height
-                    );
+        let frame: RawFrame = with_synth_input(
+            match captured {
+                Ok(Some(frame)) => {
+                    state.frames_captured += 1;
+                    if state.frames_captured == 1 || state.frames_captured.is_multiple_of(100) {
+                        log::info!(
+                            "worker {worker}: captured frame {} ({}x{})",
+                            state.frames_captured,
+                            frame.width,
+                            frame.height
+                        );
+                    }
+                    frame
                 }
-                frame
-            }
-            Ok(None) => {
-                state.empty_polls += 1;
-                if state.empty_polls.is_multiple_of(1000) {
-                    log::info!("worker {worker}: {} polls with no frame", state.empty_polls);
+                Ok(None) => {
+                    state.empty_polls += 1;
+                    if state.empty_polls.is_multiple_of(1000) {
+                        log::info!("worker {worker}: {} polls with no frame", state.empty_polls);
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
                 }
-                if stop.load(Ordering::Acquire) {
-                    break;
+                Err(e) => {
+                    state.capture_errors += 1;
+                    if state.capture_errors <= 3 || state.capture_errors.is_multiple_of(1000) {
+                        log::warn!(
+                            "worker {worker}: next_frame error x{}: {e}",
+                            state.capture_errors
+                        );
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
                 }
-                thread::sleep(Duration::from_millis(2));
-                continue;
-            }
-            Err(e) => {
-                state.capture_errors += 1;
-                if state.capture_errors <= 3 || state.capture_errors.is_multiple_of(1000) {
-                    log::warn!(
-                        "worker {worker}: next_frame error x{}: {e}",
-                        state.capture_errors
-                    );
-                }
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-        };
+            },
+            &config,
+        );
         state.geometry = Some((frame.width, frame.height));
         // The three worker phases must be exclusive or the log's "frame took"
         // sums the same milliseconds two or three times: capture used to
@@ -376,6 +379,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // `PipelineRunner::poll()` forever at that missing sequence.
         let s = seq.fetch_add(1, Ordering::SeqCst);
         let raw = raw_stats(&frame.data);
+        if raw_dump_requested() {
+            dump_raw_frame(&frame);
+        }
 
         let stage_t0 = Instant::now();
         // On dma_buf-capable drivers the camera AHB fd is imported straight
