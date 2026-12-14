@@ -27,20 +27,41 @@ enum PendingWrite {
 }
 type Pending = HashMap<String, PendingWrite>;
 
-fn write_f32(pending: &mut Pending, name: &str, val: f32) {
-    pending.insert(name.to_owned(), PendingWrite::Scalar(val));
+/// Queues tensor writes by name and owns the reusable upload buffers.
+///
+/// Every family writer takes `&mut TensorBinder`, so a write never has to
+/// thread `pending` and `cache` through by hand. Uploading happens once in
+/// [`TensorBinder::flush`] after all families have queued their values.
+struct TensorBinder<'a> {
+    pending: Pending,
+    cache: &'a mut UploadCache,
 }
 
-fn write_f32_array(pending: &mut Pending, cache: &mut UploadCache, name: &str, vals: &[f32]) {
-    let mut buf = cache.take_f32(name, vals.len());
-    buf.extend_from_slice(vals);
-    pending.insert(name.to_owned(), PendingWrite::Array(buf));
-}
+impl<'a> TensorBinder<'a> {
+    fn new(cache: &'a mut UploadCache) -> Self {
+        Self {
+            pending: HashMap::new(),
+            cache,
+        }
+    }
 
-fn write_raw(pending: &mut Pending, cache: &mut UploadCache, name: &str, data: &[u8]) {
-    let mut buf = cache.take_raw(name, data.len());
-    buf.extend_from_slice(data);
-    pending.insert(name.to_owned(), PendingWrite::Raw(buf));
+    fn write_f32(&mut self, name: &str, val: f32) {
+        self.pending
+            .insert(name.to_owned(), PendingWrite::Scalar(val));
+    }
+
+    fn write_array(&mut self, name: &str, vals: &[f32]) {
+        let mut buf = self.cache.take_f32(name, vals.len());
+        buf.extend_from_slice(vals);
+        self.pending
+            .insert(name.to_owned(), PendingWrite::Array(buf));
+    }
+
+    fn write_raw(&mut self, name: &str, data: &[u8]) {
+        let mut buf = self.cache.take_raw(name, data.len());
+        buf.extend_from_slice(data);
+        self.pending.insert(name.to_owned(), PendingWrite::Raw(buf));
+    }
 }
 
 // Colour-critical tensors only: one compact line per frame keeps the
@@ -88,7 +109,7 @@ impl MnnEngine {
         blc_values: Option<&[f32; 4]>,
         exposure_gain: f32,
     ) {
-        let mut pending: Pending = HashMap::new();
+        let mut binder = TensorBinder::new(cache);
 
         // ── Block-provided defaults (formerly baked Const initializers) ──
         // Queue raw tensor bytes from each block's `extra_input_defaults()`.
@@ -111,10 +132,10 @@ impl MnnEngine {
                             .to_vec()
                     })
                     .collect();
-                write_raw(&mut pending, cache, name, &scaled);
+                binder.write_raw(name, &scaled);
                 continue;
             }
-            write_raw(&mut pending, cache, name, data);
+            binder.write_raw(name, data);
         }
         drop(defaults);
 
@@ -205,7 +226,7 @@ impl MnnEngine {
                 }
             }
             for name in tensor_names::DEMOSAIC_CCM_W_ALIASES {
-                write_f32_array(&mut pending, cache, name, &fused);
+                binder.write_array(name, &fused);
             }
             // DEMOSAICCCMBLOCK/B [3] — CCM bias, plus tone brightness when the
             // tone stage is not there to add it itself.
@@ -215,7 +236,7 @@ impl MnnEngine {
                 [tone.brightness; 3]
             };
             for name in tensor_names::DEMOSAIC_CCM_B_ALIASES {
-                write_f32_array(&mut pending, cache, name, &demosaic_bias);
+                binder.write_array(name, &demosaic_bias);
             }
             CCM_PROBE.report(|| {
                 info!(
@@ -278,8 +299,8 @@ impl MnnEngine {
         .collect::<Vec<f32>>()
         .try_into()
         .unwrap_or([0.0; 27]);
-        write_f32_array(&mut pending, cache, "EeBlock/kernel_ee", &ee_kernel);
-        write_f32_array(&mut pending, cache, "EeBlock/bias_ee", &[0.0f32; 3]);
+        binder.write_array("EeBlock/kernel_ee", &ee_kernel);
+        binder.write_array("EeBlock/bias_ee", &[0.0f32; 3]);
 
         // The fused RAW heads — `isp.unpack_blc_normal_cfa` (packed INT32),
         // `isp.unpack16_blc_normal_cfa` (INT16), `isp.unpack32_blc_normal_cfa`
@@ -314,14 +335,8 @@ impl MnnEngine {
             // int, not four bytes of float bits. Uploading `2.0f` put 0x40000000
             // in the buffer, which matches none of the four phases and fell
             // through to the BGGR `else`, rotating every plane.
-            write_raw(
-                &mut pending,
-                cache,
-                &format!("{ns}/bayer_pattern"),
-                &bayer_pattern.to_le_bytes(),
-            );
-            write_f32(
-                &mut pending,
+            binder.write_raw(&format!("{ns}/bayer_pattern"), &bayer_pattern.to_le_bytes());
+            binder.write_f32(
                 &format!("{ns}/max_val"),
                 if input_scale > 1.0 {
                     input_scale
@@ -337,7 +352,7 @@ impl MnnEngine {
         // so the value reaches whatever namespace the profile's head declares.
         if let Some(blc) = blc_values {
             for name in crate::tensor_names::BLC_VALS_ALIASES {
-                write_f32_array(&mut pending, cache, name, blc);
+                binder.write_array(name, blc);
             }
         }
 
@@ -351,32 +366,28 @@ impl MnnEngine {
                 1.0
             };
             for name in crate::tensor_names::TONE_INV_GAMMA_ALIASES {
-                write_f32(&mut pending, name, inv_gamma);
+                binder.write_f32(name, inv_gamma);
             }
             for name in crate::tensor_names::TONE_CONTRAST_ALIASES {
-                write_f32(&mut pending, name, isp.tone.contrast);
+                binder.write_f32(name, isp.tone.contrast);
             }
             for name in crate::tensor_names::TONE_BRIGHTNESS_ALIASES {
-                write_f32(&mut pending, name, isp.tone.brightness);
+                binder.write_f32(name, isp.tone.brightness);
             }
             for name in crate::tensor_names::TONE_EXPOSURE_ALIASES {
-                write_f32(&mut pending, name, 1.0);
+                binder.write_f32(name, 1.0);
             }
             // White level — sensor full-well value for normalization.
             for name in crate::tensor_names::ISP_WHITE_LEVEL_ALIASES {
-                write_f32(&mut pending, name, white_level.max(1.0));
+                binder.write_f32(name, white_level.max(1.0));
             }
             // Clip bounds — shared across BlcBlock/ToneBlock/AutoContrastBlock/
             // DisplayBlock.
             for name in crate::tensor_names::CLIP_ZERO_ALIASES {
-                write_f32(&mut pending, name, 0.0);
+                binder.write_f32(name, 0.0);
             }
             for name in crate::tensor_names::CLIP_ONE_ALIASES {
-                write_f32(
-                    &mut pending,
-                    name,
-                    if input_scale != 1.0 { input_scale } else { 1.0 },
-                );
+                binder.write_f32(name, if input_scale != 1.0 { input_scale } else { 1.0 });
             }
         }
         // BAYERWBBLOCK/BAYER_GAINS [1,4,1,1] — white balance per-channel gains.
@@ -385,7 +396,7 @@ impl MnnEngine {
         // gains are folded into whichever demosaic/CCM tensor exists instead,
         // so 3A feedback still reaches the picture.
         for name in tensor_names::BAYER_WB_GAINS_ALIASES {
-            write_f32_array(&mut pending, cache, name, &wb_gains);
+            binder.write_array(name, &wb_gains);
         }
         // DemosaicBlock/w + b [3,4,1,1]/[3] — production demosaic conv weights
         // (depend on the sensor Bayer pattern). When WB has no block of its own
@@ -400,8 +411,8 @@ impl MnnEngine {
                 }
             }
         }
-        write_f32_array(&mut pending, cache, "DemosaicBlock/w", &demo_wb);
-        write_f32_array(&mut pending, cache, "DemosaicBlock/b", &[0.0f32; 3]);
+        binder.write_array("DemosaicBlock/w", &demo_wb);
+        binder.write_array("DemosaicBlock/b", &[0.0f32; 3]);
         // CCMBLOCK/CCM_MATRIX [3,3]. Last-resort fold: only when neither
         // demosaic sink exists. Each output colour's rows from the demosaic
         // table touch same-colour sites, so their weighted WB gain is the right
@@ -424,7 +435,7 @@ impl MnnEngine {
             }
         }
         for name in tensor_names::ccm_matrix_aliases("ccm") {
-            write_f32_array(&mut pending, cache, &name, &ccm_mat);
+            binder.write_array(&name, &ccm_mat);
         }
         // ToneBlock/contrast, ToneBlock/brightness, ToneBlock/inv_gamma and
         // white level / clip bounds are now written via canonical-first aliases
@@ -441,9 +452,9 @@ impl MnnEngine {
                 let points: [f32; 7] = [
                     curve[0], curve[1], curve[2], curve[3], curve[4], curve[5], curve[6],
                 ];
-                write_f32(&mut pending, "ToneLutBlock/y0", points[0]);
+                binder.write_f32("ToneLutBlock/y0", points[0]);
                 for (i, slope) in crate::blocks::tone_curve_slopes(&points).iter().enumerate() {
-                    write_f32(&mut pending, &format!("ToneLutBlock/s{}", i), *slope);
+                    binder.write_f32(&format!("ToneLutBlock/s{}", i), *slope);
                 }
             }
         }
@@ -452,17 +463,17 @@ impl MnnEngine {
         // stage always ran at 1.0 and the controller's tuning never reached the
         // picture.
         let sat = tone.saturation.clamp(0.0, 2.0);
-        write_f32_array(&mut pending, cache, "saturation/scale", &[sat; 3]);
+        binder.write_array("saturation/scale", &[sat; 3]);
         // ToneBlock/exposure [1] — AE gain, applied before contrast/brightness.
-        write_f32(&mut pending, "ToneBlock/exposure", exposure_gain.max(0.05));
+        binder.write_f32("ToneBlock/exposure", exposure_gain.max(0.05));
         // Sharpen/strength [1] — sharpening strength
-        write_f32(&mut pending, "Sharpen/strength", 1.0);
+        binder.write_f32("Sharpen/strength", 1.0);
         // LdciBlock/strength [1] — local contrast strength
-        write_f32(&mut pending, "LdciBlock/strength", 1.0);
+        binder.write_f32("LdciBlock/strength", 1.0);
         // FcsBlock/gain [3] — per-channel gain (default: identity)
-        write_f32_array(&mut pending, cache, "FcsBlock/gain", &[1.0f32; 3]);
+        binder.write_array("FcsBlock/gain", &[1.0f32; 3]);
         // FcsBlock/bias [3] — per-channel bias (default: zero)
-        write_f32_array(&mut pending, cache, "FcsBlock/bias", &[0.0f32; 3]);
+        binder.write_array("FcsBlock/bias", &[0.0f32; 3]);
         // NormalizeBlock/max_val [1] — the divisor that maps sensor counts to
         // [0,1].
         //
@@ -479,31 +490,31 @@ impl MnnEngine {
         } else {
             white_level
         };
-        write_f32(&mut pending, "NormalizeBlock/max_val", divisor.max(1.0));
+        binder.write_f32("NormalizeBlock/max_val", divisor.max(1.0));
         // GammaBlock / AutoContrastBlock / DisplayBlock — always write
         // defaults so pure-input tensors are never left uninitialized when
         // no isp_params are supplied; the isp_params branch below overrides.
-        write_f32(&mut pending, "Gamma/inv_gamma", 1.0 / 2.2);
-        write_f32(&mut pending, "Gamma/min", 0.0);
-        write_f32(&mut pending, "Gamma/max", 1.0);
-        write_f32(&mut pending, "Gamma/lift", 0.0);
-        write_f32(&mut pending, "Gamma/norm", 1.0);
-        write_f32(&mut pending, "AutoContrast/lift", 0.0);
-        write_f32(&mut pending, "AutoContrast/half", 0.5);
-        write_f32(&mut pending, "AutoContrast/contrast_w", 1.0);
-        write_f32(&mut pending, "AutoContrast/zero", 0.0);
-        write_f32(&mut pending, "AutoContrast/one", 1.0);
-        write_f32(&mut pending, "DisplayBlock/scale", 1.0);
-        write_f32(&mut pending, "DisplayBlock/gamma_exp", 1.0);
+        binder.write_f32("Gamma/inv_gamma", 1.0 / 2.2);
+        binder.write_f32("Gamma/min", 0.0);
+        binder.write_f32("Gamma/max", 1.0);
+        binder.write_f32("Gamma/lift", 0.0);
+        binder.write_f32("Gamma/norm", 1.0);
+        binder.write_f32("AutoContrast/lift", 0.0);
+        binder.write_f32("AutoContrast/half", 0.5);
+        binder.write_f32("AutoContrast/contrast_w", 1.0);
+        binder.write_f32("AutoContrast/zero", 0.0);
+        binder.write_f32("AutoContrast/one", 1.0);
+        binder.write_f32("DisplayBlock/scale", 1.0);
+        binder.write_f32("DisplayBlock/gamma_exp", 1.0);
         // The packed `isp.display_*` shaders read gamma from the const buffer,
         // which VulkanFuse fills from this tensor and inverts
         // (`pow(v, 1/gamma)`). It is a declared graph input with no
         // initializer, so an unwritten value is whatever the session
         // allocated — zero on the device, where `pow(v, 1e6)` collapses every
         // pixel to opaque black.
-        write_f32(&mut pending, "DisplayBlock/gamma", Self::DISPLAY_GAMMA);
-        write_f32(&mut pending, "DisplayBlock/zero", 0.0);
-        write_f32(&mut pending, "DisplayBlock/one", input_scale);
+        binder.write_f32("DisplayBlock/gamma", Self::DISPLAY_GAMMA);
+        binder.write_f32("DisplayBlock/zero", 0.0);
+        binder.write_f32("DisplayBlock/one", input_scale);
         // ── The whole-pipeline op's own coefficients ──
         //
         // `isp.pipeline` has no ONNX attributes to carry these: VulkanFuse is
@@ -522,48 +533,27 @@ impl MnnEngine {
             //
             // White level: the shader divides by it, and it is also the scale a
             // black level or a bad-pixel threshold means something against.
-            write_f32(&mut pending, "isp_pipeline/white", white_level.max(1.0));
+            binder.write_f32("isp_pipeline/white", white_level.max(1.0));
             // Bayer gains per plane, in the plane order the phase table uses.
             if let Some(g) = bayer {
-                write_f32_array(&mut pending, cache, "isp_pipeline/wb", g);
+                binder.write_array("isp_pipeline/wb", g);
             }
             if let Some(m) = ccm {
-                write_f32_array(&mut pending, cache, "isp_pipeline/ccm", m);
+                binder.write_array("isp_pipeline/ccm", m);
             }
             // The shader calls binding 9 `TONE_CURVE/GAMMA_RECIP` and uses it
             // directly as the pow exponent (`pow(v, gamma_recip)`). Despite the
             // tensor being named `/gamma`, it must carry 1/γ — the same
             // reciprocal `Gamma/inv_gamma` carries. Passing γ here inverts the
             // display curve and darkens every frame.
-            write_f32(
-                &mut pending,
-                "isp_pipeline/gamma",
-                1.0 / tone.gamma.max(1e-4),
-            );
-            write_f32(
-                &mut pending,
-                "isp_pipeline/lift",
-                tone.shadow_lift.clamp(0.0, 1.0),
-            );
-            write_f32(
-                &mut pending,
-                "isp_pipeline/pattern",
-                bayer_pattern.clamp(0, 3) as f32,
-            );
-            write_f32_array(
-                &mut pending,
-                cache,
-                "isp_pipeline/sat",
-                &[tone.saturation.clamp(0.0, 2.0)],
-            );
+            binder.write_f32("isp_pipeline/gamma", 1.0 / tone.gamma.max(1e-4));
+            binder.write_f32("isp_pipeline/lift", tone.shadow_lift.clamp(0.0, 1.0));
+            binder.write_f32("isp_pipeline/pattern", bayer_pattern.clamp(0, 3) as f32);
+            binder.write_array("isp_pipeline/sat", &[tone.saturation.clamp(0.0, 2.0)]);
             // A bad pixel is one further from its 3x3 median than this, in raw
             // counts — scaled off the white level so a 10-bit and a 12-bit sensor
             // get the same *relative* threshold.
-            write_f32(
-                &mut pending,
-                "isp_pipeline/dpc",
-                white_level.max(1.0) * 0.02,
-            );
+            binder.write_f32("isp_pipeline/dpc", white_level.max(1.0) * 0.02);
         }
 
         // Clip bounds shared across BlcBlock/ToneBlock/AutoContrastBlock/
@@ -573,7 +563,7 @@ impl MnnEngine {
         if input_scale != 1.0 {
             let one = input_scale;
             for name in crate::tensor_names::CLIP_ONE_ALIASES {
-                write_f32(&mut pending, name, one);
+                binder.write_f32(name, one);
             }
             for ns in [
                 "BayerWbBlock",
@@ -581,11 +571,11 @@ impl MnnEngine {
                 "SaturationBlock",
                 "BlcBlock_dpc",
             ] {
-                write_f32(&mut pending, &format!("{ns}/one"), one);
+                binder.write_f32(&format!("{ns}/one"), one);
             }
         } else {
             for name in crate::tensor_names::CLIP_ONE_ALIASES {
-                write_f32(&mut pending, name, 1.0);
+                binder.write_f32(name, 1.0);
             }
             for ns in [
                 "BayerWbBlock",
@@ -593,11 +583,11 @@ impl MnnEngine {
                 "SaturationBlock",
                 "BlcBlock_dpc",
             ] {
-                write_f32(&mut pending, &format!("{ns}/one"), 1.0);
+                binder.write_f32(&format!("{ns}/one"), 1.0);
             }
         }
         for name in crate::tensor_names::CLIP_ZERO_ALIASES {
-            write_f32(&mut pending, name, 0.0);
+            binder.write_f32(name, 0.0);
         }
         for ns in [
             "BayerWbBlock",
@@ -605,7 +595,7 @@ impl MnnEngine {
             "SaturationBlock",
             "BlcBlock_dpc",
         ] {
-            write_f32(&mut pending, &format!("{ns}/zero"), 0.0);
+            binder.write_f32(&format!("{ns}/zero"), 0.0);
         }
         // GammaBlock — inv_gamma, min, max, lift, norm; AutoContrastBlock;
         // DisplayBlock — clip bounds and white level. These all overlap the
@@ -619,47 +609,33 @@ impl MnnEngine {
                 1.0
             };
             for name in crate::tensor_names::TONE_INV_GAMMA_ALIASES {
-                write_f32(&mut pending, name, inv_gamma);
+                binder.write_f32(name, inv_gamma);
             }
-            write_f32(&mut pending, "Gamma/min", isp.tone.black_crush);
-            write_f32(&mut pending, "Gamma/max", isp.tone.white_clip);
-            write_f32(&mut pending, "Gamma/lift", isp.tone.black_crush);
-            write_f32(&mut pending, "Gamma/norm", 1.0);
+            binder.write_f32("Gamma/min", isp.tone.black_crush);
+            binder.write_f32("Gamma/max", isp.tone.white_clip);
+            binder.write_f32("Gamma/lift", isp.tone.black_crush);
+            binder.write_f32("Gamma/norm", 1.0);
             // AutoContrastBlock — lift, half, contrast_w
-            write_f32(&mut pending, "AutoContrast/lift", isp.tone.black_crush);
-            write_f32(&mut pending, "AutoContrast/half", 0.5);
+            binder.write_f32("AutoContrast/lift", isp.tone.black_crush);
+            binder.write_f32("AutoContrast/half", 0.5);
             for name in crate::tensor_names::TONE_CONTRAST_ALIASES {
-                write_f32(&mut pending, name, isp.tone.contrast);
+                binder.write_f32(name, isp.tone.contrast);
             }
             // SaturationBlock/scale [3] — from saturation.factor
-            write_f32_array(
-                &mut pending,
-                cache,
-                "saturation/scale",
-                &[isp.saturation.factor; 3],
-            );
+            binder.write_array("saturation/scale", &[isp.saturation.factor; 3]);
             // Sharpen/strength [1] — from sharpen.amount
-            write_f32(&mut pending, "Sharpen/strength", isp.sharpen.amount);
+            binder.write_f32("Sharpen/strength", isp.sharpen.amount);
             // LdciBlock/strength [1] — local contrast strength
-            write_f32(
-                &mut pending,
-                "LdciBlock/strength",
-                isp.sharpen.radius.max(0.1),
-            );
+            binder.write_f32("LdciBlock/strength", isp.sharpen.radius.max(0.1));
             // FcsBlock/gain [3] — per-channel gain from CCM diagonal
             let fcs_gain = if let Some(ccm) = ccm {
                 [ccm[0], ccm[4], ccm[8]]
             } else {
                 [1.0f32; 3]
             };
-            write_f32_array(&mut pending, cache, "FcsBlock/gain", &fcs_gain);
+            binder.write_array("FcsBlock/gain", &fcs_gain);
             // FcsBlock/bias [3] — per-channel bias
-            write_f32_array(
-                &mut pending,
-                cache,
-                "FcsBlock/bias",
-                &[isp.tone.brightness; 3],
-            );
+            binder.write_array("FcsBlock/bias", &[isp.tone.brightness; 3]);
             // NormalizeBlock/max_val [1] — the sensor's white level, same
             // value as the default path above. Deriving it from `blc.r` was
             // wrong: black level and white level are unrelated quantities.
@@ -669,7 +645,7 @@ impl MnnEngine {
                 white_level
             };
             for name in crate::tensor_names::ISP_WHITE_LEVEL_ALIASES {
-                write_f32(&mut pending, name, divisor.max(1.0));
+                binder.write_f32(name, divisor.max(1.0));
             }
         }
 
@@ -678,22 +654,19 @@ impl MnnEngine {
         // MNN from DCE-ing the ISP graph. The engine writes the actual
         // per-frame data here.
         if let Some(grid) = warp_grid {
-            write_f32_array(&mut pending, cache, "WarpGrid/grid", grid);
+            binder.write_array("WarpGrid/grid", grid);
         }
         if let Some(lut) = warp_shading {
-            write_f32_array(&mut pending, cache, "WarpGrid/shading_lut", lut);
+            binder.write_array("WarpGrid/shading_lut", lut);
         }
 
-        self.flush_pending(pending, pool, cache);
+        binder.flush(pool, self);
     }
+}
 
+impl TensorBinder<'_> {
     /// Upload every queued tensor once and report the names the session lacks.
-    fn flush_pending(
-        &self,
-        pending: Pending,
-        pool: &[(String, crate::mnn_sys::MnnTensorSafe)],
-        cache: &mut UploadCache,
-    ) {
+    fn flush(self, pool: &[(String, crate::mnn_sys::MnnTensorSafe)], engine: &MnnEngine) {
         // One upload per tensor, using the value that won. A fused/converted
         // graph legitimately lacks many primitive-sink names: warn once per
         // build (with the reason) instead of paying a file write per frame.
@@ -703,29 +676,29 @@ impl MnnEngine {
         let dedup = cache_enabled();
         let trace = trace_enabled();
         let mut trace_lines = Vec::new();
-        for (name, value) in pending {
+        for (name, value) in self.pending {
             let Some(t) = find(pool, &name) else {
                 missing.push(name.clone());
                 match value {
-                    PendingWrite::Array(vals) => cache.put_f32(name, vals),
-                    PendingWrite::Raw(data) => cache.put_raw(name, data),
+                    PendingWrite::Array(vals) => self.cache.put_f32(name, vals),
+                    PendingWrite::Raw(data) => self.cache.put_raw(name, data),
                     PendingWrite::Scalar(_) => {}
                 }
                 continue;
             };
             match value {
                 PendingWrite::Scalar(val) => {
-                    let needed = !dedup || cache.needs_scalar(&name, val);
+                    let needed = !dedup || self.cache.needs_scalar(&name, val);
                     if trace && trace_name(&name) {
                         let action = if needed { "upload" } else { "hit" };
                         trace_lines.push(format!("{name}({action})= {val:.4}"));
                     }
                     if needed && t.upload_f32_shaped(&[1], &[val]) && dedup {
-                        cache.record_scalar(&name, val);
+                        self.cache.record_scalar(&name, val);
                     }
                 }
                 PendingWrite::Array(vals) => {
-                    let needed = !dedup || cache.needs_f32(&name, &vals);
+                    let needed = !dedup || self.cache.needs_f32(&name, &vals);
                     if trace && trace_name(&name) {
                         let action = if needed { "upload" } else { "hit" };
                         let shown = vals
@@ -737,7 +710,7 @@ impl MnnEngine {
                         trace_lines.push(format!("{name}({action})= [{shown}]"));
                     }
                     if !needed {
-                        cache.put_f32(name, vals);
+                        self.cache.put_f32(name, vals);
                         continue;
                     }
                     // A failed upload leaves the tensor at whatever it was
@@ -745,7 +718,7 @@ impl MnnEngine {
                     // swallowing the bool into a silently black frame.
                     if t.upload_f32(&vals) {
                         if dedup {
-                            cache.record_f32(&name, &vals);
+                            self.cache.record_f32(&name, &vals);
                         }
                     } else {
                         warn!(
@@ -753,10 +726,10 @@ impl MnnEngine {
                             vals.len()
                         );
                     }
-                    cache.put_f32(name, vals);
+                    self.cache.put_f32(name, vals);
                 }
                 PendingWrite::Raw(data) => {
-                    let needed = !dedup || cache.needs_bytes(&name, &data);
+                    let needed = !dedup || self.cache.needs_bytes(&name, &data);
                     if trace && trace_name(&name) {
                         let action = if needed { "upload" } else { "hit" };
                         let shown = data
@@ -768,17 +741,17 @@ impl MnnEngine {
                         trace_lines.push(format!("{name}({action})= {}B:{shown}", data.len()));
                     }
                     if !needed {
-                        cache.put_raw(name, data);
+                        self.cache.put_raw(name, data);
                         continue;
                     }
                     if t.upload_bytes(&data, 2, 32) {
                         if dedup {
-                            cache.record_bytes(&name, &data);
+                            self.cache.record_bytes(&name, &data);
                         }
                     } else {
                         warn!("default for {name} ({} B) failed to upload", data.len());
                     }
-                    cache.put_raw(name, data);
+                    self.cache.put_raw(name, data);
                 }
             }
         }
@@ -786,12 +759,12 @@ impl MnnEngine {
             debug!("tensor cache frame [{}]", trace_lines.join(" "));
         }
         if !missing.is_empty() {
-            let mut reported = self.missing_inputs_reported.lock().unwrap();
+            let mut reported = engine.missing_inputs_reported.lock().unwrap();
             for name in missing {
                 if reported.insert(name.clone()) {
                     debug!(
                         "extra input '{name}' is not a session input; skipped \
-                         (fused into another tensor or its block is absent)"
+                     (fused into another tensor or its block is absent)"
                     );
                 }
             }
