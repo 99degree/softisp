@@ -5,6 +5,7 @@
 
 use crate::engine::OutputFormat;
 
+pub mod chain;
 mod types;
 pub use types::*;
 
