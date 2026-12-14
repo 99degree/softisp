@@ -5,19 +5,11 @@
 //! The controller takes per-frame statistics (channel means, tone stats, histogram)
 //! and produces smoothed ISP parameters (AWB gains, CCM matrix, tone curve, exposure).
 
+pub use super::smoothing::SmoothingMode;
 use crate::ae::AutoExposureState;
 use crate::ccm_engine::{self, select_ccm};
 use crate::rolling_stats::RollingStats;
 use crate::scene::SceneCategory;
-
-/// Smoothing mode for temporal filtering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SmoothingMode {
-    /// Fast initial convergence (first N frames)
-    Fast,
-    /// Steady-state slow smoothing
-    Slow,
-}
 
 // CCM clamp feedback flags — imported from ccm_engine module
 
