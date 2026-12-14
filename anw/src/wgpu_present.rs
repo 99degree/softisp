@@ -292,6 +292,16 @@ impl SurfacePresenter {
         };
         queue.write_buffer(&self.dims, 0, as_bytes(&dims));
 
+        if dims.test == 1 {
+            static VERIFIED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if VERIFIED.set(()).is_ok() {
+                match self.verify(device, queue, &dims, src, offset, size) {
+                    Ok(()) => log::info!("surface mapping verify: PASS"),
+                    Err(error) => log::warn!("surface mapping verify: FAIL ({error})"),
+                }
+            }
+        }
+
         let texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
@@ -364,6 +374,175 @@ impl SurfacePresenter {
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|error| format!("waiting for the surface pass: {error}"))?;
         Ok(true)
+    }
+
+    /// Render the proof pattern offscreen and check sampled pixels against the
+    /// expected coordinate gradient, so the mapping is verified in the log
+    /// without a screenshot.
+    fn verify(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dims: &Dims,
+        src: &wgpu::Buffer,
+        offset: u64,
+        size: u64,
+    ) -> Result<(), String> {
+        let width = self.config.width;
+        let height = self.config.height;
+        let format = self.config.format;
+        let bytes_per_pixel = 4u32;
+        let padded = (width * bytes_per_pixel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("surface-verify"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("surface-verify"),
+            size: padded as u64 * height as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("surface-verify"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: src,
+                        offset,
+                        size: NonZeroU64::new(size),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.dims.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("surface-verify"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("surface-verify"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|_| "map channel closed".to_string())?
+            .map_err(|error| format!("map readback: {error:?}"))?;
+        let data = slice
+            .get_mapped_range()
+            .map_err(|error| format!("mapped range: {error}"))?;
+
+        let swapped = dims.rotate == 1 || dims.rotate == 3;
+        let dst_w = if swapped {
+            dims.display[1]
+        } else {
+            dims.display[0]
+        };
+        let dst_h = if swapped {
+            dims.display[0]
+        } else {
+            dims.display[1]
+        };
+        let bgra = matches!(
+            format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mut failures = 0;
+        for &(fx, fy) in &[(0.25f32, 0.25f32), (0.5, 0.5), (0.75, 0.75)] {
+            let dx = (dst_w as f32 * fx) as u32;
+            let dy = (dst_h as f32 * fy) as u32;
+            let px = (dims.off_x + (dx as f32 + 0.5) * dims.scale) as u32;
+            let py = (dims.off_y + (dy as f32 + 0.5) * dims.scale) as u32;
+            if px >= width || py >= height {
+                failures += 1;
+                continue;
+            }
+            let index = (py * padded + px * bytes_per_pixel) as usize;
+            let (r, g, b) = if bgra {
+                (data[index + 2], data[index + 1], data[index])
+            } else {
+                (data[index], data[index + 1], data[index + 2])
+            };
+            let expected = (dx as f32 / dst_w as f32, dy as f32 / dst_h as f32, 0.5f32);
+            let actual = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+            let error = (actual.0 - expected.0)
+                .abs()
+                .max((actual.1 - expected.1).abs())
+                .max((actual.2 - expected.2).abs());
+            log::info!(
+                "surface verify ({dx},{dy}): got {actual:?} expected {expected:?} err {error:.3}"
+            );
+            if error > 0.02 {
+                failures += 1;
+            }
+        }
+        drop(data);
+        readback.unmap();
+        if failures > 0 {
+            Err(format!("{failures} sample(s) off"))
+        } else {
+            Ok(())
+        }
     }
 }
 
