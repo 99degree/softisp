@@ -24,11 +24,22 @@ use crate::pipeline::{BurnPipeline, PipelineStats};
 /// Registration stays feature-gated, so MNN-only builds are unaffected.
 const BURN_PRIORITY: i32 = 100;
 
+const RECTIFIER_STRIDE: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Flag::new(
+    "SOFTISP_BURN_RECTIFIER_STRIDE",
+    "debug.softisp.burn_rectifier_stride",
+    None,
+);
+const STATS_STRIDE: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Flag::new(
+    "SOFTISP_BURN_STATS_STRIDE",
+    "debug.softisp.burn_stats_stride",
+    None,
+);
+
 /// `SOFTISP_BURN_RECTIFIER_STRIDE` — frame cadence for the neural rectifier
 /// (`predict`'s `features + infer`). Values `< 1` fall back to 1 (every frame).
 fn rectifier_stride_from_env() -> usize {
-    std::env::var("SOFTISP_BURN_RECTIFIER_STRIDE")
-        .ok()
+    RECTIFIER_STRIDE
+        .value()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
         .unwrap_or(1)
@@ -38,8 +49,8 @@ fn rectifier_stride_from_env() -> usize {
 /// still computes them; only the host readback is skipped. Values `< 1` fall
 /// back to 1 (every frame).
 fn stats_stride_from_env() -> usize {
-    std::env::var("SOFTISP_BURN_STATS_STRIDE")
-        .ok()
+    STATS_STRIDE
+        .value()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(1)
         .max(1)
