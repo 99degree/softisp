@@ -995,6 +995,28 @@ MNN, `cargo check --features "rectifier mnn"`, and
   `--features mnn`. Both `cam-hal-android` and `cam-binder` compile without
   NDK in Termux.
 
+### P1b — Black-screen trap: known input means + final metadata (TODO, high priority)
+
+The input channel means and the final AE/AWB/tone metadata are known every
+frame, so a preview that fades to black is a detectable contradiction, not
+something to notice by eye. This case should not happen.
+
+- Add a verifier in the Burn pipeline after the stats parse: keep the last
+  input raw statistics (mean/min/max above black level) and the output channel
+  means, and log a loud ERROR with the full context (exposure gain, AE
+  highlight ratio, luma mean, tone, CCM, Bayer gains, channel means) when the
+  output collapses (all channel means under a floor) while the input still
+  carries signal.
+- Trap the AE signature as well: exposure gain pinned at its floor with
+  `highlight_ratio` near 1.0 is the "chasing highlights into black" state -
+  log it with the histogram and tone stats so the divergence is visible.
+- Rate-limit to once per second and include the frame sequence, so a long
+  black period is one line per second rather than spam.
+- Analysis first: why does `highlight_ratio` rail when the raw is not
+  clipped? Suspects are unclamped output values (the display tensor has
+  negatives and values > 1) feeding the clip detector, and a units mismatch
+  between the stats and the AE thresholds.
+
 ### P1a — Synthetic known-pattern end-to-end validation (color maze) (TODO, high priority)
 
 Testing-first item: feed a frame with *known* pixel values through the whole
