@@ -23,6 +23,9 @@
 //!   MNN_CONVERT_DIR   — libMNNConvertDeps.so build directory (default: $MNN_DIR/build_isp/tools/converter)
 //!   MNN_CONVERT_INCLUDE_DIR — converter headers (default: $MNN_DIR/tools/converter/include)
 //!   MNN_SCHEMA_DIR    — generated flatbuffer headers (default: $MNN_DIR/schema/current)
+//!   MNN_PREBUILT_WRAPPER — prebuilt libmnn_wrapper.a to reuse instead of
+//!                       compiling mnn_wrapper.cpp (for hosts without the MNN
+//!                       source headers; check/clippy only, never for shipping)
 //!   ORT_LIB_DIR       — path to prebuilt libonnxruntime.so directory
 //!   ANDROID_NDK_HOME  — Android NDK root (auto-detected from standard paths)
 
@@ -416,7 +419,25 @@ fn link_mnn() {
     let wrapper_src = Path::new("mnn_sys/mnn_wrapper.cpp");
     let wrapper_hdr = Path::new("mnn_sys/mnn_wrapper.h");
 
-    if wrapper_src.exists() && wrapper_hdr.exists() {
+    // Reuse a prebuilt wrapper when the MNN source headers are unavailable.
+    // The wrapper is just FFI glue, so a stale copy still type-checks the Rust
+    // side; it must never be used to produce a shipped library.
+    let prebuilt_wrapper = std::env::var_os("MNN_PREBUILT_WRAPPER").map(PathBuf::from);
+    if let Some(prebuilt) = prebuilt_wrapper {
+        println!("cargo:rerun-if-env-changed=MNN_PREBUILT_WRAPPER");
+        println!(
+            "cargo:warning=reusing prebuilt MNN wrapper {} (check-only; do not ship)",
+            prebuilt.display()
+        );
+        let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+        std::fs::copy(&prebuilt, out_dir.join("libmnn_wrapper.a")).unwrap_or_else(|e| {
+            panic!(
+                "failed to copy MNN_PREBUILT_WRAPPER {}: {e}",
+                prebuilt.display()
+            )
+        });
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+    } else if wrapper_src.exists() && wrapper_hdr.exists() {
         println!("cargo:rerun-if-changed=mnn_sys/mnn_wrapper.cpp");
         println!("cargo:rerun-if-changed=mnn_sys/mnn_wrapper.h");
 
