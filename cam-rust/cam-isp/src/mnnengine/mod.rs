@@ -20,19 +20,6 @@ use log::{debug, error, info, warn};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
-/// The controller fields the graph is fed from, captured once per frame.
-///
-/// Taken as a snapshot so the controller lock is released before the encode —
-/// holding it across inference would serialise every frame against the 3A maths.
-struct ControllerState {
-    awb: [f32; 3],
-    ccm: [f32; 9],
-    tone: cam_types::ToneParams,
-    frames: u32,
-    /// Auto-exposure gain, already including the histogram constraint.
-    exposure_gain: f32,
-}
-
 /// A session reserved before the frame arrives.
 ///
 /// Kept opaque: it owns a pool slot and the resolved runtime tensors, so it
@@ -132,8 +119,10 @@ pub(crate) use crate::mnn_session_pool::SessionPool;
 mod layout;
 use layout::*;
 mod output;
+mod params;
 mod probes;
 use output::*;
+use params::*;
 use probes::*;
 
 // ── Engine ──────────────────────────────────────────────────────────────
