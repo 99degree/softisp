@@ -11,10 +11,12 @@ crate-type = ["rlib"]
 [dependencies]
 cam-isp = { path = "../cam-isp" }
 cam-types = { path = "../cam-types" }
+libc = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }
 burn = { version = "0.22.1", default-features = false, features = ["std", "ndarray"] }
 burn-store = "0.22.1"
+bytes = "1"
 burn-wgpu = { version = "0.22.1", optional = true, default-features = false }
 burn-dispatch = { version = "0.22.1", optional = true, default-features = false }
 cubecl = { version = "0.11.4", optional = true, default-features = false }
