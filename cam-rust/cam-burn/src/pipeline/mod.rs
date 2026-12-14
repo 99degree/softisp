@@ -287,6 +287,60 @@ mod tests {
     }
 
     #[test]
+    fn flat_input_gives_a_flat_output() {
+        // A constant CFA frame must come out constant away from the border:
+        // any periodic structure (a tiling kernel, a row-pitch mismatch, a
+        // plane interleave) shows up immediately as stripes, which is what a
+        // wrong preview looks like on device. The outermost ring is a
+        // separate edge effect - the fused head's convolution has no
+        // neighbours there - so it is excluded instead of mixed into this
+        // check (tracked in the roadmap).
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let raw: Vec<u8> = (0..W * H).flat_map(|_| 1200u16.to_le_bytes()).collect();
+        // LITE is the minimal chain and FUSED is what the app runs; MED/HEAVY
+        // are the same stage sets in between.
+        for kind in [PipelineKind::Lite, PipelineKind::Fused] {
+            let pipeline = build_pipeline(kind);
+            let mut params = ProcessParams::new(W, H, &raw);
+            params.sensor_max = 4095.0;
+            params.output_format = OutputFormat::FloatRgb;
+            let controller = Mutex::new(IspController::new());
+            let output = pipeline
+                .run(&params, &IspParams::identity(), &controller)
+                .expect("run");
+            let _ = wait_stats(&pipeline);
+            let width = output.width as usize;
+            let height = output.height as usize;
+            let floats = output.float_data.expect("float output");
+            assert_eq!(
+                floats.len(),
+                3 * width * height,
+                "{}: planes do not match {width}x{height}",
+                kind.label()
+            );
+            let border = 2;
+            for c in 0..3 {
+                let values = &floats[c * width * height..(c + 1) * width * height];
+                let mut min = f32::INFINITY;
+                let mut max = f32::NEG_INFINITY;
+                for y in border..height - border {
+                    for x in border..width - border {
+                        let value = values[y * width + x];
+                        min = min.min(value);
+                        max = max.max(value);
+                    }
+                }
+                assert!(
+                    max - min < 0.02,
+                    "{} plane {c} is not flat: min {min} max {max} (periodic artifact?)",
+                    kind.label()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn writes_display_frame_into_output_buffer() {
         // With a mapped output buffer the u8 pack writes straight into it and
         // returns no host Vec, so the presenter reads exactly the bytes the
