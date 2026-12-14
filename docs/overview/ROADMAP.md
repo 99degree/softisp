@@ -995,6 +995,28 @@ MNN, `cargo check --features "rectifier mnn"`, and
   `--features mnn`. Both `cam-hal-android` and `cam-binder` compile without
   NDK in Termux.
 
+### P1a — Synthetic known-pattern end-to-end validation (color maze) (TODO, high priority)
+
+Testing-first item: feed a frame with *known* pixel values through the whole
+pipeline and inspect the output, so a bad output can be blamed on the ISP graph
+instead of the scene.
+
+- Use the existing `cam-isp/src/synth_bayer.rs` generators (constant, rainbow,
+  maze, color-diffuse, stress). The maze pattern is the useful one for
+  demosaic/color work: every 2×2 Bayer quad has a known CFA value and the
+  pattern is high-frequency, so interpolation errors show up as a visible
+  color maze rather than a smooth image.
+- Add an input-source switch (marker file / env, same style as the existing
+  `softisp-*` switches) that replaces camera frames with a generated pattern,
+  so the same binary can capture real frames or synth frames.
+- Assert analytically: CFA plane → RGB channel ordering (no R↔B swap), AWB
+  gains converge to the inverse of the synthetic channel means, tone response
+  is monotonic and neutral gray stays neutral, and edge quads do not bleed.
+- Run the same frame through Burn and MNN and diff the two outputs; a
+  mismatch localizes the stage (the existing per-phase timings narrow it).
+- Host-first: a `cam-burn` unit test on the FUSED chain with the CPU backend
+  gives the fast loop; the on-device run validates the wgpu backend.
+
 ### P2 — Feature Completeness ✅ (Completed 2026-07-13)
 - **Neural controller zoom output → IspParams → GpuWarpParams** — already wired
   via `GpuWarpParams::from_isp_params()` which reads `isp.zoom` and `isp.vcm_position`.
