@@ -649,18 +649,25 @@ impl MnnEngine {
             }
         }
 
-        // ── Warp grid + shading LUT (runtime extra_inputs) ────────
-        // These are declared as graph inputs (not initializers) to prevent
-        // MNN from DCE-ing the ISP graph. The engine writes the actual
-        // per-frame data here.
-        if let Some(grid) = warp_grid {
-            binder.write_array("WarpGrid/grid", grid);
-        }
-        if let Some(lut) = warp_shading {
-            binder.write_array("WarpGrid/shading_lut", lut);
-        }
+        self.write_warp(&mut binder, warp_grid, warp_shading);
 
         binder.flush(pool, self);
+    }
+}
+
+impl MnnEngine {
+    /// Warp grid + shading LUT (runtime extra_inputs).
+    ///
+    /// These are declared as graph inputs (not initializers) to prevent MNN
+    /// from DCE-ing the ISP graph. The engine writes the actual per-frame data
+    /// here.
+    fn write_warp(&self, binder: &mut TensorBinder, grid: Option<&[f32]>, shading: Option<&[f32]>) {
+        if let Some(grid) = grid {
+            binder.write_array("WarpGrid/grid", grid);
+        }
+        if let Some(lut) = shading {
+            binder.write_array("WarpGrid/shading_lut", lut);
+        }
     }
 }
 
