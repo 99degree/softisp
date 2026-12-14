@@ -1016,6 +1016,11 @@ instead of the scene.
   mismatch localizes the stage (the existing per-phase timings narrow it).
 - Host-first: a `cam-burn` unit test on the FUSED chain with the CPU backend
   gives the fast loop; the on-device run validates the wgpu backend.
+- Cover uneven mapping resolutions too: when the frame and window aspects
+  differ the presenter must pillarbox as well as letterbox (both are exercised
+  by the surface self-check now). Consider an adaptive downscale block in the
+  display path so the ISP emits the fitted size instead of the surface
+  upscaling the tensor.
 
 ### P2 — Feature Completeness ✅ (Completed 2026-07-13)
 - **Neural controller zoom output → IspParams → GpuWarpParams** — already wired
