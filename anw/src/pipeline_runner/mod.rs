@@ -151,11 +151,20 @@ impl PipelineRunner {
         if std::env::var_os("SOFTISP_CAPTURE_ON_START").is_some()
             || std::path::Path::new("/sdcard/download/softisp-capture-on-start").exists()
         {
-            thread::spawn(|| {
+            // Freezing keeps the captured frame on screen. It is opt-in: a
+            // capture-on-start run should leave the preview live by default.
+            let freeze = std::env::var_os("SOFTISP_FREEZE_ON_CAPTURE").is_some()
+                || std::path::Path::new("/sdcard/download/softisp-freeze-on-capture").exists();
+            thread::spawn(move || {
                 thread::sleep(Duration::from_secs(10));
                 crate::debug_capture::arm(1);
-                crate::debug_capture::arm_freeze();
-                log::info!("capture armed 10 s after pipeline start (freezing after it)");
+                if freeze {
+                    crate::debug_capture::arm_freeze();
+                }
+                log::info!(
+                    "capture armed 10 s after pipeline start{}",
+                    if freeze { " (freezing after it)" } else { "" }
+                );
             });
         }
         let camera = Arc::new(Mutex::new(camera));
