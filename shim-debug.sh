@@ -229,6 +229,7 @@ case "$1" in
     launch) do_launch ;;
     ping)   do_control ping ;;
     cancel) do_control cancel ;;
+    capture) do_control capture ;;
     log)    do_control log ;;
     clean)  do_control clean ;;
     stop)   do_control stop ;;
