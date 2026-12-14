@@ -369,6 +369,24 @@ impl MnnEngine {
 
         self.write_clip_bounds(&mut binder, input_scale);
 
+        self.write_isp_overrides(&mut binder, isp_params, ccm, input_scale, white_level);
+
+        self.write_warp(&mut binder, warp_grid, warp_shading);
+
+        binder.flush(pool, self);
+    }
+}
+
+impl MnnEngine {
+    /// Per-frame overrides for every block that reads an `IspParams` value.
+    fn write_isp_overrides(
+        &self,
+        binder: &mut TensorBinder,
+        isp_params: Option<&crate::isp_params::IspParams>,
+        ccm: Option<&[f32; 9]>,
+        input_scale: f32,
+        white_level: f32,
+    ) {
         // GammaBlock — inv_gamma, min, max, lift, norm; AutoContrastBlock;
         // DisplayBlock — clip bounds and white level. These all overlap the
         // canonical-first aliases written above for `isp_params`; writing them
@@ -420,14 +438,8 @@ impl MnnEngine {
                 binder.write_f32(name, divisor.max(1.0));
             }
         }
-
-        self.write_warp(&mut binder, warp_grid, warp_shading);
-
-        binder.flush(pool, self);
     }
-}
 
-impl MnnEngine {
     /// Clip bounds shared across the fused and primitive profiles.
     fn write_clip_bounds(&self, binder: &mut TensorBinder, input_scale: f32) {
         // Clip bounds shared across BlcBlock/ToneBlock/AutoContrastBlock/
