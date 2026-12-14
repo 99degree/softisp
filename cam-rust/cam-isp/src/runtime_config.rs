@@ -25,6 +25,21 @@ impl Flag {
         Self { env, prop, marker }
     }
 
+    /// The environment variable that can set this flag.
+    pub fn env(&self) -> &'static str {
+        self.env
+    }
+
+    /// The Android system property that can set this flag.
+    pub fn prop(&self) -> &'static str {
+        self.prop
+    }
+
+    /// The legacy marker file, if any.
+    pub fn marker(&self) -> Option<&'static str> {
+        self.marker
+    }
+
     /// The first defined raw value.
     pub fn value(&self) -> Option<String> {
         if let Some(value) = std::env::var_os(self.env) {
