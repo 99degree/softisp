@@ -250,85 +250,13 @@ impl MnnEngine {
             });
         }
 
-        // ── Coefficient buffers for the fused isp.* ops ──
-        //
-        // The Extra ops are positional: coefficients arrive as descriptor
-        // buffers at bindings 5+, never as node attributes. VulkanFuse reads 12
-        // attribute keys and none of them is a coefficient, so a block that
-        // emits `kernel_shape`/`blc_offsets`/`rotate_mode` is talking to nobody.
-        // These three writes are what actually reach the shaders.
-        //
-        // EeBlock: depthwise unsharp kernel [3,1,3,3] + bias [3]. Values match
-        // `EeBlock::extra_input_defaults` (centre 3.0, orthogonal -0.5, sum 1.0)
-        // so the fused path and the primitive Conv agree exactly.
-        let ee_kernel: [f32; 27] = [
-            0.0, -0.5, 0.0, //
-            -0.5, 3.0, -0.5, //
-            0.0, -0.5, 0.0,
-        ]
-        .iter()
-        .cycle()
-        .take(27)
-        .copied()
-        .collect::<Vec<f32>>()
-        .try_into()
-        .unwrap_or([0.0; 27]);
-        binder.write_array("EeBlock/kernel_ee", &ee_kernel);
-        binder.write_array("EeBlock/bias_ee", &[0.0f32; 3]);
-
-        // The fused RAW heads — `isp.unpack_blc_normal_cfa` (packed INT32),
-        // `isp.unpack16_blc_normal_cfa` (INT16), `isp.unpack32_blc_normal_cfa`
-        // (packed INT32, W/2 words per row) — all read the same three
-        // coefficient tensors, each under its own block namespace.
-        //
-        // The head subtracts black level by *colour* but emits planes in
-        // physical quad order, so it needs the phase to know which plane is
-        // which. Both are written from `ProcessParams`, not from the block's
-        // construction-time defaults, so a profile cannot carry a stale phase or
-        // white level into a different sensor.
-        //
-        // Writing only the packed-form name was a real defect: a profile that
-        // fused its head to one of the other two kept the block default of
-        // 65535, so a 10-bit sensor's 1023-count frame came out at 0.016 — a
-        // nearly black picture at the end of an otherwise correct chain.
-        //
-        // When the head is NOT fused (primitive/non-fused profile), a standalone
-        // `BlcBlock` (or `BlcBlock_dpc` for bad-pixel) owns the `blc_vals`
-        // tensor instead. Those namespaces are included here too so black level
-        // reaches whichever head the profile actually uses. Names the session
-        // lacks are silently dropped by the flush below.
-        let blc_namespaces = [
-            "isp_unpack_blc",
-            "isp_unpack16_blc",
-            "isp_unpack32_blc",
-            "BlcBlock",
-            "BlcBlock_dpc",
-        ];
-        for ns in blc_namespaces {
-            // `int bayer_pattern[]` in every one of these shaders — four bytes of
-            // int, not four bytes of float bits. Uploading `2.0f` put 0x40000000
-            // in the buffer, which matches none of the four phases and fell
-            // through to the BGGR `else`, rotating every plane.
-            binder.write_raw(&format!("{ns}/bayer_pattern"), &bayer_pattern.to_le_bytes());
-            binder.write_f32(
-                &format!("{ns}/max_val"),
-                if input_scale > 1.0 {
-                    input_scale
-                } else {
-                    white_level
-                }
-                .max(1.0),
-            );
-        }
-
-        // Black level per Bayer channel `[R, Gr, Gb, B]` — canonical-first
-        // aliases mirror `BAYER_WB_GAINS_ALIASES` / `DEMOSAIC_CCM_W_ALIASES`
-        // so the value reaches whatever namespace the profile's head declares.
-        if let Some(blc) = blc_values {
-            for name in crate::tensor_names::BLC_VALS_ALIASES {
-                binder.write_array(name, blc);
-            }
-        }
+        self.write_coefficient_buffers(
+            &mut binder,
+            bayer_pattern,
+            input_scale,
+            white_level,
+            blc_values,
+        );
 
         // Tone inverse gamma exponent `[1]` — canonical + legacy spellings so
         // whichever block (`ToneBlock` or `GammaBlock`) the profile uses gets
@@ -630,6 +558,96 @@ impl MnnEngine {
 }
 
 impl MnnEngine {
+    /// Coefficient buffers for the fused `isp.*` ops.
+    fn write_coefficient_buffers(
+        &self,
+        binder: &mut TensorBinder,
+        bayer_pattern: i32,
+        input_scale: f32,
+        white_level: f32,
+        blc_values: Option<&[f32; 4]>,
+    ) {
+        // ── Coefficient buffers for the fused isp.* ops ──
+        //
+        // The Extra ops are positional: coefficients arrive as descriptor
+        // buffers at bindings 5+, never as node attributes. VulkanFuse reads 12
+        // attribute keys and none of them is a coefficient, so a block that
+        // emits `kernel_shape`/`blc_offsets`/`rotate_mode` is talking to nobody.
+        // These three writes are what actually reach the shaders.
+        //
+        // EeBlock: depthwise unsharp kernel [3,1,3,3] + bias [3]. Values match
+        // `EeBlock::extra_input_defaults` (centre 3.0, orthogonal -0.5, sum 1.0)
+        // so the fused path and the primitive Conv agree exactly.
+        let ee_kernel: [f32; 27] = [
+            0.0, -0.5, 0.0, //
+            -0.5, 3.0, -0.5, //
+            0.0, -0.5, 0.0,
+        ]
+        .iter()
+        .cycle()
+        .take(27)
+        .copied()
+        .collect::<Vec<f32>>()
+        .try_into()
+        .unwrap_or([0.0; 27]);
+        binder.write_array("EeBlock/kernel_ee", &ee_kernel);
+        binder.write_array("EeBlock/bias_ee", &[0.0f32; 3]);
+
+        // The fused RAW heads — `isp.unpack_blc_normal_cfa` (packed INT32),
+        // `isp.unpack16_blc_normal_cfa` (INT16), `isp.unpack32_blc_normal_cfa`
+        // (packed INT32, W/2 words per row) — all read the same three
+        // coefficient tensors, each under its own block namespace.
+        //
+        // The head subtracts black level by *colour* but emits planes in
+        // physical quad order, so it needs the phase to know which plane is
+        // which. Both are written from `ProcessParams`, not from the block's
+        // construction-time defaults, so a profile cannot carry a stale phase or
+        // white level into a different sensor.
+        //
+        // Writing only the packed-form name was a real defect: a profile that
+        // fused its head to one of the other two kept the block default of
+        // 65535, so a 10-bit sensor's 1023-count frame came out at 0.016 — a
+        // nearly black picture at the end of an otherwise correct chain.
+        //
+        // When the head is NOT fused (primitive/non-fused profile), a standalone
+        // `BlcBlock` (or `BlcBlock_dpc` for bad-pixel) owns the `blc_vals`
+        // tensor instead. Those namespaces are included here too so black level
+        // reaches whichever head the profile actually uses. Names the session
+        // lacks are silently dropped by the flush below.
+        let blc_namespaces = [
+            "isp_unpack_blc",
+            "isp_unpack16_blc",
+            "isp_unpack32_blc",
+            "BlcBlock",
+            "BlcBlock_dpc",
+        ];
+        for ns in blc_namespaces {
+            // `int bayer_pattern[]` in every one of these shaders — four bytes of
+            // int, not four bytes of float bits. Uploading `2.0f` put 0x40000000
+            // in the buffer, which matches none of the four phases and fell
+            // through to the BGGR `else`, rotating every plane.
+            binder.write_raw(&format!("{ns}/bayer_pattern"), &bayer_pattern.to_le_bytes());
+            binder.write_f32(
+                &format!("{ns}/max_val"),
+                if input_scale > 1.0 {
+                    input_scale
+                } else {
+                    white_level
+                }
+                .max(1.0),
+            );
+        }
+
+        // Black level per Bayer channel `[R, Gr, Gb, B]` — canonical-first
+        // aliases mirror `BAYER_WB_GAINS_ALIASES` / `DEMOSAIC_CCM_W_ALIASES`
+        // so the value reaches whatever namespace the profile's head declares.
+        if let Some(blc) = blc_values {
+            for name in crate::tensor_names::BLC_VALS_ALIASES {
+                binder.write_array(name, blc);
+            }
+        }
+    }
+
     /// Queue raw tensor bytes from each block's `extra_input_defaults()`.
     ///
     /// These are queued FIRST so the per-frame writes take precedence.
