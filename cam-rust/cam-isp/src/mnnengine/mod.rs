@@ -249,6 +249,11 @@ impl Drop for MnnEngine {
     }
 }
 
+/// `SOFTISP_MNN_AHB_INPUT=0` (or the matching Android property) keeps the
+/// session from rebinding its input tensor to the camera AHB.
+const MNN_AHB_INPUT: crate::runtime_config::Flag =
+    crate::runtime_config::Flag::new("SOFTISP_MNN_AHB_INPUT", "debug.softisp.mnn_ahb_input", None);
+
 impl MnnEngine {
     /// Get the model input type: (code, bits) or None if not yet built.
     pub fn model_input_type(&self) -> Option<(i32, i32)> {
@@ -302,14 +307,9 @@ impl MnnEngine {
             #[cfg(feature = "mnn")]
             has_fused_display: false,
             #[cfg(feature = "mnn")]
-            ahb_input_rebind: !std::env::var("SOFTISP_MNN_AHB_INPUT")
-                .ok()
-                .is_some_and(|value| {
-                    matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "0" | "false" | "off" | "no"
-                    )
-                }),
+            ahb_input_rebind: MNN_AHB_INPUT
+                .value()
+                .is_none_or(|value| crate::runtime_config::Flag::is_enabled(Some(&value))),
         }
     }
 

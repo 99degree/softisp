@@ -36,6 +36,14 @@ pub struct DirectVulkanProfile {
     pub summary: String,
 }
 
+/// `SOFTISP_DIRECT_VULKAN_MODE` tuning value: selects shader variants, not
+/// capabilities.
+const DIRECT_VULKAN_MODE: crate::runtime_config::Flag = crate::runtime_config::Flag::new(
+    "SOFTISP_DIRECT_VULKAN_MODE",
+    "debug.softisp.direct_vulkan_mode",
+    None,
+);
+
 /// A Vulkan compute engine with no neural model and no MNN session.
 pub struct DirectVulkanEngine {
     context: Option<DirectVulkanContext>,
@@ -46,8 +54,8 @@ pub struct DirectVulkanEngine {
 
 impl DirectVulkanEngine {
     pub fn new() -> Self {
-        let mode = std::env::var("SOFTISP_DIRECT_VULKAN_MODE")
-            .ok()
+        let mode = DIRECT_VULKAN_MODE
+            .value()
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(0);
         let context = DirectVulkanContext::new().ok();
