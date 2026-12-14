@@ -4,6 +4,24 @@
 
 use super::*;
 
+/// Overlay runtime weights on a generated model.
+///
+/// `weights` is the BurnPack payload of the installed model source; `None`
+/// keeps the model's embedded weights. Applying a BurnPack materializes the
+/// tensors on the device, so the mapping only needs to outlive this call.
+fn load_weights<M>(model: &mut M, store: Option<&mut burn_store::BurnpackStore>) -> IspResult<()>
+where
+    M: burn_store::ModuleSnapshot,
+{
+    let Some(store) = store else { return Ok(()) };
+    model.load_from(store).map_err(|error| {
+        IspError::Config(format!(
+            "load Burn weights from the runtime artifact: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
 impl BurnPipeline {
     pub(crate) fn new(
         head: &dyn IspBlock,
@@ -35,18 +53,32 @@ impl BurnPipeline {
         }
         let blocks = canonical_blocks(kind);
         let inputs = Inputs::from_blocks(&blocks, kind)?;
+        // `build()` receives the model data from the installed `ModelSource`:
+        // the embedded BurnPack by default, or a launch-time artifact (memfd).
+        // The mapping only has to outlive the weight application below.
+        let mut store = crate::model_source::payload()
+            .map_err(|error| IspError::Config(format!("map the Burn model artifact: {error}")))?
+            .into_store();
         let model = match kind {
             PipelineKind::Lite => {
-                PipelineModel::Lite(Box::new(pipeline_lite::Model::from_embedded(&device)))
+                let mut model = pipeline_lite::Model::new(&device);
+                load_weights(&mut model, store.as_mut())?;
+                PipelineModel::Lite(Box::new(model))
             }
             PipelineKind::Med => {
-                PipelineModel::Med(Box::new(pipeline_med::Model::from_embedded(&device)))
+                let mut model = pipeline_med::Model::new(&device);
+                load_weights(&mut model, store.as_mut())?;
+                PipelineModel::Med(Box::new(model))
             }
             PipelineKind::Heavy => {
-                PipelineModel::Heavy(Box::new(pipeline_heavy::Model::from_embedded(&device)))
+                let mut model = pipeline_heavy::Model::new(&device);
+                load_weights(&mut model, store.as_mut())?;
+                PipelineModel::Heavy(Box::new(model))
             }
             PipelineKind::Fused => {
-                PipelineModel::Fused(Box::new(pipeline_fused::Model::from_embedded(&device)))
+                let mut model = pipeline_fused::Model::new(&device);
+                load_weights(&mut model, store.as_mut())?;
+                PipelineModel::Fused(Box::new(model))
             }
         };
         let (stats_tx, stats_rx) = std::sync::mpsc::channel();

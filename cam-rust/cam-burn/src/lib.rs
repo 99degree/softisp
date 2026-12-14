@@ -8,6 +8,7 @@ pub mod engine;
 pub mod error;
 pub mod features;
 pub mod model;
+pub mod model_source;
 pub mod onnx_compat;
 mod pipeline;
 pub(crate) mod pipeline_support;
