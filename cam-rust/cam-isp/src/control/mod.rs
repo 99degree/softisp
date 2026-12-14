@@ -9,5 +9,6 @@ pub mod exposure;
 pub mod isp;
 pub mod neural;
 pub mod scene;
+pub mod smoothing;
 pub mod tone;
 pub mod zone;
