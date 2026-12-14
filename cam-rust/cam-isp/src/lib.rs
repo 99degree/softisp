@@ -10,24 +10,28 @@
 #![allow(unused_imports)] // Some imports used only with certain features
 #![allow(clippy::needless_return)] // Some returns are explicit for clarity
 
-pub mod ae;
+pub mod control;
+pub use control::ae;
+pub use control::af;
+pub use control::analyzer as isp_controller;
+pub use control::awb as controller_awb;
+pub use control::ccm_engine;
+pub use control::exposure as controller_exposure;
+pub use control::isp as controller;
+pub use control::neural as neural_controller;
+pub use control::scene;
+pub use control::tone as controller_tone;
+pub use control::zone as controller_zone;
 pub mod bayer_planes;
 pub mod blocks;
 pub mod config;
-pub mod controller;
 pub mod controller_api;
-pub mod controller_awb;
-pub mod controller_exposure;
-pub mod controller_tone;
-pub mod controller_zone;
 pub mod cpu;
 pub mod engine;
 pub mod error;
 pub mod fused;
-pub mod isp_controller;
 pub mod isp_params;
 pub mod manager;
-pub mod neural_controller;
 pub mod pipeline;
 pub mod profile;
 pub mod profile_builder;
@@ -70,9 +74,7 @@ pub mod pipeline_builder;
 pub mod pipeline_builder_smart;
 pub mod pipeline_config;
 
-pub mod af;
 pub mod calibration;
-pub mod ccm_engine;
 pub mod demosaic;
 pub mod deshake;
 #[cfg(feature = "direct_vulkan")]
@@ -92,7 +94,6 @@ pub mod optimizer;
 pub mod predictor;
 pub mod regression;
 pub mod rolling_stats;
-pub mod scene;
 pub mod serializer;
 pub mod simd;
 pub mod stats;
