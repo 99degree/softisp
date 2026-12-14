@@ -14,31 +14,16 @@ use std::time::Instant;
 
 use ndk_sys as sys;
 
+mod callbacks;
 mod frame;
+mod metadata;
+pub(crate) use callbacks::mark_frame_presented;
+pub use callbacks::take_fatal_camera_error;
+use callbacks::*;
 pub(crate) use frame::AhbRef;
 use frame::ImageGuard;
 pub use frame::RawFrame;
-
-/// Set by the framework camera callbacks and consumed by the app loop.
-///
-/// The callbacks run on binder threads, so they cannot close the device or
-/// touch `CameraSession`; they only raise this flag. `ERROR_CAMERA_DEVICE`
-/// (4) is fatal — the device must be closed and reopened or capture stays dead.
-static FATAL_CAMERA_ERROR: AtomicBool = AtomicBool::new(false);
-
-/// Wall-clock time of the last presented frame. The fatal camera callback runs
-/// on a binder thread; recording the presentation age distinguishes a producer
-/// failure from a presenter that stopped draining the reader.
-static LAST_FRAME_MS: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn mark_frame_presented() {
-    LAST_FRAME_MS.store(crate::crashlog::now_millis(), Ordering::Relaxed);
-}
-
-/// Consume a pending fatal camera callback.
-pub fn take_fatal_camera_error() -> bool {
-    FATAL_CAMERA_ERROR.swap(false, Ordering::AcqRel)
-}
+use metadata::*;
 
 /// Longest capture edge accepted. Larger sensors are downscaled at capture
 /// time to bound ISP latency and per-frame memory.
@@ -919,81 +904,6 @@ impl Drop for CameraSession {
     }
 }
 
-/// Read a metadata entry as a slice of `i32`, or `None` when absent.
-///
-/// The slice borrows framework-owned memory and is valid only while `md` is
-/// alive, so callers must finish with it before calling
-/// [`sys::ACameraMetadata_free`].
-fn entry_i32<'a>(md: *mut sys::ACameraMetadata, tag: u32) -> Option<&'a [i32]> {
-    let mut entry: sys::ACameraMetadata_const_entry = unsafe { std::mem::zeroed() };
-    if unsafe { sys::ACameraMetadata_getConstEntry(md, tag, &mut entry) }
-        != sys::camera_status_t::ACAMERA_OK
-    {
-        return None;
-    }
-    if entry.count == 0 {
-        return None;
-    }
-    // SAFETY: for an INT32 entry the framework points this arm at `count`
-    // consecutive `i32` values owned by the metadata object.
-    Some(unsafe { std::slice::from_raw_parts(entry.data.i32_, entry.count as usize) })
-}
-
-/// Read a metadata entry as a slice of `u8`, or `None` when absent.
-fn entry_u8<'a>(md: *mut sys::ACameraMetadata, tag: u32) -> Option<&'a [u8]> {
-    let mut entry: sys::ACameraMetadata_const_entry = unsafe { std::mem::zeroed() };
-    if unsafe { sys::ACameraMetadata_getConstEntry(md, tag, &mut entry) }
-        != sys::camera_status_t::ACAMERA_OK
-    {
-        return None;
-    }
-    if entry.count == 0 {
-        return None;
-    }
-    // SAFETY: for a BYTE entry the framework points this arm at `count`
-    // consecutive `u8` values owned by the metadata object.
-    Some(unsafe { std::slice::from_raw_parts(entry.data.u8_, entry.count as usize) })
-}
-
-/// `true` when the camera lists `REQUEST_AVAILABLE_CAPABILITIES_RAW`.
-fn has_raw_capability(md: *mut sys::ACameraMetadata) -> bool {
-    let tag = sys::acamera_metadata_tag::ACAMERA_REQUEST_AVAILABLE_CAPABILITIES.0;
-    let Some(caps) = entry_i32(md, tag) else {
-        return false;
-    };
-    let raw = sys::acamera_metadata_enum_acamera_request_available_capabilities::ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_RAW;
-    caps.contains(&(raw.0 as i32))
-}
-
-/// Halide pixel format code for `AIMAGE_FORMAT_RAW16` (MIPI RAW16 = 0x20).
-const HAL_PIXEL_FORMAT_RAW16: i32 = 32;
-
-/// Output geometries the sensor can actually stream, in `RAW16`.
-///
-/// `ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS` is an INT32 array of
-/// quadruples `(format, width, height, isInput)`; only the OUTPUT
-/// (`isInput == 0`) RAW16 entries describe what an `AImageReader` may be
-/// created at. Requesting anything else makes `AImageReader_new` fail, which is
-/// how the previous fixed-1920 path ended up with no frame source at all.
-///
-/// Returns an empty vec when the camera publishes no configuration list.
-fn raw_capture_sizes(md: *mut sys::ACameraMetadata) -> Vec<CaptureSize> {
-    let tag = sys::acamera_metadata_tag::ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS.0;
-    let Some(entries) = entry_i32(md, tag) else {
-        return Vec::new();
-    };
-    let output =
-        sys::acamera_metadata_enum_acamera_scaler_available_stream_configurations::ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT;
-    entries
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|q| q[0] == HAL_PIXEL_FORMAT_RAW16 && q[3] == output.0 as i32)
-        .filter(|q| q[1] > 0 && q[2] > 0)
-        .map(|q| CaptureSize::even(q[1], q[2]))
-        .collect()
-}
-
 /// Sort the advertised RAW16 sizes best-first: largest area whose longest edge
 /// fits [`MAX_RAW_DIM`] comes first, so a 50 MP sensor costs 1080p rather than
 /// 50 MP while a 720p sensor keeps its native size.
@@ -1038,101 +948,9 @@ pub fn capture_size_candidates(
     fitting
 }
 
-/// Shrink `size` proportionally so its longest edge is at most [`MAX_RAW_DIM`].
-fn fit_to_limit(size: CaptureSize) -> CaptureSize {
-    let longest = size.longest_edge();
-    if longest <= MAX_RAW_DIM {
-        return size;
-    }
-    let scale = f64::from(MAX_RAW_DIM) / f64::from(longest);
-    CaptureSize::even(
-        (f64::from(size.width) * scale).round() as i32,
-        (f64::from(size.height) * scale).round() as i32,
-    )
-}
-
-/// Map the sensor CFA phase byte to the ISP's `bayer_pattern` encoding.
-///
-/// The ISP uses 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR — the same numbering the
-/// camera2 `COLOR_FILTER_ARRANGEMENT` enum uses.
-fn cfa_to_bayer(cfa: i32) -> i32 {
-    match cfa {
-        0 => RGGB,
-        1 => GRBG,
-        2 => GBRG,
-        3 => BGGR,
-        // 4 = RGB (non-Bayer) or vendor-specific: BGGR is the safe default
-        // for a Bayer pipeline.
-        _ => BGGR,
-    }
-}
-
-/// Zeroed device-state callbacks with all handlers installed.
-fn device_callbacks() -> sys::ACameraDevice_StateCallbacks {
-    let mut cb: sys::ACameraDevice_StateCallbacks = unsafe { std::mem::zeroed() };
-    cb.context = null_mut();
-    cb.onDisconnected = Some(on_device_disconnected);
-    cb.onError = Some(on_device_error);
-    cb
-}
-
-/// Zeroed session-state callbacks with all handlers installed.
-fn session_callbacks() -> sys::ACameraCaptureSession_stateCallbacks {
-    let mut cb: sys::ACameraCaptureSession_stateCallbacks = unsafe { std::mem::zeroed() };
-    cb.context = null_mut();
-    cb.onClosed = Some(on_session_closed);
-    cb.onReady = Some(on_session_ready);
-    cb.onActive = Some(on_session_active);
-    cb
-}
-
-/// Map a `camera_status_t` to a diagnostic string, or `Ok(())` on success.
-fn check(status: sys::camera_status_t, what: &str) -> CamResult<()> {
-    if status == sys::camera_status_t::ACAMERA_OK {
-        return Ok(());
-    }
-    let detail = match status {
-        sys::camera_status_t::ACAMERA_ERROR_CAMERA_DISCONNECTED => "CAMERA_DISCONNECTED",
-        sys::camera_status_t::ACAMERA_ERROR_NOT_ENOUGH_MEMORY => "NOT_ENOUGH_MEMORY",
-        sys::camera_status_t::ACAMERA_ERROR_METADATA_NOT_FOUND => "METADATA_NOT_FOUND",
-        sys::camera_status_t::ACAMERA_ERROR_CAMERA_DEVICE => "CAMERA_DEVICE",
-        sys::camera_status_t::ACAMERA_ERROR_CAMERA_SERVICE => "CAMERA_SERVICE",
-        sys::camera_status_t::ACAMERA_ERROR_SESSION_CLOSED => "SESSION_CLOSED",
-        sys::camera_status_t::ACAMERA_ERROR_INVALID_OPERATION => "INVALID_OPERATION",
-        sys::camera_status_t::ACAMERA_ERROR_STREAM_CONFIGURE_FAIL => "STREAM_CONFIGURE_FAIL",
-        sys::camera_status_t::ACAMERA_ERROR_CAMERA_IN_USE => "CAMERA_IN_USE",
-        sys::camera_status_t::ACAMERA_ERROR_MAX_CAMERA_IN_USE => "MAX_CAMERA_IN_USE",
-        sys::camera_status_t::ACAMERA_ERROR_CAMERA_DISABLED => "CAMERA_DISABLED",
-        sys::camera_status_t::ACAMERA_ERROR_PERMISSION_DENIED => "PERMISSION_DENIED",
-        sys::camera_status_t::ACAMERA_ERROR_UNSUPPORTED_OPERATION => "UNSUPPORTED_OPERATION",
-        _ => "UNKNOWN",
-    };
-    Err(format!("{what} -> {detail} ({})", status.0))
-}
-
-/// `media_status_t` variant of [`check`].
-fn media_check(status: sys::media_status_t, what: &str) -> CamResult<()> {
-    if status == sys::media_status_t::AMEDIA_OK {
-        Ok(())
-    } else {
-        Err(format!("{what} -> {}", status.0))
-    }
-}
-
 // ── NDK callbacks ───────────────────────────────────────────────────────
 // These fire on framework-owned threads and only log + raise a flag, so they
 // touch no state shared with the app loop and need no locking.
-
-fn camera_error_name(error: i32) -> &'static str {
-    match error {
-        1 => "ERROR_CAMERA_IN_USE",
-        2 => "ERROR_MAX_CAMERAS_IN_USE",
-        3 => "ERROR_CAMERA_DISABLED",
-        4 => "ERROR_CAMERA_DEVICE",
-        5 => "ERROR_CAMERA_SERVICE",
-        _ => "ERROR_UNKNOWN",
-    }
-}
 
 unsafe extern "C" fn on_device_disconnected(_ctx: *mut c_void, _device: *mut sys::ACameraDevice) {
     log::warn!("ACameraDevice: disconnected");
