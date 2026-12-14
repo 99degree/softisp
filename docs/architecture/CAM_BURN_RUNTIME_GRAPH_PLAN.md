@@ -201,8 +201,8 @@ generated path.
 
 | id | phase | task | gate |
 |---|---|---|---|
-| R1 | plumbing | `model_source.rs`: `ModelSource`, once-installed global, memfd helper (`memfd_create`, seal, mmap). No graph change yet. | unit tests on host (bytes path), Android smoke |
-| R2 | plumbing | Write the **existing** `.bpk` payload into a memfd at launch and load it with `BurnpackStore::from_bytes` instead of `from_static`. | identical output for all 4 profiles |
+| R1 ✅ | plumbing | `model_source.rs`: `ModelSource`, once-installed global, memfd helper (`memfd_create`, seal, mmap). No graph change yet. | unit tests on host (bytes path), Android smoke |
+| R2 ✅ | plumbing | `BurnPipeline::new` loads its BurnPack from the installed source (`BurnpackStore::from_bytes` over an mmap) instead of `from_static`; the embedded source stays the default. The launch-time producer (writing the `.bpk` into the memfd) is R3. | identical output for all 4 profiles |
 | R3 | container | Manifest writer/parser with bounds checks, version, CRC. Weights section holds the BurnPack payload for now. | fuzz a truncated/oversized manifest |
 | R4 (optional) | IR | ONNX → IR lowering for the op set of `pipeline_lite`; op-table executor for that subset. Feature-gated `burn-runtime-graph`. Skipped if R1–R3 already satisfy the runtime-artifact goal. | `pipeline_lite` output matches the generated model |
 | R5 | IR | Extend to `med`, `heavy`, `fused`, including the stats outputs and orientation replay. | all 4 profiles match |
