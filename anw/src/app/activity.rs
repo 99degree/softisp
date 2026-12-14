@@ -77,13 +77,17 @@ pub(super) fn android_main(app: AndroidApp) {
     while !exit {
         app.poll_events(Some(POLL_TIMEOUT), |event| {
             match event {
-                PollEvent::Main(MainEvent::Destroy) => exit = true,
+                PollEvent::Main(MainEvent::Destroy) => {
+                    write_line("INFO", "event", "Destroy");
+                    exit = true
+                }
                 // A resize or config change re-runs InitWindow on some
                 // framework versions and not on others, so all three
                 // re-take the window rather than trusting one of them.
                 PollEvent::Main(MainEvent::InitWindow { .. })
                 | PollEvent::Main(MainEvent::WindowResized { .. })
                 | PollEvent::Main(MainEvent::ConfigChanged { .. }) => {
+                    write_line("INFO", "event", "InitWindow/WindowResized/ConfigChanged");
                     if let Some(win) = app.native_window() {
                         // Hand the ANativeWindow to cam-isp so it can render
                         // output into this surface. This is called before any
@@ -94,6 +98,14 @@ pub(super) fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                    write_line("INFO", "event", "TerminateWindow");
+                    // Switching away or minimizing tears the pipeline down; the
+                    // lazy build below recreates it on the next InitWindow, so
+                    // the user does not have to kill the app. `cancel` joins the
+                    // workers and releases the camera before the surfaces go.
+                    if let Some(mut preview) = preview.take() {
+                        preview.cancel();
+                    }
                     // Drop the surface: release the ANativeWindow ref held by
                     // cam-isp so the surface can be destroyed cleanly.
                     release_native_window();
@@ -111,6 +123,28 @@ pub(super) fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Wake | PollEvent::Timeout => {}
+                PollEvent::Main(event) => {
+                    // Lifecycle/focus/window events decide whether a relaunch
+                    // brings the activity back: log them so a failing `am`
+                    // launch can be compared with a working one.
+                    let name = match event {
+                        MainEvent::GainedFocus => Some("GainedFocus"),
+                        MainEvent::LostFocus => Some("LostFocus"),
+                        MainEvent::Start => Some("Start"),
+                        MainEvent::Resume { .. } => Some("Resume"),
+                        MainEvent::Pause => Some("Pause"),
+                        MainEvent::Stop => Some("Stop"),
+                        MainEvent::RedrawNeeded { .. } => Some("RedrawNeeded"),
+                        MainEvent::ContentRectChanged { .. } => Some("ContentRectChanged"),
+                        MainEvent::LowMemory => Some("LowMemory"),
+                        MainEvent::SaveState { .. } => Some("SaveState"),
+                        MainEvent::InsetsChanged { .. } => Some("InsetsChanged"),
+                        _ => None,
+                    };
+                    if let Some(name) = name {
+                        write_line("INFO", "event", name);
+                    }
+                }
                 _ => {}
             }
         });

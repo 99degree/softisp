@@ -33,8 +33,8 @@ impl Preview {
     /// `mnn` feature (and its bundled native runtime) is present.
     pub(super) fn new(
         engine_name: &str,
-        _target_width: u32,
-        _target_height: u32,
+        target_width: u32,
+        target_height: u32,
     ) -> Result<Self, String> {
         let mut engine: Box<dyn IspEngine> = select_engine_by_name(engine_name)
             .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
@@ -121,28 +121,6 @@ impl Preview {
         let pipeline_width = sensor_width.max(1);
         let pipeline_height = sensor_height.max(1);
 
-        // Shrink the RGB tail (tone, EE, bilateral, sharpen, display) after
-        // CCM. The display tensor dominates GPU memory: at 5 Mpx it is 77 MB
-        // (fp32) or 38 MB (fp16) per session, and the whole cosmetic chain runs
-        // on it. Downscaling here keeps demosaic full resolution — Bayer is a
-        // quarter the elements — while making everything downstream cheaper.
-        // Expressed in *RGB* coordinates: demosaic halves both edges, so the
-        // frame entering the tail is already half the sensor's size.
-        profile.post_ccm_downscale = if TAIL_DOWNSCALE_ENABLED {
-            post_ccm_downscale(pipeline_width / 2, pipeline_height / 2)
-        } else {
-            (0, 0)
-        };
-        if profile.post_ccm_downscale != (0, 0) {
-            log::info!(
-                "post-CCM downscale: {}x{} -> {}x{}",
-                pipeline_width,
-                pipeline_height,
-                profile.post_ccm_downscale.0,
-                profile.post_ccm_downscale.1
-            );
-        }
-
         // Camera2 reports the clockwise rotation needed for an upright image
         // in the device's native orientation. RotateBlock's 1/2/3 modes use
         // the same convention, so the metadata maps straight through.
@@ -153,6 +131,52 @@ impl Preview {
             sensor_orientation,
             rotate_mode
         );
+
+        // Shrink the RGB tail (tone, EE, bilateral, sharpen, display) after
+        // CCM. The display tensor dominates GPU memory: at 5 Mpx it is 77 MB
+        // (fp32) or 38 MB (fp16) per session, and the whole cosmetic chain runs
+        // on it. Downscaling here keeps demosaic full resolution — Bayer is a
+        // quarter the elements — while making everything downstream cheaper.
+        // Expressed in *RGB* coordinates: demosaic halves both edges, so the
+        // frame entering the tail is already half the sensor's size.
+        //
+        // The cap is display-fitting by default: the surface aspect-fits the
+        // frame into the window, so anything above that fit is invisible. An
+        // explicit `WxH` override (env or marker file) exercises a geometry on
+        // device without a rebuild.
+        let tail_w = (pipeline_width / 2).max(2);
+        let tail_h = (pipeline_height / 2).max(2);
+        // The Burn engine runs a committed fixed-shape model per profile, so
+        // its chain must match the canonical one exactly - an extra downscale
+        // stage makes `detect_kind` reject it. Burn scales at presentation.
+        let tail_downscale_supported = !engine.backend_name().starts_with("burn");
+        profile.post_ccm_downscale = if !TAIL_DOWNSCALE_ENABLED || !tail_downscale_supported {
+            (0, 0)
+        } else if let Some((ow, oh)) = tail_downscale_override() {
+            if ow < tail_w || oh < tail_h {
+                log::info!("post-CCM downscale override: {tail_w}x{tail_h} -> {ow}x{oh}");
+                (ow, oh)
+            } else {
+                log::warn!(
+                    "tail-downscale override {ow}x{oh} is not smaller than {tail_w}x{tail_h}"
+                );
+                (0, 0)
+            }
+        } else {
+            let edge_cap =
+                display_fitted_edge(tail_w, tail_h, (target_width, target_height), rotate_mode)
+                    .map_or(TAIL_MAX_EDGE, |edge| edge.min(TAIL_MAX_EDGE));
+            post_ccm_downscale(tail_w, tail_h, edge_cap)
+        };
+        if profile.post_ccm_downscale != (0, 0) {
+            log::info!(
+                "post-CCM downscale: {}x{} -> {}x{}",
+                pipeline_width,
+                pipeline_height,
+                profile.post_ccm_downscale.0,
+                profile.post_ccm_downscale.1
+            );
+        }
 
         // The *graph* must be built for the same output format the engine is
         // told to expect. `profile.output_format` decides whether DisplayBlock
@@ -441,16 +465,21 @@ impl Preview {
         let ahb_view = done.ahb.clone();
 
         let present_t0 = Instant::now();
-        let presented = match (source, self.ahb_display.as_mut()) {
-            // Path B: hand the GPU-written AHB straight to SurfaceFlinger,
-            // no CPU blit, no `ANativeWindow_lock`.
-            (PresentSource::Ahb, Some(display)) => {
-                let ahb_ptr = ahb_view
-                    .as_ref()
-                    .map_or(std::ptr::null_mut(), |v| v.ahb_ptr());
-                unsafe { display.present_ahb_raw(ahb_ptr, bytes, done.width, done.height) }
+        let presented = if done.presented {
+            // The worker already presented it through the window surface.
+            Ok(0)
+        } else {
+            match (source, self.ahb_display.as_mut()) {
+                // Path B: hand the GPU-written AHB straight to SurfaceFlinger,
+                // no CPU blit, no `ANativeWindow_lock`.
+                (PresentSource::Ahb, Some(display)) => {
+                    let ahb_ptr = ahb_view
+                        .as_ref()
+                        .map_or(std::ptr::null_mut(), |v| v.ahb_ptr());
+                    unsafe { display.present_ahb_raw(ahb_ptr, bytes, done.width, done.height) }
+                }
+                _ => present_frame(target, bytes, done.width, done.height, done.kind),
             }
-            _ => present_frame(target, bytes, done.width, done.height, done.kind),
         };
         let t_present = present_t0.elapsed();
         if let Some(view) = ahb_view.as_ref() {
@@ -534,7 +563,7 @@ impl Preview {
                     self.runner.pending_len()
                 ));
             }
-            if content.max == 0 && (self.frames == 1 || self.frames.is_multiple_of(100)) {
+            if content.max == 0 && (self.frames <= 30 || self.frames.is_multiple_of(10)) {
                 let (src, data_len, ahb_len, alpha, head) = self.last_frame.as_ref().map_or(
                     ("none", 0, 0, 0, String::new()),
                     |(data, _, _, _, ahb)| {
@@ -551,8 +580,9 @@ impl Preview {
                     "WARN",
                     "stats",
                     &format!(
-                        "presented frame is black: source={src} host={data_len}B ahb={ahb_len}B \
+                        "worker {} presented a black frame: source={src} host={data_len}B ahb={ahb_len}B \
                          display={} alpha_max={alpha} first=[{head}]",
+                        done.worker,
                         if self.ahb_display.is_some() {
                             "ahb"
                         } else {
@@ -565,7 +595,8 @@ impl Preview {
                 "INFO",
                 "stats",
                 &format!(
-                    "{} frames processed, last {w}x{h}, rgb mean [{:.1},{:.1},{:.1}], max {}, non-black {:.1}%",
+                    "worker {} {} frames processed, last {w}x{h}, rgb mean [{:.1},{:.1},{:.1}], max {}, non-black {:.1}%",
+                    done.worker,
                     self.frames,
                     content.mean_r,
                     content.mean_g,
@@ -611,4 +642,29 @@ impl Drop for Preview {
     fn drop(&mut self) {
         crate::clear_pipeline_handle();
     }
+}
+
+/// Explicit tail-downscale target, `WxH`.
+///
+/// `SOFTISP_TAIL_DOWNSCALE` or the contents of
+/// `/sdcard/download/softisp-tail-downscale` (e.g. `648x485`) override the
+/// display-fitted default, so a geometry can be exercised on device without a
+/// rebuild. An unparseable value is ignored with a warning.
+fn tail_downscale_override() -> Option<(u32, u32)> {
+    let text = match std::env::var("SOFTISP_TAIL_DOWNSCALE") {
+        Ok(value) => value,
+        Err(_) => std::fs::read_to_string("/sdcard/download/softisp-tail-downscale").ok()?,
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parsed = text
+        .split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
+        .filter(|(w, h)| *w >= 2 && *h >= 2);
+    if parsed.is_none() {
+        log::warn!("ignoring tail-downscale override '{text}' (expected WxH)");
+    }
+    parsed
 }
