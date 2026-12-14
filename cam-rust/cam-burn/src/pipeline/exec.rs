@@ -422,11 +422,16 @@ impl BurnPipeline {
                 "Burn RGB pipeline output has unexpected shape {dims:?}; expected [1,3,H,W]"
             )));
         }
-        // The surface shader indexes the planes as tightly packed NCHW rows.
-        // A tensor with padded or permuted strides would tile/shear the image,
-        // so materialize a contiguous copy (a no-op value-wise elementwise op).
-        let tensor = tensor.add_scalar(0.0);
+        // The surface and AHB-pack shaders index the planes as tightly packed
+        // NCHW rows. The logical shape is NCHW, but cubecl may keep a permuted
+        // physical layout (channels last after a convolution), and an
+        // elementwise op preserves it. Merging C and H into one axis is a view
+        // in the canonical layout and a copy otherwise, so this reshape pair
+        // materializes the buffer in logical NCHW order exactly when needed.
         let [_, _, height, width] = dims;
+        let tensor = tensor
+            .reshape([3 * height, width])
+            .reshape([1, 3, height, width]);
         let buffer = crate::wgpu_output::wgpu_tensor_buffer(tensor.clone()).ok_or_else(|| {
             IspError::Unsupported(
                 "Burn display tensor is not on the wgpu backend; cannot share it with the AHB output"
