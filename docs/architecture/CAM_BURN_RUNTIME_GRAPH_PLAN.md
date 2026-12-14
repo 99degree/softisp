@@ -131,6 +131,25 @@ loader still remove the static `include_bytes!` weights and give `build()` a
 runtime model source, while the graph keeps running through the committed
 generated code.
 
+## 6. What burn-onnx can and cannot contribute
+
+`burn-onnx::ModelGen` is a **code generator**: its output is Rust source plus a
+BurnPack weight file, not a runtime object. Feeding it to `build()` directly
+would mean compiling Rust on the device (§5), so the plan reuses only its front
+half:
+
+- ONNX parsing, type/shape inference and the graph normalization that the
+  `onnx_compat.rs` patches currently apply to the generated source
+  (`squeeze` axes, `concat` shape hints, bool `and`, clamp parens, dynamic
+  pools);
+- the BurnPack weight encoding, which is already a memfd-friendly blob and can
+  stay the weight section of the artifact.
+
+The runtime path therefore takes the **normalized ONNX graph plus its
+initializers** as input. `build()` receives that data (through the
+`ModelSource` in §8), lowers it to our own IR and runs it. burn-onnx stays a
+build-time tool for the reference models; it is not a runtime dependency.
+
 ## 6. Runtime IR and executor
 
 The ISP graphs only need a small op set (inventory from the four committed
@@ -155,7 +174,7 @@ struct Program { ops: Vec<Op>, constants: HashMap<TensorId, Value> }
 - Ops that Burn cannot express generically stay as small custom closures, not
   as codegen.
 
-## 7. Integration with `build()`
+## 8. Integration with `build()`
 
 `IspEngine::build` keeps its signature (AGENTS §8: the engine boundary is a
 trait object). The model source is process-level input, like the existing
@@ -175,7 +194,7 @@ pub fn install(source: ModelSource);          // OnceLock, called by anw before 
 This avoids touching the `IspEngine` trait and keeps the CPU/MNN/direct engines
 unaffected.
 
-## 8. Phases and tasks
+## 9. Phases and tasks
 
 Each phase is independently shippable and byte-comparable against the
 generated path.
@@ -195,7 +214,7 @@ Suggested first step: R1+R2, because they prove the memfd → `build()` →
 Burnpack path with zero graph risk and give the artifact container its first
 real consumer.
 
-## 9. Risks and open questions
+## 10. Risks and open questions
 
 - **Rank erasure.** Burn tensors carry their rank in the type. The IR keeps a
   `Value` enum over the ranks the graphs actually use; a new op with a new rank
