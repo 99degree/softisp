@@ -35,6 +35,53 @@ const STATS_STRIDE: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Fla
     None,
 );
 
+/// Peak output channel mean below which a frame counts as black.
+const BLACK_OUTPUT_PEAK: f32 = 0.004;
+
+/// Normalized raw signal above which the sensor is considered to carry data.
+const INPUT_SIGNAL: f32 = 0.02;
+
+/// Effective exposure gain at or below this is the AE floor (0.15 × 1.0).
+const EXPOSURE_FLOOR: f32 = 0.17;
+
+/// Why a black frame was unexpected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlackOutput {
+    /// The sensor carries signal but the output is black: a contradiction.
+    Contradiction,
+    /// AE pinned at the exposure floor while the highlight ratio is saturated.
+    AeLatch,
+}
+
+impl BlackOutput {
+    fn headline(self) -> &'static str {
+        match self {
+            Self::Contradiction => "black output despite input signal",
+            Self::AeLatch => "AE latched at the exposure floor chasing highlights",
+        }
+    }
+}
+
+/// What the black-output trap should report, if anything.
+///
+/// `input` is the normalized raw signal, `means` the last output channel
+/// means, `gain` the effective exposure gain and `hl` the AE highlight ratio.
+/// Returns `None` when the frame is not black or the state explains it (a
+/// genuinely dark scene).
+fn black_output_report(input: f32, means: [f32; 3], gain: f32, hl: f32) -> Option<BlackOutput> {
+    let peak = means[0].max(means[1]).max(means[2]);
+    if peak >= BLACK_OUTPUT_PEAK {
+        return None;
+    }
+    if input > INPUT_SIGNAL {
+        Some(BlackOutput::Contradiction)
+    } else if gain <= EXPOSURE_FLOOR && hl > 0.9 {
+        Some(BlackOutput::AeLatch)
+    } else {
+        None
+    }
+}
+
 /// `SOFTISP_BURN_RECTIFIER_STRIDE` — frame cadence for the neural rectifier
 /// (`predict`'s `features + infer`). Values `< 1` fall back to 1 (every frame).
 fn rectifier_stride_from_env() -> usize {
@@ -524,6 +571,78 @@ impl BurnEngine {
         Ok(())
     }
 
+    /// Catch a preview that collapses to black although the input carries
+    /// signal and the 3A metadata is known.
+    ///
+    /// This case should not happen - a non-trivial sensor signal with sane
+    /// metadata has no path to an all-black output - so when it does, the
+    /// cause is a control loop, not the scene. The loudest known loop is the
+    /// AE latch: a saturated tone histogram pins `highlight_ratio` at 1.0,
+    /// `hist_constrained_gain` drops to its 0.3 floor, exposure follows, and
+    /// the darker frame keeps the same saturated bins, so the loop stays
+    /// latched and the preview fades out. Logging the whole state once per
+    /// second is what makes that visible after the fact.
+    ///
+    /// The input estimate is best-effort: an AHB frame exposes only a
+    /// zero-filled host placeholder, so the raw check simply finds no signal
+    /// and only the AE-floor branch can fire.
+    fn trap_black_output(&self, params: &ProcessParams<'_>, stats: &PipelineStats) {
+        let Some(means) = stats.channel_means else {
+            return;
+        };
+        let peak = means[0].max(means[1]).max(means[2]);
+        if peak >= BLACK_OUTPUT_PEAK {
+            return;
+        }
+        // One line per second: a long black stretch stays readable.
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = params.timestamp_ns;
+        if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 1_000_000_000 {
+            return;
+        }
+        LAST.store(now, Ordering::Relaxed);
+
+        let black = params.blc_values.map(|b| b[0]).unwrap_or(0.0);
+        let span = (params.sensor_max - black).max(1.0);
+        let mut sum = 0u64;
+        let mut n = 0u64;
+        for pair in params.buf.as_chunks::<2>().0.iter().step_by(64) {
+            sum += u16::from_le_bytes(*pair) as u64;
+            n += 1;
+        }
+        let input = if n == 0 {
+            0.0
+        } else {
+            ((sum as f32 / n as f32) - black) / span
+        };
+
+        let (gain, exposure, hl, lum, bayer, ccm, tone) = match self.controller.lock() {
+            Ok(controller) => (
+                controller.get_effective_exposure_gain(),
+                controller.exposure_gain,
+                controller.highlight_ratio,
+                controller.avg_lum_mean,
+                controller.get_awb_gains(),
+                controller.get_ccm(),
+                controller.get_tone_params(),
+            ),
+            Err(_) => return,
+        };
+        let hist = stats.histogram.unwrap_or([0.0; 16]);
+        let context = format!(
+            "ae=[exposure {exposure:.3} gain {gain:.3} hl {hl:.3} lum {lum:.3}] \
+             tone=[c {:.3} b {:.3} g {:.3}] ccm={ccm:?} awb={bayer:?} \
+             hist={hist:?} sensor_max={:.0}",
+            tone.contrast, tone.brightness, tone.gamma, params.sensor_max
+        );
+        if let Some(report) = black_output_report(input, means, gain, hl) {
+            log::error!(
+                "{}: input {input:.3} output means {means:?} {context}",
+                report.headline()
+            );
+        }
+    }
+
     fn process_frame(&self, params: &ProcessParams<'_>) -> IspResult<IspFrame> {
         if !self.loaded {
             return Err(IspError::Config("Burn engine not initialized".into()));
@@ -541,6 +660,9 @@ impl BurnEngine {
         let pending_stats = pipeline.take_pending_stats()?;
         if let Some(stats) = pending_stats.as_ref() {
             self.update_controller(stats)?;
+            // After the controller consumed the stats, so the trap sees the
+            // gains and highlight ratio this frame will run with.
+            self.trap_black_output(params, stats);
         }
         let predict_started = Instant::now();
         let predicted = self.predict(params)?;
@@ -1065,5 +1187,30 @@ mod tests {
         assert_eq!(normalize_wb([0.5, 0.25, 0.75]), [2.0, 1.0, 3.0]);
         assert_eq!(normalize_wb([f32::NAN, 1.0, 2.0]), [1.0, 1.0, 1.0]);
         assert_eq!(normalize_wb([1.0, 0.0, 1.0]), [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn black_output_trap_names_the_contradiction() {
+        let black = [0.001, 0.001, 0.001];
+        assert_eq!(
+            black_output_report(0.2, black, 1.0, 0.1),
+            Some(BlackOutput::Contradiction),
+            "signal in, black out"
+        );
+        assert_eq!(
+            black_output_report(0.0, black, 0.15, 1.0),
+            Some(BlackOutput::AeLatch),
+            "gain floor with a saturated highlight ratio"
+        );
+        assert_eq!(
+            black_output_report(0.0, black, 0.5, 0.2),
+            None,
+            "a dark scene with a healthy gain is not a trap"
+        );
+        assert_eq!(
+            black_output_report(0.2, [0.5, 0.5, 0.5], 1.0, 0.1),
+            None,
+            "a visible frame is never a trap"
+        );
     }
 }
