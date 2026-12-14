@@ -34,6 +34,12 @@
 - **Fallback**: any import/pass failure takes the existing CPU mapping;
   `SOFTISP_BURN_GPU_INPUT_OFF` or the `softisp-burn-gpu-input-off` marker
   disables it.
+- **Presentation**: the AHB output path stays the default for both MNN and
+  Burn - it renders correctly on the device. The wgpu-surface presenter
+  (`softisp-burn-surface`) is a perf experiment, not the default: its output
+  matches the display tensor in a paired capture (median 0.2/255, RGB order
+  confirmed) but the screen still shows a periodic pattern, so it is not
+  trusted yet. Tracked as P2j.
 - Findings: `docs/isp/20261213-burn-input-ahb-gpu.md`.
 
 ## Status (2026-12-12) — Burn GPU: native Vulkan rejected, wgpu/WGSL runs
@@ -1043,6 +1049,12 @@ instead of the scene.
   mismatch localizes the stage (the existing per-phase timings narrow it).
 - Host-first: a `cam-burn` unit test on the FUSED chain with the CPU backend
   gives the fast loop; the on-device run validates the wgpu backend.
+- **First host result (2026-12-14)**: `flat_input_gives_a_flat_output` on LITE
+  and FUSED. LITE is exactly flat; FUSED is exactly flat in the interior but
+  the outermost ring is unnormalized (corner 2x, edge 1.5x of the interior
+  value) - an edge effect of the fused head's convolution, not a periodic
+  artifact. The test excludes the ring; the border normalization is a
+  separate fix.
 - Cover uneven mapping resolutions too: when the frame and window aspects
   differ the presenter must pillarbox as well as letterbox (both are exercised
   by the surface self-check now). Consider an adaptive downscale block in the
@@ -1432,6 +1444,28 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   `ort-sys` cannot find a prebuilt ONNX Runtime cache directory on Termux; the
   importer regeneration command was exercised before generated sources were
   committed.
+
+### P2j — Surface presentation fast path (TODO, perf)
+
+- **Decision (2026-12-14)**: the AHB output path is accepted for both engines -
+  it renders correctly on the device. The wgpu-surface presenter is an
+  optimization candidate, not a default.
+- **What exists**: `anw/src/wgpu_present.rs` renders the display tensor straight
+  into an `ANativeWindow` swapchain image (no AHB import needed), with
+  letterbox/pillarbox layout, bilinear sampling, a proof pattern, and an
+  intent-armed capture that dumps the tensor and reads the presented pixels
+  back from the same frame (`anw/src/debug_capture.rs`).
+- **Verified**: window mapping self-check PASS; paired capture tensor vs
+  presented surface within 8-bit quantization (median 0.2/255) with RGB order
+  confirmed; the screen freezes on exactly the captured frame.
+- **Open**: the on-screen result still shows a periodic pattern (10 px in both
+  axes in a screenshot) even though the captured surface matches the dumped
+  tensor. The host flat-input test (`flat_input_gives_a_flat_output`) shows
+  the FUSED interior is exactly flat, so the pattern is not a periodic ISP
+  artifact - next step is a paired capture compared per-pixel (the earlier
+  comparison sampled every ~9 px, which can alias a period-10 pattern) plus
+  the synthetic maze input. Only pursue if the surface path is wanted for
+  performance.
 
 ### P4 — Multi-Frontend IPA Plugin Architecture ✅ (implemented 2026-11-25)
 
