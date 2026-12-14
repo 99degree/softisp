@@ -1458,14 +1458,16 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
 - **Verified**: window mapping self-check PASS; paired capture tensor vs
   presented surface within 8-bit quantization (median 0.2/255) with RGB order
   confirmed; the screen freezes on exactly the captured frame.
-- **Open**: the on-screen result still shows a periodic pattern (10 px in both
-  axes in a screenshot) even though the captured surface matches the dumped
-  tensor. The host flat-input test (`flat_input_gives_a_flat_output`) shows
-  the FUSED interior is exactly flat, so the pattern is not a periodic ISP
-  artifact - next step is a paired capture compared per-pixel (the earlier
-  comparison sampled every ~9 px, which can alias a period-10 pattern) plus
-  the synthetic maze input. Only pursue if the surface path is wanted for
-  performance.
+- **Resolved (2026-12-15)**: the on-screen periodicity was the display tensor's
+  physical layout. Cubecl convolutions produce channels-last storage while the
+  logical shape stays NCHW, and the shaders index packed NCHW rows. Fix:
+  `stage_gpu_display` reshapes `[1,3,H,W] -> [3H,W] -> [1,3,H,W]`, which is a
+  view in the canonical layout and a strided copy otherwise. Verified on
+  device: the mod-3 interleave in the flat stream is gone and horizontal vs
+  vertical neighbour statistics are symmetric. The host flat-input test shows
+  the FUSED interior is exactly flat, so the ISP was never the source.
+- **Remaining**: the surface path is still not the default; the AHB output
+  path is. Only switch if the surface path is wanted for performance.
 
 ### P4 — Multi-Frontend IPA Plugin Architecture ✅ (implemented 2026-11-25)
 
