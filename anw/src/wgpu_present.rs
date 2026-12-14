@@ -19,7 +19,7 @@ use wgpu::rwh::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, 
 struct Dims {
     display: [u32; 2],
     rotate: u32,
-    _pad0: u32,
+    test: u32,
     scale: f32,
     off_x: f32,
     off_y: f32,
@@ -30,7 +30,7 @@ const SHADER: &str = r#"
 struct Dims {
     display: vec2<u32>,
     rotate: u32,
-    _pad0: u32,
+    test: u32,
     scale: f32,
     off_x: f32,
     off_y: f32,
@@ -63,6 +63,16 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dy = u32(p.y / dims.scale);
     if (dx >= dst_w || dy >= dst_h) {
         return black;
+    }
+    if (dims.test == 1u) {
+        // Proof pattern: red rises to the right, green downward. Any tiling,
+        // wrong pitch or wrong orientation is visible immediately.
+        return vec4<f32>(
+            f32(dx) / f32(dst_w),
+            f32(dy) / f32(dst_h),
+            0.5,
+            1.0,
+        );
     }
     var sx = dx;
     var sy = dy;
@@ -274,7 +284,7 @@ impl SurfacePresenter {
         let dims = Dims {
             display: [width, height],
             rotate: rotate.max(0) as u32,
-            _pad0: 0,
+            test: u32::from(test_requested()),
             scale,
             off_x: (surface_w - dst_w as f32 * scale) * 0.5,
             off_y: (surface_h - dst_h as f32 * scale) * 0.5,
@@ -360,6 +370,12 @@ impl SurfacePresenter {
 /// Whether the surface presentation path is enabled by env or marker file.
 pub(crate) fn enabled() -> bool {
     crate::runtime_config::BURN_SURFACE.enabled()
+}
+
+/// Whether the coordinate proof pattern is requested.
+fn test_requested() -> bool {
+    std::env::var_os("SOFTISP_BURN_SURFACE_TEST").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-burn-surface-test").exists()
 }
 
 /// Pack `src` into the shared window surface, creating it on first use.
