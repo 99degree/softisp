@@ -1016,6 +1016,11 @@ something to notice by eye. This case should not happen.
   clipped? Suspects are unclamped output values (the display tensor has
   negatives and values > 1) feeding the clip detector, and a units mismatch
   between the stats and the AE thresholds.
+- Related robustness gap: a rejected engine build logs `FATAL [engine]
+  engine.build failed: ...` and then the process dies with `FATAL [panic]
+  JavaVM singleton uninitialized: UninitializedJavaVM` - the camera session
+  teardown runs after the activity's JavaVM is gone. Report the error and
+  recover (or exit cleanly) instead of panicking.
 
 ### P1a — Synthetic known-pattern end-to-end validation (color maze) (TODO, high priority)
 
