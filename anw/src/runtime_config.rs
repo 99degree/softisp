@@ -1,0 +1,121 @@
+//! App-level runtime flags.
+//!
+//! Each flag resolves through [`cam_isp::runtime_config::Flag`]: environment
+//! variable first, then the Android system property, then the legacy marker
+//! file. On a device, flip a flag without rebuilding:
+//!
+//! ```text
+//! setprop debug.softisp.input_ahb_off 1
+//! getprop debug.softisp.input_ahb_off
+//! setprop debug.softisp.input_ahb_off 0   # back to the default
+//! ```
+
+use cam_isp::runtime_config::Flag;
+
+pub(crate) const INPUT_AHB: Flag = Flag::new(
+    "SOFTISP_INPUT_AHB",
+    "debug.softisp.input_ahb",
+    Some("/sdcard/download/softisp-input-ahb-on"),
+);
+pub(crate) const INPUT_AHB_OFF: Flag = Flag::new(
+    "SOFTISP_INPUT_AHB_OFF",
+    "debug.softisp.input_ahb_off",
+    Some("/sdcard/download/softisp-input-ahb-off"),
+);
+pub(crate) const EIS: Flag = Flag::new(
+    "SOFTISP_EIS",
+    "debug.softisp.eis",
+    Some("/sdcard/download/softisp-eis-on"),
+);
+pub(crate) const BURN_GPU_AHB_OFF: Flag = Flag::new(
+    "SOFTISP_BURN_GPU_AHB_OFF",
+    "debug.softisp.burn_gpu_ahb_off",
+    Some("/sdcard/download/softisp-burn-gpu-ahb-off"),
+);
+pub(crate) const BURN_GPU_INPUT_OFF: Flag = Flag::new(
+    "SOFTISP_BURN_GPU_INPUT_OFF",
+    "debug.softisp.burn_gpu_input_off",
+    Some("/sdcard/download/softisp-burn-gpu-input-off"),
+);
+pub(crate) const BURN_SURFACE: Flag = Flag::new(
+    "SOFTISP_BURN_SURFACE",
+    "debug.softisp.burn_surface",
+    Some("/sdcard/download/softisp-burn-surface"),
+);
+pub(crate) const OUTPUT_AHB: Flag =
+    Flag::new("SOFTISP_OUTPUT_AHB", "debug.softisp.output_ahb", None);
+pub(crate) const OUTPUT_AHB_OFF: Flag = Flag::new(
+    "SOFTISP_OUTPUT_AHB_OFF",
+    "debug.softisp.output_ahb_off",
+    Some("/sdcard/download/softisp-output-ahb-off"),
+);
+pub(crate) const AHB_CPU_HEAP: Flag = Flag::new(
+    "SOFTISP_AHB_CPU_HEAP",
+    "debug.softisp.ahb_cpu_heap",
+    Some("/sdcard/download/softisp-ahb-cpu-heap"),
+);
+pub(crate) const RAW_AHB_SKIP_CPU: Flag = Flag::new(
+    "SOFTISP_RAW_AHB_SKIP_CPU",
+    "debug.softisp.raw_ahb_skip_cpu",
+    Some("/sdcard/download/softisp-raw-ahb-skip-cpu"),
+);
+pub(crate) const VERBOSE: Flag = Flag::new(
+    "SOFTISP_VERBOSE",
+    "debug.softisp.verbose",
+    Some("/sdcard/download/softisp-verbose"),
+);
+
+/// Every named flag, for the startup dump.
+pub(crate) const ALL: &[(&str, &Flag)] = &[
+    ("input_ahb", &INPUT_AHB),
+    ("input_ahb_off", &INPUT_AHB_OFF),
+    ("eis", &EIS),
+    ("burn_gpu_ahb_off", &BURN_GPU_AHB_OFF),
+    ("burn_gpu_input_off", &BURN_GPU_INPUT_OFF),
+    ("burn_surface", &BURN_SURFACE),
+    ("output_ahb", &OUTPUT_AHB),
+    ("output_ahb_off", &OUTPUT_AHB_OFF),
+    ("ahb_cpu_heap", &AHB_CPU_HEAP),
+    ("raw_ahb_skip_cpu", &RAW_AHB_SKIP_CPU),
+    ("verbose", &VERBOSE),
+];
+
+/// Log the resolved value of every flag once at startup.
+pub(crate) fn log_resolved() {
+    let resolved: Vec<String> = ALL
+        .iter()
+        .map(|(name, flag)| format!("{name}={}", flag.value().as_deref().unwrap_or("-")))
+        .collect();
+    log::info!("runtime flags: {}", resolved.join(" "));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_flag_has_a_unique_name_env_and_property() {
+        for pick in [
+            (|flag: &Flag| flag.prop().to_owned()) as fn(&Flag) -> String,
+            |flag| flag.env().to_owned(),
+        ] {
+            let mut seen: Vec<String> = ALL.iter().map(|(_, flag)| pick(flag)).collect();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), ALL.len());
+        }
+        let mut names: Vec<&str> = ALL.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), ALL.len());
+    }
+
+    #[test]
+    fn marker_paths_live_in_download() {
+        for (_, flag) in ALL {
+            if let Some(marker) = flag.marker() {
+                assert!(marker.starts_with("/sdcard/download"), "{marker}");
+            }
+        }
+    }
+}

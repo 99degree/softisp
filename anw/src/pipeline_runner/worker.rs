@@ -121,10 +121,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
     #[cfg(not(feature = "direct_vulkan"))]
     let uses_ahb = mnn.is_some() || burn_active;
     let input_ahb_off = input_ahb_disabled(
-        std::env::var_os("SOFTISP_INPUT_AHB").is_some()
-            || std::path::Path::new("/sdcard/download/softisp-input-ahb-on").exists(),
-        std::env::var_os("SOFTISP_INPUT_AHB_OFF").is_some()
-            || std::path::Path::new("/sdcard/download/softisp-input-ahb-off").exists(),
+        crate::runtime_config::INPUT_AHB.enabled(),
+        crate::runtime_config::INPUT_AHB_OFF.enabled(),
     );
     // Burn can read the camera AHB through a CPU mapping, so capture may skip
     // its de-stride copy. Cleared again below if a lock ever fails.
@@ -132,8 +130,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
     // Proximity-gated gyro/IMU stabilization for the warp block. Opt-in: it
     // builds a full-resolution `[1, H, W, 2]` grid per frame, which is only
     // worth paying for when the warp block is actually in the chain.
-    let eis_enabled = std::env::var_os("SOFTISP_EIS").is_some()
-        || std::path::Path::new("/sdcard/download/softisp-eis-on").exists();
+    let eis_enabled = crate::runtime_config::EIS.enabled();
     let sensor = if eis_enabled {
         SensorSource::open()
     } else {
@@ -171,13 +168,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         #[cfg(feature = "burn-wgpu")]
         gpu_ahb: None,
         #[cfg(feature = "burn-wgpu")]
-        gpu_ahb_disabled: std::env::var_os("SOFTISP_BURN_GPU_AHB_OFF").is_some()
-            || std::path::Path::new("/sdcard/download/softisp-burn-gpu-ahb-off").exists(),
+        gpu_ahb_disabled: crate::runtime_config::BURN_GPU_AHB_OFF.enabled(),
         #[cfg(feature = "burn-wgpu")]
         gpu_input: None,
         #[cfg(feature = "burn-wgpu")]
-        gpu_input_disabled: std::env::var_os("SOFTISP_BURN_GPU_INPUT_OFF").is_some()
-            || std::path::Path::new("/sdcard/download/softisp-burn-gpu-input-off").exists(),
+        gpu_input_disabled: crate::runtime_config::BURN_GPU_INPUT_OFF.enabled(),
         #[cfg(feature = "burn-wgpu")]
         gpu_input_warned: false,
     };

@@ -36,14 +36,6 @@ use std::time::{Duration, Instant};
 use cam_types::{AhbBinding, AhbFenceTokens};
 use ndk_sys as sys;
 
-const ENABLE_ENV: &str = "SOFTISP_OUTPUT_AHB";
-const DISABLE_ENV: &str = "SOFTISP_OUTPUT_AHB_OFF";
-const VERBOSE_ENV: &str = "SOFTISP_VERBOSE";
-#[cfg(target_os = "android")]
-const DISABLE_MARKER: &str = "/sdcard/download/softisp-output-ahb-off";
-#[cfg(target_os = "android")]
-const VERBOSE_MARKER: &str = "/sdcard/download/softisp-verbose";
-
 #[cfg(target_os = "android")]
 unsafe extern "C" {
     fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
@@ -92,20 +84,16 @@ fn env_disables_output_ahb(value: &str) -> bool {
 
 fn init_switches() {
     SWITCHES.get_or_init(|| {
-        let disabled = std::env::var(ENABLE_ENV).is_ok_and(|value| env_disables_output_ahb(&value))
-            || std::env::var_os(DISABLE_ENV).is_some();
+        let disabled = crate::runtime_config::OUTPUT_AHB
+            .value()
+            .is_some_and(|value| env_disables_output_ahb(&value))
+            || crate::runtime_config::OUTPUT_AHB_OFF.enabled();
         ENABLED.store(!disabled, Ordering::Relaxed);
-        if std::env::var_os(VERBOSE_ENV).is_some() {
+        if crate::runtime_config::VERBOSE.enabled() {
             VERBOSE.store(true, Ordering::Relaxed);
         }
         #[cfg(target_os = "android")]
         {
-            if std::path::Path::new(DISABLE_MARKER).exists() {
-                ENABLED.store(false, Ordering::Relaxed);
-            }
-            if std::path::Path::new(VERBOSE_MARKER).exists() {
-                VERBOSE.store(true, Ordering::Relaxed);
-            }
             // AHardwareBuffer entered the NDK in API 26. The APK still
             // declares minSdk 24, so the default-on path must fail closed
             // instead of resolving a missing symbol at first frame.
@@ -132,11 +120,9 @@ pub(crate) fn force_host_output() {
 }
 
 /// Whether the output AHB should be allocated from the CPU/system heap
-/// (no GPU usage). Opt-in experiment: `SOFTISP_AHB_CPU_HEAP` or the
-/// `/sdcard/download/softisp-ahb-cpu-heap` marker.
+/// (no GPU usage). Opt-in experiment: the `ahb_cpu_heap` runtime flag.
 fn cpu_heap_requested() -> bool {
-    std::env::var_os("SOFTISP_AHB_CPU_HEAP").is_some()
-        || std::path::Path::new("/sdcard/download/softisp-ahb-cpu-heap").exists()
+    crate::runtime_config::AHB_CPU_HEAP.enabled()
 }
 
 pub(crate) fn output_ahb_enabled() -> bool {
@@ -156,9 +142,9 @@ pub(crate) fn log_switch_state() {
         "output AHB={} verbose={} ({} / {} / {})",
         if output_ahb_enabled() { "on" } else { "off" },
         if verbose_enabled() { "on" } else { "off" },
-        ENABLE_ENV,
-        DISABLE_ENV,
-        VERBOSE_ENV
+        crate::runtime_config::OUTPUT_AHB.env(),
+        crate::runtime_config::OUTPUT_AHB_OFF.env(),
+        crate::runtime_config::VERBOSE.env()
     );
 }
 

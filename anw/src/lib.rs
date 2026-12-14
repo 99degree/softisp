@@ -37,6 +37,7 @@ pub(crate) mod app;
 mod frame_stats;
 mod geometry;
 mod present;
+mod runtime_config;
 
 use pipeline_runner::PipelineHandle;
 use presentation::WindowTarget;
