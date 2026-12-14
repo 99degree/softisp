@@ -1,6 +1,6 @@
 //! Controller API — unified interface for ISP parameter controllers.
 //!
-//! Both `IspController` (rule-based) and `NeuralController` (neural + fallback)
+//! Both `FrameAnalyzer` (rule-based) and `NeuralController` (neural + fallback)
 //! implement this trait, allowing UnifiedPipeline to use either interchangeably.
 
 use crate::isp_params::IspParams;
@@ -35,7 +35,7 @@ pub trait ControllerApi {
 /// Wrapper enum for concrete controller types.
 pub enum Controller {
     /// Rule-based controller (always available).
-    RuleBased(Box<crate::isp_controller::IspController>),
+    RuleBased(Box<crate::isp_controller::FrameAnalyzer>),
     /// Neural controller with fallback (requires `rectifier` feature).
     Neural(Box<crate::neural_controller::NeuralController>),
 }
@@ -186,7 +186,7 @@ mod tests {
     fn test_controller_last_params() {
         let mut controller = Controller::rule_based();
 
-        // IspController has default params from init
+        // FrameAnalyzer has default params from init
         assert!(controller.last_params().is_some());
 
         let frame = create_test_frame();

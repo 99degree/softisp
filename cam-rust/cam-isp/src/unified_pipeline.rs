@@ -19,7 +19,7 @@ use crate::format_convert::FormatConvertEngine;
 
 use crate::controller_api::ControllerApi;
 use crate::hdr::{EnhancedFrame, HdrCaptureQueue};
-use crate::isp_controller::IspController;
+use crate::isp_controller::FrameAnalyzer;
 use crate::pipeline::types::IspFrame;
 use crate::postprocess::{PostProcessConfig, PostProcessPipeline};
 use log::{info, warn};
@@ -262,7 +262,7 @@ impl UnifiedPipeline {
             }
             #[cfg(not(feature = "rectifier"))]
             {
-                Box::new(IspController::new())
+                Box::new(FrameAnalyzer::new())
             }
         };
 
