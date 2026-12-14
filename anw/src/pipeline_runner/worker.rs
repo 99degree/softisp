@@ -71,6 +71,119 @@ fn refresh_output_slot(
     }
 }
 
+/// Whether a raw camera frame dump is requested.
+///
+/// `SOFTISP_RAW_DUMP=1` or `/sdcard/download/softisp-raw-dump`. The dump is
+/// re-armed by deleting the previous file, so one marker file captures one
+/// frame per relaunch.
+fn raw_dump_requested() -> bool {
+    std::env::var_os("SOFTISP_RAW_DUMP").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-raw-dump").exists()
+}
+
+/// Write one tightly packed Bayer frame to `/sdcard/download/raw_frame_WxH.bin`.
+///
+/// Kept out of the repository: the dump contains captured imagery and is
+/// deleted after the offline analysis (AGENTS.md §6).
+fn dump_raw_frame(frame: &RawFrame) {
+    let path = format!(
+        "/sdcard/download/raw_frame_{}x{}.bin",
+        frame.width, frame.height
+    );
+    if std::path::Path::new(&path).exists() {
+        return;
+    }
+    match std::fs::write(&path, frame.data_bytes()) {
+        Ok(()) => log::info!(
+            "dumped raw frame {}x{} ({}B) to {path}",
+            frame.width,
+            frame.height,
+            frame.data.len() * 2
+        ),
+        Err(error) => log::warn!("raw frame dump failed: {error}"),
+    }
+}
+
+/// Whether the captured frame should be replaced by a synthetic pattern.
+///
+/// `SOFTISP_SYNTH_INPUT=1` or `/sdcard/download/softisp-synth-input`.
+fn synth_input_requested() -> bool {
+    std::env::var_os("SOFTISP_SYNTH_INPUT").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-synth-input").exists()
+}
+
+/// Swap the captured Bayer data for a known synthetic pattern.
+///
+/// The camera keeps running (timing, AHB slots, sensor metadata), but the ISP
+/// sees `synth_bayer::bayer_maze` samples at the captured geometry, which are
+/// known exactly. A wrong output is then a pipeline bug, not a scene: the
+/// maze's 2x2 quads make demosaic interpolation errors visible, and its
+/// per-site values make CFA-plane ordering checkable. The camera AHB is
+/// dropped because the synthetic samples only exist on the host.
+fn with_synth_input(mut frame: RawFrame, config: &PipelineConfig) -> RawFrame {
+    if !synth_input_requested() {
+        return frame;
+    }
+    // `synth_bayer` generates 14-bit values; scale them into this sensor's
+    // range so the pattern exercises the pipeline instead of clipping it.
+    let black = config.black_level.iter().copied().fold(0.0f32, f32::max);
+    let span = (config.sensor_max - black).max(1.0);
+    let scale = span / 16383.0;
+    let bytes = cam_isp::synth_bayer::bayer_maze(frame.width, frame.height);
+    frame.data = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let value = u16::from_le_bytes(*pair) as f32;
+            (black + value * scale).clamp(0.0, config.sensor_max) as u16
+        })
+        .collect();
+    frame.ahb = None;
+    frame
+}
+
+/// Whether a presented-frame dump is requested.
+///
+/// `SOFTISP_FRAME_DUMP=1` or `/sdcard/download/softisp-frame-dump`; deleting
+/// the dump file re-arms it.
+pub(super) fn frame_dump_requested() -> bool {
+    std::env::var_os("SOFTISP_FRAME_DUMP").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-frame-dump").exists()
+}
+
+/// Write one presented frame (whatever the selected engine produced) to
+/// `/sdcard/download/presented_frame_WxH_KIND.bin`.
+///
+/// This is the engine-comparison dump: Burn and MNN write the same file name
+/// for the same size and layout, so the two engines can be compared offline
+/// on the device without screenshots.
+pub(super) fn dump_presented_frame(done: &Done) {
+    if done.data.is_empty() {
+        return;
+    }
+    let kind = match done.kind {
+        FrameKind::Bgra => "bgra",
+        FrameKind::PlanarRgbF32 => "rgb_f32",
+    };
+    let path = format!(
+        "/sdcard/download/presented_frame_{}x{}_{kind}.bin",
+        done.width, done.height
+    );
+    if std::path::Path::new(&path).exists() {
+        return;
+    }
+    match std::fs::write(&path, &done.data) {
+        Ok(()) => log::info!(
+            "dumped presented frame {}x{} {kind} ({}B) to {path}",
+            done.width,
+            done.height,
+            done.data.len()
+        ),
+        Err(error) => log::warn!("presented frame dump failed: {error}"),
+    }
+}
+
 pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) {
     let WorkerShared {
         camera,
@@ -177,6 +290,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         gpu_input_warned: false,
     };
     while !stop.load(Ordering::Acquire) {
+        // Freeze mode keeps one captured frame on screen: stop consuming camera
+        // frames so nothing can replace it while it is inspected.
+        if crate::debug_capture::frozen() {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         // The AHB output only pays off when the presenter hands the buffer to
         // the compositor (Path B). A CPU blit reads the AHB through its CPU
         // mapping, which does not observe the GPU's writes, so a frame staged
