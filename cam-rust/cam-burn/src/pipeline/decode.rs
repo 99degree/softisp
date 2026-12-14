@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// One decoded display frame: bytes, optional float data, width, height and
+/// the number of bytes written into a caller buffer (when one was supplied).
+pub(super) type DecodedDisplay = (Vec<u8>, Option<Vec<f32>>, usize, usize, Option<usize>);
+
 /// Decoded display frame: host bytes (empty when written externally), optional
 /// float planes, width, height, and the bytes written into the caller's output
 /// buffer when one was supplied.

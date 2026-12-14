@@ -35,6 +35,7 @@ mod kind;
 mod model;
 mod runtime;
 mod spec;
+mod stats;
 use chain::*;
 use decode::*;
 use kind::*;
@@ -42,6 +43,7 @@ use model::*;
 pub(crate) use runtime::PipelineStats;
 use runtime::*;
 use spec::*;
+use stats::*;
 #[allow(clippy::too_many_arguments)]
 #[path = "../generated/pipeline_fused.rs"]
 mod pipeline_fused;
@@ -124,78 +126,6 @@ pub(crate) struct BurnPipeline {
     last_decode_ns: AtomicU64,
     last_stats_ns: AtomicU64,
 }
-
-/// Offsets and shapes of the concatenated stats tensor, captured before
-/// `Tensor::cat` discards them. Tensor metadata needs no GPU sync.
-struct StatsLayout {
-    cal_n: usize,
-    channel_dims: Vec<usize>,
-    channel_n: usize,
-    zone_dims: Vec<usize>,
-    zone_n: usize,
-    tone_n: Option<usize>,
-    histogram_n: Option<usize>,
-    channel_off: usize,
-    zone_off: usize,
-    tone_off: usize,
-    histogram_off: usize,
-    total: usize,
-    bayer_pattern: i32,
-}
-
-impl StatsLayout {
-    fn new(tensors: &OutputTensors, bayer_pattern: i32) -> Self {
-        let cal_n = tensors.calibration.dims().iter().product::<usize>();
-        let channel_dims = tensors.channel.dims().to_vec();
-        let channel_n = channel_dims.iter().product::<usize>();
-        let zone_dims = tensors.zone.dims().to_vec();
-        let zone_n = zone_dims.iter().product::<usize>();
-        let tone_n = tensors
-            .tone
-            .as_ref()
-            .map(|tensor| tensor.dims().iter().product::<usize>());
-        let histogram_n = tensors
-            .histogram
-            .as_ref()
-            .map(|tensor| tensor.dims().iter().product::<usize>());
-        let channel_off = cal_n;
-        let zone_off = channel_off + channel_n;
-        let mut next = zone_off + zone_n;
-        let tone_off = next;
-        if let Some(n) = tone_n {
-            next += n;
-        }
-        let histogram_off = next;
-        if let Some(n) = histogram_n {
-            next += n;
-        }
-        Self {
-            cal_n,
-            channel_dims,
-            channel_n,
-            zone_dims,
-            zone_n,
-            tone_n,
-            histogram_n,
-            channel_off,
-            zone_off,
-            tone_off,
-            histogram_off,
-            total: next,
-            bayer_pattern,
-        }
-    }
-}
-
-/// One frame's concatenated statistics tensor waiting for its readback.
-struct PendingStats {
-    tensor: Tensor<2>,
-    layout: StatsLayout,
-}
-
-/// One decoded display frame: bytes, optional float data, width, height and
-/// the number of bytes written into a caller buffer (when one was supplied).
-type DecodedDisplay = (Vec<u8>, Option<Vec<f32>>, usize, usize, Option<usize>);
 
 /// A display tensor kept on the GPU until the caller's AHB pack pass reads it.
 ///
