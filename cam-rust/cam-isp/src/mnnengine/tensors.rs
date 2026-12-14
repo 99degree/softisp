@@ -357,46 +357,15 @@ impl MnnEngine {
         binder.write_f32("DisplayBlock/gamma", Self::DISPLAY_GAMMA);
         binder.write_f32("DisplayBlock/zero", 0.0);
         binder.write_f32("DisplayBlock/one", input_scale);
-        // ── The whole-pipeline op's own coefficients ──
-        //
-        // `isp.pipeline` has no ONNX attributes to carry these: VulkanFuse is
-        // positional and reads none of the attribute keys it knows as
-        // coefficients, so each value has to be a tensor the engine writes before
-        // every frame. The names are the ones `PipelineAllBlock` declares.
-        //
-        // Gated on the session actually having the tensors, so a per-stage chain
-        // pays nothing for this.
-        if find(pool, "isp_pipeline/stages").is_some() {
-            // `hw` is deliberately not written: it is the source and target rect,
-            // which only the block knows at build time. Its
-            // `extra_input_defaults` already carry the right numbers, and
-            // overwriting them from here — where there is no geometry — would
-            // replace them with zeroes and make the shader return immediately.
-            //
-            // White level: the shader divides by it, and it is also the scale a
-            // black level or a bad-pixel threshold means something against.
-            binder.write_f32("isp_pipeline/white", white_level.max(1.0));
-            // Bayer gains per plane, in the plane order the phase table uses.
-            if let Some(g) = bayer {
-                binder.write_array("isp_pipeline/wb", g);
-            }
-            if let Some(m) = ccm {
-                binder.write_array("isp_pipeline/ccm", m);
-            }
-            // The shader calls binding 9 `TONE_CURVE/GAMMA_RECIP` and uses it
-            // directly as the pow exponent (`pow(v, gamma_recip)`). Despite the
-            // tensor being named `/gamma`, it must carry 1/γ — the same
-            // reciprocal `Gamma/inv_gamma` carries. Passing γ here inverts the
-            // display curve and darkens every frame.
-            binder.write_f32("isp_pipeline/gamma", 1.0 / tone.gamma.max(1e-4));
-            binder.write_f32("isp_pipeline/lift", tone.shadow_lift.clamp(0.0, 1.0));
-            binder.write_f32("isp_pipeline/pattern", bayer_pattern.clamp(0, 3) as f32);
-            binder.write_array("isp_pipeline/sat", &[tone.saturation.clamp(0.0, 2.0)]);
-            // A bad pixel is one further from its 3x3 median than this, in raw
-            // counts — scaled off the white level so a 10-bit and a 12-bit sensor
-            // get the same *relative* threshold.
-            binder.write_f32("isp_pipeline/dpc", white_level.max(1.0) * 0.02);
-        }
+        self.write_pipeline_coefficients(
+            &mut binder,
+            pool,
+            white_level,
+            bayer,
+            ccm,
+            tone,
+            bayer_pattern,
+        );
 
         // Clip bounds shared across BlcBlock/ToneBlock/AutoContrastBlock/
         // DisplayBlock (and BayerWbBlock/CcmBlock_ccm/SaturationBlock/BlcBlock_dpc
@@ -498,6 +467,59 @@ impl MnnEngine {
 }
 
 impl MnnEngine {
+    /// Coefficients of the whole-pipeline `isp.pipeline` op, when the session has it.
+    fn write_pipeline_coefficients(
+        &self,
+        binder: &mut TensorBinder,
+        pool: &[(String, crate::mnn_sys::MnnTensorSafe)],
+        white_level: f32,
+        bayer: Option<&[f32; 4]>,
+        ccm: Option<&[f32; 9]>,
+        tone: &ToneParams,
+        bayer_pattern: i32,
+    ) {
+        // ── The whole-pipeline op's own coefficients ──
+        //
+        // `isp.pipeline` has no ONNX attributes to carry these: VulkanFuse is
+        // positional and reads none of the attribute keys it knows as
+        // coefficients, so each value has to be a tensor the engine writes before
+        // every frame. The names are the ones `PipelineAllBlock` declares.
+        //
+        // Gated on the session actually having the tensors, so a per-stage chain
+        // pays nothing for this.
+        if find(pool, "isp_pipeline/stages").is_some() {
+            // `hw` is deliberately not written: it is the source and target rect,
+            // which only the block knows at build time. Its
+            // `extra_input_defaults` already carry the right numbers, and
+            // overwriting them from here — where there is no geometry — would
+            // replace them with zeroes and make the shader return immediately.
+            //
+            // White level: the shader divides by it, and it is also the scale a
+            // black level or a bad-pixel threshold means something against.
+            binder.write_f32("isp_pipeline/white", white_level.max(1.0));
+            // Bayer gains per plane, in the plane order the phase table uses.
+            if let Some(g) = bayer {
+                binder.write_array("isp_pipeline/wb", g);
+            }
+            if let Some(m) = ccm {
+                binder.write_array("isp_pipeline/ccm", m);
+            }
+            // The shader calls binding 9 `TONE_CURVE/GAMMA_RECIP` and uses it
+            // directly as the pow exponent (`pow(v, gamma_recip)`). Despite the
+            // tensor being named `/gamma`, it must carry 1/γ — the same
+            // reciprocal `Gamma/inv_gamma` carries. Passing γ here inverts the
+            // display curve and darkens every frame.
+            binder.write_f32("isp_pipeline/gamma", 1.0 / tone.gamma.max(1e-4));
+            binder.write_f32("isp_pipeline/lift", tone.shadow_lift.clamp(0.0, 1.0));
+            binder.write_f32("isp_pipeline/pattern", bayer_pattern.clamp(0, 3) as f32);
+            binder.write_array("isp_pipeline/sat", &[tone.saturation.clamp(0.0, 2.0)]);
+            // A bad pixel is one further from its 3x3 median than this, in raw
+            // counts — scaled off the white level so a 10-bit and a 12-bit sensor
+            // get the same *relative* threshold.
+            binder.write_f32("isp_pipeline/dpc", white_level.max(1.0) * 0.02);
+        }
+    }
+
     /// Fused CCM weights and bias, or a one-time warning when the sink is absent.
     fn write_fused_ccm(
         &self,
