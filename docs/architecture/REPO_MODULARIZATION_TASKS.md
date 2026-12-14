@@ -70,6 +70,12 @@ fix.
 | B5 | Extract Burn dispatch + surface/AHB present into `fn process_burn(..)`. | open — needs the shim smoke |
 | B6 | Extract the `tx.send(Done)` + slot release into `fn enqueue_result(..)`. | open |
 
+On-device check (2026-12-15): the shim cycle pushed the current core, the
+device md5 matched `target/aarch64-linux-android/debug/libsoftisp.so`, the
+preview loop kept ticking with `window/preview/target=true`, and the log had no
+`FATAL` or panic. This covers B1, B2, B7 and the configurator migrations at
+runtime.
+
 ## C. control sub-states (§2.4 steps 3–5)
 
 Goal: one state type per concern. 63 public fields; the C3 inventory below
