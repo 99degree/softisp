@@ -1383,6 +1383,14 @@ pub fn android_rust_shim(app: AndroidApp) {
         &format!("forwarding android_main to {}", source.display()),
     );
     unsafe { entry(app) };
+
+    // Never unload the staged libraries. The activity thread can return while
+    // wgpu/CubeCL threads are still compiling kernels inside the core; a
+    // `dlclose` then yanks the code out from under the vendor shader compiler
+    // (SIGSEGV in libllvm-glnext) and also re-closes memfds the linker already
+    // closed. The process is exiting or recreating the activity, so the kernel
+    // reclaims everything.
+    std::mem::forget(loaded);
 }
 
 #[cfg(test)]
