@@ -11,7 +11,9 @@
 
 use std::collections::BTreeMap;
 
+mod ahb;
 mod ahb_format;
+use ahb::*;
 use ahb_format::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1210,25 +1212,6 @@ fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) 
             break;
         }
     }
-}
-
-/// The output AHB imported on the Burn device, plus the pack pass that fills it.
-#[cfg(feature = "burn-wgpu")]
-struct GpuAhbTarget {
-    /// Identity of the AHB this buffer was imported from.
-    ahb: usize,
-    buffer: wgpu::Buffer,
-    pack: crate::wgpu_pack::PackPipeline,
-}
-
-/// CPU mapping of the camera AHB held for the duration of one inference.///
-/// `Drop` unlocks the buffer, so the success, engine-error and early-continue
-/// paths all release it exactly once.
-struct CameraAhbLock {
-    ahb: *mut ndk_sys::AHardwareBuffer,
-    ptr: *mut u8,
-    len: usize,
-    row_stride: usize,
 }
 
 impl CameraAhbLock {
