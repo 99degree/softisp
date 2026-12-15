@@ -383,30 +383,39 @@ unsafe fn write_abort_message(fd: c_int) {
     if maps < 0 {
         return;
     }
-    let mut buf = [0u8; 8192];
-    let mut len = 0usize;
-    while len < buf.len() {
-        let read = libc::read(maps, buf[len..].as_mut_ptr().cast(), buf.len() - len);
+    // The maps file is hundreds of KB at crash time; reading only its head
+    // missed the abort-message mapping, which sits late in the list. Stream it
+    // line by line with fixed buffers instead: this runs in a signal handler,
+    // so no allocation.
+    let mut chunk = [0u8; 4096];
+    let mut line = [0u8; 512];
+    let mut line_len = 0usize;
+    loop {
+        let read = libc::read(maps, chunk.as_mut_ptr().cast(), chunk.len());
         if read <= 0 {
             break;
         }
-        len += read as usize;
-    }
-    libc::close(maps);
-    let needle = b"[anon:abort message]";
-    let mut line_start = 0usize;
-    for index in 0..=len {
-        if index < len && buf[index] != b'\n' {
-            continue;
-        }
-        let line = &buf[line_start..index];
-        if line.windows(needle.len()).any(|window| window == needle) {
-            if let Some((start, end)) = maps_range(line) {
-                write_printable(fd, start, end);
+        for &byte in &chunk[..read as usize] {
+            if byte == b'\n' {
+                if let Some((start, end)) = abort_message_range(&line[..line_len]) {
+                    write_printable(fd, start, end);
+                }
+                line_len = 0;
+            } else if line_len < line.len() {
+                line[line_len] = byte;
+                line_len += 1;
             }
         }
-        line_start = index + 1;
     }
+    libc::close(maps);
+}
+
+/// Parse the `[anon:abort message]` mapping out of `/proc/self/maps` text.
+fn abort_message_range(maps: &[u8]) -> Option<(usize, usize)> {
+    let needle = b"[anon:abort message]";
+    maps.split(|&byte| byte == b'\n')
+        .find(|line| line.windows(needle.len()).any(|window| window == needle))
+        .and_then(maps_range)
 }
 
 extern "C" fn fatal_signal(signal: c_int, info: *mut libc::siginfo_t, ucontext: *mut c_void) {
@@ -666,6 +675,26 @@ mod tests {
     fn timestamp_renders_expected_shape() {
         // 2026-01-02T03:04:05.006Z → "01-02 03:04:05.006"
         assert_eq!(timestamp(1_767_323_045_006), "01-02 03:04:05.006");
+    }
+
+    #[test]
+    fn abort_message_range_finds_a_late_mapping() {
+        // The abort-message mapping sits late in the real maps file, past the
+        // 8 KiB the old reader loaded; the scan is line-based now.
+        let maps = b"7b0000000000-7b0000100000 rw-p 00000000 00:00 0 [anon:dalvik-main space]\n\
+                     78b7c51000-78b7c52000 rw-p 00000000 00:00 0 [anon:abort message]\n";
+        assert_eq!(
+            abort_message_range(maps),
+            Some((0x78b7c51000, 0x78b7c52000))
+        );
+    }
+
+    #[test]
+    fn abort_message_range_is_none_without_the_mapping() {
+        assert_eq!(
+            abort_message_range(b"7b0000000000-7b0000100000 rw-p 00000000 00:00 0\n"),
+            None
+        );
     }
 
     #[test]
