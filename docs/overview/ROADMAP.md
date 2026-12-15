@@ -273,6 +273,11 @@
   `docs/architecture/BURN_FRAMEWORK.md`,
   `docs/isp/20261213-burn-stats-readback.md`,
   `docs/isp/20261213-burn-mnn-ahb-alignment.md`.
+  **JIT memory / AOT analysis (2026-12-15)**:
+  `docs/isp/20261215-burn-cubecl-jit-memory-aot-analysis.md` — the WGSL path
+  keeps an unbounded pipeline cache and persists nothing; wgpu 30's
+  `PipelineCache` (Vulkan) is the only lever that skips the driver compile,
+  and the vendored `cubecl-wgpu` is the place to wire it.
 - **TODO / in progress — proximity + IMU-driven warp-block stabilization
   (2026-12-12)**: aid the warp block's EIS with the Android sensors via
   the NDK. Analysis: `ASensorManager_getInstance` →

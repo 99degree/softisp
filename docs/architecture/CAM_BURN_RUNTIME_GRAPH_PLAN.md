@@ -233,10 +233,11 @@ real consumer.
 - **CubeCL cache.** If CubeCL later exposes a persistent kernel cache, the
   artifact can grow a third section; the manifest version field leaves room.
 - **TODO: persistent GPU pipeline cache.** CubeCL is a JIT compiler, so kernels
-  are always compiled at runtime. wgpu 29 does expose `PipelineCache`
+  are always compiled at runtime. wgpu 30 does expose `PipelineCache`
   (`Device::create_pipeline_cache`, `get_data`, and the `cache` field on compute
   pipelines), which persists the driver's compiled binaries across launches -
-  the only real AOT lever for GPU code. cubecl-wgpu 0.11.4 does not use it, so
-  this needs an upstream patch or a vendored cubecl-wgpu. Until then the
-  achievable win is a startup warm-up (`SOFTISP_BURN_WARM_UP`), which moves the
-  first-frame JIT into engine build.
+  the only real AOT lever for GPU code. cubecl-wgpu 0.11.4 does not use it, but
+  `cubecl-wgpu` is already vendored for the AHB patch, so wiring it is a local
+  change. Until then the achievable win is a startup warm-up
+  (`SOFTISP_BURN_WARM_UP`), which moves the first-frame JIT into engine build.
+  Full analysis: [`docs/isp/20261215-burn-cubecl-jit-memory-aot-analysis.md`](../isp/20261215-burn-cubecl-jit-memory-aot-analysis.md).
