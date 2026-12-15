@@ -13,6 +13,8 @@
 //!           Bayer Pattern
 //! ```
 
+pub mod dynamic;
+
 /// Frame pixel format.
 ///
 /// Defines how pixel data is stored in memory. The ISP pipeline supports

@@ -12,6 +12,10 @@
 //!   --test bench_engine_backends -- --ignored --nocapture
 //! ```
 
+// With `burn-dynamic` there is no cam-burn to link, so the Burn benchmark
+// blocks below compile out and leave their helpers unused.
+#![cfg_attr(not(feature = "burn-static"), allow(dead_code, unused_mut))]
+
 use std::time::Instant;
 
 use cam_isp::engine::{IspEngine, ProcessParams};
@@ -220,7 +224,7 @@ fn bench_backends() {
         .parse_default_env()
         .try_init();
     cam_isp::init();
-    #[cfg(feature = "burn")]
+    #[cfg(feature = "burn-static")]
     {
         println!("[bench] cam_burn::register_factories...");
         cam_burn::register_factories();
@@ -237,7 +241,7 @@ fn bench_backends() {
     println!("[bench] frame ready, starting backends");
     let mut rows: Vec<Row> = Vec::new();
 
-    #[cfg(feature = "burn")]
+    #[cfg(feature = "burn-static")]
     {
         let mut engine: Box<dyn IspEngine> =
             Box::new(cam_burn::BurnEngine::new(cam_burn::BurnBackend::Cpu));

@@ -22,8 +22,10 @@ pub(super) fn android_main(app: AndroidApp) {
     // matches nothing, and the first frame dies with "no ISP engine matching
     // ...". It is idempotent, so a recreated activity may call it again.
     cam_isp::init();
-    #[cfg(feature = "burn")]
+    #[cfg(all(feature = "burn", not(feature = "burn-dynamic")))]
     cam_burn::register_factories();
+    #[cfg(feature = "burn-dynamic")]
+    crate::burn_loader::register(app.internal_data_path().as_deref());
 
     let sdk = AndroidApp::sdk_version();
     log::info!("softisp camera starting (sdk {sdk}, engine {ENGINE_NAME})");

@@ -34,6 +34,8 @@ pub mod wgpu_pack;
 pub mod wgpu_present;
 
 pub(crate) mod app;
+#[cfg(feature = "burn-dynamic")]
+mod burn_loader;
 pub(crate) mod debug_capture;
 mod frame_stats;
 mod geometry;

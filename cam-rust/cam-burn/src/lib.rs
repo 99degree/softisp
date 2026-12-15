@@ -7,6 +7,7 @@
 pub mod engine;
 pub mod error;
 pub mod features;
+pub mod ffi;
 pub mod model;
 pub mod model_source;
 pub mod onnx_compat;

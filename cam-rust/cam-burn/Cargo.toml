@@ -5,8 +5,10 @@ edition = "2021"
 description = "Burn-based neural ISP engine for softisp"
 license = "GPL-3.0-or-later"
 
+# `rlib` for the static link, `cdylib` so the same crate can be loaded as
+# `libcam_burn.so` by a host that does not link it (see `src/ffi.rs`).
 [lib]
-crate-type = ["rlib"]
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 cam-isp = { path = "../cam-isp" }
