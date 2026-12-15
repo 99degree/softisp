@@ -8,7 +8,7 @@ Snapshot 2026-12-14 (line counts from `wc -l`; ✅ = landed):
 
 | unit | files | state |
 |---|---|---|
-| `mnnengine/` | `mod` 1037, `staged` 1311, `tensors` 918, `session_build` 343, `layout` 157, `tests` 150, `params` 99, `probes` 70, `output` 26 | structure + family writers done; `tensors` file split open |
+| `mnnengine/` | `mod` 1037, `staged` 1311, `tensors/` 952 (8 files: `mod` 308, `pipeline` 149, `defaults` 141, `ccm` 94, `binder` 92, `bayer` 66, `clip` 51, `tone` 51), `session_build` 343, `layout` 157, `tests` 150, `params` 99, `probes` 70, `output` 26 | structure + family writers done; tensors split done |
 | `anw app/` | `mod` 392, `preview` 614, `activity` 305, `engine_select` 55 | done |
 | `anw camera/` | `mod` 1065, `metadata` 101, `callbacks` 79, `frame` 66, `sensor` 37 | capture/session split open |
 | `anw pipeline_runner/` | `worker` 1006, `mod` 632, `reorder` 48, `ahb_format` 21, `ahb` 20 | worker loop staged; capture/dispatch split open |
@@ -50,7 +50,7 @@ each family writer was extracted in its own commit and the upload pass lives in
 | A4 | Tone family: `write_tone_aliases` (inv-gamma, contrast, brightness, exposure, white level, clip aliases) + `write_stage_defaults` (saturation, exposure gain, sharpen, LDCI, FCS, normalize). | ✅ (ToneLut block still inline) |
 | A5 | Bayer/AWB gains, demosaic weights and the last-resort CCM fold: `write_bayer_gains`. | ✅ |
 | A6 | Fused CCM weights, bias and the probe: `write_fused_ccm`. | ✅ |
-| A7 | Split `tensors.rs` (918 lines) into a `tensors/` directory: `binder.rs`, `defaults.rs`, `ccm.rs`, `bayer.rs`, `tone.rs`, `pipeline.rs`, `clip.rs`; `mod.rs` keeps `set_extra_inputs` + `flush`. | open |
+| A7 | Split `tensors.rs` (918 lines) into a `tensors/` directory: `binder.rs`, `defaults.rs`, `ccm.rs`, `bayer.rs`, `tone.rs`, `pipeline.rs`, `clip.rs`; `mod.rs` keeps `set_extra_inputs` + `flush`. | ✅ (2026-12-15: `mod` 308, `pipeline` 149, `defaults` 141, `ccm` 94, `binder` 92, `bayer` 66, `clip` 51, `tone` 51) |
 
 Also extracted along the way: `write_block_defaults`, `write_coefficient_buffers`,
 `write_pipeline_coefficients`, `write_clip_bounds`, `write_isp_overrides`.
