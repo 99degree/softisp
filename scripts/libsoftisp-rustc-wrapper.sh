@@ -84,11 +84,6 @@ fi
 patched=0
 for target in "${targets[@]}"; do
     [ -f "$target" ] || continue
-    if readelf -d "$target" 2>/dev/null | grep -q '\[libc++_shared\.so\]'; then
-        patchelf --replace-needed libc++_shared.so libsoftisp_cpp_shared.so "$target"
-        echo "  patchelf: $target libc++_shared.so -> libsoftisp_cpp_shared.so"
-        patched=1
-    fi
     for old_vulkan in libvulkan.so.1 libvulkan.so; do
         if readelf -d "$target" 2>/dev/null | grep -Fq "[$old_vulkan]"; then
             patchelf --replace-needed "$old_vulkan" vulkan.system.so "$target"

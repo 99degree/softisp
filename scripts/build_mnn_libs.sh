@@ -111,44 +111,6 @@ build_and_copy() {
                 done
             done
 
-            # MNN is built by NDK clang against its libc++_shared, which needs
-            # symbols like __ndk1::__hash_memory that the device's old system
-            # libc++_shared.so (/vendor/lib64/) lacks. Android's dynamic linker
-            # resolves libc++_shared.so from the system path first, so simply
-            # bundling our own libc++_shared.so in the APK does not help — the
-            # system's stale one wins and libMNN.so fails to load.
-            #
-            # Fix: give our bundled libc++ a unique SONAME so the linker loads
-            # ours instead of the system's, and retune every MNN lib's NEEDED
-            # entry to point at it.
-            termux_libcpp="/data/data/com.termux/files/usr/lib/libc++_shared.so"
-            if [ -f "$termux_libcpp" ]; then
-                local cpp_dest="$dest/libsoftisp_cpp_shared.so"
-                cp -f "$termux_libcpp" "$cpp_dest"
-                patchelf --set-soname libsoftisp_cpp_shared.so "$cpp_dest"
-                echo "  copied+soname: $termux_libcpp -> $cpp_dest (SONAME=libsoftisp_cpp_shared.so)"
-
-                for target in "$dest/libMNN.so" "$dest/libMNN_Vulkan.so" \
-                              "$dest/libMNN_Express.so" "$dest/libMNNConvertDeps.so"; do
-                    if [ -f "$target" ]; then
-                        patchelf --replace-needed libc++_shared.so libsoftisp_cpp_shared.so "$target"
-                        echo "  patchelf: $target libc++_shared.so -> libsoftisp_cpp_shared.so"
-                    fi
-                done
-
-                # The converter CLI is a separate binary linking the same
-                # libc++; patch it too (tests spawn it on-device).
-                for target in "$MNN_ROOT/$build_dir/tools/converter/MNNConvert" \
-                              "$SOFTISP_ROOT/cam-rust/tools/MNNConvert"; do
-                    [ -f "$target" ] || continue
-                    if readelf -d "$target" 2>/dev/null | grep -Fq "[libc++_shared.so]"; then
-                        patchelf --replace-needed libc++_shared.so libsoftisp_cpp_shared.so "$target"
-                        echo "  patchelf: $target libc++_shared.so -> libsoftisp_cpp_shared.so"
-                    fi
-                done
-            else
-                echo "  WARN: Termux libc++_shared.so not found at $termux_libcpp; APK may fail to load libMNN.so"
-            fi
         else
             echo "  WARN: patchelf not found; libs keep libc++_shared.so NEEDED"
         fi

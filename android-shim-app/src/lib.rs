@@ -50,7 +50,6 @@ const VULKAN_WRAPPER_PREFIX: &str = "vulkan.";
 const VULKAN_WRAPPER_SUFFIX: &str = ".so";
 const RUNTIME_DEPENDENCIES: &[&str] = &[
     "libc++_shared.so",
-    "libsoftisp_cpp_shared.so",
     "libMNN.so",
     "libMNN_Express.so",
     "libMNN_Vulkan.so",

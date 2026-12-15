@@ -68,14 +68,6 @@ sync
 #    system libc++_shared.so. RUSTC_WRAPPER should patch it during link; if it
 #    didn't (e.g. wrapper not propagated), patch now and rebuild the APK so the
 #    packaged artifact is correct.
-if command -v patchelf >/dev/null 2>&1 && [ -f "$RUST_LIB" ]; then
-    if readelf -d "$RUST_LIB" | grep -q '\[libc++_shared\.so\]'; then
-        echo "  WARN: RUSTC_WRAPPER did not retune $RUST_LIB; patching and rebuilding APK"
-        patchelf --replace-needed libc++_shared.so libsoftisp_cpp_shared.so "$RUST_LIB"
-        cargo apk2 build -p softisp-anw
-        sync
-    fi
-fi
 
 # 5. Fail loudly if the APK still ships the retired library, the wrong libc++, or
 #    a byte-different copy of the just-built cdylib.
