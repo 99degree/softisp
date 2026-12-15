@@ -17,7 +17,7 @@ thiserror = { workspace = true }
 burn = { version = "0.22.1", default-features = false, features = ["std", "ndarray"] }
 burn-store = "0.22.1"
 bytes = "1"
-burn-wgpu = { version = "0.22.1", optional = true, default-features = false }
+burn-wgpu = { version = "0.22.1", optional = true, default-features = false, features = ["vulkan"] }
 burn-dispatch = { version = "0.22.1", optional = true, default-features = false }
 cubecl = { version = "0.11.4", optional = true, default-features = false }
 
@@ -31,8 +31,9 @@ onnx-import = ["dep:burn-onnx", "dep:cam-isp"]
 # Native Vulkan/SPIR-V path. Needs a Vulkan 1.2 device with buffer device
 # address; the Adreno ICD on the target device is Vulkan 1.1.
 vulkan = ["burn/vulkan"]
-# Portable wgpu/WGSL path: same GPU through wgpu without the native Vulkan
-# storage-buffer requirements. `burn/wgpu` pulls the wgpu runtime (the device
-# is created with `Device::wgpu`, so wgpu picks the platform API - Vulkan on
-# Android - rather than the browser-only WebGPU pin that `burn/webgpu` adds).
-wgpu = ["burn/wgpu", "burn/extension", "dep:burn-wgpu", "dep:burn-dispatch", "dep:cubecl"]
+# Vulkan-pinned wgpu path. `burn/vulkan` enables `Device::vulkan`, which is
+# the wgpu device locked to the Vulkan API (not a separate native backend),
+# and it turns on the SPIR-V compiler: `burn-wgpu/vulkan` -> `cubecl/vulkan`
+# -> `cubecl-wgpu/spirv`, so kernels are assembled to SPIR-V and handed to
+# the driver instead of being translated from WGSL by naga first.
+wgpu = ["burn/wgpu", "burn/vulkan", "burn/extension", "dep:burn-wgpu", "dep:burn-dispatch", "dep:cubecl"]

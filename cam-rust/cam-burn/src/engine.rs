@@ -158,7 +158,11 @@ impl BurnBackend {
             #[cfg(feature = "vulkan")]
             Self::Vulkan => Device::vulkan(burn::prelude::DeviceKind::default()),
             #[cfg(feature = "wgpu")]
-            Self::Wgpu => Device::wgpu(burn::prelude::DeviceKind::default()),
+            // Pinned to Vulkan: `Device::wgpu` lets wgpu pick the API by its
+            // own heuristics, and only the Vulkan API compiles kernels to
+            // SPIR-V. On a device with no Vulkan this fails loudly instead of
+            // silently settling on a slower shader language.
+            Self::Wgpu => Device::vulkan(burn::prelude::DeviceKind::default()),
         }
     }
 }
@@ -293,7 +297,13 @@ impl BurnEngine {
                     self.wgpu = Some((device.clone(), setup.clone()));
                     return Ok(device.clone());
                 }
+                // Pin the graphics API to Vulkan: the SPIR-V compiler is only
+                // selected on a Vulkan runtime, and `Auto` would let wgpu
+                // settle on another API (GLES) where naga translates WGSL.
+                // `Device::vulkan` only builds the device descriptor; the
+                // runtime is created here, so the API is pinned on the options.
                 let (device, setup) = Device::wgpu_options()
+                    .graphics_api(burn_dispatch::devices::WgpuBackend::Vulkan)
                     .init_with_setup()
                     .map_err(|error| to_isp_error(BurnEngineError::Backend(error.to_string())))?;
                 let _ = WGPU_SETUP.set((device.clone(), setup.clone()));
