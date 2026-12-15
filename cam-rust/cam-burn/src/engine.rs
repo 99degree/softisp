@@ -326,6 +326,18 @@ impl BurnEngine {
         self.stats_enabled = enabled;
     }
 
+    /// Compile the pipeline's kernels for `width`x`height` before the first
+    /// frame (see `BurnPipeline::warm_up`).
+    pub fn warm_up(&self, width: u32, height: u32) {
+        let Some(pipeline) = self.pipeline.as_ref() else {
+            return;
+        };
+        match pipeline.warm_up(width, height) {
+            Ok(()) => log::info!("burn warm-up done for {width}x{height}"),
+            Err(error) => log::warn!("burn warm-up failed for {width}x{height}: {error}"),
+        }
+    }
+
     fn predict(&self, params: &ProcessParams<'_>) -> IspResult<RectifierOutput> {
         let mut controller = self
             .controller

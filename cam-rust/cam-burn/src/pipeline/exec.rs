@@ -106,6 +106,22 @@ impl BurnPipeline {
         })
     }
 
+    /// Dispatch the graph once with a synthetic frame so CubeCL compiles every
+    /// kernel for this shape before the first real frame arrives.
+    ///
+    /// The 3A state is untouched: a throwaway controller supplies the values
+    /// and the queued statistics are drained. Kernel compilation is keyed by
+    /// op, dtype and shape, not by pixel values, so a zero frame compiles the
+    /// same kernels a real one would.
+    pub(crate) fn warm_up(&self, width: u32, height: u32) -> IspResult<()> {
+        let raw = vec![0u8; width as usize * height as usize * 2];
+        let params = ProcessParams::new(width, height, &raw);
+        let controller = Mutex::new(IspController::new());
+        let _ = self.run(&params, &IspParams::identity(), &controller)?;
+        let _ = self.take_pending_stats()?;
+        Ok(())
+    }
+
     pub(crate) fn run(
         &self,
         params: &ProcessParams<'_>,

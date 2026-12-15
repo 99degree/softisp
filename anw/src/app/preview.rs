@@ -234,6 +234,15 @@ impl Preview {
             .build(head_a, blocks, None, 21)
             .map_err(|e| format!("engine.build failed: {e}"))?;
         log_build_resources("engine A build done");
+        // Compile the Burn graph's kernels now, during engine build, instead of
+        // stalling the first camera frame. Opt-in: it trades startup latency
+        // for a smooth first preview.
+        #[cfg(feature = "burn")]
+        if crate::runtime_config::BURN_WARM_UP.enabled() {
+            if let Some(burn) = engine.as_any().downcast_ref::<BurnEngine>() {
+                burn.warm_up(pipeline_width, pipeline_height);
+            }
+        }
         let engine_a = engine;
 
         let mut engine_b: Box<dyn IspEngine> = select_engine_by_name(engine_name)

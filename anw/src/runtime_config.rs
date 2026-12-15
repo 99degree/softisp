@@ -59,6 +59,11 @@ pub(crate) const RAW_AHB_SKIP_CPU: Flag = Flag::new(
     "debug.softisp.raw_ahb_skip_cpu",
     Some("/sdcard/download/softisp-raw-ahb-skip-cpu"),
 );
+pub(crate) const BURN_WARM_UP: Flag = Flag::new(
+    "SOFTISP_BURN_WARM_UP",
+    "debug.softisp.burn_warm_up",
+    Some("/sdcard/download/softisp-burn-warm-up"),
+);
 pub(crate) const VERBOSE: Flag = Flag::new(
     "SOFTISP_VERBOSE",
     "debug.softisp.verbose",
@@ -77,6 +82,7 @@ pub(crate) const ALL: &[(&str, &Flag)] = &[
     ("output_ahb_off", &OUTPUT_AHB_OFF),
     ("ahb_cpu_heap", &AHB_CPU_HEAP),
     ("raw_ahb_skip_cpu", &RAW_AHB_SKIP_CPU),
+    ("burn_warm_up", &BURN_WARM_UP),
     ("verbose", &VERBOSE),
 ];
 
