@@ -302,11 +302,16 @@ fn relock_cpu_window(
 }
 
 fn slot_capacity_bytes(width: u32, height: u32) -> usize {
+    // `H*W*16` is already the worst case (four 32-bit channels per pixel), so
+    // page-aligning it is enough slack. Rounding up to the next power of two
+    // on top doubled a 1.3 Mpx slot from 77 MiB to 128 MiB, per worker, and
+    // two workers dominate the process RSS. The presentation window only ever
+    // reads `H*W*4`; the rest is the tensor bound.
     (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4)
         .saturating_mul(16)
-        .next_power_of_two()
+        .next_multiple_of(4096)
         .max(4096)
 }
 
