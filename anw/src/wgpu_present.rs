@@ -767,6 +767,8 @@ fn test_requested() -> bool {
 /// previous frame.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn present(
+    instance: &wgpu::Instance,
+    adapter: &wgpu::Adapter,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     src: &wgpu::Buffer,
@@ -807,10 +809,7 @@ pub(crate) fn present(
         return Ok(false);
     }
     if state.presenter.is_none() {
-        let Some(setup) = cam_burn::shared_wgpu_setup() else {
-            return Ok(false);
-        };
-        match SurfacePresenter::new(&setup.instance, &setup.adapter, &setup.device, window) {
+        match SurfacePresenter::new(instance, adapter, device, window) {
             Ok(presenter) => state.presenter = Some(presenter),
             Err(error) => {
                 log::warn!("Burn surface presentation unavailable: {error}");

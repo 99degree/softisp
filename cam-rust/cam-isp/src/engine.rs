@@ -467,6 +467,83 @@ pub trait IspEngine: Send + Sync {
 
     /// Compile the graph's kernels now instead of on the first frame.
     fn warm_up(&self, _width: u32, _height: u32) {}
+
+    /// The GPU capability, when this engine owns a wgpu runtime.
+    ///
+    /// Downcasting to the concrete engine cannot cross a shared-library
+    /// boundary, so the wgpu-facing hooks live in [`GpuEngine`] and are
+    /// reached through here. Non-GPU engines return `None`.
+    fn as_gpu(&self) -> Option<&dyn GpuEngine> {
+        None
+    }
+}
+
+/// Opaque handles to the wgpu runtime a GPU engine owns.
+///
+/// The pointers are the `wgpu` objects the engine was created with. The caller
+/// depends on the same `wgpu` version (one workspace lockfile) and casts them
+/// back; `cam-isp` deliberately does not depend on `wgpu` itself.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GpuHandles {
+    pub instance: *const std::ffi::c_void,
+    pub adapter: *const std::ffi::c_void,
+    pub device: *const std::ffi::c_void,
+    pub queue: *const std::ffi::c_void,
+}
+
+// SAFETY: the handles are immutable pointers to runtime objects that live for
+// the engine's lifetime and are safe to use from any thread (wgpu handles are).
+unsafe impl Send for GpuHandles {}
+unsafe impl Sync for GpuHandles {}
+
+/// A GPU buffer range, as the raw parts of a `wgpu::Buffer`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GpuBuffer {
+    pub buffer: *const std::ffi::c_void,
+    pub offset: u64,
+    pub size: u64,
+}
+
+unsafe impl Send for GpuBuffer {}
+unsafe impl Sync for GpuBuffer {}
+
+/// The staged display tensor, ready for the caller's pack pass.
+///
+/// The engine keeps the tensor's allocation bound until
+/// [`GpuEngine::drop_gpu_display`] is called, so the buffer stays valid while
+/// the caller reads it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GpuDisplay {
+    pub buffer: GpuBuffer,
+    pub width: u32,
+    pub height: u32,
+    pub rotate: i32,
+}
+
+/// The GPU-facing part of an engine: the wgpu runtime and the zero-copy
+/// handoffs that need it.
+pub trait GpuEngine: Send + Sync {
+    /// The wgpu handles behind this engine's tensors.
+    fn gpu_handles(&self) -> Option<GpuHandles>;
+
+    /// Stage the next input tensor on the GPU and return the buffer to fill.
+    fn begin_gpu_input(&self, _width: u32, _height: u32) -> Option<GpuBuffer> {
+        None
+    }
+
+    /// Abandon a staged GPU input because the fill pass failed.
+    fn cancel_gpu_input(&self) {}
+
+    /// Take the staged display tensor for the caller's pack pass.
+    fn take_gpu_display(&self) -> Option<GpuDisplay> {
+        None
+    }
+
+    /// Release the display tensor staged by [`GpuEngine::take_gpu_display`].
+    fn drop_gpu_display(&self) {}
 }
 
 /// Global registry of engine factories.

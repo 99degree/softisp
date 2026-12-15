@@ -203,6 +203,14 @@ pub struct BurnEngine {
     /// `wgpu::Device`/`Queue`/`Instance` handles the AHB output import needs.
     #[cfg(feature = "wgpu")]
     wgpu: Option<(Device, burn_wgpu::WgpuSetup)>,
+    /// Display tensor handed to the caller through
+    /// [`cam_isp::engine::GpuEngine`].
+    ///
+    /// Taking it unbinds it from the pipeline; keeping the guard here keeps the
+    /// wgpu allocation alive until the caller's pack pass is done
+    /// (`drop_gpu_display`).
+    #[cfg(feature = "wgpu")]
+    gpu_display_out: Mutex<Option<crate::GpuDisplay>>,
 }
 
 /// The wgpu runtime is process-wide: every `BurnEngine` shares one setup.
@@ -237,6 +245,8 @@ impl BurnEngine {
             rectifier_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "wgpu")]
             wgpu: None,
+            #[cfg(feature = "wgpu")]
+            gpu_display_out: Mutex::new(None),
         }
     }
 
@@ -905,6 +915,65 @@ impl IspEngine for BurnEngine {
 
     fn warm_up(&self, width: u32, height: u32) {
         BurnEngine::warm_up(self, width, height)
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn as_gpu(&self) -> Option<&dyn cam_isp::engine::GpuEngine> {
+        Some(self)
+    }
+}
+
+/// The wgpu-facing hooks `anw` reaches without downcasting.
+///
+/// Handle fields are exposed as raw pointers because `cam-isp` has no wgpu
+/// dependency; the caller casts them back with the same wgpu version.
+#[cfg(feature = "wgpu")]
+impl cam_isp::engine::GpuEngine for BurnEngine {
+    fn gpu_handles(&self) -> Option<cam_isp::engine::GpuHandles> {
+        let (_, setup) = self.wgpu.as_ref()?;
+        Some(cam_isp::engine::GpuHandles {
+            instance: std::ptr::from_ref(&setup.instance).cast(),
+            adapter: std::ptr::from_ref(&setup.adapter).cast(),
+            device: std::ptr::from_ref(&setup.device).cast(),
+            queue: std::ptr::from_ref(&setup.queue).cast(),
+        })
+    }
+
+    fn begin_gpu_input(&self, width: u32, height: u32) -> Option<cam_isp::engine::GpuBuffer> {
+        let view = BurnEngine::begin_gpu_input(self, width, height).ok()?;
+        Some(cam_isp::engine::GpuBuffer {
+            buffer: view.raw as usize as *const std::ffi::c_void,
+            offset: view.offset,
+            size: view.size,
+        })
+    }
+
+    fn cancel_gpu_input(&self) {
+        BurnEngine::cancel_gpu_input(self);
+    }
+
+    fn take_gpu_display(&self) -> Option<cam_isp::engine::GpuDisplay> {
+        let display = BurnEngine::take_gpu_display(self)?;
+        let view = cam_isp::engine::GpuDisplay {
+            buffer: cam_isp::engine::GpuBuffer {
+                buffer: display.buffer.raw as usize as *const std::ffi::c_void,
+                offset: display.buffer.offset,
+                size: display.buffer.size,
+            },
+            width: display.width,
+            height: display.height,
+            rotate: display.rotate,
+        };
+        if let Ok(mut slot) = self.gpu_display_out.lock() {
+            *slot = Some(display);
+        }
+        Some(view)
+    }
+
+    fn drop_gpu_display(&self) {
+        if let Ok(mut slot) = self.gpu_display_out.lock() {
+            slot.take();
+        }
     }
 }
 

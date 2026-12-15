@@ -195,21 +195,16 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         tx,
     } = shared;
     let mnn = engine.as_any().downcast_ref::<MnnEngine>();
-    #[cfg(feature = "burn")]
-    let burn_active = engine
-        .as_any()
-        .downcast_ref::<cam_burn::BurnEngine>()
-        .is_some();
-    #[cfg(not(feature = "burn"))]
-    let burn_active = false;
+    // The GPU-facing capability of the engine, if it has one. Reached through
+    // the trait: a downcast compares TypeIds and cannot cross a shared-library
+    // boundary, where the engine's type is compiled a second time.
+    let gpu_engine = engine.as_gpu();
+    let burn_active = gpu_engine.is_some();
     // wgpu-backed Burn engine: its device can import the output AHB, so the
     // display pack runs on the GPU straight into the buffer the presenter
     // reads (no readback, no CPU blit).
     #[cfg(feature = "burn-wgpu")]
-    let burn_wgpu_engine = engine
-        .as_any()
-        .downcast_ref::<cam_burn::BurnEngine>()
-        .filter(|engine| engine.wgpu_setup().is_some());
+    let burn_wgpu_engine = gpu_engine.filter(|engine| engine.gpu_handles().is_some());
     #[cfg(feature = "burn-wgpu")]
     // Escape hatch for field debugging: force the CPU output window even
     // when the AHB import works. `SOFTISP_BURN_GPU_AHB_OFF` or the marker file.
@@ -602,8 +597,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     // the GPU. Falls back to the CPU mapping below.
                     #[cfg(feature = "burn-wgpu")]
                     if !state.gpu_input_disabled {
-                        if let Some(engine) = burn_wgpu_engine {
-                            if let Some(setup) = engine.wgpu_setup() {
+                        if let Some(gpu) = burn_wgpu_engine {
+                            if let Some(handles) = gpu.gpu_handles() {
+                                // SAFETY: the handles point into the wgpu runtime
+                                // the engine keeps alive for its lifetime.
+                                let device = unsafe { &*(handles.device as *const wgpu::Device) };
+                                let queue = unsafe { &*(handles.queue as *const wgpu::Queue) };
                                 let mut desc: ndk_sys::AHardwareBuffer_Desc =
                                     unsafe { std::mem::zeroed() };
                                 unsafe { ndk_sys::AHardwareBuffer_describe(ahb, &mut desc) };
@@ -612,33 +611,30 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                 let size = row_stride.saturating_mul(frame.height as usize);
                                 if size > 0 {
                                     match unsafe {
-                                        crate::wgpu_ahb::import_ahb_buffer(
-                                            &setup.device,
-                                            ahb,
-                                            size as u64,
-                                        )
+                                        crate::wgpu_ahb::import_ahb_buffer(device, ahb, size as u64)
                                     } {
                                         Ok(buffer) => {
-                                            match engine.begin_gpu_input(frame.width, frame.height)
-                                            {
-                                                Ok(dst) => {
+                                            match gpu.begin_gpu_input(frame.width, frame.height) {
+                                                Some(dst) => {
                                                     let (dst_offset, dst_size) =
                                                         (dst.offset, dst.size);
                                                     // SAFETY: cam-burn handed
                                                     // over one boxed buffer
                                                     // clone; reclaim it once.
                                                     let dst = unsafe {
-                                                        *Box::from_raw(dst.raw as *mut wgpu::Buffer)
+                                                        *Box::from_raw(
+                                                            dst.buffer as *mut wgpu::Buffer,
+                                                        )
                                                     };
                                                     let pass =
                                                         state.gpu_input.get_or_insert_with(|| {
                                                             crate::wgpu_input::DeinterleavePipeline::new(
-                                                                &setup.device,
+                                                                device,
                                                             )
                                                         });
                                                     match pass.deinterleave(
-                                                        &setup.device,
-                                                        &setup.queue,
+                                                        device,
+                                                        queue,
                                                         &buffer,
                                                         size as u64,
                                                         &dst,
@@ -650,7 +646,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                     ) {
                                                         Ok(()) => gpu_input_used = true,
                                                         Err(e) => {
-                                                            engine.cancel_gpu_input();
+                                                            gpu.cancel_gpu_input();
                                                             if !state.gpu_input_warned {
                                                                 state.gpu_input_warned = true;
                                                                 log::warn!(
@@ -660,11 +656,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                         }
                                                     }
                                                 }
-                                                Err(e) => {
+                                                None => {
                                                     if !state.gpu_input_warned {
                                                         state.gpu_input_warned = true;
                                                         log::warn!(
-                                                            "AHB GPU input tensor unavailable: {e}; using the CPU mapping"
+                                                            "AHB GPU input tensor unavailable; using the CPU mapping"
                                                         );
                                                     }
                                                 }
@@ -736,8 +732,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 slot.mark_busy();
                 ahb_bound = true;
                 #[cfg(feature = "burn-wgpu")]
-                if let Some(engine) = burn_wgpu_engine {
-                    if let Some(setup) = engine.wgpu_setup() {
+                if let Some(gpu) = burn_wgpu_engine {
+                    if let Some(handles) = gpu.gpu_handles() {
+                        // SAFETY: the handles point into the wgpu runtime the
+                        // engine keeps alive for its lifetime.
+                        let device = unsafe { &*(handles.device as *const wgpu::Device) };
                         if !state.gpu_ahb_disabled {
                             let (binding, _) = slot.buffers();
                             let key = binding.ptr as usize;
@@ -748,7 +747,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             {
                                 match unsafe {
                                     crate::wgpu_ahb::import_ahb_buffer(
-                                        &setup.device,
+                                        device,
                                         binding.ptr as *mut ndk_sys::AHardwareBuffer,
                                         binding.len as u64,
                                     )
@@ -757,9 +756,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                         state.gpu_ahb = Some(GpuAhbTarget {
                                             ahb: key,
                                             buffer,
-                                            pack: crate::wgpu_pack::PackPipeline::new(
-                                                &setup.device,
-                                            ),
+                                            pack: crate::wgpu_pack::PackPipeline::new(device),
                                         });
                                         log::info!("worker {worker}: Burn output AHB GPU pack on");
                                     }
@@ -980,23 +977,38 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     match result {
                         Ok(out) => {
                             #[cfg(feature = "burn-wgpu")]
-                            if let Some(engine) = burn_wgpu_engine {
+                            if let Some(gpu) = burn_wgpu_engine {
                                 if gpu_ahb_used {
-                                    if let Some(display) = engine.take_gpu_display() {
-                                        let setup = engine
-                                            .wgpu_setup()
-                                            .expect("burn_wgpu_engine has a setup");
-                                        // SAFETY: `raw` is the boxed buffer clone
-                                        // handed over by cam-burn; the guard
-                                        // keeps the tensor allocation alive
-                                        // until it is dropped after the pass.
+                                    if let Some(display) = gpu.take_gpu_display() {
+                                        let handles = gpu
+                                            .gpu_handles()
+                                            .expect("burn_wgpu_engine has handles");
+                                        // SAFETY: the handles point into the wgpu
+                                        // runtime the engine keeps alive.
+                                        let device =
+                                            unsafe { &*(handles.device as *const wgpu::Device) };
+                                        let queue =
+                                            unsafe { &*(handles.queue as *const wgpu::Queue) };
+                                        // SAFETY: `buffer` is the boxed buffer
+                                        // clone handed over by cam-burn; the
+                                        // guard keeps the tensor allocation
+                                        // alive until it is dropped after the
+                                        // pass.
                                         let src = unsafe {
-                                            *Box::from_raw(display.buffer.raw as *mut wgpu::Buffer)
+                                            *Box::from_raw(
+                                                display.buffer.buffer as *mut wgpu::Buffer,
+                                            )
                                         };
                                         if crate::wgpu_present::enabled() {
                                             match crate::wgpu_present::present(
-                                                &setup.device,
-                                                &setup.queue,
+                                                unsafe {
+                                                    &*(handles.instance as *const wgpu::Instance)
+                                                },
+                                                unsafe {
+                                                    &*(handles.adapter as *const wgpu::Adapter)
+                                                },
+                                                device,
+                                                queue,
                                                 &src,
                                                 display.buffer.offset,
                                                 display.buffer.size,
@@ -1011,8 +1023,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                             }
                                         } else if let Some(target) = state.gpu_ahb.as_ref() {
                                             match target.pack.pack(
-                                                &setup.device,
-                                                &setup.queue,
+                                                device,
+                                                queue,
                                                 &src,
                                                 display.buffer.offset,
                                                 display.buffer.size,
@@ -1026,6 +1038,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                 ),
                                             }
                                         }
+                                        gpu.drop_gpu_display();
                                     }
                                 }
                                 if ahb_bound && !gpu_ahb_written {
@@ -1055,8 +1068,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             // staged input; clear it so the next frame does
                             // not inherit a stale tensor (no-op otherwise).
                             #[cfg(feature = "burn-wgpu")]
-                            if let Some(engine) = burn_wgpu_engine {
-                                engine.cancel_gpu_input();
+                            if let Some(gpu) = burn_wgpu_engine {
+                                gpu.cancel_gpu_input();
                             }
                             (
                                 Vec::new(),
