@@ -1019,6 +1019,18 @@ impl IspEngine for MnnEngine {
     fn process(&self, p: &ProcessParams) -> crate::error::IspResult<IspFrame> {
         MnnEngine::process(self, p)
     }
+
+    fn share_controller(&mut self, controller: &std::sync::Arc<Mutex<IspController>>) {
+        MnnEngine::share_controller(self, controller)
+    }
+
+    fn set_stats_enabled(&mut self, enabled: bool) {
+        MnnEngine::set_stats_enabled(self, enabled)
+    }
+
+    fn set_normalizes_at_input(&mut self, normalize: bool) {
+        MnnEngine::set_normalizes_at_input(self, normalize)
+    }
 }
 
 /// Factory registration macro for MnnEngine.

@@ -32,11 +32,8 @@ use crate::presentation::WindowTarget;
 use crate::storage::{probe, Access};
 use android_activity::ndk::native_window::NativeWindow;
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
-#[cfg(feature = "burn")]
-use cam_burn::BurnEngine;
 use cam_isp::controller::IspController;
 use cam_isp::engine::{select_engine_by_name, IspEngine};
-use cam_isp::mnnengine::MnnEngine;
 use cam_isp::profile::PipelineProfile;
 use cam_isp::{release_native_window, set_native_window};
 use preview::*;

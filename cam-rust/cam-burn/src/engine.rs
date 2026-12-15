@@ -894,6 +894,18 @@ impl IspEngine for BurnEngine {
     fn process(&self, params: &ProcessParams<'_>) -> IspResult<IspFrame> {
         self.process_frame(params)
     }
+
+    fn share_controller(&mut self, controller: &Arc<Mutex<IspController>>) {
+        BurnEngine::share_controller(self, controller)
+    }
+
+    fn set_stats_enabled(&mut self, enabled: bool) {
+        BurnEngine::set_stats_enabled(self, enabled)
+    }
+
+    fn warm_up(&self, width: u32, height: u32) {
+        BurnEngine::warm_up(self, width, height)
+    }
 }
 
 fn to_isp_error(error: BurnEngineError) -> IspError {

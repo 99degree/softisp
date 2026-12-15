@@ -58,6 +58,17 @@ debug = 1
 overflow-checks = false
 opt-level = 2
 
+# Dependencies (Burn, wgpu, cubecl, tract, ...) are compiled once and then
+# cached; they only need to be correct, not fast to rebuild. Keeping them at
+# the workspace opt-level made every feature or rustflag change re-optimize
+# the whole GPU stack (30+ min per rebuild on the phone). opt-level 1 is
+# roughly twice as fast to compile, and dropping their debug info removes most
+# of the link cost and of the 800 MB cdylib. Workspace crates (the ISP hot
+# path) keep the dev profile above.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
 [profile.test]
 debug = 1
 overflow-checks = false

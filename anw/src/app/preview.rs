@@ -218,16 +218,9 @@ impl Preview {
         // With `normalize_at_display` there is no NormalizeBlock, so the graph
         // stays in raw sensor counts and the engine scales the display weights
         // and the clamp bounds itself.
-        if let Some(mnn) = engine.as_any_mut().downcast_mut::<MnnEngine>() {
-            mnn.set_normalizes_at_input(!profile.normalize_at_display);
-            mnn.share_controller(&shared_controller);
-            mnn.set_stats_enabled(true);
-        }
-        #[cfg(feature = "burn")]
-        if let Some(burn) = engine.as_any_mut().downcast_mut::<BurnEngine>() {
-            burn.share_controller(&shared_controller);
-            burn.set_stats_enabled(true);
-        }
+        engine.set_normalizes_at_input(!profile.normalize_at_display);
+        engine.share_controller(&shared_controller);
+        engine.set_stats_enabled(true);
 
         log_build_resources("engine A build start");
         engine
@@ -237,26 +230,16 @@ impl Preview {
         // Compile the Burn graph's kernels now, during engine build, instead of
         // stalling the first camera frame. Opt-in: it trades startup latency
         // for a smooth first preview.
-        #[cfg(feature = "burn")]
         if crate::runtime_config::BURN_WARM_UP.enabled() {
-            if let Some(burn) = engine.as_any().downcast_ref::<BurnEngine>() {
-                burn.warm_up(pipeline_width, pipeline_height);
-            }
+            engine.warm_up(pipeline_width, pipeline_height);
         }
         let engine_a = engine;
 
         let mut engine_b: Box<dyn IspEngine> = select_engine_by_name(engine_name)
             .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
-        if let Some(mnn) = engine_b.as_any_mut().downcast_mut::<MnnEngine>() {
-            mnn.set_normalizes_at_input(!profile.normalize_at_display);
-            mnn.share_controller(&shared_controller);
-            mnn.set_stats_enabled(false);
-        }
-        #[cfg(feature = "burn")]
-        if let Some(burn) = engine_b.as_any_mut().downcast_mut::<BurnEngine>() {
-            burn.share_controller(&shared_controller);
-            burn.set_stats_enabled(false);
-        }
+        engine_b.set_normalizes_at_input(!profile.normalize_at_display);
+        engine_b.share_controller(&shared_controller);
+        engine_b.set_stats_enabled(false);
         log_build_resources("engine B build start");
         engine_b
             .build(head_b, blocks_b, None, 21)

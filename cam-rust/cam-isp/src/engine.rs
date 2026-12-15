@@ -442,6 +442,31 @@ pub trait IspEngine: Send + Sync {
     /// Takes raw sensor data and returns a processed IspFrame.
     /// The engine applies all configured blocks in sequence.
     fn process(&self, params: &ProcessParams) -> crate::error::IspResult<IspFrame>;
+
+    // ── Engine-specific configuration ───────────────────────────────────
+    //
+    // These are object-safe hooks so a caller never has to downcast to a
+    // concrete engine (a downcast cannot work across a shared-library
+    // boundary). Engines that have nothing to configure keep the defaults.
+
+    /// Share the 3A controller with another engine instance.
+    ///
+    /// Two engines run ping-pong on one controller: the measuring engine
+    /// updates it and the other consumes the tuned AWB/CCM/tone state.
+    fn share_controller(&mut self, _controller: &std::sync::Arc<Mutex<IspController>>) {}
+
+    /// Whether this engine updates the shared controller from its statistics.
+    fn set_stats_enabled(&mut self, _enabled: bool) {}
+
+    /// Tell the engine whether its graph normalizes at input.
+    ///
+    /// With normalization at display there is no NormalizeBlock, so the graph
+    /// stays in raw sensor counts and the engine scales the display weights
+    /// and the clamp bounds itself.
+    fn set_normalizes_at_input(&mut self, _normalize: bool) {}
+
+    /// Compile the graph's kernels now instead of on the first frame.
+    fn warm_up(&self, _width: u32, _height: u32) {}
 }
 
 /// Global registry of engine factories.
