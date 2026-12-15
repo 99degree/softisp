@@ -1,6 +1,6 @@
 # Vendored `cubecl-wgpu` (softisp patch)
 
-This is `cubecl-wgpu` 0.11.4 copied from crates.io, patched in two places and
+This is `cubecl-wgpu` 0.11.4 copied from crates.io, patched in three places and
 selected through `[patch.crates-io]` in the workspace `Cargo.toml`.
 
 ## Patch 1: enable the AHB device extension (native Vulkan path)
@@ -36,6 +36,21 @@ import branch runs, the same `VkBuffer` + dedicated-allocation recipe MNN uses.
 
 `ash` is therefore a non-optional dependency (it was optional behind `spirv`),
 and the `spirv` feature no longer lists it.
+
+## Patch 3: keep the WGSL compiler on Vulkan 1.1 drivers
+
+`src/backend/vulkan.rs::register_features` enables the SPIR-V compiler only when
+`VkPhysicalDeviceProperties::api_version >= VK_API_VERSION_1_2`; on older
+drivers it leaves `supports_vulkan_compiler` false, so `AutoCompiler::init`
+selects the WGSL compiler.
+
+Why: the SPIR-V compiler needs Vulkan 1.2 (buffer device address and the
+SPIR-V version it emits). On the Adreno 618 ICD (Vulkan 1.1) the extended
+feature check still passed, but the driver lost the device while compiling
+the first shader module - `the wgpu device was lost (Unknown): Unexpected
+error variant (driver implementation is at fault)` - and the process then
+segfaulted writing through a mapping the driver had torn down. With the WGSL
+compiler the same Burn workload runs to completion.
 
 ## Keeping it
 

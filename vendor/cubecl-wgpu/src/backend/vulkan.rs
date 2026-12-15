@@ -407,7 +407,12 @@ fn register_features(
 
     register_types(props, &extended_feat);
 
-    comp_options.supports_vulkan_compiler = true;
+    // The SPIR-V compiler needs Vulkan 1.2 (buffer device address and the
+    // SPIR-V version it emits). A 1.1 driver - the Adreno 618 ICD is one -
+    // loses the device when handed its shader modules, so keep the WGSL
+    // compiler there.
+    let spirv_supported = properties.api_version >= ash::vk::API_VERSION_1_2;
+    comp_options.supports_vulkan_compiler = spirv_supported;
     comp_options.supports_u64 = extended_feat.core.shader_int64 == TRUE;
     comp_options.vulkan.max_spirv_version = extended_feat.max_spirv_version;
     comp_options.vulkan.max_vector_size = 4;
