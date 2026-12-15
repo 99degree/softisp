@@ -1,9 +1,9 @@
 # Vendored `cubecl-wgpu` (softisp patch)
 
-This is `cubecl-wgpu` 0.11.4 copied from crates.io, patched in one place and
+This is `cubecl-wgpu` 0.11.4 copied from crates.io, patched in two places and
 selected through `[patch.crates-io]` in the workspace `Cargo.toml`.
 
-## Patch
+## Patch 1: enable the AHB device extension (native Vulkan path)
 
 `src/backend/vulkan/features.rs::fill_extensions` pushes
 `VK_ANDROID_external_memory_android_hardware_buffer` onto the device's enabled
@@ -18,10 +18,29 @@ softisp can create an AHB-backed `wgpu::Buffer` with
 `wgpu::Device::create_buffer_from_hal` (the same calls cubecl already makes in
 `create_storage_buffer`).
 
+## Patch 2: AHB-enabled wgpu device (wgsl path)
+
+`src/backend/wgsl.rs::try_request_device` first calls
+`request_vulkan_device_with_ahb`. When the adapter is Vulkan and the driver
+advertises `VK_ANDROID_external_memory_android_hardware_buffer`, it creates the
+`VkDevice` itself (with wgpu-hal's required extensions plus the AHB one) and
+wraps it through `wgpu_hal::vulkan::Adapter::device_from_raw` +
+`wgpu::Adapter::create_device_from_hal`. Any failure falls back to wgpu's normal
+`request_device`, so non-Vulkan backends and drivers without AHB are unchanged.
+
+Why: without the extension on the device, `vkGetDeviceProcAddr(
+"vkGetAndroidHardwareBufferPropertiesANDROID")` is null, so
+`anw/src/wgpu_ahb.rs` can only try the dma-buf fd route, which the Adreno
+driver refuses with zero compatible memory types. With this patch the AHB
+import branch runs, the same `VkBuffer` + dedicated-allocation recipe MNN uses.
+
+`ash` is therefore a non-optional dependency (it was optional behind `spirv`),
+and the `spirv` feature no longer lists it.
+
 ## Keeping it
 
-The patch is deliberately tiny so it can be rebased onto a newer
-`cubecl-wgpu` by re-copying the crate and re-applying this diff:
+The patches are deliberately small so they can be rebased onto a newer
+`cubecl-wgpu` by re-copying the crate and re-applying them:
 
 ```diff
 --- a/src/backend/vulkan/features.rs
@@ -36,6 +55,10 @@ The patch is deliberately tiny so it can be rebased onto a newer
 +            self.extensions.push(ANDROID_HARDWARE_BUFFER);
 +        }
 ```
+
+Patch 2 lives in `src/backend/wgsl.rs` (`request_vulkan_device_with_ahb`)
+and has no upstream equivalent yet; keep it as a self-contained function so a
+rebase only needs that block re-added and the call in `try_request_device`.
 
 Delete this directory and the `[patch.crates-io]` entry once upstream exposes
 external-memory import (cubecl #1749).

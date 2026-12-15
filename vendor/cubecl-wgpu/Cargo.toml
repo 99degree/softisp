@@ -62,7 +62,6 @@ renderdoc = [
 ]
 spirv = [
     "cubecl-spirv",
-    "ash",
     "tracel-ash",
     "cubecl-common/hash",
 ]
@@ -126,7 +125,6 @@ path = "tests/relocation.rs"
 
 [dependencies.ash]
 version = "0.38"
-optional = true
 
 [dependencies.bytemuck]
 version = "1.16.1"
