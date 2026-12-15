@@ -1036,10 +1036,12 @@ mod tests {
         // The fused fp32 path stages ~190 ms per frame on devices where the
         // camera AHB cannot be imported. Fewer slots starve the producer and
         // surface as ERROR_CAMERA_DEVICE after a few minutes.
-        assert!(
-            super::MAX_IMAGES >= 6,
-            "image reader must keep enough slots for a stalled consumer"
-        );
+        const {
+            assert!(
+                super::MAX_IMAGES >= 6,
+                "image reader must keep enough slots for a stalled consumer"
+            );
+        }
     }
 
     #[test]
