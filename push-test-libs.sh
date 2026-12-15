@@ -111,7 +111,12 @@ if [ ! -f "$SYSTEM_WRAPPER" ]; then
     echo "ERROR: missing $SYSTEM_WRAPPER; rebuild with ./build-test-libs.sh" >&2
     exit 1
 fi
-rm -f "$DEST/libvulkan.so"
+# wgpu/ash resolves the loader as libvulkan.so; the shim preloads this copy
+# under that identity so Burn uses the same driver selection as MNN.
+if [ ! -f "$MNN_DIR/libvulkan.so" ]; then
+    echo "ERROR: missing $MNN_DIR/libvulkan.so; rebuild with ./build-test-libs.sh --loader-only" >&2
+    exit 1
+fi
 wrapper_count=0
 for wrapper in "$MNN_DIR"/vulkan.*.so; do
     [ -f "$wrapper" ] || continue
@@ -142,8 +147,7 @@ count=0
 for so in "$MNN_DIR"/lib*.so; do
     [ -f "$so" ] || continue
     if [ "$(basename "$so")" = "libc++_shared.so" ] \
-        || [ "$(basename "$so")" = "libsoftisp_vulkan.so" ] \
-        || [ "$(basename "$so")" = "libvulkan.so" ]; then
+        || [ "$(basename "$so")" = "libsoftisp_vulkan.so" ]; then
         continue
     fi
     cp -f "$so" "$DEST/"

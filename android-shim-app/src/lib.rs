@@ -639,6 +639,19 @@ fn use_system_vulkan() -> bool {
     }
 }
 
+/// The Vulkan loader that wgpu (`ash`) resolves as `libvulkan.so`.
+///
+/// The shim loads it under that identity before the core. By default it is the
+/// project loader staged next to the core; when the system driver is
+/// requested, or the project loader is not staged, it is the platform loader.
+fn libvulkan_source(use_system: bool, load_dir: &Path) -> PathBuf {
+    const PLATFORM: &str = "/system/lib64/libvulkan.so";
+    if use_system {
+        return PathBuf::from(PLATFORM);
+    }
+    find_library(load_dir, "libvulkan.so").unwrap_or_else(|| PathBuf::from(PLATFORM))
+}
+
 fn builtin_vulkan_driver(family: VulkanFamily) -> Option<PathBuf> {
     let candidates: &[&str] = match family {
         VulkanFamily::Adreno => &["/vendor/lib64/hw/vulkan.adreno.so"],
@@ -1363,6 +1376,38 @@ pub fn android_rust_shim(app: AndroidApp) {
     );
     loaded.push(vulkan);
 
+    // wgpu (Burn) resolves the Vulkan loader through `ash::Entry::load()` ->
+    // `dlopen("libvulkan.so")`, which would otherwise reach the platform
+    // loader in /system/lib64. Load the chosen implementation under that
+    // identity first so the dlopen dedupes onto it: the project loader by
+    // default, the platform loader when the system driver was requested.
+    let libvulkan_path = libvulkan_source(use_system_vulkan(), load_dir);
+    let libvulkan_identity = native_dir
+        .as_deref()
+        .map(|dir| dir.join("libvulkan.so"))
+        .unwrap_or_else(|| PathBuf::from("libvulkan.so"));
+    match load_library(&libvulkan_path, &libvulkan_identity, &log) {
+        Some(library) => {
+            log.line(
+                "INFO",
+                "shim",
+                &format!(
+                    "loaded {} as libvulkan.so for wgpu",
+                    libvulkan_path.display()
+                ),
+            );
+            loaded.push(library);
+        }
+        None => log.line(
+            "WARN",
+            "shim",
+            &format!(
+                "could not load {} as libvulkan.so; wgpu falls back to the platform loader",
+                libvulkan_path.display()
+            ),
+        ),
+    }
+
     for name in RUNTIME_DEPENDENCIES {
         if *name == "libc++_shared.so" {
             continue;
@@ -1424,11 +1469,11 @@ pub fn android_rust_shim(app: AndroidApp) {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_roots, md5::hex_of_bytes, search_roots, vulkan_family_from_value,
+        format_roots, libvulkan_source, md5::hex_of_bytes, search_roots, vulkan_family_from_value,
         vulkan_wrapper_rank, ShimLog, VulkanFamily, CORE_NAMES, LOG_MEM_CAP_BYTES,
         RUNTIME_DEPENDENCIES, VULKAN_LINK_NAME,
     };
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// A ShimLog on a per-process temp file with the file sink off.
     /// `ShimLog::default()` points at the live `PRIMARY_LOG`, and on an
@@ -1506,6 +1551,23 @@ mod tests {
             .position(|name| *name == "libMNNConvertDeps.so")
             .unwrap();
         assert!(mnn < convert);
+    }
+
+    #[test]
+    fn libvulkan_source_follows_the_driver_choice() {
+        let platform = PathBuf::from("/system/lib64/libvulkan.so");
+        assert_eq!(
+            libvulkan_source(true, Path::new("/sdcard/download")),
+            platform
+        );
+        // Without a staged project loader the platform loader is the fallback.
+        assert_eq!(libvulkan_source(false, Path::new("/nonexistent")), platform);
+
+        let dir = std::env::temp_dir().join(format!("softisp-libvulkan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libvulkan.so"), b"").unwrap();
+        assert_eq!(libvulkan_source(false, &dir), dir.join("libvulkan.so"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1640,7 +1702,7 @@ mod tests {
             0,
             "log_off must be honoured"
         );
-        let _ = log.flush();
+        log.flush();
         assert!(
             fs::read_to_string(&path).unwrap().contains("after log_off"),
             "explicit flush must write even with the sink off"

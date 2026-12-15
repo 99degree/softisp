@@ -41,10 +41,15 @@ variant and copies every result into both `cam-rust/lib/{aarch64-v8a,arm64-v8a}/
 
 Every `vulkan.*.so` wrapper has SONAME `vulkan.system.so`, so the core's
 `DT_NEEDED` resolves to whichever variant is loaded first. A separate
-`libvulkan.so` is still built with SONAME `libvulkan.so` for host `-lvulkan`
-linking only; it is skipped by APK verification and shim staging. The `libc++`
-rustc wrapper and `scripts/build_mnn_libs.sh` retune `libvulkan.so` /
-`libvulkan.so.1` NEEDED entries to `vulkan.system.so`.
+`libvulkan.so` is built with SONAME `libvulkan.so`: wgpu (Burn) resolves the
+loader through `ash::Entry::load()` → `dlopen("libvulkan.so")`, so the shim
+preloads that file under the same identity before the core, and
+`push-test-libs.sh` stages it. By default it is the project loader; when
+`SOFTISP_VULKAN_DRIVER` asks for the system driver it is the platform
+`/system/lib64/libvulkan.so` instead. MNN and the core keep using
+`vulkan.system.so`. The `libc++` rustc wrapper and
+`scripts/build_mnn_libs.sh` retune `libvulkan.so` / `libvulkan.so.1` NEEDED
+entries to `vulkan.system.so`.
 
 The build script stages installed `/vendor/lib64/hw/vulkan.{turnip,freedreno,panvk,panfork,mali,adreno}.so`
 HALs into app-private `libsoftisp_vulkan_<driver>.so` names in both runtime-lib
