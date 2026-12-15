@@ -65,7 +65,7 @@ fix.
 | B1 | Bundle loop-carried locals into `WorkerState<'a>` (`geometry`, `prepared`, `ahb_slot`, `input_ahb_slot`, `ahb_wanted_last`, `mnn_input_ahb_ok`, counters, `stabilizer`, `reading`, and the `burn-wgpu` GPU slots). | ✅ |
 | B2 | Extract the AHB output-slot refresh into `refresh_output_slot(..)`. | ✅ |
 | B7 | Move `worker_loop` to `pipeline_runner/worker.rs` (mod.rs 1566 → 632). | ✅ |
-| B3 | Extract capture (`camera.lock()` + `next_frame` + pixel copy) into `fn capture_one(..) -> CaptureOutcome`. | open — needs the shim smoke |
+| B3 | Extract capture (`camera.lock()` + `next_frame` + pixel copy) into `fn capture_one(..) -> CaptureOutcome`. | ✅ code + host gate (2026-12-15); shim smoke pending |
 | B4 | Extract staged MNN dispatch into `fn process_mnn(..)`. | open — needs the shim smoke |
 | B5 | Extract Burn dispatch + surface/AHB present into `fn process_burn(..)`. | open — needs the shim smoke |
 | B6 | Extract the `tx.send(Done)` + slot release into `fn enqueue_result(..)`. | open |

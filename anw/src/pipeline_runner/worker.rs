@@ -184,6 +184,90 @@ pub(super) fn dump_presented_frame(done: &Done) {
     }
 }
 
+/// What one camera poll produced.
+enum CaptureOutcome {
+    /// A frame is ready: geometry latched and synthetic input applied.
+    Frame(RawFrame),
+    /// No frame yet, or a capture error: the caller should poll again.
+    Retry,
+    /// The stop flag was observed: the caller should exit.
+    Stop,
+}
+
+/// Poll the camera once, updating the capture counters and latching the
+/// geometry of a fresh frame.
+///
+/// The camera mutex is held for the whole capture, including the pixel copy,
+/// so this is also where the lock-hold warning is measured.
+fn capture_one(
+    worker: usize,
+    state: &mut WorkerState<'_>,
+    camera: &Mutex<Option<CameraSession>>,
+    config: &PipelineConfig,
+    stop: &AtomicBool,
+) -> CaptureOutcome {
+    let capture_t0 = Instant::now();
+    let captured = {
+        let guard = camera.lock().unwrap();
+        match guard.as_ref() {
+            Some(cam) => cam.next_frame(),
+            None => Ok(None),
+        }
+    };
+    // The camera mutex is held for the whole capture, including the pixel
+    // copy, so this is the one measurement that says whether the render
+    // loop is waiting behind it.
+    let capture_ms = capture_t0.elapsed().as_millis();
+    if capture_ms >= 250 {
+        log::warn!("worker {worker}: capture held the camera lock for {capture_ms}ms");
+    }
+    if stop.load(Ordering::Acquire) {
+        return CaptureOutcome::Stop;
+    }
+
+    let frame = match captured {
+        Ok(Some(frame)) => {
+            state.frames_captured += 1;
+            if state.frames_captured == 1 || state.frames_captured.is_multiple_of(100) {
+                log::info!(
+                    "worker {worker}: captured frame {} ({}x{})",
+                    state.frames_captured,
+                    frame.width,
+                    frame.height
+                );
+            }
+            frame
+        }
+        Ok(None) => {
+            state.empty_polls += 1;
+            if state.empty_polls.is_multiple_of(1000) {
+                log::info!("worker {worker}: {} polls with no frame", state.empty_polls);
+            }
+            if stop.load(Ordering::Acquire) {
+                return CaptureOutcome::Stop;
+            }
+            thread::sleep(Duration::from_millis(2));
+            return CaptureOutcome::Retry;
+        }
+        Err(e) => {
+            state.capture_errors += 1;
+            if state.capture_errors <= 3 || state.capture_errors.is_multiple_of(1000) {
+                log::warn!(
+                    "worker {worker}: next_frame error x{}: {e}",
+                    state.capture_errors
+                );
+            }
+            if stop.load(Ordering::Acquire) {
+                return CaptureOutcome::Stop;
+            }
+            thread::sleep(Duration::from_millis(5));
+            return CaptureOutcome::Retry;
+        }
+    };
+    state.geometry = Some((frame.width, frame.height));
+    CaptureOutcome::Frame(with_synth_input(frame, config))
+}
+
 pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) {
     let WorkerShared {
         camera,
@@ -385,67 +469,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         }
 
         let capture_t0 = Instant::now();
-        let captured = {
-            let guard = camera.lock().unwrap();
-            match guard.as_ref() {
-                Some(cam) => cam.next_frame(),
-                None => Ok(None),
-            }
+        let frame = match capture_one(worker, &mut state, &camera, &config, &stop) {
+            CaptureOutcome::Frame(frame) => frame,
+            CaptureOutcome::Retry => continue,
+            CaptureOutcome::Stop => break,
         };
-        // The camera mutex is held for the whole capture, including the pixel
-        // copy, so this is the one measurement that says whether the render
-        // loop is waiting behind it.
-        let capture_ms = capture_t0.elapsed().as_millis();
-        if capture_ms >= 250 {
-            log::warn!("worker {worker}: capture held the camera lock for {capture_ms}ms");
-        }
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-
-        let frame: RawFrame = with_synth_input(
-            match captured {
-                Ok(Some(frame)) => {
-                    state.frames_captured += 1;
-                    if state.frames_captured == 1 || state.frames_captured.is_multiple_of(100) {
-                        log::info!(
-                            "worker {worker}: captured frame {} ({}x{})",
-                            state.frames_captured,
-                            frame.width,
-                            frame.height
-                        );
-                    }
-                    frame
-                }
-                Ok(None) => {
-                    state.empty_polls += 1;
-                    if state.empty_polls.is_multiple_of(1000) {
-                        log::info!("worker {worker}: {} polls with no frame", state.empty_polls);
-                    }
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(2));
-                    continue;
-                }
-                Err(e) => {
-                    state.capture_errors += 1;
-                    if state.capture_errors <= 3 || state.capture_errors.is_multiple_of(1000) {
-                        log::warn!(
-                            "worker {worker}: next_frame error x{}: {e}",
-                            state.capture_errors
-                        );
-                    }
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-            },
-            &config,
-        );
-        state.geometry = Some((frame.width, frame.height));
         // The three worker phases must be exclusive or the log's "frame took"
         // sums the same milliseconds two or three times: capture used to
         // include staging and inference, staging included inference.
