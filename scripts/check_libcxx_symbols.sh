@@ -9,8 +9,7 @@
 # artifact load only on the machine it was built on.
 #
 # The prebuilt MNN libs (libMNN*.so, libMNNConvertDeps.so) are exempt: they
-# cannot be rebuilt here and are retuned to libsoftisp_cpp_shared.so instead
-# (see docs/build/20261210-libcxx-symbol-span-audit.md).
+# cannot be rebuilt here (see docs/build/20261210-libcxx-symbol-span-audit.md).
 set -euo pipefail
 
 SOFTISP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,7 +36,7 @@ if [ -n "${ANDROID_NDK_ROOT:-}" ]; then
 fi
 add_copy /data/data/com.termux/files/usr/lib/libc++_shared.so
 add_copy /vendor/lib64/libc++_shared.so
-add_copy "$SOFTISP_ROOT"/cam-rust/lib/*/libsoftisp_cpp_shared.so
+add_copy "$SOFTISP_ROOT"/cam-rust/lib/*/libc++_shared.so
 
 if [ "${#copies[@]}" -lt 2 ]; then
     echo "WARN: only ${#copies[@]} libc++_shared.so copy found; intersection may be optimistic" >&2
@@ -85,7 +84,7 @@ done >> "$WORK/need.txt"
 violations=0
 while IFS=' ' read -r art sym; do
     case "$(basename "$art")" in
-        libMNN*.so|libMNNConvertDeps.so|libsoftisp_cpp_shared.so) continue ;;
+        libMNN*.so|libMNNConvertDeps.so) continue ;;
     esac
     if ! grep -qxF "$sym" "$WORK/risky.txt"; then
         continue

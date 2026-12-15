@@ -5,9 +5,8 @@
 # copy into /sdcard/download is mandatory; the shim stages from there into
 # app-private files before dlopen (Download is mounted noexec).
 #
-# Because the host triple is aarch64-linux-android, a plain `cargo build` writes
-# target/debug/libsoftisp.so, NOT the file below, and links libc++_shared.so.
-# The APK-target build is the one that links libsoftisp_cpp_shared.so, so use:
+# .cargo/config.toml pins the target to aarch64-linux-android, so every cargo
+# build writes the tree below; the core links plain libc++_shared.so:
 #
 #   ./build-test-libs.sh --core-only && ./push-test-libs.sh
 #
@@ -19,9 +18,7 @@
 #     anw/build.rs into cam-rust/lib/arm64-v8a/ (MNN's NEEDED resolves to the
 #     internal SONAME vulkan.system.so; the shim preselects the best variant)
 #   - libc++_shared.so: copied unchanged from Termux; the shim preloads it
-#     before libsoftisp_cpp_shared.so and the MNN libs
-#   - libsoftisp_cpp_shared.so: built by scripts/build_mnn_libs.sh from Termux
-#     libc++ with a unique SONAME, copied into cam-rust/lib/arm64-v8a/
+#     before the MNN libs and the core
 #
 set -euo pipefail
 
@@ -66,9 +63,8 @@ for so in "$CORE" "$MNN_DIR"/lib*.so; do
     fi
 done
 
-# The shim preloads this SONAME before MNN and the core. MNN's own build only
-# stages the renamed libsoftisp_cpp_shared.so, so fall back to the MNN-dir copy
-# when a Termux libc++ is not installed.
+# The shim preloads this SONAME before MNN and the core. Prefer the Termux
+# copy and fall back to the MNN-dir copy when a Termux libc++ is not installed.
 LIBCPP_SOURCE=""
 for candidate in "$TERMUX_LIBCPP" "$MNN_DIR/libc++_shared.so"; do
     if [ -f "$candidate" ] && readelf -h "$candidate" >/dev/null 2>&1; then
@@ -121,7 +117,7 @@ else
 fi
 echo "  pushed libc++_shared.so ($LIBCPP_SOURCE, md5=$(md5sum "$DEST/libc++_shared.so" | cut -d' ' -f1)) -> $DEST/libc++_shared.so"
 
-# ── Push all MNN + renamed libc++ libs from cam-rust/lib/arm64-v8a/ ──
+# ── Push all MNN libs (and any staged libc++) from cam-rust/lib/arm64-v8a/ ──
 count=0
 for so in "$MNN_DIR"/lib*.so; do
     [ -f "$so" ] || continue

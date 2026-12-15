@@ -68,7 +68,7 @@ retune_mnn_libs() {
         exit 1
     fi
     local so
-    for so in "$MNN_DIR"/libMNN*.so "$MNN_DIR"/libsoftisp_cpp_shared.so; do
+    for so in "$MNN_DIR"/libMNN*.so; do
         [ -f "$so" ] || continue
         patchelf --set-rpath '$ORIGIN' "$so"
     done
@@ -168,21 +168,6 @@ if [ ! -f "$CORE_LIB" ]; then
 fi
 if [ ! -f "$MNN_DIR/vulkan.system.so" ]; then
     echo "ERROR: expected Vulkan loader $MNN_DIR/vulkan.system.so was not produced" >&2
-    exit 1
-fi
-
-if readelf -d "$CORE_LIB" | grep -q '\[libc++_shared\.so\]'; then
-    if command -v patchelf >/dev/null 2>&1; then
-        echo "  WARN: RUSTC_WRAPPER did not retune $CORE_LIB; patching now"
-        patchelf --replace-needed libc++_shared.so libsoftisp_cpp_shared.so "$CORE_LIB"
-    else
-        echo "ERROR: $CORE_LIB links libc++_shared.so and patchelf is unavailable" >&2
-        exit 1
-    fi
-fi
-
-if readelf -d "$CORE_LIB" | grep -q '\[libc++_shared\.so\]'; then
-    echo "ERROR: $CORE_LIB still links libc++_shared.so" >&2
     exit 1
 fi
 

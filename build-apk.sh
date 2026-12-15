@@ -69,8 +69,8 @@ sync
 #    didn't (e.g. wrapper not propagated), patch now and rebuild the APK so the
 #    packaged artifact is correct.
 
-# 5. Fail loudly if the APK still ships the retired library, the wrong libc++, or
-#    a byte-different copy of the just-built cdylib.
+# 5. Fail loudly if the APK still ships the retired library or a
+#    byte-different copy of the just-built cdylib.
 if command -v unzip >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
     APK_LIB="lib/arm64-v8a/libsoftisp.so"
     found=0
@@ -102,11 +102,6 @@ if command -v unzip >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; the
     fi
     tmp_apk_lib=$(mktemp /data/data/com.termux/files/usr/tmp/opencode/libsoftisp.XXXXXX.so)
     unzip -p "$APK" "$APK_LIB" > "$tmp_apk_lib"
-    if readelf -d "$tmp_apk_lib" | grep -q '\[libc++_shared\.so\]'; then
-        rm -f "$tmp_apk_lib"
-        echo "ERROR: $APK_LIB still depends on libc++_shared.so" >&2
-        exit 1
-    fi
     rm -f "$tmp_apk_lib"
     echo "  verified: $APK_LIB sha256 $apk_sha"
 
