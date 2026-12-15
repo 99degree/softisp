@@ -25,5 +25,12 @@
 # This file lives at the repository root because that is the only workspace
 # root: cam-rust/ has no Cargo.toml, so `cargo build` in either directory reads
 # this config and writes the same target/ tree.
+# The Termux rustc host triple is aarch64-linux-android, so a plain `cargo
+# build` and `cargo build --target aarch64-linux-android` are the same code but
+# write to target/debug and target/aarch64-linux-android/debug - two full copies
+# of the same artifacts. Pin the target so everything lands in one tree.
+[build]
+target = "aarch64-linux-android"
+
 [target.aarch64-linux-android]
 runner = "env LD_LIBRARY_PATH=/data/data/com.termux/files/home/softisp/cam-rust/lib/aarch64-v8a:/system/lib64:/vendor/lib64"
