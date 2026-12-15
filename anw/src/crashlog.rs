@@ -320,6 +320,95 @@ unsafe fn write_maps(fd: c_int) {
     libc::close(maps);
 }
 
+/// Parse a `start-end` hex range from a `/proc/self/maps` line.
+fn maps_range(line: &[u8]) -> Option<(usize, usize)> {
+    let dash = line.iter().position(|&byte| byte == b'-')?;
+    let space = line[dash..].iter().position(|&byte| byte == b' ')? + dash;
+    let start = parse_hex(&line[..dash])?;
+    let end = parse_hex(&line[dash + 1..space])?;
+    Some((start, end))
+}
+
+fn parse_hex(bytes: &[u8]) -> Option<usize> {
+    let mut value = 0usize;
+    for &byte in bytes {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        value = value.checked_mul(16)?.checked_add(digit as usize)?;
+    }
+    Some(value)
+}
+
+unsafe fn write_all(fd: c_int, bytes: &[u8]) {
+    libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+}
+
+/// Copy the printable runs of `[start, end)` into the log.
+unsafe fn write_printable(fd: c_int, start: usize, end: usize) {
+    let ptr = start as *const u8;
+    let len = end.saturating_sub(start);
+    let mut run = None;
+    for index in 0..len {
+        let byte = ptr.add(index).read_volatile();
+        if (0x20..0x7f).contains(&byte) {
+            run.get_or_insert(index);
+        } else if let Some(begin) = run.take() {
+            if index - begin >= 4 {
+                write_all(fd, b"FATAL abort: ");
+                let slice = std::slice::from_raw_parts(ptr.add(begin), index - begin);
+                write_all(fd, slice);
+                write_all(fd, b"\n");
+            }
+        }
+    }
+    if let Some(begin) = run {
+        if len - begin >= 4 {
+            write_all(fd, b"FATAL abort: ");
+            let slice = std::slice::from_raw_parts(ptr.add(begin), len - begin);
+            write_all(fd, slice);
+            write_all(fd, b"\n");
+        }
+    }
+}
+
+/// Copy bionic's abort message (the text debuggerd reports as `Abort message:`)
+/// into the log. libc keeps it in the `[anon:abort message]` mapping, so the
+/// mapping is located in `/proc/self/maps` and scanned for printable runs.
+unsafe fn write_abort_message(fd: c_int) {
+    let maps = libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY);
+    if maps < 0 {
+        return;
+    }
+    let mut buf = [0u8; 8192];
+    let mut len = 0usize;
+    while len < buf.len() {
+        let read = libc::read(maps, buf[len..].as_mut_ptr().cast(), buf.len() - len);
+        if read <= 0 {
+            break;
+        }
+        len += read as usize;
+    }
+    libc::close(maps);
+    let needle = b"[anon:abort message]";
+    let mut line_start = 0usize;
+    for index in 0..=len {
+        if index < len && buf[index] != b'\n' {
+            continue;
+        }
+        let line = &buf[line_start..index];
+        if line.windows(needle.len()).any(|window| window == needle) {
+            if let Some((start, end)) = maps_range(line) {
+                write_printable(fd, start, end);
+            }
+        }
+        line_start = index + 1;
+    }
+}
+
 extern "C" fn fatal_signal(signal: c_int, info: *mut libc::siginfo_t, ucontext: *mut c_void) {
     let fd = LOG_FD.load(Ordering::Relaxed);
     if fd >= 0 {
@@ -364,6 +453,7 @@ extern "C" fn fatal_signal(signal: c_int, info: *mut libc::siginfo_t, ucontext: 
                 write_hex(fd, b"FATAL fault=", (*info).si_addr() as u64);
             }
             write_maps(fd);
+            write_abort_message(fd);
             let mut frames = [std::ptr::null_mut(); 32];
             let count = backtrace(frames.as_mut_ptr(), frames.len() as c_int);
             if count > 0 {
