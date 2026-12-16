@@ -193,6 +193,8 @@ pub struct BurnEngine {
     rectifier_stride: AtomicUsize,
     /// Monotonic frame counter driving the stride cadence.
     rectifier_frame: AtomicUsize,
+    /// Frames processed, for first-frame and slow-frame timing logs.
+    frames_done: AtomicUsize,
     /// Raw (pre-gatekeeper) rectifier output from the last actual inference.
     cached_rectifier: Mutex<Option<RectifierOutput>>,
     /// How far the neural controller moved this frame (0..1), from the delta
@@ -238,6 +240,7 @@ impl BurnEngine {
             predict_infer_ns: AtomicU64::new(0),
             rectifier_stride: AtomicUsize::new(rectifier_stride_from_env()),
             rectifier_frame: AtomicUsize::new(0),
+            frames_done: AtomicUsize::new(0),
             cached_rectifier: Mutex::new(None),
             rectifier_change: AtomicU32::new(0),
             rectifier_jobs: None,
@@ -902,7 +905,24 @@ impl IspEngine for BurnEngine {
     }
 
     fn process(&self, params: &ProcessParams<'_>) -> IspResult<IspFrame> {
-        self.process_frame(params)
+        // The first frame compiles every kernel, and a frame that never
+        // returns is otherwise invisible in the log: bracket the work.
+        let n = self
+            .frames_done
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n == 0 {
+            log::info!("burn: first frame {}x{} start", params.width, params.height);
+        }
+        let start = std::time::Instant::now();
+        let result = self.process_frame(params);
+        let ms = start.elapsed().as_millis();
+        if n == 0 || ms > 1000 {
+            match &result {
+                Ok(_) => log::info!("burn: frame {n} done in {ms} ms"),
+                Err(error) => log::warn!("burn: frame {n} failed in {ms} ms: {error}"),
+            }
+        }
+        result
     }
 
     fn share_controller(&mut self, controller: &Arc<Mutex<IspController>>) {

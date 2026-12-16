@@ -12,10 +12,21 @@ use super::write_line;
 /// Matching is case-insensitive and accepts a substring, so one core image
 /// can run any backend the device has.
 pub(super) fn engine_name() -> String {
+    // A marker file cannot carry a value, so the name is read from a plain
+    // file first: `echo tract > /sdcard/download/softisp-engine`.
+    if let Ok(value) = std::fs::read_to_string(ENGINE_FILE) {
+        let name = value.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
     crate::runtime_config::ENGINE
         .value()
         .unwrap_or_else(|| "auto".to_string())
 }
+
+/// File naming the engine to run, see [`engine_name`].
+const ENGINE_FILE: &str = "/sdcard/download/softisp-engine";
 
 /// Whether the selected engine can fill `IspFrame::data` with host pixels.
 ///
