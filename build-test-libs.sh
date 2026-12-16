@@ -71,6 +71,11 @@ retune_mnn_libs() {
     for so in "$MNN_DIR"/libMNN*.so; do
         [ -f "$so" ] || continue
         patchelf --set-rpath '$ORIGIN' "$so"
+        # The prebuilt libs were retuned to the retired unique SONAME; the shim
+        # now preloads plain libc++_shared.so. A no-op once MNN is rebuilt.
+        if readelf -d "$so" | grep -q '\[libsoftisp_cpp_shared\.so\]'; then
+            patchelf --replace-needed libsoftisp_cpp_shared.so libc++_shared.so "$so"
+        fi
     done
     # Any DT_NEEDED on a loader name other than the deployed wrapper must be
     # retuned: fresh MNN builds carry libvulkan.so.1, older retunes
