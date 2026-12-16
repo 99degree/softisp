@@ -25,7 +25,7 @@ pub(super) fn android_main(app: AndroidApp) {
     #[cfg(all(feature = "burn", not(feature = "burn-dynamic")))]
     cam_burn::register_factories();
     #[cfg(feature = "burn-dynamic")]
-    crate::burn_loader::register();
+    crate::engine_loader::register();
 
     let sdk = AndroidApp::sdk_version();
     log::info!("softisp camera starting (sdk {sdk}, engine {ENGINE_NAME})");

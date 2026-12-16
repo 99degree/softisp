@@ -12,12 +12,15 @@ without rebuilding the app.
   only.
 - Burn: `cam-burn` builds `rlib` + `cdylib`, exports
   `softisp_burn_register(host)` (`cam-burn/src/ffi.rs`); `anw` loads
-  `libcam_burn.so` by name (`anw/src/burn_loader.rs`), staged and preloaded by
-  the shim like the core itself. Default feature: `burn-dynamic`.
+  `libcam_burn.so` by name (`anw/src/engine_loader.rs`), staged and preloaded
+  by the shim like the core itself. Default feature: `burn-dynamic`.
+- Tract: `cam-tract` builds `rlib` + `cdylib`, exports
+  `softisp_tract_register(host)` (`cam-tract/src/ffi.rs`); the same loader
+  resolves `libcam_tract.so`. CPU only for now (see the wgpu TODO below).
 - Engine-specific calls no longer downcast: `IspEngine` has object-safe
   configuration hooks and `as_gpu()` -> `GpuEngine` with repr-C
   `GpuHandles`/`GpuBuffer`/`GpuDisplay` (`cam-isp/src/engine.rs`).
-- ONNX: `OnnxEngine` is ORT-backed; `tract-onnx` is declared but unused.
+- ONNX: `OnnxEngine` is ORT-backed; `tract-onnx` is now used by `cam-tract`.
 
 ## Rules of the boundary
 
@@ -43,11 +46,21 @@ without rebuilding the app.
 - Add panic guards in the host callback and in the library entry point.
 
 ### 2. Tract engine
-- New `TractEngine` (cam-isp or its own crate) over `tract_onnx`: load the
-  composed ONNX graph, run per frame, implement `IspEngine` plus the
-  configuration hooks.
-- `crate-type = ["rlib", "cdylib"]`, export `softisp_tract_register(host)`.
+- New `TractEngine` crate `cam-tract` over `tract_onnx`: it composes the
+  primitive ONNX graph, loads it as an optimized tract plan, feeds the frame
+  and the chain's parameter tensors per frame, and decodes the display output.
+- `crate-type = ["rlib", "cdylib"]`, export `softisp_tract_register(host)`;
+  the loader resolves it as `libcam_tract.so`.
 - Unit tests with the mock rectifier model, hermetic on CPU.
+- **TODO - tract on the GPU (wgpu):** tract has no wgpu backend (its GPU
+  support is CUDA and Apple Metal), so the engine runs on the CPU today. The
+  options, in order of cost:
+  1. Split the graph: run the tract plan for the ops it handles well and
+     hand the heavy convolutions to a Burn/wgpu subgraph.
+  2. Add a wgpu execution backend to tract (large, upstream-scale).
+  3. Keep tract as the CPU reference engine and use Burn for the GPU path.
+  Until one lands, `tract` is selected explicitly and Burn stays the
+  default GPU engine.
 
 ### 3. MNN engine
 - `MnnEngine` already talks to `libMNN*.so`; wrap it in a `libmnn_isp.so`

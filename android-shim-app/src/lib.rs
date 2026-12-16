@@ -54,9 +54,14 @@ const RUNTIME_DEPENDENCIES: &[&str] = &[
     "libMNN_Express.so",
     "libMNN_Vulkan.so",
     "libMNNConvertDeps.so",
-    // The Burn engine, loaded by the core with dlopen instead of linked.
+    // The ISP engines, loaded by the core with dlopen instead of linked.
     "libcam_burn.so",
+    "libcam_tract.so",
 ];
+
+/// Dependencies that may be absent: the core registers whatever engines it
+/// finds and warns about the rest, so a missing engine must not abort startup.
+const OPTIONAL_DEPENDENCIES: &[&str] = &["libcam_burn.so", "libcam_tract.so"];
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
 const PRIMARY_LOG: &str = "/sdcard/download/softisp-app.log";
@@ -1414,6 +1419,16 @@ pub fn android_rust_shim(app: AndroidApp) {
             continue;
         }
         let Some(path) = find_library(load_dir, name) else {
+            if OPTIONAL_DEPENDENCIES.contains(name) {
+                log.line(
+                    "WARN",
+                    "shim",
+                    &format!(
+                        "missing optional runtime dependency {name}; its engines stay unavailable"
+                    ),
+                );
+                continue;
+            }
             log.line(
                 "FATAL",
                 "shim",

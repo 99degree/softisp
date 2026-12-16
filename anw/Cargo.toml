@@ -65,9 +65,12 @@ burn-vulkan = ["burn", "cam-burn?/vulkan"]
 burn-wgpu = ["burn", "cam-burn?/wgpu"]
 
 # Load the Burn engine from libcam_burn.so instead of linking it (see
-# src/burn_loader.rs). Combine with --no-default-features so cam-burn is
+# src/engine_loader.rs). Combine with --no-default-features so cam-burn is
 # not linked as well.
 burn-dynamic = ["burn-wgpu"]
+
+# Select the tract engine (loaded from libcam_tract.so) as the ISP backend.
+tract = []
 
 # ── APK packaging (cargo-apk2) ───────────────────────────────────────────
 

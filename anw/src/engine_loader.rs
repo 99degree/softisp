@@ -1,0 +1,142 @@
+//! Load the ISP engines from their own shared objects.
+//!
+//! Each engine crate (`cam-burn`, `cam-tract`, ...) is built as a cdylib so its
+//! inference stack (Burn/wgpu/cubecl, tract, ...) compiles once and can be
+//! replaced without relinking the core. A library pushes its factories into the
+//! host registry through the C ABI in [`cam_types::dynamic`]: each shared
+//! object has its own copy of cam-isp's registry statics, so the host cannot
+//! read them from the library.
+//!
+//! Only plain data crosses: an engine comes back as the raw parts of
+//! `Box<dyn IspEngine>` and is rebuilt here. That is sound only while both
+//! artifacts are built by the same compiler from the same sources, which the
+//! one-workspace build guarantees and a version handshake would have to
+//! enforce across independent builds.
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::Path;
+use std::sync::OnceLock;
+
+use cam_isp::engine::{register_engine, EngineFactory as HostFactory, IspEngine};
+use cam_types::dynamic::{EngineBox, EngineFactory, EngineHost, RegisterEngines};
+
+/// Engine libraries loaded at startup, each with the registration entry point
+/// it exports.
+///
+/// The names are what the shim stages (memfd) and preloads from the public
+/// directory, the same treatment the core itself gets: `libsoftisp.so` is
+/// staged by the shim, and so are these libraries. Loading by name finds the
+/// preloaded copies.
+const ENGINE_LIBRARIES: &[(&str, &str)] = &[
+    ("libcam_burn.so", "softisp_burn_register"),
+    ("libcam_tract.so", "softisp_tract_register"),
+];
+
+/// A loaded engine library.
+///
+/// Kept mapped for the process lifetime: the trait objects it created point
+/// into its code, so it is never `dlclose`d.
+struct Library {
+    /// The `dlopen` handle. Never read: holding it is the point, it keeps the
+    /// library mapped for the process lifetime.
+    #[allow(dead_code)]
+    handle: *mut c_void,
+}
+
+// SAFETY: `dlopen` handles are process-wide and safe to use from any thread;
+// these are only ever stored, never closed.
+unsafe impl Send for Library {}
+unsafe impl Sync for Library {}
+
+static LOADED: OnceLock<Vec<Library>> = OnceLock::new();
+
+/// `dlopen` a library by name.
+fn dlopen_path(path: &Path) -> Result<*mut c_void, String> {
+    let cpath = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| "engine library path contains a NUL".to_string())?;
+    let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        let error = unsafe {
+            let message = libc::dlerror();
+            if message.is_null() {
+                "unknown dlopen error".to_string()
+            } else {
+                CStr::from_ptr(message).to_string_lossy().into_owned()
+            }
+        };
+        return Err(format!("dlopen {}: {error}", path.display()));
+    }
+    Ok(handle)
+}
+
+/// Host callback the engine libraries use to publish their factories.
+unsafe extern "C" fn host_register(name: *const c_char, priority: i32, factory: EngineFactory) {
+    if name.is_null() {
+        return;
+    }
+    let name = unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned();
+    log::info!("dynamic engine: {name} (priority {priority})");
+    // The registry keeps a `&'static str`: leak the one name per engine rather
+    // than inventing a lifetime for a library that never unloads.
+    let name: &'static str = Box::leak(name.into_boxed_str());
+    register_engine(HostFactory {
+        name,
+        priority,
+        create_fn: Box::new(move || {
+            // SAFETY: the factory lives in the loaded library, which stays
+            // mapped for the process lifetime.
+            let EngineBox { data, vtable } = unsafe { factory() };
+            // SAFETY: the two halves came from `Box::into_raw` on the other
+            // side of the same compiler and sources, so they reassemble into
+            // the same trait object.
+            let raw: *mut dyn IspEngine = unsafe {
+                std::mem::transmute::<[*mut c_void; 2], *mut dyn IspEngine>([data, vtable])
+            };
+            unsafe { Box::from_raw(raw) }
+        }),
+    });
+}
+
+/// Open one library and let it register its engines.
+fn load(name: &str, entry: &str) -> Result<*mut c_void, String> {
+    let handle = dlopen_path(Path::new(name))?;
+    let entry =
+        CString::new(entry).map_err(|_| "registration entry point contains a NUL".to_string())?;
+    let symbol = unsafe { libc::dlsym(handle, entry.as_ptr()) };
+    if symbol.is_null() {
+        return Err(format!("{name}: no {} symbol", entry.to_string_lossy()));
+    }
+    // SAFETY: the symbol is the engine library's `extern "C"` registration
+    // entry point, signed as `RegisterEngines`.
+    let register_fn: RegisterEngines = unsafe { std::mem::transmute(symbol) };
+    let host = EngineHost {
+        register: host_register,
+    };
+    // SAFETY: the host table outlives the call (it is a local the library only
+    // reads during registration).
+    let rc = unsafe { register_fn(&host) };
+    log::info!("engine library {name}: registration rc {rc}");
+    if rc != 0 {
+        return Err(format!("{name}: registration returned {rc}"));
+    }
+    Ok(handle)
+}
+
+/// Load the engine libraries (once) and register the engines they export.
+///
+/// Missing or unusable libraries leave the registry as it was: the call is a
+/// no-op after the first run, and a warning per library otherwise.
+pub(crate) fn register() {
+    LOADED.get_or_init(|| {
+        let mut loaded = Vec::new();
+        for (name, entry) in ENGINE_LIBRARIES {
+            match load(name, entry) {
+                Ok(handle) => loaded.push(Library { handle }),
+                Err(error) => log::warn!("no engine library {name} ({error})"),
+            }
+        }
+        loaded
+    });
+}

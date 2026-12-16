@@ -8,21 +8,42 @@ use super::write_line;
 /// graph as standard ONNX primitive ops. `mnn` builds name the Vulkan MNN
 /// engine, whose runtime libraries are bundled into the APK's
 /// `lib/arm64-v8a` by `runtime_libs`; Burn takes precedence when both are
-/// enabled. Without either feature the CPU engine is the only choice.
-#[cfg(feature = "burn-wgpu")]
+/// enabled. `tract` selects the CPU engine loaded from `libcam_tract.so`.
+/// Without any of them the CPU engine is the only choice.
+#[cfg(feature = "tract")]
+pub(super) const ENGINE_NAME: &str = "tract";
+#[cfg(all(feature = "burn-wgpu", not(feature = "tract")))]
 pub(super) const ENGINE_NAME: &str = "burn_wgpu";
-#[cfg(all(feature = "burn-vulkan", not(feature = "burn-wgpu")))]
+#[cfg(all(
+    feature = "burn-vulkan",
+    not(feature = "burn-wgpu"),
+    not(feature = "tract")
+))]
 pub(super) const ENGINE_NAME: &str = "burn_vulkan";
 #[cfg(all(
     feature = "burn",
-    not(any(feature = "burn-vulkan", feature = "burn-wgpu"))
+    not(any(feature = "burn-vulkan", feature = "burn-wgpu")),
+    not(feature = "tract")
 ))]
 pub(super) const ENGINE_NAME: &str = "burn_cpu";
-#[cfg(all(feature = "direct_vulkan", not(feature = "burn")))]
+#[cfg(all(
+    feature = "direct_vulkan",
+    not(feature = "burn"),
+    not(feature = "tract")
+))]
 pub(super) const ENGINE_NAME: &str = "direct_vulkan";
-#[cfg(all(feature = "mnn", not(any(feature = "burn", feature = "direct_vulkan"))))]
+#[cfg(all(
+    feature = "mnn",
+    not(any(feature = "burn", feature = "direct_vulkan")),
+    not(feature = "tract")
+))]
 pub(super) const ENGINE_NAME: &str = "mnn_vulkan";
-#[cfg(not(any(feature = "burn", feature = "mnn", feature = "direct_vulkan")))]
+#[cfg(not(any(
+    feature = "burn",
+    feature = "mnn",
+    feature = "direct_vulkan",
+    feature = "tract"
+)))]
 pub(super) const ENGINE_NAME: &str = "cpu";
 
 /// Whether the selected engine can fill `IspFrame::data` with host pixels.

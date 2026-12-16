@@ -1459,6 +1459,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-tract"
+version = "0.1.0"
+dependencies = [
+ "cam-isp",
+ "cam-types",
+ "log",
+ "tract-onnx",
+]
+
+[[package]]
 name = "cam-types"
 version = "0.1.0"
 dependencies = [

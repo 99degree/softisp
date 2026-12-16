@@ -1,0 +1,501 @@
+//! The tract-backed ISP engine: the composed ONNX graph run on the CPU.
+//!
+//! `build()` composes the block chain into ONNX exactly like the other graph
+//! engines do, then loads and optimizes it with tract instead of handing it to
+//! a native runtime. `process()` feeds the frame (and the chain's parameter
+//! tensors) through the optimized plan and decodes the display output.
+//!
+//! The engine lives in its own shared object (`libcam_tract.so`): tract is
+//! pure Rust, so the library has none of the C++ runtime concerns the MNN and
+//! Burn engines have.
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::{Arc, Mutex};
+
+use cam_isp::controller::IspController;
+use cam_isp::engine::{IspEngine, ProcessParams};
+use cam_isp::error::{IspError, IspResult};
+use cam_isp::pipeline::{GraphComposer, IspBlock, IspFrame};
+use cam_types::FrameFormat;
+use tract_onnx::prelude::*;
+
+/// Selection priority: below Burn (100) and MNN (99), above the CPU engine
+/// (70). Registering it does not steal the default backend.
+pub const TRACT_PRIORITY: i32 = 60;
+
+/// The optimized, runnable tract plan.
+type Plan = SimplePlan<TypedFact, Box<dyn TypedOp>, TypedModel>;
+
+/// How the host fills the frame input tensor.
+#[derive(Debug, Clone, Copy)]
+enum FrameLayout {
+    /// `[1, 1, H, W]` - one sample per pixel.
+    Planar,
+    /// `[1, 2, H, W/2]` - packed u16 pairs split into even/odd lanes.
+    Packed,
+}
+
+impl FrameLayout {
+    /// The layout the head block declares (see `blocks/raw_input.rs`).
+    fn of(head: &dyn IspBlock) -> Self {
+        if head.id() == "raw_input_packed" {
+            Self::Packed
+        } else {
+            Self::Planar
+        }
+    }
+}
+
+/// A parameter tensor the plan reads: its type, shape and current bytes.
+struct Param {
+    datum: DatumType,
+    dims: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
+/// One tensor the plan reads at run time.
+struct Input {
+    name: String,
+    /// `None` for the frame buffer itself.
+    param: Option<Param>,
+}
+
+/// Everything `process()` needs, set up by `build()`.
+struct Runtime {
+    plan: Plan,
+    inputs: Vec<Input>,
+    layout: FrameLayout,
+    frame_datum: DatumType,
+}
+
+/// ISP engine that executes the composed ONNX graph with tract.
+pub struct TractEngine {
+    controller: Mutex<IspController>,
+    /// The 3A controller shared with another engine instance, when the app
+    /// runs two engines ping-pong on one controller.
+    shared: Option<Arc<Mutex<IspController>>>,
+    runtime: Mutex<Option<Runtime>>,
+    normalizes_at_input: bool,
+}
+
+impl Default for TractEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TractEngine {
+    pub fn new() -> Self {
+        Self {
+            controller: Mutex::new(IspController::new()),
+            shared: None,
+            runtime: Mutex::new(None),
+            normalizes_at_input: true,
+        }
+    }
+
+    /// Per-frame parameter tensors, as raw little-endian bytes by tensor name.
+    ///
+    /// The block defaults are already in the graph inputs; these are the
+    /// values that only the frame knows (sensor calibration, the controller's
+    /// 3A state, tone settings).
+    fn overrides(&self, p: &ProcessParams) -> HashMap<String, Vec<u8>> {
+        use cam_isp::tensor_names as names;
+
+        fn put(
+            values: &mut HashMap<String, Vec<u8>>,
+            aliases: impl IntoIterator<Item = impl AsRef<str>>,
+            bytes: &[u8],
+        ) {
+            for name in aliases {
+                values.insert(name.as_ref().to_string(), bytes.to_vec());
+            }
+        }
+        fn f32s(values: &[f32]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+
+        let mut values: HashMap<String, Vec<u8>> = HashMap::new();
+        if self.normalizes_at_input {
+            put(
+                &mut values,
+                names::ISP_WHITE_LEVEL_ALIASES,
+                &f32s(&[p.sensor_max]),
+            );
+        }
+        if let Some(blc) = p.blc_values {
+            put(&mut values, names::BLC_VALS_ALIASES, &f32s(&blc));
+        }
+        put(
+            &mut values,
+            names::BAYER_PATTERN_ALIASES,
+            &(p.bayer_pattern as i32).to_le_bytes(),
+        );
+        if let Some(ccm) = p.ccm_matrix {
+            put(&mut values, names::ccm_matrix_aliases("ccm"), &f32s(&ccm));
+        }
+        if let Some(gains) = p.bayer_gains {
+            put(&mut values, names::BAYER_WB_GAINS_ALIASES, &f32s(&gains));
+        }
+        let tone = &p.tone_params;
+        if tone.gamma > 0.0 {
+            put(
+                &mut values,
+                names::TONE_INV_GAMMA_ALIASES,
+                &f32s(&[1.0 / tone.gamma]),
+            );
+        }
+        put(
+            &mut values,
+            names::TONE_CONTRAST_ALIASES,
+            &f32s(&[tone.contrast]),
+        );
+        put(
+            &mut values,
+            names::TONE_BRIGHTNESS_ALIASES,
+            &f32s(&[tone.brightness]),
+        );
+
+        values
+    }
+}
+
+impl IspEngine for TractEngine {
+    fn backend_name(&self) -> &'static str {
+        "tract"
+    }
+
+    fn priority(&self) -> i32 {
+        TRACT_PRIORITY
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.runtime.lock().map(|r| r.is_some()).unwrap_or(false)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn controller(&self) -> &Mutex<IspController> {
+        self.shared.as_deref().unwrap_or(&self.controller)
+    }
+
+    fn share_controller(&mut self, controller: &Arc<Mutex<IspController>>) {
+        self.shared = Some(controller.clone());
+    }
+
+    fn set_normalizes_at_input(&mut self, normalize: bool) {
+        self.normalizes_at_input = normalize;
+    }
+
+    fn build(
+        &mut self,
+        pipeline_head: Box<dyn IspBlock>,
+        aux_blocks: Vec<Box<dyn IspBlock>>,
+        _warp_block: Option<Box<dyn IspBlock>>,
+        opset_version: i64,
+    ) -> IspResult<()> {
+        let mut all: Vec<Box<dyn IspBlock>> = Vec::with_capacity(aux_blocks.len() + 1);
+        all.push(pipeline_head);
+        all.extend(aux_blocks);
+
+        let head = all[0].as_ref();
+        let frame_name = head.graph_input_name().map(str::to_string);
+        let frame_datum = datum_from_onnx(head.input_elem_type() as i64)?;
+        let layout = FrameLayout::of(head);
+
+        // Parameter tensors: the chain declares them, and each block queues the
+        // default it used to bake as a Const initializer.
+        let mut defaults: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut declared: Vec<(String, i64, Vec<i64>)> = Vec::new();
+        for block in &all {
+            declared.extend(block.extra_inputs());
+            for (name, bytes) in block.extra_input_defaults() {
+                defaults.insert(name, bytes);
+            }
+        }
+
+        let model_bytes = {
+            let refs: Vec<&dyn IspBlock> = all.iter().map(|b| b.as_ref()).collect();
+            GraphComposer::compose_from_vec(&refs, &[], opset_version)
+                .map_err(IspError::Pipeline)?
+        };
+        drop(all);
+
+        log::info!("tract: composed {} bytes of ONNX", model_bytes.len());
+        let plan: Plan = tract_onnx::onnx()
+            .model_for_read(&mut Cursor::new(&model_bytes))
+            .and_then(|model| model.into_optimized())
+            .and_then(|model| model.into_runnable())
+            .map_err(|e| IspError::Onnx(format!("tract load: {e:?}")))?;
+
+        let mut inputs = Vec::new();
+        for outlet in &plan.model().inputs {
+            let name = plan.model().node(outlet.node).name.clone();
+            if Some(name.as_str()) == frame_name.as_deref() {
+                log::info!("tract: frame input '{name}' ({frame_datum:?}, {layout:?})");
+                inputs.push(Input { name, param: None });
+                continue;
+            }
+            let Some(bytes) = defaults.remove(&name) else {
+                return Err(IspError::Onnx(format!(
+                    "tract: no value for graph input '{name}'"
+                )));
+            };
+            let Some((_, elem, dims)) = declared.iter().find(|(n, _, _)| *n == name) else {
+                return Err(IspError::Onnx(format!(
+                    "tract: graph input '{name}' is not declared by any block"
+                )));
+            };
+            let datum = datum_from_onnx(*elem)?;
+            log::info!("tract: parameter input '{name}' ({datum:?} {dims:?})");
+            inputs.push(Input {
+                name,
+                param: Some(Param {
+                    datum,
+                    dims: dims.iter().map(|&d| d.max(0) as usize).collect(),
+                    bytes,
+                }),
+            });
+        }
+
+        log::info!(
+            "tract: plan ready ({} inputs, {} outputs)",
+            inputs.len(),
+            plan.model().outputs.len()
+        );
+        let mut runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| IspError::Config("tract runtime mutex poisoned".into()))?;
+        *runtime = Some(Runtime {
+            plan,
+            inputs,
+            layout,
+            frame_datum,
+        });
+        Ok(())
+    }
+
+    fn process(&self, p: &ProcessParams) -> IspResult<IspFrame> {
+        let guard = self
+            .runtime
+            .lock()
+            .map_err(|_| IspError::Config("tract runtime mutex poisoned".into()))?;
+        let Some(runtime) = guard.as_ref() else {
+            return Err(IspError::Config("tract engine not built".into()));
+        };
+
+        let overrides = self.overrides(p);
+        let mut values: TVec<TValue> = TVec::new();
+        for input in &runtime.inputs {
+            let tensor = match &input.param {
+                None => frame_tensor(runtime.layout, runtime.frame_datum, p)?,
+                Some(param) => {
+                    let bytes = overrides
+                        .get(&input.name)
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&param.bytes);
+                    tensor_from_bytes(param.datum, &param.dims, bytes)?
+                }
+            };
+            values.push(tensor.into());
+        }
+
+        let start = std::time::Instant::now();
+        let outputs = runtime
+            .plan
+            .run(values)
+            .map_err(|e| IspError::Onnx(format!("tract run: {e:?}")))?;
+        let elapsed_ns = start.elapsed().as_nanos() as u64;
+
+        let output = outputs
+            .first()
+            .ok_or_else(|| IspError::Onnx("tract: plan produced no output".into()))?;
+        let mut frame = frame_from_output(output)?;
+        frame.inference_duration_ns = elapsed_ns;
+        frame.timestamp_ns = p.timestamp_ns;
+        Ok(frame)
+    }
+}
+
+/// Map an ONNX element type to a tract datum type.
+fn datum_from_onnx(elem: i64) -> IspResult<DatumType> {
+    Ok(match elem {
+        1 => DatumType::F32,
+        2 => DatumType::U8,
+        3 => DatumType::I8,
+        4 => DatumType::U16,
+        5 => DatumType::I16,
+        6 => DatumType::I32,
+        7 => DatumType::I64,
+        9 => DatumType::Bool,
+        10 => DatumType::F16,
+        11 => DatumType::F64,
+        12 => DatumType::U32,
+        13 => DatumType::U64,
+        other => {
+            return Err(IspError::Onnx(format!(
+                "tract: unsupported ONNX element type {other}"
+            )))
+        }
+    })
+}
+
+/// Build the frame input tensor from the raw sensor buffer.
+fn frame_tensor(layout: FrameLayout, datum: DatumType, p: &ProcessParams) -> IspResult<Tensor> {
+    let width = p.width as usize;
+    let height = p.height as usize;
+    let samples = width * height;
+    if p.buf.len() < samples * 2 {
+        return Err(IspError::InvalidInput(format!(
+            "tract: frame buffer is {} bytes, need {} for {width}x{height} RAW16",
+            p.buf.len(),
+            samples * 2
+        )));
+    }
+    let raw: Vec<u16> = p
+        .buf
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+
+    let tensor = match (layout, datum) {
+        (FrameLayout::Planar, DatumType::F32) => {
+            let values: Vec<f32> = raw.iter().map(|&s| s as f32).collect();
+            Tensor::from_shape(&[1, 1, height, width], &values)
+        }
+        (FrameLayout::Planar, DatumType::I16) => {
+            let values: Vec<i16> = raw.iter().map(|&s| s as i16).collect();
+            Tensor::from_shape(&[1, 1, height, width], &values)
+        }
+        (FrameLayout::Packed, DatumType::I32) => {
+            let (even, odd) = split_lanes(&raw, width, height);
+            let mut values = even;
+            values.extend(odd);
+            Tensor::from_shape(&[1, 2, height, width / 2], &values)
+        }
+        (other_layout, other_datum) => {
+            return Err(IspError::Onnx(format!(
+                "tract: unsupported frame input {other_datum:?} {other_layout:?}"
+            )))
+        }
+    };
+    tensor.map_err(|e| IspError::Onnx(format!("tract: frame tensor: {e}")))
+}
+
+/// Split packed u16 pairs into even/odd lanes, as `[2, H, W/2]` planes.
+fn split_lanes(raw: &[u16], width: usize, height: usize) -> (Vec<i32>, Vec<i32>) {
+    let half = width / 2;
+    let mut even = Vec::with_capacity(half * height);
+    let mut odd = Vec::with_capacity(half * height);
+    for row in raw.chunks_exact(width.max(1)).take(height) {
+        for pair in row.chunks_exact(2) {
+            even.push(pair[0] as i32);
+            odd.push(pair[1] as i32);
+        }
+    }
+    (even, odd)
+}
+
+/// Decode raw little-endian parameter bytes into a tensor.
+fn tensor_from_bytes(datum: DatumType, dims: &[usize], bytes: &[u8]) -> IspResult<Tensor> {
+    macro_rules! values {
+        ($ty:ty, $n:expr) => {
+            bytes
+                .chunks_exact($n)
+                .map(|chunk| <$ty>::from_le_bytes(chunk.try_into().expect("chunk size")))
+                .collect::<Vec<$ty>>()
+        };
+    }
+    let tensor = match datum {
+        DatumType::F32 => Tensor::from_shape(dims, &values!(f32, 4)),
+        DatumType::F64 => Tensor::from_shape(dims, &values!(f64, 8)),
+        DatumType::I64 => Tensor::from_shape(dims, &values!(i64, 8)),
+        DatumType::I32 => Tensor::from_shape(dims, &values!(i32, 4)),
+        DatumType::U32 => Tensor::from_shape(dims, &values!(u32, 4)),
+        DatumType::I16 => Tensor::from_shape(dims, &values!(i16, 2)),
+        DatumType::U16 => Tensor::from_shape(dims, &values!(u16, 2)),
+        DatumType::I8 => Tensor::from_shape(dims, bytes),
+        DatumType::U8 => Tensor::from_shape(dims, bytes),
+        other => {
+            return Err(IspError::Onnx(format!(
+                "tract: unsupported parameter type {other:?}"
+            )))
+        }
+    };
+    tensor.map_err(|e| IspError::Onnx(format!("tract: parameter tensor: {e}")))
+}
+
+/// Decode the display tensor into the interleaved bytes the presenter reads.
+fn frame_from_output(value: &TValue) -> IspResult<IspFrame> {
+    let tensor: &Tensor = value;
+    let shape = tensor.shape();
+    let (height, width) = match shape.len() {
+        4 => (shape[2], shape[3]),
+        3 => (shape[1], shape[2]),
+        2 => (shape[0], shape[1]),
+        _ => {
+            return Err(IspError::Onnx(format!(
+                "tract: unexpected output shape {shape:?}"
+            )))
+        }
+    };
+    let fail = |e: &dyn std::fmt::Display| IspError::Onnx(format!("tract: output: {e}"));
+
+    let mut data = Vec::new();
+    match tensor.datum_type() {
+        DatumType::I32 => {
+            for v in tensor.as_slice::<i32>().map_err(|e| fail(&e))? {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        DatumType::I16 => {
+            for v in tensor.as_slice::<i16>().map_err(|e| fail(&e))? {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        DatumType::U8 => data.extend_from_slice(tensor.as_slice::<u8>().map_err(|e| fail(&e))?),
+        DatumType::F32 => {
+            let values = tensor.as_slice::<f32>().map_err(|e| fail(&e))?;
+            let pixels = height * width;
+            let channels = if pixels == 0 {
+                0
+            } else {
+                values.len() / pixels
+            };
+            if channels == 3 || channels == 4 {
+                // Planar [C,H,W] -> interleaved BGRA, the presenter's layout.
+                for i in 0..pixels {
+                    for c in 0..4 {
+                        let v = if c < channels {
+                            values[c * pixels + i]
+                        } else {
+                            255.0
+                        };
+                        data.push(v.clamp(0.0, 255.0) as u8);
+                    }
+                }
+            } else {
+                for v in values {
+                    data.push(v.clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+        other => {
+            return Err(IspError::Onnx(format!(
+                "tract: unsupported output type {other:?}"
+            )))
+        }
+    }
+
+    let mut frame = IspFrame::new(width as u32, height as u32, FrameFormat::Rgba8888);
+    frame.data = data;
+    Ok(frame)
+}

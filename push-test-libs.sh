@@ -80,16 +80,18 @@ fi
 # ── Push the app core ──
 cp -f "$CORE" "$DEST/libsoftisp.so"
 
-# ── Push the Burn engine library ──
-# The core loads it with dlopen (anw::burn_loader) instead of linking it, so
-# it is deployed beside the core and can be replaced on its own.
-BURN_ENGINE="target/aarch64-linux-android/debug/libcam_burn.so"
-if [ -f "$BURN_ENGINE" ]; then
-    cp -f "$BURN_ENGINE" "$DEST/libcam_burn.so"
-    echo "  pushed Burn engine: $BURN_ENGINE -> $DEST/libcam_burn.so"
-else
-    echo "  WARN: $BURN_ENGINE missing; the core will run without a Burn engine" >&2
-fi
+# ── Push the engine libraries ──
+# The core loads them with dlopen (anw::engine_loader) instead of linking
+# them, so they are deployed beside the core and can be replaced on their own.
+for ENGINE in cam_burn cam_tract; do
+    ENGINE_LIB="target/aarch64-linux-android/debug/lib$ENGINE.so"
+    if [ -f "$ENGINE_LIB" ]; then
+        cp -f "$ENGINE_LIB" "$DEST/lib$ENGINE.so"
+        echo "  pushed engine: $ENGINE_LIB -> $DEST/lib$ENGINE.so"
+    else
+        echo "  WARN: $ENGINE_LIB missing; the core will run without it" >&2
+    fi
+done
 
 # ── Push the project Vulkan loader variants ──
 SYSTEM_WRAPPER="$MNN_DIR/vulkan.system.so"
@@ -161,8 +163,11 @@ mkdir -p .tmp/shim-debug
         esac
         printf '%s %s\n' "$name" "$(md5sum "$so" | cut -d' ' -f1)"
     done
-    [ -f "$BURN_ENGINE" ] && printf '%s %s\n' "libcam_burn.so" \
-        "$(md5sum "$BURN_ENGINE" | cut -d' ' -f1)"
+    for ENGINE in cam_burn cam_tract; do
+        ENGINE_LIB="target/aarch64-linux-android/debug/lib$ENGINE.so"
+        [ -f "$ENGINE_LIB" ] && printf '%s %s\n' "lib$ENGINE.so" \
+            "$(md5sum "$ENGINE_LIB" | cut -d' ' -f1)"
+    done
 } | sort -u > .tmp/shim-debug/pushed-libs.txt
 echo "  wrote .tmp/shim-debug/pushed-libs.txt ($(wc -l < .tmp/shim-debug/pushed-libs.txt) libraries)"
 echo "  now reload the installed app with: ./shim-debug.sh reload"

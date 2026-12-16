@@ -1474,7 +1474,30 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
 - **Remaining**: the surface path is still not the default; the AHB output
   path is. Only switch if the surface path is wanted for performance.
 
+### P2k — tract engine (`cam-tract`) + wgpu backend (TODO)
+
+- **User request**: keep tract and grow it into a first-class engine like Burn,
+  standalone via the same ABI.
+- **Landed**: `cam-rust/cam-tract` builds `rlib` + `cdylib` (`libcam_tract.so`)
+  and exports `softisp_tract_register(host)` through `cam-types::dynamic`.
+  `TractEngine` composes the primitive ONNX graph, loads it as an optimized
+  tract plan, feeds the frame and the chain's parameter tensors, and decodes
+  the display output. `anw/src/engine_loader.rs` loads a list of engine
+  libraries (`libcam_burn.so`, `libcam_tract.so`); the shim stages and
+  preloads both (missing ones are a warning, not a startup failure). An `anw`
+  `tract` feature selects it at build time, on a primitive profile.
+- **TODO — tract on the GPU (Vulkan via wgpu)**: tract has a wgpu backend
+  (`tract-wgpu`, requires tract 0.23.11; our tree is on 0.20.7). Plan: bump
+  `cam-tract` to 0.23.11, add `tract-wgpu` behind a `wgpu` feature (default),
+  apply `WgpuTransform` when `try_wgpu_context()` succeeds - the uncovered ops
+  stay on the CPU inside the same plan - and fall back to the pure-CPU plan
+  otherwise. `SOFTISP_TRACT_CPU=1` forces CPU for A/B runs.
+- **Verification**: unit tests, `-D warnings` clippy, a full aarch64 build;
+  on device `shim-debug.sh reload` and a first frame.
+
 ### P4 — Multi-Frontend IPA Plugin Architecture ✅ (implemented 2026-11-25)
+
+
 
 New crates added to the workspace:
 

@@ -101,13 +101,25 @@ impl Preview {
         };
 
         // Determine profile based on camera capabilities
-        let mut profile = if has_raw {
-            log::info!("Camera supports RAW16, using RAW Bayer pipeline (fused isp.* opset)");
-            PipelineProfile::FUSED
-        } else {
+        let tract = engine.backend_name().starts_with("tract");
+        let mut profile = if !has_raw {
             log::info!("Camera only supports YUV, using YUV input pipeline");
             PipelineProfile::YUV
+        } else if tract {
+            // tract executes the composed graph as written, so the chain must
+            // be the primitive one: the MNN profiles emit `isp.*` custom ops
+            // that only MNN can run.
+            log::info!("tract engine: RAW Bayer pipeline as ONNX primitives");
+            PipelineProfile::MED
+        } else {
+            log::info!("Camera supports RAW16, using RAW Bayer pipeline (fused isp.* opset)");
+            PipelineProfile::FUSED
         };
+        if tract {
+            // Float graph input: the head widens RAW16 to FLOAT32, the
+            // simplest boundary for a CPU interpreter.
+            profile.force_input16 = true;
+        }
 
         // The session used for the capability probe is the one we capture from.
         // Opening a second session would fail — a camera device allows a
