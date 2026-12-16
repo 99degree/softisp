@@ -29,10 +29,12 @@ pub enum LowerError {
     },
 
     /// Burn IR needs a concrete shape, but the graph only inferred a rank.
-    #[error("argument `{name}` has no static shape")]
+    #[error("argument `{name}` ({ty}) has no static shape")]
     DynamicShape {
         /// ONNX value name.
         name: String,
+        /// Debug rendering of the `ArgType`.
+        ty: String,
     },
 
     /// Host-side or exotic argument kinds (shape arrays, native scalars) are

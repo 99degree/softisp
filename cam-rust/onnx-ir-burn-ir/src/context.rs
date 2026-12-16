@@ -134,17 +134,22 @@ impl LoweringContext {
         }
     }
 
-    /// Resolve one node input, materializing constants on first use.
-    pub(crate) fn tensor(&mut self, arg: &Argument) -> Result<TensorIr, LowerError> {
-        let tensor = if let Some(data) = arg.value() {
-            self.constant(arg, data)?
+    /// Resolve one node input without reading it.
+    pub(crate) fn peek(&mut self, arg: &Argument) -> Result<TensorIr, LowerError> {
+        if let Some(data) = arg.value() {
+            self.constant(arg, data)
         } else {
             let name = self.resolve(&arg.name);
             self.values
                 .get(&name)
                 .cloned()
-                .ok_or(LowerError::UnknownValue { name })?
-        };
+                .ok_or(LowerError::UnknownValue { name })
+        }
+    }
+
+    /// Resolve one node input, materializing constants on first use.
+    pub(crate) fn tensor(&mut self, arg: &Argument) -> Result<TensorIr, LowerError> {
+        let tensor = self.peek(arg)?;
         Ok(self.use_tensor(&tensor))
     }
 
@@ -168,6 +173,25 @@ impl LoweringContext {
         self.tensor(arg)
     }
 
+    /// Positional required input, without reading it.
+    pub(crate) fn peek_arg(
+        &mut self,
+        inputs: &[Argument],
+        index: usize,
+    ) -> Result<TensorIr, LowerError> {
+        let arg = inputs.get(index).ok_or_else(|| LowerError::MissingInput {
+            node: String::new(),
+            index,
+        })?;
+        if arg.is_optional() {
+            return Err(LowerError::MissingInput {
+                node: String::new(),
+                index,
+            });
+        }
+        self.peek(arg)
+    }
+
     /// Positional optional input.
     pub(crate) fn optional_input(
         &mut self,
@@ -182,14 +206,22 @@ impl LoweringContext {
 
     /// Materialize a constant argument as an `Init` operation.
     fn constant(&mut self, arg: &Argument, data: TensorData) -> Result<TensorIr, LowerError> {
-        let named = !arg.name.is_empty();
+        self.push_constant(&arg.name, data)
+    }
+
+    /// Materialize a constant under an ONNX value name.
+    pub(crate) fn push_constant(
+        &mut self,
+        name: &str,
+        data: TensorData,
+    ) -> Result<TensorIr, LowerError> {
+        let named = !name.is_empty();
         if named {
-            if let Some(id) = self.constants.get(&arg.name) {
-                let tensor = self
-                    .values
-                    .get(&arg.name)
-                    .cloned()
-                    .unwrap_or_else(|| TensorIr::uninit(*id, Shape::new([]), data.dtype()));
+            if let Some(id) = self.constants.get(name) {
+                let tensor =
+                    self.values.get(name).cloned().unwrap_or_else(|| {
+                        TensorIr::uninit(*id, data.shape().clone(), data.dtype())
+                    });
                 return Ok(tensor);
             }
         }
@@ -198,30 +230,60 @@ impl LoweringContext {
         let dtype = data.dtype();
         let id = self.next_id();
         let init = InitOperationIr::create(shape, dtype, || id);
+        let out = init.out.clone();
 
         if named {
-            if let Some(&uses) = self.uses.get(&arg.name) {
+            if let Some(&uses) = self.uses.get(name) {
                 self.remaining.insert(id, uses);
             }
-            if self.graph_outputs.contains(&arg.name) {
+            if self.graph_outputs.contains(name) {
                 self.pinned.insert(id);
             }
-            self.constants.insert(arg.name.clone(), id);
-            self.values.insert(arg.name.clone(), init.out.clone());
+            self.constants.insert(name.to_string(), id);
+            self.values.insert(name.to_string(), out.clone());
         } else {
             self.remaining.insert(id, 1);
         }
 
         self.initializers.push(Initializer {
-            name: arg.name.clone(),
-            tensor: init.out.clone(),
+            name: name.to_string(),
+            tensor: out.clone(),
             data,
         });
         self.ops.push(OperationIr::Init(init));
-        Ok(self.values.get(&arg.name).cloned().unwrap_or_else(|| {
-            // Anonymous constant: hand back a tensor with the same identity.
-            TensorIr::uninit(id, Shape::new([]), dtype)
-        }))
+        Ok(out)
+    }
+
+    /// Shape of a value without reading it.
+    pub(crate) fn shape_of(&mut self, arg: &Argument) -> Result<Shape, LowerError> {
+        if let Some(data) = arg.value() {
+            return Ok(data.shape().clone());
+        }
+        let name = self.resolve(&arg.name);
+        self.values
+            .get(&name)
+            .map(|tensor| tensor.shape.clone())
+            .ok_or(LowerError::UnknownValue { name })
+    }
+
+    /// Account for a node input that the lowering does not actually read
+    /// (e.g. `Size` only needs the shape), keeping the use counts exact.
+    pub(crate) fn skip_use(&mut self, arg: &Argument) -> Result<(), LowerError> {
+        if arg.value().is_some() {
+            return Ok(());
+        }
+        let name = self.resolve(&arg.name);
+        let id = self
+            .values
+            .get(&name)
+            .map(|tensor| tensor.id)
+            .ok_or(LowerError::UnknownValue { name })?;
+        if let Some(left) = self.remaining.get_mut(&id) {
+            if *left > 0 {
+                *left -= 1;
+            }
+        }
+        Ok(())
     }
 
     /// Record a node output under its ONNX name.
@@ -246,6 +308,18 @@ impl LoweringContext {
     /// operator lowering (e.g. the reshape after a reduce).
     pub(crate) fn consume(&mut self, tensor: &TensorIr) -> TensorIr {
         self.use_tensor(tensor)
+    }
+
+    /// One read of a tensor, with the status that read deserves.
+    pub(crate) fn read(&mut self, tensor: &TensorIr) -> TensorIr {
+        self.use_tensor(tensor)
+    }
+
+    /// Account for `reads` additional reads of a tensor inside the current
+    /// operator, on top of the ONNX-level uses already counted. The last read
+    /// overall is the one marked in-place.
+    pub(crate) fn add_reads(&mut self, tensor: &TensorIr, reads: usize) {
+        *self.remaining.entry(tensor.id).or_insert(0) += reads;
     }
 
     /// Close the graph: resolve outputs and build the explicit boundary.
@@ -304,13 +378,24 @@ impl LoweringContext {
 }
 
 /// Static shape of an argument, or an error naming it.
+///
+/// Host scalars become one-element tensors: the ONNX graphs pass controller
+/// values (`blc_block_zero`, …) as scalars, while Burn IR only knows tensors,
+/// and a `[1]` tensor broadcasts exactly like the scalar did.
 pub(crate) fn static_shape(arg: &Argument) -> Result<Shape, LowerError> {
-    arg.ty
-        .static_shape_known()
-        .map(Shape::from)
-        .ok_or_else(|| LowerError::DynamicShape {
-            name: arg.name.clone(),
-        })
+    match arg.ty {
+        onnx_ir::ir::ArgType::ScalarNative(_) | onnx_ir::ir::ArgType::ScalarTensor(_) => {
+            Ok(Shape::new([1]))
+        }
+        _ => arg
+            .ty
+            .static_shape_known()
+            .map(Shape::from)
+            .ok_or_else(|| LowerError::DynamicShape {
+                name: arg.name.clone(),
+                ty: format!("{:?}", arg.ty),
+            }),
+    }
 }
 
 /// Element type of an argument.

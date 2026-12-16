@@ -1,10 +1,11 @@
 use burn_backend::{DType, Shape};
 use burn_ir::{
-    ActivationOperationIr, AvgPool2dOpIr, BaseOperationIr, BinaryOpIr, CastOpIr, CatOpIr,
-    ClampOpIr, Conv2dOpIr, Conv2dOptionsIr, DimOpIr, FloatOperationIr, GridSample2dOpIr,
+    ActivationOperationIr, AvgPool2dOpIr, BaseOperationIr, BinaryOpIr, BoolOperationIr, CastOpIr,
+    CatOpIr, Conv2dOpIr, Conv2dOptionsIr, DimOpIr, FloatOperationIr, GridSample2dOpIr,
     GridSampleOptionsIr, GridSamplePaddingModeIr, InterpolateModeIr, InterpolateOpIr,
-    InterpolateOptionsIr, MatmulOpIr, MaxPool2dOpIr, ModuleOperationIr, NumericOperationIr,
-    OperationIr, PermuteOpIr, ReduceDimOpIr, ScalarIr, ShapeOpIr, UnaryOpIr,
+    InterpolateOptionsIr, MaskWhereOpIr, MatmulOpIr, MaxPool2dOpIr, ModuleOperationIr,
+    NumericOperationIr, OperationIr, PermuteOpIr, ReduceDimOpIr, ScalarIr, ScalarOpIr, ShapeOpIr,
+    TensorIr, TensorStatus, UnaryOpIr,
 };
 use onnx_ir::ir::{ArgType, Argument, TensorDataExt};
 use onnx_ir::node::padding::PaddingConfig2d;
@@ -42,10 +43,27 @@ impl LoweringContext {
             Node::Cast(n) => self.cast(&n.inputs, &n.outputs[0]),
             Node::Concat(n) => self.concat(&n.inputs, &n.outputs[0], n.config.axis),
             Node::Reshape(n) => self.reshape(&n.inputs, &n.outputs[0]),
-            Node::Squeeze(n) => self.reshape(&n.inputs, &n.outputs[0]),
-            Node::Unsqueeze(n) => self.reshape(&n.inputs, &n.outputs[0]),
+            Node::Squeeze(n) => self.squeeze(&n.inputs, &n.outputs[0], &n.config.axes),
+            Node::Unsqueeze(n) => self.unsqueeze(&n.inputs, &n.outputs[0], &n.config),
             Node::Flatten(n) => self.reshape(&n.inputs, &n.outputs[0]),
             Node::Transpose(n) => self.transpose(&n.inputs, &n.outputs[0], &n.config.perm),
+            Node::Greater(n) => {
+                self.binary_compare(&n.inputs, &n.outputs[0], NumericOperationIr::Greater)
+            }
+            Node::GreaterOrEqual(n) => {
+                self.binary_compare(&n.inputs, &n.outputs[0], NumericOperationIr::GreaterEqual)
+            }
+            Node::Less(n) => {
+                self.binary_compare(&n.inputs, &n.outputs[0], NumericOperationIr::Lower)
+            }
+            Node::LessOrEqual(n) => {
+                self.binary_compare(&n.inputs, &n.outputs[0], NumericOperationIr::LowerEqual)
+            }
+            Node::Equal(n) => self.binary_base_equal(&n.inputs, &n.outputs[0]),
+            Node::And(n) => self.logical_and(&n.inputs, &n.outputs[0]),
+            Node::Or(n) => self.binary_bool(&n.inputs, &n.outputs[0], BoolOperationIr::Or),
+            Node::Xor(n) => self.binary_bool(&n.inputs, &n.outputs[0], BoolOperationIr::Xor),
+            Node::Not(n) => self.unary_bool(&n.inputs, &n.outputs[0]),
             Node::ReduceMean(n) => self.reduce(
                 &n.inputs,
                 &n.outputs[0],
@@ -77,12 +95,15 @@ impl LoweringContext {
                 NumericOperationIr::ProdDim,
             ),
             Node::MatMul(n) => self.matmul(&n.inputs, &n.outputs[0]),
+            Node::Max(n) => self.fold_pair(&n.inputs, &n.outputs[0], true),
+            Node::Min(n) => self.fold_pair(&n.inputs, &n.outputs[0], false),
             Node::Conv2d(n) => self.conv2d(&n.inputs, &n.outputs[0], &n.config),
             Node::AveragePool2d(n) => self.avg_pool2d(&n.inputs, &n.outputs, &n.config),
             Node::MaxPool2d(n) => self.max_pool2d(&n.inputs, &n.outputs, &n.config),
             Node::Resize(n) => self.resize(&n.inputs, &n.outputs[0], &n.config),
             Node::GridSample(n) => self.grid_sample(&n.inputs, &n.outputs[0], &n.config),
             Node::Softmax(n) => self.softmax(&n.inputs, &n.outputs[0], n.config.axis),
+            Node::Size(n) => self.size(&n.inputs, &n.outputs[0]),
             Node::Identity(_) | Node::Constant(_) => Ok(()),
             other => Err(LowerError::UnsupportedOp {
                 node: other.name().to_string(),
@@ -97,8 +118,7 @@ impl LoweringContext {
         output: &Argument,
         variant: fn(BinaryOpIr) -> NumericOperationIr,
     ) -> Result<(), LowerError> {
-        let lhs = self.input("", inputs, 0)?;
-        let rhs = self.input("", inputs, 1)?;
+        let (lhs, rhs) = self.binary_operands(inputs)?;
         let id = self.next_id();
         let op = BinaryOpIr::create(lhs, rhs, || id);
         let dtype = op.out.dtype;
@@ -108,8 +128,7 @@ impl LoweringContext {
     }
 
     fn pow(&mut self, inputs: &[Argument], output: &Argument) -> Result<(), LowerError> {
-        let lhs = self.input("", inputs, 0)?;
-        let rhs = self.input("", inputs, 1)?;
+        let (lhs, rhs) = self.binary_operands(inputs)?;
         let id = self.next_id();
         let op = BinaryOpIr::create(lhs, rhs, || id);
         let dtype = op.out.dtype;
@@ -120,6 +139,114 @@ impl LoweringContext {
             self.push_numeric(dtype, NumericOperationIr::Powi(op));
         }
         Ok(())
+    }
+
+    /// The two operands of an element-wise binary op, left-padded to a common
+    /// rank.
+    ///
+    /// Burn executes lower-rank operands with normal broadcasting, but
+    /// `BinaryOpIr::create` infers the output shape with `Shape::broadcast`,
+    /// which requires equal ranks. Prefixing unit dimensions keeps both
+    /// behaviours identical.
+    fn binary_compare(
+        &mut self,
+        inputs: &[Argument],
+        output: &Argument,
+        variant: fn(BinaryOpIr) -> NumericOperationIr,
+    ) -> Result<(), LowerError> {
+        let (lhs, rhs) = self.binary_operands(inputs)?;
+        // The operation is wrapped under the input dtype: the boolean output
+        // is carried by `out`, not by the enum's dtype tag.
+        let dtype = lhs.dtype;
+        let id = self.next_id();
+        let op = BinaryOpIr::create(lhs, rhs, || id);
+        self.output(output, &op.out);
+        self.push_numeric(dtype, variant(op));
+        Ok(())
+    }
+
+    /// ONNX `And` on bool tensors, or on numeric 0/1 masks where Burn's
+    /// generated code multiplies instead.
+    fn logical_and(&mut self, inputs: &[Argument], output: &Argument) -> Result<(), LowerError> {
+        let (lhs, rhs) = self.binary_operands(inputs)?;
+        let dtype = lhs.dtype;
+        let id = self.next_id();
+        let op = BinaryOpIr::create(lhs, rhs, || id);
+        self.output(output, &op.out);
+        if dtype.is_bool() {
+            self.push(OperationIr::Bool(BoolOperationIr::And(op)));
+        } else {
+            self.push_numeric(dtype, NumericOperationIr::Mul(op));
+        }
+        Ok(())
+    }
+
+    fn binary_bool(
+        &mut self,
+        inputs: &[Argument],
+        output: &Argument,
+        variant: fn(BinaryOpIr) -> BoolOperationIr,
+    ) -> Result<(), LowerError> {
+        let (lhs, rhs) = self.binary_operands(inputs)?;
+        let id = self.next_id();
+        let op = BinaryOpIr::create(lhs, rhs, || id);
+        self.output(output, &op.out);
+        self.push(OperationIr::Bool(variant(op)));
+        Ok(())
+    }
+
+    fn unary_bool(&mut self, inputs: &[Argument], output: &Argument) -> Result<(), LowerError> {
+        let x = self.input("", inputs, 0)?;
+        let id = self.next_id();
+        let op = UnaryOpIr::create(x, || id);
+        self.output(output, &op.out);
+        self.push(OperationIr::Bool(BoolOperationIr::Not(op)));
+        Ok(())
+    }
+
+    fn binary_base_equal(
+        &mut self,
+        inputs: &[Argument],
+        output: &Argument,
+    ) -> Result<(), LowerError> {
+        let (lhs, rhs) = self.binary_operands(inputs)?;
+        let dtype = lhs.dtype;
+        let id = self.next_id();
+        let op = BinaryOpIr::create(lhs, rhs, || id);
+        self.output(output, &op.out);
+        self.push_base(dtype, BaseOperationIr::Equal(op));
+        Ok(())
+    }
+
+    fn binary_operands(&mut self, inputs: &[Argument]) -> Result<(TensorIr, TensorIr), LowerError> {
+        let lhs = self.peek_arg(inputs, 0)?;
+        let rhs = self.peek_arg(inputs, 1)?;
+        let rank = lhs.shape.rank().max(rhs.shape.rank());
+        let lhs = self.align_rank_raw(lhs, rank)?;
+        let lhs = self.consume(&lhs);
+        let rhs = self.align_rank_raw(rhs, rank)?;
+        let rhs = self.consume(&rhs);
+        Ok((lhs, rhs))
+    }
+
+    /// Left-pad a tensor with unit dimensions, without reading the result yet.
+    fn align_rank_raw(&mut self, tensor: TensorIr, rank: usize) -> Result<TensorIr, LowerError> {
+        if tensor.shape.rank() == rank {
+            return Ok(tensor);
+        }
+        if tensor.shape.rank() > rank {
+            return Err(LowerError::Invalid {
+                node: String::new(),
+                message: format!("cannot align rank {} to {rank}", tensor.shape.rank()),
+            });
+        }
+        let mut dims = vec![1; rank - tensor.shape.rank()];
+        dims.extend(tensor.shape.iter());
+        let id = self.next_id();
+        let op = ShapeOpIr::reshape(tensor, Shape::from(dims), || id);
+        let out = op.out.clone();
+        self.push_base(out.dtype, BaseOperationIr::Reshape(op));
+        Ok(out)
     }
 
     fn unary_numeric(
@@ -172,22 +299,127 @@ impl LoweringContext {
         output: &Argument,
         config: &onnx_ir::node::clip::ClipConfig,
     ) -> Result<(), LowerError> {
-        let x = self.input("", inputs, 0)?;
-        let dtype = x.dtype;
-        let min = clip_bound(inputs, output, &config.min, f64::MIN)?;
-        let max = clip_bound(inputs, output, &config.max, f64::MAX)?;
-        let (min, max) = if dtype.is_float() {
-            (ScalarIr::Float(min), ScalarIr::Float(max))
-        } else if dtype.is_uint() {
-            (ScalarIr::UInt(min as u64), ScalarIr::UInt(max as u64))
-        } else {
-            (ScalarIr::Int(min as i64), ScalarIr::Int(max as i64))
-        };
+        let mut current = self.peek_arg(inputs, 0)?;
+        let rank = current.shape.rank();
+        for (value, is_min) in [(&config.min, true), (&config.max, false)] {
+            match resolve_bound(inputs, output, value)? {
+                None => {}
+                Some(Bound::Static(v)) => {
+                    let dtype = current.dtype;
+                    current = self.clamp_scalar(current, scalar_of(dtype, v), is_min)?;
+                }
+                Some(Bound::Runtime(arg)) => {
+                    let bound = self.peek(arg)?;
+                    let bound = self.align_rank_raw(bound, rank)?;
+                    // The comparison and the mask each read the bound.
+                    self.add_reads(&bound, 2);
+                    current = self.clamp_tensor(current, bound, is_min)?;
+                }
+            }
+        }
+        self.output(output, &current);
+        Ok(())
+    }
+
+    /// `x = max(x, bound)` (or `min`) with a tensor bound.
+    ///
+    /// Burn IR has no tensor-tensor max/min, so it is expressed the way the
+    /// ONNX graph means it: replace `x` with `bound` where the comparison
+    /// holds. Both operands are read twice (comparison, then mask), and the
+    /// mask is the comparison's boolean output.
+    fn clamp_tensor(
+        &mut self,
+        x: TensorIr,
+        bound: TensorIr,
+        is_min: bool,
+    ) -> Result<TensorIr, LowerError> {
+        let mask_id = self.next_id();
+        let cmp = BinaryOpIr::create(read_only(&x), read_only(&bound), || mask_id);
+        let dtype = cmp.lhs.dtype;
+        let mask_out = cmp.out.clone();
+        self.push_numeric(
+            dtype,
+            if is_min {
+                NumericOperationIr::Lower(cmp)
+            } else {
+                NumericOperationIr::Greater(cmp)
+            },
+        );
+        let mask = self.consume(&mask_out);
+
         let id = self.next_id();
-        let op = ClampOpIr::create(x, min, max, || id);
+        let op = MaskWhereOpIr::create(x, mask, bound, || id);
         let dtype = op.out.dtype;
-        self.output(output, &op.out);
-        self.push_numeric(dtype, NumericOperationIr::Clamp(op));
+        let out = op.out.clone();
+        self.push_base(dtype, BaseOperationIr::MaskWhere(op));
+        Ok(out)
+    }
+
+    fn clamp_scalar(
+        &mut self,
+        x: TensorIr,
+        bound: ScalarIr,
+        is_min: bool,
+    ) -> Result<TensorIr, LowerError> {
+        let id = self.next_id();
+        let op = ScalarOpIr::create(x, bound, || id);
+        let dtype = op.out.dtype;
+        let out = op.out.clone();
+        self.push_numeric(
+            dtype,
+            if is_min {
+                NumericOperationIr::ClampMin(op)
+            } else {
+                NumericOperationIr::ClampMax(op)
+            },
+        );
+        Ok(out)
+    }
+
+    /// Element-wise max/min of two or more tensors, folded pairwise.
+    fn fold_pair(
+        &mut self,
+        inputs: &[Argument],
+        output: &Argument,
+        is_max: bool,
+    ) -> Result<(), LowerError> {
+        let mut acc = self.peek_arg(inputs, 0)?;
+        for arg in &inputs[1..] {
+            let rhs = self.peek(arg)?;
+            let rank = acc.shape.rank().max(rhs.shape.rank());
+
+            let acc_aligned = self.align_rank_raw(acc, rank)?;
+            self.add_reads(&acc_aligned, 2);
+            let rhs_aligned = self.align_rank_raw(rhs, rank)?;
+            self.add_reads(&rhs_aligned, 2);
+
+            let mask_id = self.next_id();
+            let cmp =
+                BinaryOpIr::create(self.read(&acc_aligned), self.read(&rhs_aligned), || mask_id);
+            let dtype = cmp.lhs.dtype;
+            let mask_out = cmp.out.clone();
+            self.push_numeric(
+                dtype,
+                if is_max {
+                    NumericOperationIr::Lower(cmp)
+                } else {
+                    NumericOperationIr::Greater(cmp)
+                },
+            );
+            let mask = self.consume(&mask_out);
+
+            let id = self.next_id();
+            let op = MaskWhereOpIr::create(
+                self.read(&acc_aligned),
+                mask,
+                self.read(&rhs_aligned),
+                || id,
+            );
+            let dtype = op.out.dtype;
+            acc = op.out.clone();
+            self.push_base(dtype, BaseOperationIr::MaskWhere(op));
+        }
+        self.output(output, &acc);
         Ok(())
     }
 
@@ -224,6 +456,100 @@ impl LoweringContext {
     fn reshape(&mut self, inputs: &[Argument], output: &Argument) -> Result<(), LowerError> {
         let x = self.input("", inputs, 0)?;
         let shape = static_shape(output)?;
+        self.reshape_into(x, shape, output)
+    }
+
+    /// Squeeze removes size-1 dimensions. When onnx-ir could not infer the
+    /// output shape (it reports `[None, …]`), it is computed from the input
+    /// tensor, which is concrete by construction.
+    fn squeeze(
+        &mut self,
+        inputs: &[Argument],
+        output: &Argument,
+        axes: &Option<onnx_ir::node::squeeze::SqueezeInput>,
+    ) -> Result<(), LowerError> {
+        use onnx_ir::node::squeeze::SqueezeInput;
+
+        let x = self.input("", inputs, 0)?;
+        let shape = match output.ty.static_shape_known() {
+            Some(shape) => Shape::from(shape),
+            None => {
+                let rank = x.shape.rank();
+                let remove: Vec<usize> = match axes {
+                    None => (0..rank).filter(|&axis| x.shape[axis] == 1).collect(),
+                    Some(SqueezeInput::Static(axes)) => axes
+                        .iter()
+                        .map(|&axis| normalize_axis(axis, rank))
+                        .collect::<Result<_, _>>()
+                        .map_err(|message| LowerError::Invalid {
+                            node: output.name.clone(),
+                            message,
+                        })?,
+                    Some(SqueezeInput::Runtime(_)) => {
+                        return Err(LowerError::Invalid {
+                            node: output.name.clone(),
+                            message: "runtime squeeze axes are not supported".into(),
+                        })
+                    }
+                };
+                let dims: Vec<usize> = (0..rank)
+                    .filter(|axis| !remove.contains(axis))
+                    .map(|axis| x.shape[axis])
+                    .collect();
+                Shape::from(dims)
+            }
+        };
+        self.reshape_into(x, shape, output)
+    }
+
+    /// Unsqueeze inserts size-1 dimensions at the given axes.
+    fn unsqueeze(
+        &mut self,
+        inputs: &[Argument],
+        output: &Argument,
+        config: &onnx_ir::node::unsqueeze::UnsqueezeConfig,
+    ) -> Result<(), LowerError> {
+        use onnx_ir::node::unsqueeze::UnsqueezeConfig;
+
+        let x = self.input("", inputs, 0)?;
+        let shape = match output.ty.static_shape_known() {
+            Some(shape) => Shape::from(shape),
+            None => {
+                let axes = match config {
+                    UnsqueezeConfig::Static(axes) => axes,
+                    UnsqueezeConfig::Runtime(_) => {
+                        return Err(LowerError::Invalid {
+                            node: output.name.clone(),
+                            message: "runtime unsqueeze axes are not supported".into(),
+                        })
+                    }
+                };
+                let out_rank = x.shape.rank() + axes.len();
+                let mut dims = x.shape.to_vec();
+                let mut insert: Vec<usize> = axes
+                    .iter()
+                    .map(|&axis| normalize_axis(axis, out_rank))
+                    .collect::<Result<_, _>>()
+                    .map_err(|message| LowerError::Invalid {
+                        node: output.name.clone(),
+                        message,
+                    })?;
+                insert.sort_unstable();
+                for axis in insert {
+                    dims.insert(axis, 1);
+                }
+                Shape::from(dims)
+            }
+        };
+        self.reshape_into(x, shape, output)
+    }
+
+    fn reshape_into(
+        &mut self,
+        x: TensorIr,
+        shape: Shape,
+        output: &Argument,
+    ) -> Result<(), LowerError> {
         let id = self.next_id();
         let op = ShapeOpIr::reshape(x, shape, || id);
         let dtype = op.out.dtype;
@@ -283,25 +609,23 @@ impl LoweringContext {
         } else {
             axes
         };
-        if axes.len() != 1 {
-            return Err(LowerError::Invalid {
-                node: output.name.clone(),
-                message: format!("reduce over {axes:?} is not supported"),
-            });
+        let mut current = x;
+        let mut last_out = current.clone();
+        for axis in axes {
+            let id = self.next_id();
+            let op = ReduceDimOpIr::create(current, axis, 1, || id);
+            last_out = op.out.clone();
+            let dtype = op.out.dtype;
+            self.push_numeric(dtype, variant(op));
+            // Each reduction is read once by the next one (or by the reshape).
+            current = self.consume(&last_out);
         }
-        let axis = axes[0];
-        let id = self.next_id();
-        let op = ReduceDimOpIr::create(x, axis, 1, || id);
-        let dtype = op.out.dtype;
-        let reduced = op.out.clone();
-        self.push_numeric(dtype, variant(op));
         if config.keepdims {
-            self.output(output, &reduced);
+            self.output(output, &last_out);
         } else {
             let shape = static_shape(output)?;
-            let input = self.consume(&reduced);
             let id = self.next_id();
-            let op = ShapeOpIr::reshape(input, shape, || id);
+            let op = ShapeOpIr::reshape(current, shape, || id);
             let dtype = op.out.dtype;
             self.output(output, &op.out);
             self.push_base(dtype, BaseOperationIr::Reshape(op));
@@ -443,16 +767,10 @@ impl LoweringContext {
             ResizeMode::Linear => InterpolateModeIr::Bilinear,
             ResizeMode::Cubic => InterpolateModeIr::Bicubic,
         };
-        let align_corners = match &config.coordinate_transformation_mode {
-            CoordinateTransformMode::AlignCorners => true,
-            CoordinateTransformMode::HalfPixel => false,
-            other => {
-                return Err(LowerError::Invalid {
-                    node: output.name.clone(),
-                    message: format!("resize coordinate mode {other:?} is not supported"),
-                })
-            }
-        };
+        let align_corners = matches!(
+            config.coordinate_transformation_mode,
+            CoordinateTransformMode::AlignCorners
+        );
         let options = InterpolateOptionsIr {
             mode,
             align_corners,
@@ -497,6 +815,18 @@ impl LoweringContext {
             dtype,
             FloatOperationIr::GridSample2d(op),
         ));
+        Ok(())
+    }
+
+    /// `Size` only needs the shape, so it folds to a constant.
+    fn size(&mut self, inputs: &[Argument], output: &Argument) -> Result<(), LowerError> {
+        let shape = self.shape_of(&inputs[0])?;
+        self.skip_use(&inputs[0])?;
+        let count: usize = shape.iter().product();
+        self.push_constant(
+            &output.name,
+            onnx_ir::ir::TensorData::new(vec![count as i64], vec![1]),
+        )?;
         Ok(())
     }
 
@@ -584,32 +914,53 @@ fn ensure_tensor(arg: &Argument) -> Result<(), LowerError> {
 
 /// Static value of a Clip bound, whether it arrives as a config value or as a
 /// constant input tensor.
-fn clip_bound(
-    inputs: &[Argument],
+enum Bound<'a> {
+    Static(f64),
+    Runtime(&'a Argument),
+}
+
+fn resolve_bound<'a>(
+    inputs: &'a [Argument],
     output: &Argument,
-    value: &Option<onnx_ir::node::clip::ClipInput>,
-    fallback: f64,
-) -> Result<f64, LowerError> {
+    value: &'a Option<onnx_ir::node::clip::ClipInput>,
+) -> Result<Option<Bound<'a>>, LowerError> {
     use onnx_ir::node::clip::ClipInput;
 
     match value {
-        None => Ok(fallback),
-        Some(ClipInput::Static(v)) => Ok(*v),
+        None => Ok(None),
+        Some(ClipInput::Static(v)) => Ok(Some(Bound::Static(*v))),
         Some(ClipInput::Runtime(runtime)) => match inputs.get(runtime.input_index) {
             Some(arg) => match arg.value() {
-                Some(data) => data.scalar_f64().map_err(|_| LowerError::Invalid {
-                    node: output.name.clone(),
-                    message: "clip bound is not a scalar".into(),
-                }),
-                None => Err(LowerError::Invalid {
-                    node: output.name.clone(),
-                    message: "runtime clip bounds are not supported".into(),
-                }),
+                Some(data) => Ok(Some(Bound::Static(data.scalar_f64().map_err(|_| {
+                    LowerError::Invalid {
+                        node: output.name.clone(),
+                        message: "clip bound is not a scalar".into(),
+                    }
+                })?))),
+                None => Ok(Some(Bound::Runtime(arg))),
             },
             None => Err(LowerError::MissingInput {
                 node: output.name.clone(),
                 index: runtime.input_index,
             }),
         },
+    }
+}
+
+fn scalar_of(dtype: DType, value: f64) -> ScalarIr {
+    if dtype.is_float() {
+        ScalarIr::Float(value)
+    } else if dtype.is_uint() {
+        ScalarIr::UInt(value as u64)
+    } else {
+        ScalarIr::Int(value as i64)
+    }
+}
+
+/// Same tensor, read-only: for all but the last read of a duplicated value.
+fn read_only(tensor: &TensorIr) -> TensorIr {
+    TensorIr {
+        status: TensorStatus::ReadOnly,
+        ..tensor.clone()
     }
 }
