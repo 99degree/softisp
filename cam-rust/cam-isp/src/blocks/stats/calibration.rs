@@ -265,7 +265,9 @@ impl IspBlock for CalibrationBlock {
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         vec![
             ("CalibrationBlock/eps".to_string(), 1, vec![]),
-            ("CalibrationBlock/shape".to_string(), 6, vec![1, 24]),
+            // Reshape's shape input is INT64 with one value per output dim
+            // (ONNX); the default below writes two i64 values for [1, 24].
+            ("CalibrationBlock/shape".to_string(), 7, vec![2]),
         ]
     }
 

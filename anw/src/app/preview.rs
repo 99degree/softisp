@@ -57,10 +57,11 @@ impl Preview {
             PipelineProfile::YUV
         } else if tract {
             // tract executes the composed graph as written, so the chain must
-            // be the primitive one: the MNN profiles emit `isp.*` custom ops
-            // that only MNN can run.
-            log::info!("tract engine: RAW Bayer pipeline as ONNX primitives");
-            PipelineProfile::MED
+            // be a primitive one: the MNN profiles emit `isp.*` custom ops that
+            // only MNN can run. LITE is the smallest primitive chain, and its
+            // short stats branch is what tract's type inference can digest.
+            log::info!("tract engine: RAW Bayer pipeline as ONNX primitives (LITE)");
+            PipelineProfile::LITE
         } else {
             log::info!("Camera supports RAW16, using RAW Bayer pipeline (fused isp.* opset)");
             PipelineProfile::FUSED

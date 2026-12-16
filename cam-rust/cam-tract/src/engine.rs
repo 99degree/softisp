@@ -69,6 +69,15 @@ struct Param {
     bytes: Vec<u8>,
 }
 
+/// A parameter tensor as the chain declares it, with its default bytes.
+#[derive(Clone)]
+struct ParamSpec {
+    name: String,
+    datum: DatumType,
+    dims: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
 /// One tensor the plan reads at run time.
 struct Input {
     name: String,
@@ -243,17 +252,47 @@ impl IspEngine for TractEngine {
         };
         drop(all);
 
+        let mut specs: Vec<ParamSpec> = Vec::new();
+        for (name, elem, dims) in &declared {
+            if specs.iter().any(|spec| spec.name == *name) {
+                continue;
+            }
+            let Some(bytes) = defaults.get(name) else {
+                continue;
+            };
+            specs.push(ParamSpec {
+                name: name.clone(),
+                datum: datum_from_onnx(*elem)?,
+                dims: dims.iter().map(|&d| d.max(0) as usize).collect(),
+                bytes: bytes.clone(),
+            });
+        }
+
         log::info!("tract: composed {} bytes of ONNX", model_bytes.len());
         // The composer emits fully symbolic N,C,H,W value infos for the
         // intermediate tensors. They are hints, but tract unifies them with the
         // concrete shapes its ops infer and refuses (Sym(N) vs Val(1)), so the
         // parser is told to ignore them.
-        let model = tract_onnx::onnx()
+        let parsed = tract_onnx::onnx()
             .with_ignore_value_info(true)
             .model_for_read(&mut Cursor::new(&model_bytes))
-            .and_then(|model| model.into_typed())
             .map_err(|e| IspError::Onnx(format!("tract parse: {e:?}")))?;
-        let (model, backend) = apply_backend(model);
+        let typed = match parsed.clone().into_typed() {
+            Ok(model) => model,
+            Err(error) => {
+                // Some blocks keep geometry (Resize sizes) as run-time inputs,
+                // so tract cannot infer their output shape. Retry with every
+                // parameter input pinned to its block default: shapes resolve,
+                // at the cost of per-frame updates for those tensors.
+                log::warn!(
+                    "tract: type analysis failed ({error:?}); pinning parameter inputs to their defaults"
+                );
+                pin_inputs(parsed, &specs)?
+                    .into_typed()
+                    .map_err(|e| IspError::Onnx(format!("tract parse: {e:?}")))?
+            }
+        };
+        let (model, backend) = apply_backend(typed);
         let plan: Plan = model
             .into_optimized()
             .and_then(|model| model.into_runnable())
@@ -347,6 +386,33 @@ impl IspEngine for TractEngine {
         frame.timestamp_ns = p.timestamp_ns;
         Ok(frame)
     }
+}
+
+/// Give every parameter input its block default as a value fact.
+///
+/// Used only when tract's type analysis cannot resolve the graph with the
+/// parameters as plain inputs. The plan then runs with these values; names the
+/// optimizer keeps as inputs are still fed per frame in `process`.
+fn pin_inputs(mut model: InferenceModel, specs: &[ParamSpec]) -> IspResult<InferenceModel> {
+    let outlets = model.inputs.clone();
+    for (ix, outlet) in outlets.iter().enumerate() {
+        let name = model.node(outlet.node).name.clone();
+        let Some(spec) = specs.iter().find(|spec| spec.name == name) else {
+            continue;
+        };
+        let tensor = tensor_from_bytes(spec.datum, &spec.dims, &spec.bytes).map_err(|error| {
+            IspError::Onnx(format!(
+                "tract pin {name}: {error} (dims {:?}, {} bytes)",
+                spec.dims,
+                spec.bytes.len()
+            ))
+        })?;
+        log::info!("tract: pinning input '{name}' to its default");
+        model
+            .set_input_fact(ix, InferenceFact::from(tensor))
+            .map_err(|e| IspError::Onnx(format!("tract pin {name}: {e:?}")))?;
+    }
+    Ok(model)
 }
 
 /// Translate the typed model to the GPU when a wgpu device is available.
@@ -558,4 +624,66 @@ fn frame_from_output(value: &TValue) -> IspResult<IspFrame> {
     let mut frame = IspFrame::new(width as u32, height as u32, FrameFormat::Rgba8888);
     frame.data = data;
     Ok(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_isp::engine::OutputFormat;
+    use cam_isp::profile::PipelineProfile;
+
+    /// The app's engine-facing profile setup for the tract backend.
+    fn lite_blocks(width: u32, height: u32) -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
+        let mut profile = PipelineProfile::LITE;
+        profile.force_input16 = true;
+        profile.output_format = OutputFormat::PackedRgb;
+        let mut blocks = profile.build_blocks(width, height, 2);
+        let head = blocks.remove(0);
+        let aux = profile.build_aux_blocks(height as i64, width as i64);
+        blocks.extend(aux);
+        (head, blocks)
+    }
+
+    /// The LITE chain has to survive tract's type analysis - that is where an
+    /// ONNX fragment with inconsistent shapes shows up.
+    #[test]
+    fn lite_profile_plans_with_tract() {
+        let (head, blocks) = lite_blocks(320, 240);
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        if let Err(error) = engine.build(head, blocks, None, 21) {
+            panic!("tract refused the LITE graph: {error}");
+        }
+        assert!(engine.is_loaded());
+    }
+
+    /// One synthetic frame goes through the plan and comes back as display
+    /// bytes: this exercises the frame input, the parameter binding and the
+    /// output decoding together.
+    #[test]
+    fn lite_profile_processes_a_frame() {
+        let (width, height) = (320u32, 240u32);
+        let (head, blocks) = lite_blocks(width, height);
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        engine.build(head, blocks, None, 21).expect("plan");
+
+        // A mid-range gradient in RAW16, the layout the camera hands over.
+        let buf: Vec<u8> = (0..width as usize * height as usize)
+            .flat_map(|i| (((i % 1024) as u16) * 4).to_le_bytes())
+            .collect();
+        let mut params = ProcessParams::new(width, height, &buf);
+        params.sensor_max = 1023.0;
+        params.bayer_pattern = 2;
+        params.target_width = width / 2;
+        params.target_height = height / 2;
+        params.output_format = OutputFormat::PackedRgb;
+
+        let frame = engine.process(&params).expect("inference");
+        assert!(!frame.data.is_empty(), "no display bytes");
+        assert!(
+            frame.data.iter().any(|&byte| byte != 0),
+            "the display frame is all black"
+        );
+    }
 }

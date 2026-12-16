@@ -1500,6 +1500,13 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   A/B runs.
 - **Verification**: unit tests, `-D warnings` clippy, a full aarch64 build;
   on device `shim-debug.sh reload` and a first frame per selected engine.
+- **Core audit (2026-12-17)**: `libsoftisp.so` still `DT_NEEDED`s `libMNN.so`,
+  `libMNN_Vulkan.so`, `libMNNConvertDeps.so` and `libc++_shared.so`. Cause:
+  `cam-ipa` enables `cam-isp/mnn`, and `anw` uses
+  `cam_isp::mnnengine::{MnnEngine, PreparedFrame}` in its prepare path plus the
+  legacy `softisp_anw_*` IPA API. Moving MNN fully into `libcam_mnn.so` needs
+  anw's MNN prepare path gated behind an anw `mnn` feature and the legacy IPA
+  API made optional - a follow-up, not a feature flip.
 
 ### P4 — Multi-Frontend IPA Plugin Architecture ✅ (implemented 2026-11-25)
 

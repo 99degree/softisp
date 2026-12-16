@@ -198,6 +198,26 @@ impl IspBlock for DemosaicBlock {
             (format!("{}/b", ns), 1, vec![3]),
         ]
     }
+
+    fn extra_input_defaults(&self) -> Vec<(String, Vec<u8>)> {
+        // The conv weights for this block's Bayer pattern. The MNN engine
+        // still writes them per frame (it may fold WB gains in), but engines
+        // that do not get a usable graph without them.
+        let ns = self.tensor_ns();
+        vec![
+            (
+                format!("{}/w", ns),
+                self.conv_weights()
+                    .iter()
+                    .flat_map(|v| v.to_ne_bytes())
+                    .collect(),
+            ),
+            (
+                format!("{}/b", ns),
+                [0f32; 3].iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            ),
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -220,7 +240,9 @@ mod tests {
     fn test_demosaic_block_weights_shape() {
         let block = DemosaicBlock::new(2);
         let inits = block.extra_input_defaults();
-        assert_eq!(inits.len(), 0, "w/b are runtime inputs now");
+        assert_eq!(inits.len(), 2, "w/b carry their per-pattern defaults");
+        assert_eq!(inits[0].1.len(), 12 * 4, "w is [3,4,1,1] f32");
+        assert_eq!(inits[1].1.len(), 3 * 4, "b is [3] f32");
         let extras = block.extra_inputs();
         assert_eq!(extras.len(), 2, "Should declare weight and bias as inputs");
     }
