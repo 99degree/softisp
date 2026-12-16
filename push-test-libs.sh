@@ -80,6 +80,17 @@ fi
 # ── Push the app core ──
 cp -f "$CORE" "$DEST/libsoftisp.so"
 
+# ── Push the Burn engine library ──
+# The core loads it with dlopen (anw::burn_loader) instead of linking it, so
+# it is deployed beside the core and can be replaced on its own.
+BURN_ENGINE="target/aarch64-linux-android/debug/libcam_burn.so"
+if [ -f "$BURN_ENGINE" ]; then
+    cp -f "$BURN_ENGINE" "$DEST/libcam_burn.so"
+    echo "  pushed Burn engine: $BURN_ENGINE -> $DEST/libcam_burn.so"
+else
+    echo "  WARN: $BURN_ENGINE missing; the core will run without a Burn engine" >&2
+fi
+
 # ── Push the project Vulkan loader variants ──
 SYSTEM_WRAPPER="$MNN_DIR/vulkan.system.so"
 if [ ! -f "$SYSTEM_WRAPPER" ]; then

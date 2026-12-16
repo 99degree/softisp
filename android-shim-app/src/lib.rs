@@ -54,6 +54,8 @@ const RUNTIME_DEPENDENCIES: &[&str] = &[
     "libMNN_Express.so",
     "libMNN_Vulkan.so",
     "libMNNConvertDeps.so",
+    // The Burn engine, loaded by the core with dlopen instead of linked.
+    "libcam_burn.so",
 ];
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;

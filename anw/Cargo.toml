@@ -36,7 +36,7 @@ crate-type = ["rlib", "cdylib"]
 # MNN's fused isp.* ops. The wgpu backend is the default because it runs the
 # graph on the device GPU; `--no-default-features --features burn` gives the
 # CPU-only fallback. MNN stays available as an opt-in backend.
-default = ["burn-wgpu", "burn-static"]
+default = ["burn-dynamic"]
 
 # Vulkan MNN inference. The libMNN_Vulkan.so backend runs MNN's fused ISP ops
 # on the GPU. The runtime libs are copied into the APK via `runtime_libs`, so

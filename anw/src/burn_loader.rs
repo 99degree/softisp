@@ -37,33 +37,14 @@ unsafe impl Sync for Library {}
 
 static LIBRARY: OnceLock<Library> = OnceLock::new();
 
-/// Where the engine library may live, in priority order.
-fn candidate_paths(private_dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(explicit) = std::env::var_os("SOFTISP_BURN_LIB") {
-        paths.push(PathBuf::from(explicit));
-    }
-    if let Some(dir) = private_dir {
-        paths.push(dir.join("libcam_burn.so"));
-    }
-    paths.push(PathBuf::from("/sdcard/download/libcam_burn.so"));
-    paths
-}
+/// Name the shim stages (memfd) and preloads from the public directory,
+/// the same treatment the core itself gets: `libsoftisp.so` is staged by the
+/// shim, and so is this library. Loading by name finds the preloaded copy.
+const ENGINE_LIBRARY: &str = "libcam_burn.so";
 
-/// `dlopen` a library, staging it into the private directory first when it
-/// lives on the public mount (mounted noexec, so it cannot be loaded in
-/// place).
-fn open(path: &Path, private_dir: Option<&Path>) -> Result<*mut c_void, String> {
-    let load_path = if path.starts_with("/sdcard") {
-        let dir = private_dir.ok_or("no private directory to stage the engine library")?;
-        let staged = dir.join("libcam_burn.so");
-        std::fs::copy(path, &staged)
-            .map_err(|error| format!("stage {}: {error}", path.display()))?;
-        staged
-    } else {
-        path.to_path_buf()
-    };
-    let cpath = CString::new(load_path.as_os_str().as_encoded_bytes())
+/// `dlopen` a library by path.
+fn dlopen_path(path: &Path) -> Result<*mut c_void, String> {
+    let cpath = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| "engine library path contains a NUL".to_string())?;
     let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if handle.is_null() {
@@ -75,9 +56,14 @@ fn open(path: &Path, private_dir: Option<&Path>) -> Result<*mut c_void, String> 
                 CStr::from_ptr(message).to_string_lossy().into_owned()
             }
         };
-        return Err(format!("dlopen {}: {error}", load_path.display()));
+        return Err(format!("dlopen {}: {error}", path.display()));
     }
     Ok(handle)
+}
+
+/// Load the engine library the shim staged and preloaded.
+fn open() -> Result<*mut c_void, String> {
+    dlopen_path(Path::new(ENGINE_LIBRARY))
 }
 
 /// Host callback the engine library uses to publish its factories.
@@ -114,17 +100,14 @@ unsafe extern "C" fn host_register(name: *const c_char, priority: i32, factory: 
 ///
 /// Missing or unusable libraries leave the registry as it was: the call is a
 /// no-op after the first success, and a warning otherwise.
-pub(crate) fn register(private_dir: Option<&Path>) {
+pub(crate) fn register() {
     if LIBRARY.get().is_some() {
         return;
     }
-    let mut reason = "no candidate path".to_string();
-    for path in candidate_paths(private_dir) {
-        if !path.exists() {
-            reason = format!("{}: not found", path.display());
-            continue;
-        }
-        match open(&path, private_dir) {
+    let mut reason = String::new();
+    {
+        let path = PathBuf::from(ENGINE_LIBRARY);
+        match open() {
             Ok(handle) => {
                 let symbol = unsafe { libc::dlsym(handle, c"softisp_burn_register".as_ptr()) };
                 if symbol.is_null() {
