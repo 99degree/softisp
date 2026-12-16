@@ -39,6 +39,18 @@ type PfnAsurfaceTransactionSetBuffer = extern "C" fn(
 );
 type PfnAsurfaceTransactionApply = extern "C" fn(*mut ASurfaceTransaction);
 
+/// Invoked when the compositor is done with a presented buffer.
+pub type PfnBufferRelease = extern "C" fn(*mut c_void);
+
+type PfnAsurfaceTransactionSetBufferWithRelease = extern "C" fn(
+    *mut ASurfaceTransaction,
+    *mut ASurfaceControl,
+    *mut c_void, /*AHardwareBuffer*/
+    i32,         /*acquire_fence_fd, -1 for none*/
+    *mut c_void, /*context*/
+    PfnBufferRelease,
+);
+
 /// Opaque handle types for `libnativewindow.so`.
 pub type ASurfaceControl = c_void;
 pub type ASurfaceTransaction = c_void;
@@ -85,6 +97,9 @@ pub struct SurfaceControlLoader {
     pub txn_create: PfnAsurfaceTransactionCreate,
     pub txn_delete: PfnAsurfaceTransactionDelete,
     pub txn_set_buffer: PfnAsurfaceTransactionSetBuffer,
+    /// `ASurfaceTransaction_setBufferWithRelease` (API 36+), when the device
+    /// exports it: the release callback reports when the buffer is reusable.
+    pub txn_set_buffer_with_release: Option<PfnAsurfaceTransactionSetBufferWithRelease>,
     pub txn_apply: PfnAsurfaceTransactionApply,
     /// The opened libraries, kept alive while the entry points are used.
     pub handle: *mut c_void,
@@ -168,6 +183,16 @@ impl SurfaceControlLoader {
                     "ASurfaceTransaction_apply",
                 ))
             },
+            txn_set_buffer_with_release: {
+                // Optional: Android 16 added it, older systems do not have it.
+                let pointer = sym("ASurfaceTransaction_setBufferWithRelease");
+                (!pointer.is_null()).then(|| unsafe {
+                    std::mem::transmute::<
+                        *const c_void,
+                        PfnAsurfaceTransactionSetBufferWithRelease,
+                    >(pointer)
+                })
+            },
             handle: opened[0],
             extra: opened.get(1).copied().unwrap_or(std::ptr::null_mut()),
         })
@@ -237,20 +262,38 @@ impl AhbDisplay {
         _bytes: &[u8],
         width: u32,
         height: u32,
+        release: Option<(*mut c_void, PfnBufferRelease)>,
     ) -> Result<usize, String> {
         if ahb.is_null() {
+            if let Some((context, callback)) = release {
+                callback(context);
+            }
             return Err("null AHardwareBuffer".into());
         }
 
         let txn = (self.loader.txn_create)();
         if txn.is_null() {
+            if let Some((context, callback)) = release {
+                callback(context);
+            }
             return Err("ASurfaceTransaction_create returned null".into());
         }
 
         // No acquire fence: the AHB write has completed before present, and the
-        // framework takes ownership of whatever fd is passed (a garbage 4th
-        // argument used to abort in fdsan).
-        (self.loader.txn_set_buffer)(txn, self.control, ahb, -1);
+        // framework takes ownership of whatever fd is passed. With the API 36
+        // entry point the compositor reports the buffer as reusable through the
+        // callback; without it the callback runs right away, as before.
+        match (self.loader.txn_set_buffer_with_release, release) {
+            (Some(set_buffer_with_release), Some((context, callback))) => {
+                set_buffer_with_release(txn, self.control, ahb, -1, context, callback);
+            }
+            (_, release) => {
+                (self.loader.txn_set_buffer)(txn, self.control, ahb, -1);
+                if let Some((context, callback)) = release {
+                    callback(context);
+                }
+            }
+        }
 
         // Optionally set a desired present time (VSYNC-aligned). We skip it
         // here for simplicity; SurfaceFlinger presents on the next VSYNC.

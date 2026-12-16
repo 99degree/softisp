@@ -244,6 +244,36 @@ impl AhbView {
         self.busy.store(false, Ordering::Release);
         cv.notify_all();
     }
+
+    /// Release context for [`crate::ahb_display::PfnBufferRelease`].
+    ///
+    /// The compositor invokes the callback when it is done with the presented
+    /// buffer; only then is the slot marked free for reuse.
+    pub(crate) fn release_context(
+        &self,
+    ) -> (*mut std::ffi::c_void, crate::ahb_display::PfnBufferRelease) {
+        let context = Box::into_raw(Box::new(BufferRelease {
+            busy: Arc::clone(&self.busy),
+            handoff: Arc::clone(&self.handoff),
+        }))
+        .cast::<std::ffi::c_void>();
+        (context, buffer_released)
+    }
+}
+
+/// Heap context handed to the compositor's buffer-release callback.
+struct BufferRelease {
+    busy: Arc<AtomicBool>,
+    handoff: Arc<(Mutex<()>, Condvar)>,
+}
+
+/// Runs on any thread the compositor releases the buffer from.
+extern "C" fn buffer_released(context: *mut std::ffi::c_void) {
+    let release = unsafe { Box::from_raw(context.cast::<BufferRelease>()) };
+    let (lock, cv) = release.handoff.as_ref();
+    let _guard = lock.lock().unwrap();
+    release.busy.store(false, Ordering::Release);
+    cv.notify_all();
 }
 
 /// One CPU-mapped AHB bound to a worker's output tensor.

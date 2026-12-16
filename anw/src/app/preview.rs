@@ -457,6 +457,7 @@ impl Preview {
         let ahb_view = done.ahb.clone();
 
         let present_t0 = Instant::now();
+        let mut release_handed_off = false;
         let presented = if done.presented {
             // The worker already presented it through the window surface.
             Ok(0)
@@ -468,14 +469,22 @@ impl Preview {
                     let ahb_ptr = ahb_view
                         .as_ref()
                         .map_or(std::ptr::null_mut(), |v| v.ahb_ptr());
-                    unsafe { display.present_ahb_raw(ahb_ptr, bytes, done.width, done.height) }
+                    let release = ahb_view.as_ref().map(|v| v.release_context());
+                    release_handed_off = release.is_some();
+                    unsafe {
+                        display.present_ahb_raw(ahb_ptr, bytes, done.width, done.height, release)
+                    }
                 }
                 _ => present_frame(target, bytes, done.width, done.height, done.kind),
             }
         };
         let t_present = present_t0.elapsed();
-        if let Some(view) = ahb_view.as_ref() {
-            view.mark_free();
+        // The compositor's release callback frees the slot on API 36+; without
+        // it the callback already ran inside present_ahb_raw.
+        if !release_handed_off {
+            if let Some(view) = ahb_view.as_ref() {
+                view.mark_free();
+            }
         }
         match presented {
             Ok(_) => self.last_present_error = None,
@@ -621,7 +630,7 @@ impl Preview {
         let fallback = data.clone();
         if let Some(view) = view {
             if let Some(display) = self.ahb_display.as_mut() {
-                let _ = unsafe { display.present_ahb_raw(view.ahb_ptr(), &[], w, h) };
+                let _ = unsafe { display.present_ahb_raw(view.ahb_ptr(), &[], w, h, None) };
                 return;
             }
             let _ = present_frame(target, view.bytes(), w, h, kind);
