@@ -185,6 +185,39 @@ impl TractEngine {
 
         values
     }
+
+    /// Feed one frame through the plan and return every output, plus the
+    /// index of the display tensor.
+    fn infer(&self, p: &ProcessParams) -> IspResult<(TVec<TValue>, usize)> {
+        let guard = self
+            .runtime
+            .lock()
+            .map_err(|_| IspError::Config("tract runtime mutex poisoned".into()))?;
+        let Some(runtime) = guard.as_ref() else {
+            return Err(IspError::Config("tract engine not built".into()));
+        };
+
+        let overrides = self.overrides(p);
+        let mut values: TVec<TValue> = TVec::new();
+        for input in &runtime.inputs {
+            let tensor = match &input.param {
+                None => frame_tensor(runtime.layout, runtime.frame_datum, p)?,
+                Some(param) => {
+                    let bytes = overrides
+                        .get(&input.name)
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&param.bytes);
+                    tensor_from_bytes(param.datum, &param.dims, bytes)?
+                }
+            };
+            values.push(tensor.into());
+        }
+        let outputs = runtime
+            .plan
+            .run(values)
+            .map_err(|e| IspError::Onnx(format!("tract run: {e:?}")))?;
+        Ok((outputs, runtime.output))
+    }
 }
 
 impl IspEngine for TractEngine {
@@ -368,39 +401,12 @@ impl IspEngine for TractEngine {
     }
 
     fn process(&self, p: &ProcessParams) -> IspResult<IspFrame> {
-        let guard = self
-            .runtime
-            .lock()
-            .map_err(|_| IspError::Config("tract runtime mutex poisoned".into()))?;
-        let Some(runtime) = guard.as_ref() else {
-            return Err(IspError::Config("tract engine not built".into()));
-        };
-
-        let overrides = self.overrides(p);
-        let mut values: TVec<TValue> = TVec::new();
-        for input in &runtime.inputs {
-            let tensor = match &input.param {
-                None => frame_tensor(runtime.layout, runtime.frame_datum, p)?,
-                Some(param) => {
-                    let bytes = overrides
-                        .get(&input.name)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(&param.bytes);
-                    tensor_from_bytes(param.datum, &param.dims, bytes)?
-                }
-            };
-            values.push(tensor.into());
-        }
-
         let start = std::time::Instant::now();
-        let outputs = runtime
-            .plan
-            .run(values)
-            .map_err(|e| IspError::Onnx(format!("tract run: {e:?}")))?;
+        let (outputs, display) = self.infer(p)?;
         let elapsed_ns = start.elapsed().as_nanos() as u64;
 
         let output = outputs
-            .get(runtime.output)
+            .get(display)
             .ok_or_else(|| IspError::Onnx("tract: plan produced no output".into()))?;
         let mut frame = frame_from_output(output)?;
         frame.inference_duration_ns = elapsed_ns;
@@ -650,6 +656,37 @@ fn frame_from_output(value: &TValue) -> IspResult<IspFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dtype, shape, range and spread of one output tensor.
+    fn summarize(value: &TValue) -> String {
+        let tensor: &Tensor = value;
+        let shape = format!("{:?}", tensor.shape());
+        match tensor.datum_type() {
+            DatumType::F32 => {
+                match tensor.view().as_slice::<f32>() {
+                    Ok(values) if !values.is_empty() => {
+                        let min = values.iter().copied().fold(f32::INFINITY, f32::min);
+                        let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let mean = values.iter().sum::<f32>() / values.len() as f32;
+                        let spread = values.iter().map(|v| (v - mean).abs()).fold(0.0, f32::max);
+                        format!("f32 {shape} min {min:.4} max {max:.4} mean {mean:.4} spread {spread:.4}")
+                    }
+                    Ok(_) => format!("f32 {shape} empty"),
+                    Err(e) => format!("f32 {shape} unreadable: {e}"),
+                }
+            }
+            DatumType::I32 => match tensor.view().as_slice::<i32>() {
+                Ok(values) if !values.is_empty() => {
+                    let min = *values.iter().min().unwrap();
+                    let max = *values.iter().max().unwrap();
+                    format!("i32 {shape} min {min} max {max}")
+                }
+                Ok(_) => format!("i32 {shape} empty"),
+                Err(e) => format!("i32 {shape} unreadable: {e}"),
+            },
+            other => format!("{other:?} {shape}"),
+        }
+    }
     use cam_isp::engine::OutputFormat;
     use cam_isp::profile::PipelineProfile;
 
@@ -700,6 +737,14 @@ mod tests {
         params.target_height = height / 2;
         params.output_format = OutputFormat::PackedRgb;
 
+        let (outputs, display) = engine.infer(&params).expect("inference");
+        for (ix, value) in outputs.iter().enumerate() {
+            eprintln!(
+                "OUT {ix}{}: {}",
+                if ix == display { " (display)" } else { "" },
+                summarize(value)
+            );
+        }
         let frame = engine.process(&params).expect("inference");
         assert!(!frame.data.is_empty(), "no display bytes");
         assert!(
