@@ -18,8 +18,9 @@ the app.
 - Burn: `cam-burn` builds `rlib` + `cdylib`, exports
   `softisp_burn_register(host)` (`cam-burn/src/ffi.rs`).
 - Tract: `cam-tract` builds `rlib` + `cdylib`, exports
-  `softisp_tract_register(host)` (`cam-tract/src/ffi.rs`). CPU only for now
-  (see the wgpu TODO below).
+  `softisp_tract_register(host)` (`cam-tract/src/ffi.rs`). It runs on the
+  wgpu device (Vulkan on Android) through `tract-wgpu` when an adapter
+  exists, and on the CPU otherwise.
 - MNN: `cam-mnn` builds `rlib` + `cdylib`, exports `softisp_mnn_register(host)`
   (`cam-mnn/src/ffi.rs`), registering `mnn_vulkan_a` and `mnn_vulkan_b`.
 - CPU: `cam-cpu` exports `softisp_cpu_register(host)` (`cam-cpu/src/ffi.rs`),
@@ -67,16 +68,15 @@ the app.
 - `cam-tract` composes the primitive ONNX graph, loads it as an optimized
   tract plan, feeds the frame and the chain's parameter tensors per frame,
   and decodes the display output.
-- **TODO - tract on the GPU (Vulkan via wgpu):** `tract-wgpu` exists
-  (0.23.11) and runs on a core WebGPU device (Vulkan on Android), but it
-  requires tract 0.23.11 while the tree is on 0.20.7. Plan: bump `cam-tract`
-  to 0.23.11, add `tract-wgpu` behind a `wgpu` feature (default), apply
-  `WgpuTransform` when `try_wgpu_context()` succeeds - uncovered ops stay on
-  the CPU inside the same plan - and fall back to the pure-CPU plan
-  otherwise. `SOFTISP_TRACT_CPU=1` forces CPU for A/B runs.
-  The 0.23 API mapping is prepared: `SimplePlan` loses its third parameter,
-  `model_for_read` yields `InferenceModel`, the runnable plan is
-  `Arc<SimplePlan>`, and tensor reads go through `tensor.view().as_slice()`.
+- tract is on 0.23.11 and `tract-wgpu` is behind the default `wgpu`
+  feature. `build()` applies `WgpuTransform` when `try_wgpu_context()`
+  succeeds - uncovered ops stay on the CPU inside the same plan - and keeps
+  the pure-CPU plan when there is no adapter or the transform fails.
+  `SOFTISP_TRACT_CPU=1` forces CPU for A/B runs.
+- 0.23 API notes: `SimplePlan` is two-parameter and lives in
+  `tract_core::internal`, `model_for_read` yields an `InferenceModel` that
+  needs `into_typed()`, the runnable plan is `Arc<SimplePlan>`, and tensor
+  reads go through `tensor.view().as_slice()`.
 
 ### 3. MNN engine
 - Landed: `libcam_mnn.so` exports `softisp_mnn_register`, which registers the

@@ -14,4 +14,13 @@ crate-type = ["rlib", "cdylib"]
 cam-isp = { path = "../cam-isp" }
 cam-types = { path = "../cam-types" }
 log = { workspace = true }
-tract-onnx = "0.20.7"
+tract-onnx = "0.23.11"
+# Naming `ModelTransform` for the wgpu transform's `transform_into`.
+tract-core = "0.23.11"
+# GPU backend (wgpu -> Vulkan on Android). Optional so a CPU-only build still
+# works where the wgpu stack cannot be built.
+tract-wgpu = { version = "0.23.11", optional = true }
+
+[features]
+default = ["wgpu"]
+wgpu = ["dep:tract-wgpu"]

@@ -18,6 +18,7 @@ use cam_isp::engine::{IspEngine, ProcessParams};
 use cam_isp::error::{IspError, IspResult};
 use cam_isp::pipeline::{GraphComposer, IspBlock, IspFrame};
 use cam_types::FrameFormat;
+use tract_core::internal::SimplePlan;
 use tract_onnx::prelude::*;
 
 /// Selection priority: above MNN (99) and the direct Vulkan engine (98/97),
@@ -26,7 +27,20 @@ use tract_onnx::prelude::*;
 pub const TRACT_PRIORITY: i32 = 110;
 
 /// The optimized, runnable tract plan.
-type Plan = SimplePlan<TypedFact, Box<dyn TypedOp>, TypedModel>;
+///
+/// Since tract 0.23 a runnable plan is handed out as an `Arc` and `run` takes
+/// `&Arc<Self>`, so the engine keeps the shared handle.
+type Plan = Arc<SimplePlan<TypedFact, Box<dyn TypedOp>>>;
+
+/// Where the plan's ops run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// Every op on the CPU.
+    Cpu,
+    /// Ops tract-wgpu covers run on the wgpu device (Vulkan on Android); the
+    /// rest stay on the CPU inside the same plan.
+    Wgpu,
+}
 
 /// How the host fills the frame input tensor.
 #[derive(Debug, Clone, Copy)]
@@ -131,7 +145,7 @@ impl TractEngine {
         put(
             &mut values,
             names::BAYER_PATTERN_ALIASES,
-            &(p.bayer_pattern as i32).to_le_bytes(),
+            &p.bayer_pattern.to_le_bytes(),
         );
         if let Some(ccm) = p.ccm_matrix {
             put(&mut values, names::ccm_matrix_aliases("ccm"), &f32s(&ccm));
@@ -230,9 +244,13 @@ impl IspEngine for TractEngine {
         drop(all);
 
         log::info!("tract: composed {} bytes of ONNX", model_bytes.len());
-        let plan: Plan = tract_onnx::onnx()
+        let model = tract_onnx::onnx()
             .model_for_read(&mut Cursor::new(&model_bytes))
-            .and_then(|model| model.into_optimized())
+            .and_then(|model| model.into_typed())
+            .map_err(|e| IspError::Onnx(format!("tract parse: {e:?}")))?;
+        let (model, backend) = apply_backend(model);
+        let plan: Plan = model
+            .into_optimized()
             .and_then(|model| model.into_runnable())
             .map_err(|e| IspError::Onnx(format!("tract load: {e:?}")))?;
 
@@ -267,7 +285,7 @@ impl IspEngine for TractEngine {
         }
 
         log::info!(
-            "tract: plan ready ({} inputs, {} outputs)",
+            "tract: plan ready on {backend:?} ({} inputs, {} outputs)",
             inputs.len(),
             plan.model().outputs.len()
         );
@@ -326,6 +344,42 @@ impl IspEngine for TractEngine {
     }
 }
 
+/// Translate the typed model to the GPU when a wgpu device is available.
+///
+/// `WgpuTransform` only translates the ops tract-wgpu covers; everything else
+/// stays a CPU op in the same plan. So the engine still runs on a host without
+/// a usable adapter, and `SOFTISP_TRACT_CPU=1` forces the pure-CPU plan for
+/// A/B comparisons.
+fn apply_backend(model: TypedModel) -> (TypedModel, Backend) {
+    #[cfg(feature = "wgpu")]
+    {
+        let forced_cpu = std::env::var("SOFTISP_TRACT_CPU")
+            .map(|value| value != "0")
+            .unwrap_or(false);
+        if !forced_cpu {
+            match tract_wgpu::try_wgpu_context() {
+                Err(error) => {
+                    log::warn!("tract: no wgpu device ({error}); running on the CPU");
+                }
+                Ok(_) => {
+                    use tract_core::transform::ModelTransform;
+                    // The transform consumes the model; keep the CPU plan as
+                    // the fallback when it fails halfway.
+                    match tract_wgpu::WgpuTransform.transform_into(model.clone()) {
+                        Ok(translated) => return (translated, Backend::Wgpu),
+                        Err(error) => {
+                            log::warn!(
+                                "tract: wgpu transform failed ({error:?}); running on the CPU"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (model, Backend::Cpu)
+}
+
 /// Map an ONNX element type to a tract datum type.
 fn datum_from_onnx(elem: i64) -> IspResult<DatumType> {
     Ok(match elem {
@@ -363,8 +417,10 @@ fn frame_tensor(layout: FrameLayout, datum: DatumType, p: &ProcessParams) -> Isp
     }
     let raw: Vec<u16> = p
         .buf
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
 
     let tensor = match (layout, datum) {
@@ -397,7 +453,7 @@ fn split_lanes(raw: &[u16], width: usize, height: usize) -> (Vec<i32>, Vec<i32>)
     let mut even = Vec::with_capacity(half * height);
     let mut odd = Vec::with_capacity(half * height);
     for row in raw.chunks_exact(width.max(1)).take(height) {
-        for pair in row.chunks_exact(2) {
+        for pair in row.as_chunks::<2>().0 {
             even.push(pair[0] as i32);
             odd.push(pair[1] as i32);
         }
@@ -453,24 +509,22 @@ fn frame_from_output(value: &TValue) -> IspResult<IspFrame> {
     let mut data = Vec::new();
     match tensor.datum_type() {
         DatumType::I32 => {
-            for v in tensor.as_slice::<i32>().map_err(|e| fail(&e))? {
+            for v in tensor.view().as_slice::<i32>().map_err(|e| fail(&e))? {
                 data.extend_from_slice(&v.to_le_bytes());
             }
         }
         DatumType::I16 => {
-            for v in tensor.as_slice::<i16>().map_err(|e| fail(&e))? {
+            for v in tensor.view().as_slice::<i16>().map_err(|e| fail(&e))? {
                 data.extend_from_slice(&v.to_le_bytes());
             }
         }
-        DatumType::U8 => data.extend_from_slice(tensor.as_slice::<u8>().map_err(|e| fail(&e))?),
+        DatumType::U8 => {
+            data.extend_from_slice(tensor.view().as_slice::<u8>().map_err(|e| fail(&e))?)
+        }
         DatumType::F32 => {
-            let values = tensor.as_slice::<f32>().map_err(|e| fail(&e))?;
+            let values = tensor.view().as_slice::<f32>().map_err(|e| fail(&e))?;
             let pixels = height * width;
-            let channels = if pixels == 0 {
-                0
-            } else {
-                values.len() / pixels
-            };
+            let channels = values.len().checked_div(pixels).unwrap_or(0);
             if channels == 3 || channels == 4 {
                 // Planar [C,H,W] -> interleaved BGRA, the presenter's layout.
                 for i in 0..pixels {

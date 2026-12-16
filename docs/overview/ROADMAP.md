@@ -1492,13 +1492,12 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   `setprop debug.softisp.engine <name>` picks `burn`, `tract`, `mnn`, `cpu`
   or `auto` (highest priority, the default). If the preferred engine cannot
   build the pipeline, the next engine by priority is tried.
-- **TODO — tract on the GPU (Vulkan via wgpu)**: `tract-wgpu` (0.23.11) runs
-  tract on a core WebGPU device (Vulkan on Android) but requires tract
-  0.23.11, while the tree is on 0.20.7. Plan: bump `cam-tract`, add
-  `tract-wgpu` behind a `wgpu` feature (default), apply `WgpuTransform` when
-  `try_wgpu_context()` succeeds (uncovered ops stay on the CPU in the same
-  plan), and fall back to the pure-CPU plan otherwise. `SOFTISP_TRACT_CPU=1`
-  forces CPU for A/B runs.
+- **Landed - tract on the GPU (Vulkan via wgpu)**: `cam-tract` is on tract
+  0.23.11 with `tract-wgpu` behind the default `wgpu` feature. `build()`
+  applies `WgpuTransform` when `try_wgpu_context()` succeeds (uncovered ops
+  stay on the CPU in the same plan) and keeps the pure-CPU plan when there is
+  no adapter or the transform fails. `SOFTISP_TRACT_CPU=1` forces CPU for
+  A/B runs.
 - **Verification**: unit tests, `-D warnings` clippy, a full aarch64 build;
   on device `shim-debug.sh reload` and a first frame per selected engine.
 
