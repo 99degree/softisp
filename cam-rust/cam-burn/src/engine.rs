@@ -22,7 +22,7 @@ use crate::pipeline::{BurnPipeline, PipelineStats};
 /// Higher than MNN's Vulkan backend (99) and the CPU engine (70): a build that
 /// opts into Burn wants the Burn path to be the one auto-selection returns.
 /// Registration stays feature-gated, so MNN-only builds are unaffected.
-pub(crate) const BURN_PRIORITY: i32 = 100;
+pub(crate) const BURN_PRIORITY: i32 = 120;
 
 const RECTIFIER_STRIDE: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Flag::new(
     "SOFTISP_BURN_RECTIFIER_STRIDE",

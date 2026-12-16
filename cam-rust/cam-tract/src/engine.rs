@@ -20,10 +20,10 @@ use cam_isp::pipeline::{GraphComposer, IspBlock, IspFrame};
 use cam_types::FrameFormat;
 use tract_onnx::prelude::*;
 
-/// Selection priority: below Burn (100) and MNN (99), above the CPU engine
-/// (70), so `auto` prefers it over the plain CPU chain but never over a GPU
-/// backend. `SOFTISP_ENGINE=tract` selects it explicitly regardless.
-pub const TRACT_PRIORITY: i32 = 80;
+/// Selection priority: above MNN (99) and the direct Vulkan engine (98/97),
+/// just below Burn (120), so `auto` prefers the Rust engines over the native
+/// ones. `SOFTISP_ENGINE=tract` selects it explicitly regardless.
+pub const TRACT_PRIORITY: i32 = 110;
 
 /// The optimized, runnable tract plan.
 type Plan = SimplePlan<TypedFact, Box<dyn TypedOp>, TypedModel>;
