@@ -6,7 +6,7 @@ description = "Stable Rust IPA API for camera image processing"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-cam-isp = { path = "../cam-isp", features = ["mnn", "rectifier"] }
+cam-isp = { path = "../cam-isp", features = ["rectifier"] }
 cam-types = { path = "../cam-types" }
 cam-core = { path = "../cam-core" }
 thiserror = { workspace = true }

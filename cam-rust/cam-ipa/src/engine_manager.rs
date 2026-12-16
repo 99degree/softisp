@@ -1,10 +1,9 @@
-//! Engine manager wrapping MnnEngine/DualGpuEngine
+//! Engine manager wrapping the selected IspEngine
 
 use crate::{EngineBackend, IpaConfig, IpaError, IpaResult};
 use cam_isp::{
     controller::IspController,
     engine::{BackendCapabilities, IspEngine, ProcessParams},
-    mnnengine::{MnnBackend, MnnEngine},
     pipeline::IspBlock,
     profile::PipelineProfile,
 };
@@ -20,32 +19,27 @@ pub struct EngineManager {
 }
 
 impl EngineManager {
-    /// Create a new engine manager
+    /// Create a new engine manager, selecting the engine from the registry.
     pub fn new(config: IpaConfig) -> IpaResult<Self> {
-        let backend = match config.backend {
-            EngineBackend::MnnVulkan => MnnBackend::Vulkan,
-            EngineBackend::Cpu => {
-                return Err(IpaError::InvalidConfig(
-                    "CPU backend not yet implemented".into(),
-                ));
-            }
-            EngineBackend::OnnxRuntime => {
-                return Err(IpaError::InvalidConfig(
-                    "ONNX Runtime backend not yet implemented".into(),
-                ));
-            }
+        let requested = match config.backend {
+            EngineBackend::MnnVulkan => "mnn",
+            EngineBackend::Cpu => "cpu",
+            EngineBackend::OnnxRuntime => "tract",
         };
-
-        let mut engine = MnnEngine::new(backend);
+        let mut engine = cam_isp::engine::select_engine_by_name(requested)
+            .or_else(cam_isp::engine::select_engine)
+            .ok_or_else(|| {
+                IpaError::InvalidConfig(format!("no ISP engine available for {requested}"))
+            })?;
 
         // Share controller with engine
         let controller = Arc::new(Mutex::new(IspController::new()));
-        engine.controller = controller.clone();
+        engine.share_controller(&controller);
 
         let profile = config.profile;
 
         Ok(Self {
-            engine: Box::new(engine),
+            engine,
             config,
             controller,
             is_built: false,

@@ -28,7 +28,13 @@ use worker::*;
 #[cfg(feature = "direct_vulkan")]
 use cam_isp::direct_vulkan::DirectVulkanEngine;
 use cam_isp::engine::{IspEngine, PrepareParams};
+#[cfg(feature = "mnn")]
 use cam_isp::mnnengine::{MnnEngine, PreparedFrame};
+
+/// Without the MNN feature the engine only exists in `libcam_mnn.so`, so the
+/// in-core prepared-frame bookkeeping stays but never holds anything.
+#[cfg(not(feature = "mnn"))]
+pub(super) type PreparedFrame<'a> = std::marker::PhantomData<&'a ()>;
 
 use crate::ahb_input::AhbInputSlot;
 use crate::ahb_output::{self, AhbOutputSlot, AhbView};

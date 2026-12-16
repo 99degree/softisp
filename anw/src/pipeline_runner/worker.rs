@@ -278,7 +278,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         config,
         tx,
     } = shared;
+    #[cfg(feature = "mnn")]
     let mnn = engine.as_any().downcast_ref::<MnnEngine>();
+    // The MNN engine is a trait object from libcam_mnn.so when the feature is
+    // off; its concrete type cannot be downcast across the library boundary.
+    #[cfg(not(feature = "mnn"))]
+    let mnn = None::<&()>;
     // The GPU-facing capability of the engine, if it has one. Reached through
     // the trait: a downcast compares TypeIds and cannot cross a shared-library
     // boundary, where the engine's type is compiled a second time.
@@ -447,6 +452,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // The controller already holds the values this frame will consume, so
         // no sensor pixels are needed for the tensor uploads or session resize.
         if state.prepared.is_none() {
+            #[cfg(feature = "mnn")]
             if let (Some(mnn), Some((w, h))) = (mnn, state.geometry) {
                 let mut prepare_params = config.params(w, h, &[], 0);
                 if let Some(slot) = state.input_ahb_slot.as_ref().filter(|s| s.matches(w, h)) {
@@ -926,6 +932,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
 
             stage_ns = stage_t0.elapsed().as_nanos() as u64;
             let expected = PrepareParams::from(&params);
+            #[cfg(feature = "mnn")]
             let staged_result = match (mnn, state.prepared.take()) {
                 (Some(mnn), Some(prep)) if prep.prepare_params() == expected => {
                     Some(mnn.run_prepared(prep, &params))
@@ -934,7 +941,14 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 (Some(mnn), None) => Some(mnn.process_staged(&params)),
                 (None, _) => None,
             };
+            #[cfg(not(feature = "mnn"))]
+            let staged_result = {
+                let _ = (mnn, &expected);
+                state.prepared = None;
+                None::<std::convert::Infallible>
+            };
             match staged_result {
+                #[cfg(feature = "mnn")]
                 Some(Ok((out, pending))) => {
                     let kind = if config.float_output() {
                         FrameKind::PlanarRgbF32
@@ -988,6 +1002,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     }
                     continue;
                 }
+                #[cfg(feature = "mnn")]
                 Some(Err(e)) => {
                     if let Some(slot) = state.ahb_slot.as_ref() {
                         slot.mark_free();

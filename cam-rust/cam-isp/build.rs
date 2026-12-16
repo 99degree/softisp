@@ -422,7 +422,14 @@ fn link_mnn() {
     // Reuse a prebuilt wrapper when the MNN source headers are unavailable.
     // The wrapper is just FFI glue, so a stale copy still type-checks the Rust
     // side; it must never be used to produce a shipped library.
-    let prebuilt_wrapper = std::env::var_os("MNN_PREBUILT_WRAPPER").map(PathBuf::from);
+    let prebuilt_wrapper = std::env::var_os("MNN_PREBUILT_WRAPPER")
+        .map(PathBuf::from)
+        .or_else(|| {
+            // No MNN checkout: fall back to the wrapper archived by the last
+            // MNN build, if there is one.
+            let archived = abi_dir.join("libmnn_wrapper.a");
+            (!mnn_include.exists() && archived.exists()).then_some(archived)
+        });
     if let Some(prebuilt) = prebuilt_wrapper {
         println!("cargo:rerun-if-env-changed=MNN_PREBUILT_WRAPPER");
         println!(
