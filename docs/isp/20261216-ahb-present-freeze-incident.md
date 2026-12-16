@@ -93,6 +93,29 @@ is not the fault:
 So the AHB lock works; the black-frame warning is a stats artifact while the
 GPU window owns the buffer.
 
+### 3.1 Does the lock cause the re-present to fail?
+
+No evidence for it, and the framework semantics point elsewhere:
+
+- `AHardwareBuffer_lock` is only a CPU mapping. The BufferQueue tracks a
+  buffer by its slot state (FREE / QUEUED / ACQUIRED / SHARED), which the CPU
+  mapping does not change. A held lock cannot make `setBuffer` reject a
+  buffer.
+- The freeze is the single-buffer deadlock: after the first present the
+  compositor keeps the buffer latched for display and does not release it
+  while it is the current frame. Queueing the same slot again is rejected
+  (the transaction API reports nothing), so the screen stays on frame 1 even
+  though the GPU keeps rewriting that memory - the compositor has no damage
+  and does not re-composite.
+- The reverse experiment already ran: the wgpu surface path, which pulls
+  buffers from the `ANativeWindow`'s BufferQueue (rotation across several
+  slots), shows a live preview. The only difference that matters is rotation,
+  not locking.
+
+The AHB path can be made live by rotating at least two output buffers per
+worker (or using the buffer-release callback); that is the experiment that
+would settle it on-device.
+
 ## 4. Verification
 
 - Host: the `cam-burn` wgpu test passes with the WGSL compiler; the SPIR-V path
