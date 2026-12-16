@@ -52,7 +52,24 @@ touch /sdcard/download/softisp-input-ahb-off
 | `output_ahb_off` | `SOFTISP_OUTPUT_AHB_OFF` | `debug.softisp.output_ahb_off` | `softisp-output-ahb-off` |
 | `ahb_cpu_heap` | `SOFTISP_AHB_CPU_HEAP` | `debug.softisp.ahb_cpu_heap` | `softisp-ahb-cpu-heap` |
 | `raw_ahb_skip_cpu` | `SOFTISP_RAW_AHB_SKIP_CPU` | `debug.softisp.raw_ahb_skip_cpu` | `softisp-raw-ahb-skip-cpu` |
+| `burn_warm_up` | `SOFTISP_BURN_WARM_UP` | `debug.softisp.burn_warm_up` | `softisp-burn-warm-up` |
+| `engine` | `SOFTISP_ENGINE` | `debug.softisp.engine` | — |
 | `verbose` | `SOFTISP_VERBOSE` | `debug.softisp.verbose` | `softisp-verbose` |
+
+### Choosing the ISP engine
+
+`engine` takes a name instead of on/off: `burn`, `tract`, `mnn`, `cpu`,
+`vulkan`, or `auto` (the default, highest priority first). Every engine
+library staged by the shim is registered at startup, so one core image can run
+any backend the device has:
+
+```bash
+adb shell setprop debug.softisp.engine tract   # or: SOFTISP_ENGINE=tract
+```
+
+If the preferred engine cannot build the pipeline, the next engine by
+priority is tried. The startup log names the choice
+(`ISP engine: <backend>`) and the candidates it fell back through.
 
 ## Engine flags
 

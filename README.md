@@ -14,9 +14,9 @@ or the tract ONNX interpreter) or on the GPU (MNN Vulkan, or Burn over
 wgpu/Vulkan). Per-frame parameters (gain, saturation, sharpen,
 gamma, CCM weights, tone curve, warp grid, …) are feedable at runtime.
 
-Inference engines are loaded from their own shared objects at startup
-(`libcam_burn.so`, `libcam_tract.so`), so an engine can be rebuilt or replaced
-without relinking the camera core. See
+Each inference engine is loaded from its own shared object at startup and
+selected at runtime (`SOFTISP_ENGINE`, or `setprop debug.softisp.engine`), so an
+engine can be rebuilt or replaced without relinking the camera core. See
 [`docs/architecture/DYNAMIC_ENGINE_ABI.md`](docs/architecture/DYNAMIC_ENGINE_ABI.md).
 
 > **Note on ONNX usage:** The ONNX graph is an *optimization/dispatch pattern*,
@@ -349,6 +349,9 @@ supersede them.
 | `cam-isp` | ISP engine: CpuEngine, MnnEngine, OnnxEngine, 52 blocks, controllers, deshake, HAL integration |
 | `cam-burn` | Burn-based engine (`libcam_burn.so`): executes the ISP graph with Burn/wgpu |
 | `cam-tract` | tract-based engine (`libcam_tract.so`): runs the composed ONNX graph with tract |
+| `cam-mnn` | MNN-based engine (`libcam_mnn.so`): the Vulkan `isp.*` path |
+| `cam-cpu` | Pure-Rust CPU engine (`libcam_cpu.so`): the always-available fallback |
+| `cam-vulkan` | Direct Vulkan engine (`libcam_vulkan.so`): compute shaders over AHB buffers |
 | `cam-hal` | Hardware abstraction: `ICameraAdapter` trait, buffer management |
 | `cam-hal-linux` | V4L2 adapter via `rscam` |
 | `cam-hal-android` | Android Camera2 HAL3 (camera3.h FFI, AHardwareBuffer) |

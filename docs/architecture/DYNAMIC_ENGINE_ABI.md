@@ -1,26 +1,44 @@
-# Dynamic engine ABI - plan
+# Dynamic engine ABI
 
-Goal: every ISP engine (Burn, Tract/ONNX, MNN, direct Vulkan, CPU) can be
-built as a standalone shared object and loaded at runtime, so an engine
-rebuild never relinks the core and an engine can be swapped on the device
-without rebuilding the app.
+Goal: every ISP engine (Burn, Tract/ONNX, MNN, direct Vulkan, CPU) is built as
+a standalone shared object and loaded at runtime, so an engine rebuild never
+relinks the core and an engine can be swapped on the device without rebuilding
+the app.
 
 ## Current state
 
 - ABI types: `cam-types::dynamic` (`EngineBox`, `EngineHost`,
   `EngineFactory`, `RegisterEngine`, `RegisterEngines`). Plain repr-C data
   only.
+- Each engine library does its own native pre-initialisation before it
+  publishes factories: MNN registers its Vulkan runtime
+  (`ensure_mnn_vulkan_registered`) in `softisp_mnn_register`, because the
+  runtime lives in the preloaded `libMNN_Vulkan.so` and is shared. Burn and
+  tract create their device/plan lazily when an engine is built.
 - Burn: `cam-burn` builds `rlib` + `cdylib`, exports
-  `softisp_burn_register(host)` (`cam-burn/src/ffi.rs`); `anw` loads
-  `libcam_burn.so` by name (`anw/src/engine_loader.rs`), staged and preloaded
-  by the shim like the core itself. Default feature: `burn-dynamic`.
+  `softisp_burn_register(host)` (`cam-burn/src/ffi.rs`).
 - Tract: `cam-tract` builds `rlib` + `cdylib`, exports
-  `softisp_tract_register(host)` (`cam-tract/src/ffi.rs`); the same loader
-  resolves `libcam_tract.so`. CPU only for now (see the wgpu TODO below).
-- Engine-specific calls no longer downcast: `IspEngine` has object-safe
+  `softisp_tract_register(host)` (`cam-tract/src/ffi.rs`). CPU only for now
+  (see the wgpu TODO below).
+- MNN: `cam-mnn` builds `rlib` + `cdylib`, exports `softisp_mnn_register(host)`
+  (`cam-mnn/src/ffi.rs`), registering `mnn_vulkan_a` and `mnn_vulkan_b`.
+- CPU: `cam-cpu` exports `softisp_cpu_register(host)` (`cam-cpu/src/ffi.rs`),
+  registering `CPU`.
+- Direct Vulkan: `cam-vulkan` exports `softisp_vulkan_register(host)`
+  (`cam-vulkan/src/ffi.rs`), registering `direct_vulkan_a` / `direct_vulkan_b`.
+- `anw/src/engine_loader.rs` `dlopen`s the list
+  (`libcam_burn.so`, `libcam_tract.so`, `libcam_mnn.so`, `libcam_cpu.so`,
+  `libcam_vulkan.so`) by name - the shim stages them (memfd) and preloads them
+  like the core itself - and rebuilds each registered factory's trait object
+  from its raw parts. A same-named registration replaces the linked factory,
+  so a loaded library is authoritative.
+- Selection is at runtime: `SOFTISP_ENGINE` (env) or
+  `setprop debug.softisp.engine <name>` picks `burn`, `tract`, `mnn`, `cpu` or
+  `auto` (default: highest priority). If the preferred engine cannot build the
+  pipeline, `Preview` falls through the remaining engines in priority order.
+- Per-frame/engine geometry no longer downcasts: `IspEngine` has object-safe
   configuration hooks and `as_gpu()` -> `GpuEngine` with repr-C
   `GpuHandles`/`GpuBuffer`/`GpuDisplay` (`cam-isp/src/engine.rs`).
-- ONNX: `OnnxEngine` is ORT-backed; `tract-onnx` is now used by `cam-tract`.
 
 ## Rules of the boundary
 
@@ -46,40 +64,41 @@ without rebuilding the app.
 - Add panic guards in the host callback and in the library entry point.
 
 ### 2. Tract engine
-- New `TractEngine` crate `cam-tract` over `tract_onnx`: it composes the
-  primitive ONNX graph, loads it as an optimized tract plan, feeds the frame
-  and the chain's parameter tensors per frame, and decodes the display output.
-- `crate-type = ["rlib", "cdylib"]`, export `softisp_tract_register(host)`;
-  the loader resolves it as `libcam_tract.so`.
-- Unit tests with the mock rectifier model, hermetic on CPU.
-- **TODO - tract on the GPU (wgpu):** tract has no wgpu backend (its GPU
-  support is CUDA and Apple Metal), so the engine runs on the CPU today. The
-  options, in order of cost:
-  1. Split the graph: run the tract plan for the ops it handles well and
-     hand the heavy convolutions to a Burn/wgpu subgraph.
-  2. Add a wgpu execution backend to tract (large, upstream-scale).
-  3. Keep tract as the CPU reference engine and use Burn for the GPU path.
-  Until one lands, `tract` is selected explicitly and Burn stays the
-  default GPU engine.
+- `cam-tract` composes the primitive ONNX graph, loads it as an optimized
+  tract plan, feeds the frame and the chain's parameter tensors per frame,
+  and decodes the display output.
+- **TODO - tract on the GPU (Vulkan via wgpu):** `tract-wgpu` exists
+  (0.23.11) and runs on a core WebGPU device (Vulkan on Android), but it
+  requires tract 0.23.11 while the tree is on 0.20.7. Plan: bump `cam-tract`
+  to 0.23.11, add `tract-wgpu` behind a `wgpu` feature (default), apply
+  `WgpuTransform` when `try_wgpu_context()` succeeds - uncovered ops stay on
+  the CPU inside the same plan - and fall back to the pure-CPU plan
+  otherwise. `SOFTISP_TRACT_CPU=1` forces CPU for A/B runs.
+  The 0.23 API mapping is prepared: `SimplePlan` loses its third parameter,
+  `model_for_read` yields `InferenceModel`, the runnable plan is
+  `Arc<SimplePlan>`, and tensor reads go through `tensor.view().as_slice()`.
 
 ### 3. MNN engine
-- `MnnEngine` already talks to `libMNN*.so`; wrap it in a `libmnn_isp.so`
-  exporting `softisp_mnn_register`. The MNN runtime libs stay the shim's
-  business (vulkan loader, libc++, retuned RUNPATH).
+- Landed: `libcam_mnn.so` exports `softisp_mnn_register`, which registers the
+  Vulkan backend with the runtime and publishes `mnn_vulkan_a` /
+  `mnn_vulkan_b`. The MNN runtime libs stay the shim's business (vulkan
+  loader, libc++, retuned RUNPATH).
 
 ### 4. Direct Vulkan / CPU
-- `DirectVulkanEngine` and `CpuEngine` get the same registration entry
-  points; the CPU one is the always-available fallback and can stay linked
-  into the core.
+- Landed: `libcam_cpu.so` and `libcam_vulkan.so` export the same registration
+  entry points. The CPU engine is still registered by `cam_isp::init()` for
+  consumers that do not load libraries (CLI, tests); in the app the loaded
+  library replaces that factory by name.
 
 ### 5. Host loader (`anw`)
-- Generalize `burn_loader` to `engine_loader`: iterate a configured list
-  (`SOFTISP_ENGINE_LIBS`, default `libcam_burn.so libtract.so libmnn_isp.so`),
-  `dlopen` by name, register, log the outcome per library. A missing library
-  is a warning, not a failure.
+- Landed: `engine_loader` iterates the engine library list, registers each,
+  and logs the outcome per library. A missing library is a warning, not a
+  failure. `candidate_names()` returns the requested engine first, then the
+  rest by priority, so a failed build falls through.
 
 ### 6. Packaging / deploy
-- Shim `RUNTIME_DEPENDENCIES`: add the engine libraries.
+- Shim `RUNTIME_DEPENDENCIES` lists the engine libraries; they are optional,
+  so a missing one does not abort startup.
 - `build-test-libs.sh`, `build-apk.sh`: build each engine cdylib.
 - `push-test-libs.sh`: push them; `shim-debug.sh verify` covers their md5s.
 
@@ -87,7 +106,7 @@ without rebuilding the app.
 - Per engine: unit tests, `-D warnings` clippy, a full aarch64 build.
 - On device: `shim-debug.sh cycle`; check the log for the registration line
   of each engine and a clean first frame on each selected engine
-  (`SOFTISP_ENGINE` / build-time default).
+  (`SOFTISP_ENGINE`).
 
 ## Risks
 
@@ -101,3 +120,6 @@ without rebuilding the app.
   host or explicitly shared.
 - The trait object's vtable must match exactly: never add methods to
   `IspEngine`/`GpuEngine` without rebuilding every engine library.
+- Engine fallback rebuilds the block chain per attempt: a failed engine may
+  have already created global runtime state (wgpu device, MNN session), so
+  fallback covers build failures, not a corrupted runtime.
