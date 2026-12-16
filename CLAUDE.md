@@ -22,7 +22,7 @@ Cargo workspace root is the repo root — run `cargo` there, never from `cam-rus
 
 ## MNN repo relationship
 - MNN source is a separate local checkout, optionally linked at `third_party/MNN`; build scripts fall back to `MNN_DIR` or `$HOME/MNN`.
-- SoftISP consumes prebuilt MNN libs: `libMNN.so`, `libMNN_Vulkan.so`, `libMNN_Express.so`, `libMNNConvertDeps.so`, `libsoftisp_cpp_shared.so`, plus the project Vulkan loader `libsoftisp_vulkan.so` (built by `anw/build.rs`; the platform loader's name `libvulkan.so` is never shipped).
+- SoftISP consumes prebuilt MNN libs: `libMNN.so`, `libMNN_Vulkan.so`, `libMNN_Express.so`, `libMNNConvertDeps.so`, plus the project Vulkan loader `libsoftisp_vulkan.so` (built by `anw/build.rs`; the platform loader's name `libvulkan.so` is never shipped).
 - MNN C++ FFI wrapper lives in `cam-rust/cam-isp/mnn_sys/` (`mnn_wrapper.cpp/h`), compiled against `libMNN.so`/`libMNN_Vulkan.so`.
 - Three-stage isolation: build ONNX in memory → convert ONNX→MNN in process (temp files unlinked) → infer from a memory buffer. Do not link `MNNConvertDeps` into the inference path.
 

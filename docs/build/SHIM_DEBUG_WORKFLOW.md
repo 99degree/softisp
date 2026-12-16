@@ -89,13 +89,11 @@ reloads the app:
 ./build-test-libs.sh --core-only && ./push-test-libs.sh && ./shim-debug.sh reload
 ```
 
-A plain `cargo build` writes `target/debug/libsoftisp.so` and links
-`libc++_shared.so`; it is the wrong binary and `push-test-libs.sh` rejects it.
-The shim still needs a plain `libc++_shared.so`, which it preloads before the
-MNN libs. `scripts/build_mnn_libs.sh` only stages the renamed
-`libsoftisp_cpp_shared.so`, so `push-test-libs.sh` obtains plain `libc++_shared.so`
-from Termux (falling back to an existing MNN-dir copy) and patches its SONAME
-if needed.
+`.cargo/config.toml` pins the target, so every `cargo build` writes the same
+`target/aarch64-linux-android/debug/` tree; the core links plain
+`libc++_shared.so`. The shim preloads that library before the MNN libs.
+`push-test-libs.sh` obtains it from Termux (falling back to an existing
+MNN-dir copy) and patches its SONAME if needed.
 
 ---
 
@@ -352,7 +350,7 @@ swap the Vulkan `.so` files without repacking the APK.
 Look for these `INFO`/`WARN` lines from `cam_isp::mnnengine`:
 
 ```
-libs visible in $ORIGIN: libMNN.so, libMNNConvertDeps.so, libMNN_Express.so, libMNN_Vulkan.so, libsoftisp.so, libsoftisp_cpp_shared.so, libsoftisp_vulkan.so
+libs visible in $ORIGIN: libMNN.so, libMNNConvertDeps.so, libMNN_Express.so, libMNN_Vulkan.so, libsoftisp.so, libsoftisp_vulkan.so
 MNN build backend=mnn_vulkan
 MNN engine loaded (22768 bytes, backend=Vulkan, 4 sessions, 36 extra inputs)
 ```

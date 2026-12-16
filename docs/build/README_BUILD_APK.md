@@ -29,8 +29,7 @@ cd /data/data/com.termux/files/home/softisp
 ls -l cam-rust/lib/aarch64-v8a/libMNN.so \
      cam-rust/lib/aarch64-v8a/libMNN_Vulkan.so \
      cam-rust/lib/aarch64-v8a/libMNN_Express.so \
-     cam-rust/lib/aarch64-v8a/libMNNConvertDeps.so \
-     cam-rust/lib/aarch64-v8a/libsoftisp_cpp_shared.so
+     cam-rust/lib/aarch64-v8a/libMNNConvertDeps.so
 ```
 
 `scripts/build_mnn_libs.sh` runs `build_vulkan_android.sh` inside `~/MNN`, then
