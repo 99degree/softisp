@@ -69,8 +69,6 @@ burn-wgpu = ["burn", "cam-burn?/wgpu"]
 # not linked as well.
 burn-dynamic = ["burn-wgpu"]
 
-# Select the tract engine (loaded from libcam_tract.so) as the ISP backend.
-tract = []
 
 # ── APK packaging (cargo-apk2) ───────────────────────────────────────────
 

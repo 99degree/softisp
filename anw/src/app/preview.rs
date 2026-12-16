@@ -24,21 +24,203 @@ pub(super) struct Preview {
     /// lifetime; falls back to `WindowTarget::present()` if it fails to open.
     pub(super) ahb_display: Option<AhbDisplay>,
 }
+
+/// What a build attempt needs to know about the camera and the window.
+struct BuildContext {
+    has_raw: bool,
+    pipeline_width: u32,
+    pipeline_height: u32,
+    target_width: u32,
+    target_height: u32,
+    bayer_pattern: i32,
+    rotate_mode: i32,
+}
+
+impl Preview {
+    /// Build the two ping-pong engines for `engine_name`.
+    ///
+    /// Returns the pair and the profile they were built from. An error means
+    /// this engine cannot run the pipeline, so the caller tries the next one.
+    fn build_engines(
+        engine_name: &str,
+        ctx: &BuildContext,
+    ) -> Result<(Box<dyn IspEngine>, Box<dyn IspEngine>, PipelineProfile), String> {
+        let mut engine: Box<dyn IspEngine> = select_engine_by_name(engine_name)
+            .or_else(cam_isp::engine::select_engine)
+            .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
+        log::info!("ISP engine: {}", engine.backend_name());
+
+        // Determine profile based on camera capabilities
+        let tract = engine.backend_name().starts_with("tract");
+        let mut profile = if !ctx.has_raw {
+            log::info!("Camera only supports YUV, using YUV input pipeline");
+            PipelineProfile::YUV
+        } else if tract {
+            // tract executes the composed graph as written, so the chain must
+            // be the primitive one: the MNN profiles emit `isp.*` custom ops
+            // that only MNN can run.
+            log::info!("tract engine: RAW Bayer pipeline as ONNX primitives");
+            PipelineProfile::MED
+        } else {
+            log::info!("Camera supports RAW16, using RAW Bayer pipeline (fused isp.* opset)");
+            PipelineProfile::FUSED
+        };
+        if tract {
+            // Float graph input: the head widens RAW16 to FLOAT32, the
+            // simplest boundary for a CPU interpreter.
+            profile.force_input16 = true;
+        }
+        profile.rotate_mode = ctx.rotate_mode;
+
+        // The session used for the capability probe is the one we capture from.
+        // Opening a second session would fail — a camera device allows a
+        // single active client — and the failure was silently discarded, which
+        // left the preview with no frame source at all.
+
+        // Shrink the RGB tail (tone, EE, bilateral, sharpen, display) after
+        // CCM. The display tensor dominates GPU memory: at 5 Mpx it is 77 MB
+        // (fp32) or 38 MB (fp16) per session, and the whole cosmetic chain runs
+        // on it. Downscaling here keeps demosaic full resolution — Bayer is a
+        // quarter the elements — while making everything downstream cheaper.
+        // Expressed in *RGB* coordinates: demosaic halves both edges, so the
+        // frame entering the tail is already half the sensor's size.
+        //
+        // The cap is display-fitting by default: the surface aspect-fits the
+        // frame into the window, so anything above that fit is invisible. An
+        // explicit `WxH` override (env or marker file) exercises a geometry on
+        // device without a rebuild.
+        let tail_w = (ctx.pipeline_width / 2).max(2);
+        let tail_h = (ctx.pipeline_height / 2).max(2);
+        // The Burn engine runs a committed fixed-shape model per profile, so
+        // its chain must match the canonical one exactly - an extra downscale
+        // stage makes `detect_kind` reject it. Burn scales at presentation.
+        let tail_downscale_supported = !engine.backend_name().starts_with("burn");
+        profile.post_ccm_downscale = if !TAIL_DOWNSCALE_ENABLED || !tail_downscale_supported {
+            (0, 0)
+        } else if let Some((ow, oh)) = tail_downscale_override() {
+            if ow < tail_w || oh < tail_h {
+                log::info!("post-CCM downscale override: {tail_w}x{tail_h} -> {ow}x{oh}");
+                (ow, oh)
+            } else {
+                log::warn!(
+                    "tail-downscale override {ow}x{oh} is not smaller than {tail_w}x{tail_h}"
+                );
+                (0, 0)
+            }
+        } else {
+            let edge_cap = display_fitted_edge(
+                tail_w,
+                tail_h,
+                (ctx.target_width, ctx.target_height),
+                ctx.rotate_mode,
+            )
+            .map_or(TAIL_MAX_EDGE, |edge| edge.min(TAIL_MAX_EDGE));
+            post_ccm_downscale(tail_w, tail_h, edge_cap)
+        };
+        if profile.post_ccm_downscale != (0, 0) {
+            log::info!(
+                "post-CCM downscale: {}x{} -> {}x{}",
+                ctx.pipeline_width,
+                ctx.pipeline_height,
+                profile.post_ccm_downscale.0,
+                profile.post_ccm_downscale.1
+            );
+        }
+
+        // The *graph* must be built for the same output format the engine is
+        // told to expect. `profile.output_format` decides whether DisplayBlock
+        // emits a Conv(1x1) permutation or the convolution-free Pow+Clip path;
+        // `params.output_format` decides how the engine decodes what comes back.
+        // Letting the two disagree is silent: the graph emits `[1,4,H,W]`
+        // B,G,R,A planes in 0..255, the engine decodes them as `[1,3,H,W]` f32
+        // in 0..1, and every pixel lands 8x too large in the wrong channel.
+        profile.output_format = crate::pipeline::OUTPUT_FORMAT;
+
+        // Build the pipeline blocks once, then build two engines with identical chains
+        // for dual-GPU ping-pong (engine A / engine B).
+        let mut blocks =
+            profile.build_blocks(ctx.pipeline_width, ctx.pipeline_height, ctx.bayer_pattern);
+        if blocks.is_empty() {
+            return Err(format!("profile {} produced no blocks", profile.label));
+        }
+        let head_a = blocks.remove(0);
+        let aux_a = profile.build_aux_blocks(ctx.pipeline_height as i64, ctx.pipeline_width as i64);
+        blocks.extend(aux_a);
+
+        // Build a second identical set of blocks for the second engine.
+        let mut blocks_b =
+            profile.build_blocks(ctx.pipeline_width, ctx.pipeline_height, ctx.bayer_pattern);
+        if blocks_b.is_empty() {
+            return Err(format!(
+                "profile {} produced no blocks (second set)",
+                profile.label
+            ));
+        }
+        let head_b = blocks_b.remove(0);
+        let aux_b = profile.build_aux_blocks(ctx.pipeline_height as i64, ctx.pipeline_width as i64);
+        blocks_b.extend(aux_b);
+
+        // One 3A controller for both workers. Engine A measures stats and
+        // advances it; engine B skips the GPU->host readback and consumes the
+        // same tuned AWB/CCM/tone state on the next frame.
+        let shared_controller = Arc::new(Mutex::new(IspController::new()));
+
+        // Tell the engine whether the chain divides by `sensor_max` up front.
+        // With `normalize_at_display` there is no NormalizeBlock, so the graph
+        // stays in raw sensor counts and the engine scales the display weights
+        // and the clamp bounds itself.
+        engine.set_normalizes_at_input(!profile.normalize_at_display);
+        engine.share_controller(&shared_controller);
+        engine.set_stats_enabled(true);
+
+        log_build_resources("engine A build start");
+        engine
+            .build(head_a, blocks, None, 21)
+            .map_err(|e| format!("engine.build failed: {e}"))?;
+        log_build_resources("engine A build done");
+        // Compile the Burn graph's kernels now, during engine build, instead of
+        // stalling the first camera frame. Opt-in: it trades startup latency
+        // for a smooth first preview.
+        if crate::runtime_config::BURN_WARM_UP.enabled() {
+            engine.warm_up(ctx.pipeline_width, ctx.pipeline_height);
+        }
+        let engine_a = engine;
+
+        let mut engine_b: Box<dyn IspEngine> = select_engine_by_name(engine_name)
+            .or_else(cam_isp::engine::select_engine)
+            .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
+        engine_b.set_normalizes_at_input(!profile.normalize_at_display);
+        engine_b.share_controller(&shared_controller);
+        engine_b.set_stats_enabled(false);
+        log_build_resources("engine B build start");
+        engine_b
+            .build(head_b, blocks_b, None, 21)
+            .map_err(|e| format!("engine.build failed: {e}"))?;
+        log_build_resources("engine B build done");
+
+        Ok((engine_a, engine_b, profile))
+    }
+}
+
 impl Preview {
     /// Build an engine and its block chain for `target_width` pixels wide.
     ///
-    /// `engine_name` is passed straight to
-    /// [`cam_isp::engine::select_engine_by_name`], so `"cpu"`, `"mnn_vulkan"`
-    /// or `"auto"` all work; the choice is a build-time matter of whether the
-    /// `mnn` feature (and its bundled native runtime) is present.
+    /// `engine_name` is resolved at runtime against the registered engines
+    /// ([`cam_isp::engine::select_engine_by_name`]): `"burn"`, `"tract"`,
+    /// `"mnn"`, `"cpu"` or `"auto"`. If the preferred engine cannot build the
+    /// pipeline, the next one by priority is tried.
     pub(super) fn new(
         engine_name: &str,
         target_width: u32,
         target_height: u32,
     ) -> Result<Self, String> {
-        let mut engine: Box<dyn IspEngine> = select_engine_by_name(engine_name)
-            .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
-        log::info!("ISP engine: {}", engine.backend_name());
+        // Engine candidates, best first: the requested one, then every
+        // registered engine by priority. A high-priority engine that fails to
+        // build the pipeline falls through to the next.
+        let candidates = crate::engine_loader::candidate_names(engine_name);
+        if candidates.is_empty() {
+            return Err("no ISP engine registered".to_string());
+        }
 
         // Try to open a camera session to read sensor capabilities.
         // If the camera permission isn't granted yet (common on first launch),
@@ -100,32 +282,6 @@ impl Preview {
             }
         };
 
-        // Determine profile based on camera capabilities
-        let tract = engine.backend_name().starts_with("tract");
-        let mut profile = if !has_raw {
-            log::info!("Camera only supports YUV, using YUV input pipeline");
-            PipelineProfile::YUV
-        } else if tract {
-            // tract executes the composed graph as written, so the chain must
-            // be the primitive one: the MNN profiles emit `isp.*` custom ops
-            // that only MNN can run.
-            log::info!("tract engine: RAW Bayer pipeline as ONNX primitives");
-            PipelineProfile::MED
-        } else {
-            log::info!("Camera supports RAW16, using RAW Bayer pipeline (fused isp.* opset)");
-            PipelineProfile::FUSED
-        };
-        if tract {
-            // Float graph input: the head widens RAW16 to FLOAT32, the
-            // simplest boundary for a CPU interpreter.
-            profile.force_input16 = true;
-        }
-
-        // The session used for the capability probe is the one we capture from.
-        // Opening a second session would fail — a camera device allows a
-        // single active client — and the failure was silently discarded, which
-        // left the preview with no frame source at all.
-
         // Build the pipeline for the *camera sensor* dimensions, not the
         // window dimensions.  The engine must process frames exactly as the
         // camera produces them; WindowTarget::present() scales the output to
@@ -137,126 +293,39 @@ impl Preview {
         // in the device's native orientation. RotateBlock's 1/2/3 modes use
         // the same convention, so the metadata maps straight through.
         let rotate_mode = rotate_mode_from_sensor_orientation(sensor_orientation);
-        profile.rotate_mode = rotate_mode;
         log::info!(
             "sensor_orientation={}, pipeline rotate_mode={}",
             sensor_orientation,
             rotate_mode
         );
 
-        // Shrink the RGB tail (tone, EE, bilateral, sharpen, display) after
-        // CCM. The display tensor dominates GPU memory: at 5 Mpx it is 77 MB
-        // (fp32) or 38 MB (fp16) per session, and the whole cosmetic chain runs
-        // on it. Downscaling here keeps demosaic full resolution — Bayer is a
-        // quarter the elements — while making everything downstream cheaper.
-        // Expressed in *RGB* coordinates: demosaic halves both edges, so the
-        // frame entering the tail is already half the sensor's size.
-        //
-        // The cap is display-fitting by default: the surface aspect-fits the
-        // frame into the window, so anything above that fit is invisible. An
-        // explicit `WxH` override (env or marker file) exercises a geometry on
-        // device without a rebuild.
-        let tail_w = (pipeline_width / 2).max(2);
-        let tail_h = (pipeline_height / 2).max(2);
-        // The Burn engine runs a committed fixed-shape model per profile, so
-        // its chain must match the canonical one exactly - an extra downscale
-        // stage makes `detect_kind` reject it. Burn scales at presentation.
-        let tail_downscale_supported = !engine.backend_name().starts_with("burn");
-        profile.post_ccm_downscale = if !TAIL_DOWNSCALE_ENABLED || !tail_downscale_supported {
-            (0, 0)
-        } else if let Some((ow, oh)) = tail_downscale_override() {
-            if ow < tail_w || oh < tail_h {
-                log::info!("post-CCM downscale override: {tail_w}x{tail_h} -> {ow}x{oh}");
-                (ow, oh)
-            } else {
-                log::warn!(
-                    "tail-downscale override {ow}x{oh} is not smaller than {tail_w}x{tail_h}"
-                );
-                (0, 0)
-            }
-        } else {
-            let edge_cap =
-                display_fitted_edge(tail_w, tail_h, (target_width, target_height), rotate_mode)
-                    .map_or(TAIL_MAX_EDGE, |edge| edge.min(TAIL_MAX_EDGE));
-            post_ccm_downscale(tail_w, tail_h, edge_cap)
+        let context = BuildContext {
+            has_raw,
+            pipeline_width,
+            pipeline_height,
+            target_width,
+            target_height,
+            bayer_pattern,
+            rotate_mode,
         };
-        if profile.post_ccm_downscale != (0, 0) {
-            log::info!(
-                "post-CCM downscale: {}x{} -> {}x{}",
-                pipeline_width,
-                pipeline_height,
-                profile.post_ccm_downscale.0,
-                profile.post_ccm_downscale.1
-            );
+        let mut built = None;
+        for name in &candidates {
+            match Self::build_engines(name, &context) {
+                Ok(result) => {
+                    built = Some(result);
+                    break;
+                }
+                Err(error) => {
+                    log::warn!("engine '{name}' failed ({error}); trying the next one")
+                }
+            }
         }
-
-        // The *graph* must be built for the same output format the engine is
-        // told to expect. `profile.output_format` decides whether DisplayBlock
-        // emits a Conv(1x1) permutation or the convolution-free Pow+Clip path;
-        // `params.output_format` decides how the engine decodes what comes back.
-        // Letting the two disagree is silent: the graph emits `[1,4,H,W]`
-        // B,G,R,A planes in 0..255, the engine decodes them as `[1,3,H,W]` f32
-        // in 0..1, and every pixel lands 8x too large in the wrong channel.
-        profile.output_format = crate::pipeline::OUTPUT_FORMAT;
-
-        // Build the pipeline blocks once, then build two engines with identical chains
-        // for dual-GPU ping-pong (engine A / engine B).
-        let mut blocks = profile.build_blocks(pipeline_width, pipeline_height, bayer_pattern);
-        if blocks.is_empty() {
-            return Err(format!("profile {} produced no blocks", profile.label));
-        }
-        let head_a = blocks.remove(0);
-        let aux_a = profile.build_aux_blocks(pipeline_height as i64, pipeline_width as i64);
-        blocks.extend(aux_a);
-
-        // Build a second identical set of blocks for the second engine.
-        let mut blocks_b = profile.build_blocks(pipeline_width, pipeline_height, bayer_pattern);
-        if blocks_b.is_empty() {
+        let Some((engine_a, engine_b, profile)) = built else {
             return Err(format!(
-                "profile {} produced no blocks (second set)",
-                profile.label
+                "no ISP engine could build the pipeline (tried {})",
+                candidates.join(", ")
             ));
-        }
-        let head_b = blocks_b.remove(0);
-        let aux_b = profile.build_aux_blocks(pipeline_height as i64, pipeline_width as i64);
-        blocks_b.extend(aux_b);
-
-        // One 3A controller for both workers. Engine A measures stats and
-        // advances it; engine B skips the GPU->host readback and consumes the
-        // same tuned AWB/CCM/tone state on the next frame.
-        let shared_controller = Arc::new(Mutex::new(IspController::new()));
-
-        // Tell the engine whether the chain divides by `sensor_max` up front.
-        // With `normalize_at_display` there is no NormalizeBlock, so the graph
-        // stays in raw sensor counts and the engine scales the display weights
-        // and the clamp bounds itself.
-        engine.set_normalizes_at_input(!profile.normalize_at_display);
-        engine.share_controller(&shared_controller);
-        engine.set_stats_enabled(true);
-
-        log_build_resources("engine A build start");
-        engine
-            .build(head_a, blocks, None, 21)
-            .map_err(|e| format!("engine.build failed: {e}"))?;
-        log_build_resources("engine A build done");
-        // Compile the Burn graph's kernels now, during engine build, instead of
-        // stalling the first camera frame. Opt-in: it trades startup latency
-        // for a smooth first preview.
-        if crate::runtime_config::BURN_WARM_UP.enabled() {
-            engine.warm_up(pipeline_width, pipeline_height);
-        }
-        let engine_a = engine;
-
-        let mut engine_b: Box<dyn IspEngine> = select_engine_by_name(engine_name)
-            .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
-        engine_b.set_normalizes_at_input(!profile.normalize_at_display);
-        engine_b.share_controller(&shared_controller);
-        engine_b.set_stats_enabled(false);
-        log_build_resources("engine B build start");
-        engine_b
-            .build(head_b, blocks_b, None, 21)
-            .map_err(|e| format!("engine.build failed: {e}"))?;
-        log_build_resources("engine B build done");
+        };
 
         // One worker per engine: the two interpreters can enter `runSession`
         // concurrently, so camera capture and staging for frame N+1 overlap

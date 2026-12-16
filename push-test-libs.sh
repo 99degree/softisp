@@ -83,7 +83,7 @@ cp -f "$CORE" "$DEST/libsoftisp.so"
 # ── Push the engine libraries ──
 # The core loads them with dlopen (anw::engine_loader) instead of linking
 # them, so they are deployed beside the core and can be replaced on their own.
-for ENGINE in cam_burn cam_tract; do
+for ENGINE in cam_burn cam_tract cam_mnn cam_cpu cam_vulkan; do
     ENGINE_LIB="target/aarch64-linux-android/debug/lib$ENGINE.so"
     if [ -f "$ENGINE_LIB" ]; then
         cp -f "$ENGINE_LIB" "$DEST/lib$ENGINE.so"
@@ -163,7 +163,7 @@ mkdir -p .tmp/shim-debug
         esac
         printf '%s %s\n' "$name" "$(md5sum "$so" | cut -d' ' -f1)"
     done
-    for ENGINE in cam_burn cam_tract; do
+    for ENGINE in cam_burn cam_tract cam_mnn cam_cpu cam_vulkan; do
         ENGINE_LIB="target/aarch64-linux-android/debug/lib$ENGINE.so"
         [ -f "$ENGINE_LIB" ] && printf '%s %s\n' "lib$ENGINE.so" \
             "$(md5sum "$ENGINE_LIB" | cut -d' ' -f1)"

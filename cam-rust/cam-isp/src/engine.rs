@@ -573,7 +573,13 @@ impl EngineRegistry {
 
     /// Insert a factory, generating a unique key from ``-priority`` + tiebreaker.
     /// Iterating ``factories.values()`` yields highest-priority first.
+    ///
+    /// A factory with an existing name replaces it: a dynamically loaded
+    /// engine library registers after the core, and a name must resolve to
+    /// exactly one engine.
     fn insert(&mut self, factory: EngineFactory) {
+        self.factories
+            .retain(|_, existing| existing.name != factory.name);
         let key = -factory.priority * 10000 + self.next_id;
         self.next_id += 1;
         self.factories.insert(key, factory);
@@ -608,6 +614,17 @@ pub fn register_engine(factory: EngineFactory) {
         priority,
         registry.len()
     );
+}
+
+/// Every registered engine name, highest priority first.
+///
+/// A caller uses this to fall back to the next engine when the preferred one
+/// cannot build the pipeline.
+pub fn engine_names() -> Vec<&'static str> {
+    let registry = REGISTRY
+        .lock()
+        .expect("Engine registry mutex poisoned - previous thread panicked during init");
+    registry.all().map(|factory| factory.name).collect()
 }
 
 /// Unregister an engine factory by name.

@@ -30,6 +30,9 @@ use cam_types::dynamic::{EngineBox, EngineFactory, EngineHost, RegisterEngines};
 const ENGINE_LIBRARIES: &[(&str, &str)] = &[
     ("libcam_burn.so", "softisp_burn_register"),
     ("libcam_tract.so", "softisp_tract_register"),
+    ("libcam_mnn.so", "softisp_mnn_register"),
+    ("libcam_cpu.so", "softisp_cpu_register"),
+    ("libcam_vulkan.so", "softisp_vulkan_register"),
 ];
 
 /// A loaded engine library.
@@ -139,4 +142,27 @@ pub(crate) fn register() {
         }
         loaded
     });
+}
+
+/// Engine names to try, best first.
+///
+/// The requested engine comes first when it matches a registered one, then
+/// every other registered engine in priority order, so a high-priority engine
+/// that fails to build falls through to the next.
+pub(crate) fn candidate_names(requested: &str) -> Vec<String> {
+    let mut names: Vec<String> = cam_isp::engine::engine_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if requested != "auto" {
+        let lower = requested.to_lowercase();
+        if let Some(pos) = names
+            .iter()
+            .position(|name| name.to_lowercase().contains(&lower))
+        {
+            let name = names.remove(pos);
+            names.insert(0, name);
+        }
+    }
+    names
 }

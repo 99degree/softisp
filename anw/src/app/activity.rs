@@ -24,11 +24,13 @@ pub(super) fn android_main(app: AndroidApp) {
     cam_isp::init();
     #[cfg(all(feature = "burn", not(feature = "burn-dynamic")))]
     cam_burn::register_factories();
-    #[cfg(feature = "burn-dynamic")]
+    // Every engine library the shim staged registers here (Burn, tract, MNN
+    // when present); the runtime then picks one by name.
     crate::engine_loader::register();
 
+    let engine_name = engine_name();
     let sdk = AndroidApp::sdk_version();
-    log::info!("softisp camera starting (sdk {sdk}, engine {ENGINE_NAME})");
+    log::info!("softisp camera starting (sdk {sdk}, engine {engine_name})");
     if let Some(p) = crashlog::active_path() {
         log::info!("log file: {}", p.display());
     }
@@ -226,7 +228,7 @@ pub(super) fn android_main(app: AndroidApp) {
             continue;
         }
         if preview.is_none() {
-            match Preview::new(ENGINE_NAME, w, h) {
+            match Preview::new(&engine_name, w, h) {
                 Ok(p) => {
                     // ISP output by default. `set_show_raw(true)` switches the
                     // workers to grayscale raw Bayer for capture debugging.

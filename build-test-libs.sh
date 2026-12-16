@@ -163,6 +163,9 @@ cargo apk2 -- build -p softisp-anw "${EXTRA_FEATURES[@]}"
 # The engines are loaded at runtime, not linked into the core.
 cargo build -p cam-burn --features wgpu
 cargo build -p cam-tract
+cargo build -p cam-mnn
+cargo build -p cam-cpu
+cargo build -p cam-vulkan
 sync
 
 # cam-isp's build script may have refreshed MNN libs from the MNN build tree

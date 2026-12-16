@@ -69,6 +69,8 @@ pub(crate) const VERBOSE: Flag = Flag::new(
     "debug.softisp.verbose",
     Some("/sdcard/download/softisp-verbose"),
 );
+/// ISP backend name (`burn`, `tract`, `mnn`, `cpu`, `auto`, ...).
+pub(crate) const ENGINE: Flag = Flag::new("SOFTISP_ENGINE", "debug.softisp.engine", None);
 
 /// Every named flag, for the startup dump.
 pub(crate) const ALL: &[(&str, &Flag)] = &[
@@ -83,6 +85,7 @@ pub(crate) const ALL: &[(&str, &Flag)] = &[
     ("ahb_cpu_heap", &AHB_CPU_HEAP),
     ("raw_ahb_skip_cpu", &RAW_AHB_SKIP_CPU),
     ("burn_warm_up", &BURN_WARM_UP),
+    ("engine", &ENGINE),
     ("verbose", &VERBOSE),
 ];
 

@@ -1,50 +1,21 @@
-//! Build-time ISP backend selection and AHB output policy.
+//! Runtime ISP backend selection and AHB output policy.
 
 use super::write_line;
 
-/// ISP backend requested at build time.
+/// ISP engine requested for this run.
 ///
-/// `burn` is the default and names the Burn engine, which executes the ISP
-/// graph as standard ONNX primitive ops. `mnn` builds name the Vulkan MNN
-/// engine, whose runtime libraries are bundled into the APK's
-/// `lib/arm64-v8a` by `runtime_libs`; Burn takes precedence when both are
-/// enabled. `tract` selects the CPU engine loaded from `libcam_tract.so`.
-/// Without any of them the CPU engine is the only choice.
-#[cfg(feature = "tract")]
-pub(super) const ENGINE_NAME: &str = "tract";
-#[cfg(all(feature = "burn-wgpu", not(feature = "tract")))]
-pub(super) const ENGINE_NAME: &str = "burn_wgpu";
-#[cfg(all(
-    feature = "burn-vulkan",
-    not(feature = "burn-wgpu"),
-    not(feature = "tract")
-))]
-pub(super) const ENGINE_NAME: &str = "burn_vulkan";
-#[cfg(all(
-    feature = "burn",
-    not(any(feature = "burn-vulkan", feature = "burn-wgpu")),
-    not(feature = "tract")
-))]
-pub(super) const ENGINE_NAME: &str = "burn_cpu";
-#[cfg(all(
-    feature = "direct_vulkan",
-    not(feature = "burn"),
-    not(feature = "tract")
-))]
-pub(super) const ENGINE_NAME: &str = "direct_vulkan";
-#[cfg(all(
-    feature = "mnn",
-    not(any(feature = "burn", feature = "direct_vulkan")),
-    not(feature = "tract")
-))]
-pub(super) const ENGINE_NAME: &str = "mnn_vulkan";
-#[cfg(not(any(
-    feature = "burn",
-    feature = "mnn",
-    feature = "direct_vulkan",
-    feature = "tract"
-)))]
-pub(super) const ENGINE_NAME: &str = "cpu";
+/// Resolved at runtime, not at build time: every engine library the shim
+/// staged is registered first (`libcam_burn.so`, `libcam_tract.so`,
+/// `libcam_mnn.so`), then `SOFTISP_ENGINE` (or
+/// `setprop debug.softisp.engine <name>`) picks one by name: `burn`, `tract`,
+/// `mnn`, `cpu`, or `auto` for the highest-priority registered engine.
+/// Matching is case-insensitive and accepts a substring, so one core image
+/// can run any backend the device has.
+pub(super) fn engine_name() -> String {
+    crate::runtime_config::ENGINE
+        .value()
+        .unwrap_or_else(|| "auto".to_string())
+}
 
 /// Whether the selected engine can fill `IspFrame::data` with host pixels.
 ///

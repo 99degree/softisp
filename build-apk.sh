@@ -61,9 +61,15 @@ done
 #     core loads them with dlopen instead of linking them.
 cargo build -p cam-burn --features wgpu
 cargo build -p cam-tract
+cargo build -p cam-mnn
+cargo build -p cam-cpu
+cargo build -p cam-vulkan
 for DIST in cam-rust/lib/arm64-v8a cam-rust/lib/aarch64-v8a; do
     cp -f target/aarch64-linux-android/debug/libcam_burn.so "$DIST/"
     cp -f target/aarch64-linux-android/debug/libcam_tract.so "$DIST/"
+    cp -f target/aarch64-linux-android/debug/libcam_mnn.so "$DIST/"
+    cp -f target/aarch64-linux-android/debug/libcam_cpu.so "$DIST/"
+    cp -f target/aarch64-linux-android/debug/libcam_vulkan.so "$DIST/"
 done
 
 # 3. Build the APK with cargo-apk2 (default debug profile). It compiles

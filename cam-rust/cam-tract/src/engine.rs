@@ -21,8 +21,9 @@ use cam_types::FrameFormat;
 use tract_onnx::prelude::*;
 
 /// Selection priority: below Burn (100) and MNN (99), above the CPU engine
-/// (70). Registering it does not steal the default backend.
-pub const TRACT_PRIORITY: i32 = 60;
+/// (70), so `auto` prefers it over the plain CPU chain but never over a GPU
+/// backend. `SOFTISP_ENGINE=tract` selects it explicitly regardless.
+pub const TRACT_PRIORITY: i32 = 80;
 
 /// The optimized, runnable tract plan.
 type Plan = SimplePlan<TypedFact, Box<dyn TypedOp>, TypedModel>;

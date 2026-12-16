@@ -57,11 +57,20 @@ const RUNTIME_DEPENDENCIES: &[&str] = &[
     // The ISP engines, loaded by the core with dlopen instead of linked.
     "libcam_burn.so",
     "libcam_tract.so",
+    "libcam_mnn.so",
+    "libcam_cpu.so",
+    "libcam_vulkan.so",
 ];
 
 /// Dependencies that may be absent: the core registers whatever engines it
 /// finds and warns about the rest, so a missing engine must not abort startup.
-const OPTIONAL_DEPENDENCIES: &[&str] = &["libcam_burn.so", "libcam_tract.so"];
+const OPTIONAL_DEPENDENCIES: &[&str] = &[
+    "libcam_burn.so",
+    "libcam_tract.so",
+    "libcam_mnn.so",
+    "libcam_cpu.so",
+    "libcam_vulkan.so",
+];
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
 const PRIMARY_LOG: &str = "/sdcard/download/softisp-app.log";

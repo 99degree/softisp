@@ -1342,6 +1342,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-cpu"
+version = "0.1.0"
+dependencies = [
+ "cam-isp",
+ "cam-types",
+ "log",
+]
+
+[[package]]
 name = "cam-disp"
 version = "0.1.0"
 dependencies = [
@@ -1435,6 +1444,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-mnn"
+version = "0.1.0"
+dependencies = [
+ "cam-isp",
+ "cam-types",
+ "log",
+]
+
+[[package]]
 name = "cam-motion"
 version = "0.1.0"
 dependencies = [
@@ -1474,6 +1492,15 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cam-vulkan"
+version = "0.1.0"
+dependencies = [
+ "cam-isp",
+ "cam-types",
+ "log",
 ]
 
 [[package]]
