@@ -104,16 +104,13 @@ pub(crate) fn register() {
     if LIBRARY.get().is_some() {
         return;
     }
-    let mut reason = String::new();
-    {
-        let path = PathBuf::from(ENGINE_LIBRARY);
-        match open() {
-            Ok(handle) => {
-                let symbol = unsafe { libc::dlsym(handle, c"softisp_burn_register".as_ptr()) };
-                if symbol.is_null() {
-                    reason = format!("{}: no softisp_burn_register symbol", path.display());
-                    continue;
-                }
+    let path = PathBuf::from(ENGINE_LIBRARY);
+    let reason = match open() {
+        Ok(handle) => {
+            let symbol = unsafe { libc::dlsym(handle, c"softisp_burn_register".as_ptr()) };
+            if symbol.is_null() {
+                format!("{}: no softisp_burn_register symbol", path.display())
+            } else {
                 // SAFETY: the symbol is the engine library's `extern "C"`
                 // registration entry point, signed as `RegisterEngines`.
                 let register_fn: cam_types::dynamic::RegisterEngines =
@@ -128,9 +125,10 @@ pub(crate) fn register() {
                 if LIBRARY.set(Library { handle }).is_ok() {
                     return;
                 }
+                "engine library registration raced".to_string()
             }
-            Err(error) => reason = error,
         }
-    }
+        Err(error) => error,
+    };
     log::warn!("no Burn engine library loaded ({reason})");
 }
