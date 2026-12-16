@@ -91,6 +91,8 @@ struct Runtime {
     inputs: Vec<Input>,
     layout: FrameLayout,
     frame_datum: DatumType,
+    /// Index of the display tensor in the plan's outputs.
+    output: usize,
 }
 
 /// ISP engine that executes the composed ONNX graph with tract.
@@ -245,6 +247,10 @@ impl IspEngine for TractEngine {
             }
         }
 
+        let display_name = all
+            .iter()
+            .find(|block| block.id() == "display")
+            .and_then(|block| block.frame_tensor().map(str::to_string));
         let model_bytes = {
             let refs: Vec<&dyn IspBlock> = all.iter().map(|b| b.as_ref()).collect();
             GraphComposer::compose_from_vec(&refs, &[], opset_version)
@@ -328,10 +334,24 @@ impl IspEngine for TractEngine {
             });
         }
 
+        // Every block registers its output, so the plan's output order is
+        // not the chain order: find the display tensor by its ONNX label.
+        let output = display_name
+            .as_ref()
+            .and_then(|name| {
+                plan.model().outputs.iter().position(|outlet| {
+                    plan.model()
+                        .outlet_labels
+                        .get(outlet)
+                        .is_some_and(|label| label == name)
+                })
+            })
+            .unwrap_or(0);
         log::info!(
-            "tract: plan ready on {backend:?} ({} inputs, {} outputs)",
+            "tract: plan ready on {backend:?} ({} inputs, {} outputs, display '{}' at {output})",
             inputs.len(),
-            plan.model().outputs.len()
+            plan.model().outputs.len(),
+            display_name.as_deref().unwrap_or("?"),
         );
         let mut runtime = self
             .runtime
@@ -342,6 +362,7 @@ impl IspEngine for TractEngine {
             inputs,
             layout,
             frame_datum,
+            output,
         });
         Ok(())
     }
@@ -379,7 +400,7 @@ impl IspEngine for TractEngine {
         let elapsed_ns = start.elapsed().as_nanos() as u64;
 
         let output = outputs
-            .first()
+            .get(runtime.output)
             .ok_or_else(|| IspError::Onnx("tract: plan produced no output".into()))?;
         let mut frame = frame_from_output(output)?;
         frame.inference_duration_ns = elapsed_ns;
