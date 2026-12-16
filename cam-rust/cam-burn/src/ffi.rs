@@ -51,11 +51,8 @@ pub unsafe extern "C" fn softisp_burn_register(host: *const EngineHost) -> i32 {
         return -1;
     };
     let register = host.register;
-    register(
-        c"burn_cpu".as_ptr(),
-        crate::engine::BURN_PRIORITY,
-        create_cpu,
-    );
+    // GPU variants first: equal priorities are ordered by registration, and
+    // the CPU variant must only win when no GPU backend is registered.
     #[cfg(feature = "wgpu")]
     register(
         c"burn_wgpu".as_ptr(),
@@ -67,6 +64,11 @@ pub unsafe extern "C" fn softisp_burn_register(host: *const EngineHost) -> i32 {
         c"burn_vulkan".as_ptr(),
         crate::engine::BURN_PRIORITY,
         create_vulkan,
+    );
+    register(
+        c"burn_cpu".as_ptr(),
+        crate::engine::BURN_PRIORITY,
+        create_cpu,
     );
     0
 }
