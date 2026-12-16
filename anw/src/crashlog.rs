@@ -421,7 +421,10 @@ fn abort_message_range(maps: &[u8]) -> Option<(usize, usize)> {
 /// Dump the fd table (number -> target) at crash time: an fdsan abort names
 /// only the owner type, so the descriptor's identity has to come from here.
 unsafe fn write_fd_table(fd: c_int) {
-    let dir = libc::open(c"/proc/self/fd".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+    let dir = libc::open(
+        c"/proc/self/fd".as_ptr(),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    );
     if dir < 0 {
         return;
     }
