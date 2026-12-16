@@ -1,0 +1,12 @@
+[package]
+name = "onnx-ir-burn-ir"
+version = "0.1.0"
+edition = "2021"
+description = "Lower onnx-ir ONNX graphs onto Burn's intermediate representation"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+burn-backend = { version = "0.22", default-features = false }
+burn-ir = "0.22"
+onnx-ir = { version = "0.22", default-features = false }
+thiserror = { workspace = true }

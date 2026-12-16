@@ -1,6 +1,17 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-12-15. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+> Last updated: 2026-12-17. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+
+## Status (2026-12-17) — ONNX IR lowering crate
+
+- New `cam-rust/onnx-ir-burn-ir` crate: lowers an `onnx_ir::OnnxGraph` into a
+  `burn_ir::GraphIr`. ONNX parsing and shape inference stay in `onnx-ir`;
+  output shapes/dtypes come from `burn-ir`'s own operation constructors, and
+  constants become `Init` initializers returned for handle registration.
+  Covers arithmetic/pow, unary math, activations (relu/sigmoid/softmax), cast,
+  clip, concat, reshape/squeeze/unsqueeze/flatten, transpose, single-axis
+  reduce, matmul, conv2d, average/max pool 2d, resize, grid sample. Unsupported
+  operators or configurations return an error instead of being dropped.
 
 ## Status (2026-12-15) — neural tone no longer crushes the Burn frame
 

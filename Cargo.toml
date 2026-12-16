@@ -9,6 +9,7 @@ members = [
     "cam-rust/cam-hal-linux",
     "cam-rust/cam-core",
     "cam-rust/cam-onnx",
+    "cam-rust/onnx-ir-burn-ir",
     "cam-rust/cam-motion",
     "cam-rust/cam-binder",
     "cam-rust/cam-disp",
