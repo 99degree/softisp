@@ -49,7 +49,7 @@ impl PipelineKind {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "burn-runtime-graph"))]
     pub(crate) fn outputs(self) -> &'static [&'static str] {
         match self {
             Self::Lite => pipeline_meta::PIPELINE_LITE_OUTPUTS,

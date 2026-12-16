@@ -1320,6 +1320,7 @@ version = "0.1.0"
 dependencies = [
  "burn",
  "burn-dispatch",
+ "burn-ir",
  "burn-onnx",
  "burn-store",
  "burn-wgpu",
@@ -1329,6 +1330,8 @@ dependencies = [
  "cubecl",
  "libc",
  "log",
+ "onnx-ir",
+ "onnx-ir-burn-ir",
  "thiserror 2.0.21",
 ]
 

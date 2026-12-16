@@ -25,10 +25,13 @@ impl Inputs {
         }
 
         let mut declared = HashMap::new();
+        let mut declared_names = HashMap::new();
         let mut defaults = HashMap::new();
         for block in blocks {
             for (name, elem_type, dims) in block.extra_inputs() {
-                declared.insert(tensor_key(&name), (elem_type, dims));
+                let key = tensor_key(&name);
+                declared_names.insert(key.clone(), name.clone());
+                declared.insert(key, (elem_type, dims));
             }
             for (name, bytes) in block.extra_input_defaults() {
                 defaults.insert(tensor_key(&name), bytes);
@@ -65,6 +68,31 @@ impl Inputs {
                 kind.label(),
                 unbound.join(", ")
             );
+        }
+
+        // Inputs the chain declares but the generated model's metadata does not
+        // list (a display format or stage the committed model was not
+        // generated with). Bind them from their block defaults so a graph
+        // composed at runtime can consume them too; the generated model simply
+        // never asks for them.
+        for (key, (elem_type, dims)) in declared {
+            let Some(name) = declared_names.remove(&key) else {
+                continue;
+            };
+            if name == kind.frame_input() || specs.contains_key(&name) {
+                continue;
+            }
+            if !defaults.contains_key(&key) {
+                log::warn!(
+                    "Burn {} graph input `{name}` is declared by the chain but has no default",
+                    kind.label()
+                );
+            }
+            specs.insert(
+                name.clone(),
+                decode_spec(elem_type, &dims, defaults.get(&key))?,
+            );
+            canonical_by_key.insert(key, name);
         }
 
         Ok(Self {

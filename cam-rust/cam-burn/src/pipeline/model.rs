@@ -10,4 +10,7 @@ pub(super) enum PipelineModel {
     Med(Box<pipeline_med::Model>),
     Heavy(Box<pipeline_heavy::Model>),
     Fused(Box<pipeline_fused::Model>),
+    /// Executes the ONNX graph lowered at launch instead of generated Rust.
+    #[cfg(feature = "burn-runtime-graph")]
+    Runtime(RuntimeProgram),
 }

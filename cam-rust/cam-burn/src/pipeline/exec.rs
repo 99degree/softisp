@@ -29,6 +29,7 @@ impl BurnPipeline {
         device: Device,
         opset_version: i64,
         quantize_on_gpu: bool,
+        runtime_graph: bool,
     ) -> IspResult<Self> {
         if opset_version != 21 {
             return Err(IspError::Unsupported(format!(
@@ -56,6 +57,35 @@ impl BurnPipeline {
         // `build()` receives the model data from the installed `ModelSource`:
         // the embedded BurnPack by default, or a launch-time artifact (memfd).
         // The mapping only has to outlive the weight application below.
+        #[cfg(feature = "burn-runtime-graph")]
+        if runtime_graph {
+            let program = RuntimeProgram::from_blocks(kind, &chain, opset_version)?;
+            let (stats_tx, stats_rx) = std::sync::mpsc::channel();
+            return Ok(Self {
+                device,
+                inputs,
+                model: PipelineModel::Runtime(program),
+                rotate_mode,
+                quantize_on_gpu,
+                stats_rx: Mutex::new(stats_rx),
+                stats_tx,
+                stats_inflight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                #[cfg(feature = "wgpu")]
+                gpu_display: Mutex::new(None),
+                #[cfg(feature = "wgpu")]
+                gpu_input: Mutex::new(None),
+                #[cfg(feature = "wgpu")]
+                gpu_input_pending: AtomicBool::new(false),
+                stats_stride: AtomicUsize::new(1),
+                stats_frame: AtomicUsize::new(0),
+                last_prep_ns: AtomicU64::new(0),
+                last_forward_ns: AtomicU64::new(0),
+                last_decode_ns: AtomicU64::new(0),
+                last_stats_ns: AtomicU64::new(0),
+            });
+        }
+        #[cfg(not(feature = "burn-runtime-graph"))]
+        let _ = runtime_graph;
         let mut store = crate::model_source::payload()
             .map_err(|error| IspError::Config(format!("map the Burn model artifact: {error}")))?
             .into_store();
@@ -306,6 +336,8 @@ impl BurnPipeline {
                     rgb,
                 )
             }
+            #[cfg(feature = "burn-runtime-graph")]
+            PipelineModel::Runtime(program) => program.run(frame, &inputs, &self.device)?,
             PipelineModel::Fused(model) => {
                 let (calibration, rgb, zone, channel, tone_stats, histogram) = model.forward(
                     frame,
@@ -525,7 +557,7 @@ impl BurnPipeline {
         self.gpu_input_pending.store(false, Ordering::Relaxed);
     }
 
-    fn context(
+    pub(super) fn context(
         &self,
         params: &ProcessParams<'_>,
         isp_params: &IspParams,

@@ -2,16 +2,29 @@
 
 > Last updated: 2026-12-17. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
-## Status (2026-12-17) — ONNX IR lowering crate
+## Status (2026-12-17) — ONNX IR lowering crate + runtime Burn graph
 
 - New `cam-rust/onnx-ir-burn-ir` crate: lowers an `onnx_ir::OnnxGraph` into a
   `burn_ir::GraphIr`. ONNX parsing and shape inference stay in `onnx-ir`;
   output shapes/dtypes come from `burn-ir`'s own operation constructors, and
   constants become `Init` initializers returned for handle registration.
   Covers arithmetic/pow, unary math, activations (relu/sigmoid/softmax), cast,
-  clip, concat, reshape/squeeze/unsqueeze/flatten, transpose, single-axis
-  reduce, matmul, conv2d, average/max pool 2d, resize, grid sample. Unsupported
-  operators or configurations return an error instead of being dropped.
+  clip (static and runtime bounds), concat, reshape/squeeze/unsqueeze/flatten,
+  transpose, reduce over any axis set, comparisons, bool logic, matmul, conv2d,
+  average/max pool 2d, resize, grid sample and `Size`. Unsupported operators or
+  configurations return an error instead of being dropped.
+- All four pipeline ONNX graphs (LITE/MED/HEAVY/FUSED, composed at launch from
+  the block chain) lower successfully.
+- `cam-burn` feature `burn-runtime-graph`: a `burn-ir` interpreter executes the
+  lowered graph per frame (`src/pipeline/runtime_graph.rs`), selected at engine
+  build with `SOFTISP_BURN_RUNTIME_GRAPH=1`. LITE and MED produce the same
+  display tensor as the committed generated models (bit-exact on ndarray);
+  HEAVY/FUSED parity is pending because the committed models (last generated
+  2026-12-12) predate the 2026-12-13/17 display-block changes. Re-enable that
+  ignored test after an `onnx-import` regeneration.
+- Remaining work to delete the generated models: regenerate the reference
+  models (or assert against another reference), verify the statistics outputs
+  and the wgpu backend, measure interpreter overhead, then flip the default.
 
 ## Status (2026-12-15) — neural tone no longer crushes the Burn frame
 

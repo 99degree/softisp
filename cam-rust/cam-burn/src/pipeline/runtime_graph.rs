@@ -1,0 +1,1047 @@
+//! Runtime execution of a lowered ONNX graph on the Burn backend.
+//!
+//! The pipeline ONNX graph is composed from the block chain at launch, parsed
+//! by `onnx-ir`, lowered to `burn-ir` by `onnx-ir-burn-ir`, and interpreted
+//! here against the same Burn backend the generated models used. This replaces
+//! the build-time generated Rust models with data.
+
+use std::collections::HashMap;
+
+use burn::prelude::{Bool, Device, Int, Tensor};
+use burn::tensor::{DType, TensorData};
+use burn_ir::{
+    ActivationOperationIr, BaseOperationIr, BoolOperationIr, FloatOperationIr, ModuleOperationIr,
+    NumericOperationIr, OperationIr, TensorId, TensorIr, TensorStatus,
+};
+use cam_isp::error::{IspError, IspResult};
+use onnx_ir::ir::OnnxGraph;
+use onnx_ir_burn_ir::{lower, LoweredGraph};
+
+use super::kind::PipelineKind;
+use super::runtime::OutputTensors;
+use super::spec::{Inputs, TensorSpec};
+
+/// One tensor held by the interpreter, with rank and kind in the variant.
+#[derive(Clone)]
+enum Value {
+    Float1(Tensor<1>),
+    Float2(Tensor<2>),
+    Float3(Tensor<3>),
+    Float4(Tensor<4>),
+    Int1(Tensor<1, Int>),
+    Int2(Tensor<2, Int>),
+    Int3(Tensor<3, Int>),
+    Int4(Tensor<4, Int>),
+    Bool1(Tensor<1, Bool>),
+    Bool2(Tensor<2, Bool>),
+    Bool3(Tensor<3, Bool>),
+    Bool4(Tensor<4, Bool>),
+}
+
+fn mismatch(what: &str) -> IspError {
+    IspError::Config(format!("runtime graph: mismatched {what}"))
+}
+
+fn unsupported_rank(rank: usize) -> IspError {
+    IspError::Unsupported(format!(
+        "runtime graph: rank {rank} is not supported (expected 1..=4)"
+    ))
+}
+
+/// Re-shape a rank-0 tensor's data to `[1]`.
+fn lift_scalar(data: &TensorData) -> IspResult<TensorData> {
+    fn slice<E: burn::tensor::Element>(data: &TensorData) -> IspResult<&[E]> {
+        data.as_slice::<E>()
+            .map_err(|error| IspError::Config(format!("runtime graph: {error}")))
+    }
+    let shape = burn::tensor::Shape::new([1]);
+    let lifted = match data.dtype() {
+        DType::F32 => TensorData::new(vec![slice::<f32>(data)?[0]], shape),
+        DType::I32 => TensorData::new(vec![slice::<i32>(data)?[0]], shape),
+        DType::I64 => TensorData::new(vec![slice::<i64>(data)?[0]], shape),
+        DType::U8 => TensorData::new(vec![slice::<u8>(data)?[0]], shape),
+        other => {
+            return Err(IspError::Unsupported(format!(
+                "runtime graph: rank-0 constant of dtype {other:?} is not supported"
+            )))
+        }
+    };
+    Ok(lifted)
+}
+
+fn unsupported_operation<O: std::fmt::Debug>(group: &str, op: &O) -> IspError {
+    IspError::Unsupported(format!(
+        "runtime graph: {group} operation {op:?} is not supported"
+    ))
+}
+
+/// Dispatch over float values only.
+macro_rules! float_rank {
+    ($value:expr, |$t:ident| $body:expr) => {
+        match $value {
+            Value::Float1($t) => Value::Float1($body),
+            Value::Float2($t) => Value::Float2($body),
+            Value::Float3($t) => Value::Float3($body),
+            Value::Float4($t) => Value::Float4($body),
+            _ => return Err(mismatch("float operand")),
+        }
+    };
+}
+
+/// Dispatch over two numeric values, keeping kind and rank.
+macro_rules! numeric_rank {
+    ($lhs:expr, $rhs:expr, |$a:ident, $b:ident| $body:expr) => {
+        match ($lhs, $rhs) {
+            (Value::Float1($a), Value::Float1($b)) => Value::Float1($body),
+            (Value::Float2($a), Value::Float2($b)) => Value::Float2($body),
+            (Value::Float3($a), Value::Float3($b)) => Value::Float3($body),
+            (Value::Float4($a), Value::Float4($b)) => Value::Float4($body),
+            (Value::Int1($a), Value::Int1($b)) => Value::Int1($body),
+            (Value::Int2($a), Value::Int2($b)) => Value::Int2($body),
+            (Value::Int3($a), Value::Int3($b)) => Value::Int3($body),
+            (Value::Int4($a), Value::Int4($b)) => Value::Int4($body),
+            _ => return Err(mismatch("numeric operands")),
+        }
+    };
+}
+
+/// Dispatch over two bool values.
+macro_rules! bool_rank {
+    ($lhs:expr, $rhs:expr, |$a:ident, $b:ident| $body:expr) => {
+        match ($lhs, $rhs) {
+            (Value::Bool1($a), Value::Bool1($b)) => Value::Bool1($body),
+            (Value::Bool2($a), Value::Bool2($b)) => Value::Bool2($body),
+            (Value::Bool3($a), Value::Bool3($b)) => Value::Bool3($body),
+            (Value::Bool4($a), Value::Bool4($b)) => Value::Bool4($body),
+            _ => return Err(mismatch("bool operands")),
+        }
+    };
+}
+
+/// Dispatch over one numeric value, keeping kind and rank.
+macro_rules! numeric_unary {
+    ($value:expr, |$t:ident| $body:expr) => {
+        match $value {
+            Value::Float1($t) => Value::Float1($body),
+            Value::Float2($t) => Value::Float2($body),
+            Value::Float3($t) => Value::Float3($body),
+            Value::Float4($t) => Value::Float4($body),
+            Value::Int1($t) => Value::Int1($body),
+            Value::Int2($t) => Value::Int2($body),
+            Value::Int3($t) => Value::Int3($body),
+            Value::Int4($t) => Value::Int4($body),
+            _ => return Err(mismatch("numeric operand")),
+        }
+    };
+}
+
+/// Dispatch over two numeric values, producing a bool tensor of the same rank.
+macro_rules! compare_rank {
+    ($lhs:expr, $rhs:expr, |$a:ident, $b:ident| $body:expr) => {
+        match ($lhs, $rhs) {
+            (Value::Float1($a), Value::Float1($b)) => Value::Bool1($body),
+            (Value::Float2($a), Value::Float2($b)) => Value::Bool2($body),
+            (Value::Float3($a), Value::Float3($b)) => Value::Bool3($body),
+            (Value::Float4($a), Value::Float4($b)) => Value::Bool4($body),
+            (Value::Int1($a), Value::Int1($b)) => Value::Bool1($body),
+            (Value::Int2($a), Value::Int2($b)) => Value::Bool2($body),
+            (Value::Int3($a), Value::Int3($b)) => Value::Bool3($body),
+            (Value::Int4($a), Value::Int4($b)) => Value::Bool4($body),
+            _ => return Err(mismatch("comparison operands")),
+        }
+    };
+}
+
+/// Reshape any value to a shape of any rank 1..=4.
+fn reshape(value: Value, shape: burn::tensor::Shape) -> IspResult<Value> {
+    let dims = shape.iter().copied().collect::<Vec<_>>();
+    macro_rules! arms {
+        ($t:expr, $v1:ident, $v2:ident, $v3:ident, $v4:ident) => {
+            match dims.as_slice() {
+                [a] => Value::$v1($t.reshape([*a])),
+                [a, b] => Value::$v2($t.reshape([*a, *b])),
+                [a, b, c] => Value::$v3($t.reshape([*a, *b, *c])),
+                [a, b, c, d] => Value::$v4($t.reshape([*a, *b, *c, *d])),
+                other => return Err(unsupported_rank(other.len())),
+            }
+        };
+    }
+    Ok(match value {
+        Value::Float1(t) => arms!(t, Float1, Float2, Float3, Float4),
+        Value::Float2(t) => arms!(t, Float1, Float2, Float3, Float4),
+        Value::Float3(t) => arms!(t, Float1, Float2, Float3, Float4),
+        Value::Float4(t) => arms!(t, Float1, Float2, Float3, Float4),
+        Value::Int1(t) => arms!(t, Int1, Int2, Int3, Int4),
+        Value::Int2(t) => arms!(t, Int1, Int2, Int3, Int4),
+        Value::Int3(t) => arms!(t, Int1, Int2, Int3, Int4),
+        Value::Int4(t) => arms!(t, Int1, Int2, Int3, Int4),
+        Value::Bool1(t) => arms!(t, Bool1, Bool2, Bool3, Bool4),
+        Value::Bool2(t) => arms!(t, Bool1, Bool2, Bool3, Bool4),
+        Value::Bool3(t) => arms!(t, Bool1, Bool2, Bool3, Bool4),
+        Value::Bool4(t) => arms!(t, Bool1, Bool2, Bool3, Bool4),
+    })
+}
+
+/// Cast any value to a target dtype, keeping its rank.
+fn cast(value: Value, target: DType) -> IspResult<Value> {
+    macro_rules! from_float {
+        ($t:expr, $f:ident, $i:ident, $b:ident) => {{
+            if target.is_float() {
+                Value::$f($t.cast(target))
+            } else if target.is_int() {
+                Value::$i($t.int().cast(target))
+            } else {
+                Value::$b($t.bool())
+            }
+        }};
+    }
+    macro_rules! from_int {
+        ($t:expr, $f:ident, $i:ident, $b:ident) => {{
+            if target.is_float() {
+                Value::$f($t.float().cast(target))
+            } else if target.is_int() {
+                Value::$i($t.cast(target))
+            } else {
+                Value::$b($t.bool())
+            }
+        }};
+    }
+    macro_rules! from_bool {
+        ($t:expr, $f:ident, $i:ident, $b:ident) => {{
+            if target.is_float() {
+                Value::$f($t.float().cast(target))
+            } else if target.is_int() {
+                Value::$i($t.int().cast(target))
+            } else {
+                Value::$b($t)
+            }
+        }};
+    }
+    Ok(match value {
+        Value::Float1(t) => from_float!(t, Float1, Int1, Bool1),
+        Value::Float2(t) => from_float!(t, Float2, Int2, Bool2),
+        Value::Float3(t) => from_float!(t, Float3, Int3, Bool3),
+        Value::Float4(t) => from_float!(t, Float4, Int4, Bool4),
+        Value::Int1(t) => from_int!(t, Float1, Int1, Bool1),
+        Value::Int2(t) => from_int!(t, Float2, Int2, Bool2),
+        Value::Int3(t) => from_int!(t, Float3, Int3, Bool3),
+        Value::Int4(t) => from_int!(t, Float4, Int4, Bool4),
+        Value::Bool1(t) => from_bool!(t, Float1, Int1, Bool1),
+        Value::Bool2(t) => from_bool!(t, Float2, Int2, Bool2),
+        Value::Bool3(t) => from_bool!(t, Float3, Int3, Bool3),
+        Value::Bool4(t) => from_bool!(t, Float4, Int4, Bool4),
+    })
+}
+
+/// Dtype of a held tensor.
+fn dtype(value: &Value) -> DType {
+    match value {
+        Value::Float1(t) => t.dtype(),
+        Value::Float2(t) => t.dtype(),
+        Value::Float3(t) => t.dtype(),
+        Value::Float4(t) => t.dtype(),
+        Value::Int1(t) => t.dtype(),
+        Value::Int2(t) => t.dtype(),
+        Value::Int3(t) => t.dtype(),
+        Value::Int4(t) => t.dtype(),
+        Value::Bool1(t) => t.dtype(),
+        Value::Bool2(t) => t.dtype(),
+        Value::Bool3(t) => t.dtype(),
+        Value::Bool4(t) => t.dtype(),
+    }
+}
+
+/// Cast a value to `target` when it is not already that dtype.
+fn align_dtype(value: Value, target: DType) -> IspResult<Value> {
+    if dtype(&value) == target {
+        Ok(value)
+    } else {
+        cast(value, target)
+    }
+}
+
+fn cat(values: Vec<Value>, dim: usize) -> IspResult<Value> {
+    macro_rules! arm {
+        ($variant:ident) => {{
+            let mut tensors = Vec::with_capacity(values.len());
+            for value in values {
+                match value {
+                    Value::$variant(tensor) => tensors.push(tensor),
+                    _ => return Err(mismatch("concat operands")),
+                }
+            }
+            Value::$variant(Tensor::cat(tensors, dim))
+        }};
+    }
+    Ok(match values.first() {
+        Some(Value::Float1(_)) => arm!(Float1),
+        Some(Value::Float2(_)) => arm!(Float2),
+        Some(Value::Float3(_)) => arm!(Float3),
+        Some(Value::Float4(_)) => arm!(Float4),
+        Some(Value::Int1(_)) => arm!(Int1),
+        Some(Value::Int2(_)) => arm!(Int2),
+        Some(Value::Int3(_)) => arm!(Int3),
+        Some(Value::Int4(_)) => arm!(Int4),
+        Some(Value::Bool1(_)) => arm!(Bool1),
+        Some(Value::Bool2(_)) => arm!(Bool2),
+        Some(Value::Bool3(_)) => arm!(Bool3),
+        Some(Value::Bool4(_)) => arm!(Bool4),
+        None => return Err(mismatch("empty concat")),
+    })
+}
+
+fn mask_where(tensor: Value, mask: Value, value: Value) -> IspResult<Value> {
+    Ok(match (tensor, mask, value) {
+        (Value::Float1(t), Value::Bool1(m), Value::Float1(v)) => Value::Float1(t.mask_where(m, v)),
+        (Value::Float2(t), Value::Bool2(m), Value::Float2(v)) => Value::Float2(t.mask_where(m, v)),
+        (Value::Float3(t), Value::Bool3(m), Value::Float3(v)) => Value::Float3(t.mask_where(m, v)),
+        (Value::Float4(t), Value::Bool4(m), Value::Float4(v)) => Value::Float4(t.mask_where(m, v)),
+        (Value::Int1(t), Value::Bool1(m), Value::Int1(v)) => Value::Int1(t.mask_where(m, v)),
+        (Value::Int2(t), Value::Bool2(m), Value::Int2(v)) => Value::Int2(t.mask_where(m, v)),
+        (Value::Int3(t), Value::Bool3(m), Value::Int3(v)) => Value::Int3(t.mask_where(m, v)),
+        (Value::Int4(t), Value::Bool4(m), Value::Int4(v)) => Value::Int4(t.mask_where(m, v)),
+        _ => return Err(mismatch("mask_where operands")),
+    })
+}
+
+/// Build a ranked tensor from raw tensor data.
+fn from_data(data: &TensorData, device: &Device) -> IspResult<Value> {
+    if data.shape().rank() == 0 {
+        // Rank-0 constants are ONNX scalars; the interpreter holds them as
+        // one-element vectors, matching how scalar graph inputs are lowered.
+        return from_data(&lift_scalar(data)?, device);
+    }
+    let rank = data.shape().rank();
+    let value = if data.dtype().is_float() {
+        match rank {
+            1 => Value::Float1(Tensor::from_data(data.clone(), device)),
+            2 => Value::Float2(Tensor::from_data(data.clone(), device)),
+            3 => Value::Float3(Tensor::from_data(data.clone(), device)),
+            4 => Value::Float4(Tensor::from_data(data.clone(), device)),
+            _ => return Err(unsupported_rank(rank)),
+        }
+    } else if data.dtype().is_int() {
+        match rank {
+            1 => Value::Int1(Tensor::from_data(data.clone(), device)),
+            2 => Value::Int2(Tensor::from_data(data.clone(), device)),
+            3 => Value::Int3(Tensor::from_data(data.clone(), device)),
+            4 => Value::Int4(Tensor::from_data(data.clone(), device)),
+            _ => return Err(unsupported_rank(rank)),
+        }
+    } else if data.dtype().is_bool() {
+        match rank {
+            1 => Value::Bool1(Tensor::from_data(data.clone(), device)),
+            2 => Value::Bool2(Tensor::from_data(data.clone(), device)),
+            3 => Value::Bool3(Tensor::from_data(data.clone(), device)),
+            4 => Value::Bool4(Tensor::from_data(data.clone(), device)),
+            _ => return Err(unsupported_rank(rank)),
+        }
+    } else {
+        return Err(IspError::Unsupported(format!(
+            "runtime graph: dtype {:?} is not supported",
+            data.dtype()
+        )));
+    };
+    Ok(value)
+}
+
+/// Turn a runtime input spec into tensor data shaped like the ONNX argument.
+fn spec_data(spec: &TensorSpec, tensor: &TensorIr) -> IspResult<TensorData> {
+    let shape = tensor.shape.clone();
+    let count = shape.num_elements();
+    let dtype = tensor.dtype;
+    if dtype.is_float() {
+        let mut values = spec.f32_values.clone();
+        if values.is_empty() {
+            values.resize(count, 0.0);
+        }
+        if values.len() != count {
+            return Err(IspError::Unsupported(format!(
+                "runtime graph: input `{}` has {} values for shape {shape:?}",
+                tensor.id,
+                values.len()
+            )));
+        }
+        Ok(TensorData::new(values, shape))
+    } else if dtype.is_int() {
+        let mut values = spec.int_values.clone();
+        if values.is_empty() {
+            values.resize(count, 0);
+        }
+        if values.len() != count {
+            return Err(IspError::Unsupported(format!(
+                "runtime graph: input `{}` has {} values for shape {shape:?}",
+                tensor.id,
+                values.len()
+            )));
+        }
+        let data = TensorData::new(values, shape);
+        Ok(if dtype == DType::I64 {
+            data.convert::<i64>()
+        } else {
+            data.convert::<i32>()
+        })
+    } else {
+        Err(IspError::Unsupported(format!(
+            "runtime graph: input dtype {dtype:?} is not supported"
+        )))
+    }
+}
+
+/// Interpreter state: one handle per produced tensor id.
+struct Interpreter {
+    handles: HashMap<TensorId, Value>,
+}
+
+impl Interpreter {
+    fn new() -> Self {
+        Self {
+            handles: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, tensor: &TensorIr, value: Value) {
+        self.handles.insert(tensor.id, value);
+    }
+
+    /// Read a tensor operand. A last use (`ReadWrite`) takes the handle out so
+    /// its memory can be reused, mirroring the backend's ownership rules.
+    fn take(&mut self, tensor: &TensorIr) -> IspResult<Value> {
+        let value = if tensor.status == TensorStatus::ReadWrite {
+            self.handles.remove(&tensor.id)
+        } else {
+            self.handles.get(&tensor.id).cloned()
+        };
+        value.ok_or_else(|| {
+            IspError::Config(format!("runtime graph: no handle for tensor {}", tensor.id))
+        })
+    }
+
+    fn output(&mut self, tensor: &TensorIr) -> IspResult<Value> {
+        self.handles
+            .remove(&tensor.id)
+            .or_else(|| self.handles.get(&tensor.id).cloned())
+            .ok_or_else(|| {
+                IspError::Config(format!(
+                    "runtime graph: no output handle for tensor {}",
+                    tensor.id
+                ))
+            })
+    }
+
+    fn run(&mut self, op: &OperationIr) -> IspResult<()> {
+        match op {
+            // Initializer handles are registered before execution.
+            OperationIr::Init(_) => Ok(()),
+            OperationIr::BaseFloat(op) | OperationIr::BaseInt(op) | OperationIr::BaseBool(op) => {
+                self.base(op)
+            }
+            OperationIr::NumericFloat(_, op) | OperationIr::NumericInt(_, op) => self.numeric(op),
+            OperationIr::Float(_, op) => self.float(op),
+            OperationIr::Bool(op) => self.bool_op(op),
+            OperationIr::Module(op) => self.module(op),
+            OperationIr::Activation(op) => self.activation(op),
+            other => Err(unsupported_operation("top-level", other)),
+        }
+    }
+
+    fn base(&mut self, op: &BaseOperationIr) -> IspResult<()> {
+        match op {
+            BaseOperationIr::Reshape(desc) => {
+                let x = self.take(&desc.input)?;
+                self.insert(&desc.out, reshape(x, desc.out.shape.clone())?);
+            }
+            BaseOperationIr::Cat(desc) => {
+                let mut values = Vec::with_capacity(desc.tensors.len());
+                for tensor in &desc.tensors {
+                    values.push(self.take(tensor)?);
+                }
+                self.insert(&desc.out, cat(values, desc.dim)?);
+            }
+            BaseOperationIr::Cast(desc) => {
+                let x = self.take(&desc.input)?;
+                self.insert(&desc.out, cast(x, desc.out.dtype)?);
+            }
+            BaseOperationIr::MaskWhere(desc) => {
+                let tensor = self.take(&desc.tensor)?;
+                let mask = self.take(&desc.mask)?;
+                let value = self.take(&desc.value)?;
+                self.insert(&desc.out, mask_where(tensor, mask, value)?);
+            }
+            BaseOperationIr::Equal(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = align_dtype(self.take(&desc.rhs)?, dtype(&lhs))?;
+                let value = compare_rank!(lhs, rhs, |a, b| a.equal(b));
+                self.insert(&desc.out, value);
+            }
+            BaseOperationIr::NotEqual(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = align_dtype(self.take(&desc.rhs)?, dtype(&lhs))?;
+                let value = compare_rank!(lhs, rhs, |a, b| a.not_equal(b));
+                self.insert(&desc.out, value);
+            }
+            other => return Err(unsupported_operation("base", other)),
+        }
+        Ok(())
+    }
+
+    fn numeric(&mut self, op: &NumericOperationIr) -> IspResult<()> {
+        match op {
+            NumericOperationIr::Add(desc) => {
+                let lhs = align_dtype(self.take(&desc.lhs)?, desc.out.dtype)?;
+                let rhs = align_dtype(self.take(&desc.rhs)?, desc.out.dtype)?;
+                let value = numeric_rank!(lhs, rhs, |a, b| a.add(b));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::Sub(desc) => {
+                let lhs = align_dtype(self.take(&desc.lhs)?, desc.out.dtype)?;
+                let rhs = align_dtype(self.take(&desc.rhs)?, desc.out.dtype)?;
+                let value = numeric_rank!(lhs, rhs, |a, b| a.sub(b));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::Mul(desc) => {
+                let lhs = align_dtype(self.take(&desc.lhs)?, desc.out.dtype)?;
+                let rhs = align_dtype(self.take(&desc.rhs)?, desc.out.dtype)?;
+                let value = numeric_rank!(lhs, rhs, |a, b| a.mul(b));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::Div(desc) => {
+                let lhs = align_dtype(self.take(&desc.lhs)?, desc.out.dtype)?;
+                let rhs = align_dtype(self.take(&desc.rhs)?, desc.out.dtype)?;
+                let value = numeric_rank!(lhs, rhs, |a, b| a.div(b));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::Neg(desc) => {
+                let x = self.take(&desc.input)?;
+                let value = numeric_unary!(x, |t| t.neg());
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::Abs(desc) => {
+                let x = self.take(&desc.input)?;
+                let value = numeric_unary!(x, |t| t.abs());
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::MeanDim(desc) => {
+                let axis = desc.axis;
+                let x = self.take(&desc.input)?;
+                let value = numeric_unary!(x, |t| t.mean_dim(axis));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::SumDim(desc) => {
+                let axis = desc.axis;
+                let x = self.take(&desc.input)?;
+                let value = numeric_unary!(x, |t| t.sum_dim(axis));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::MaxDim(desc) => {
+                let axis = desc.axis;
+                let x = self.take(&desc.input)?;
+                let value = numeric_unary!(x, |t| t.max_dim(axis));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::MinDim(desc) => {
+                let axis = desc.axis;
+                let x = self.take(&desc.input)?;
+                let value = numeric_unary!(x, |t| t.min_dim(axis));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::ProdDim(desc) => {
+                let axis = desc.axis;
+                let x = self.take(&desc.input)?;
+                let value = numeric_unary!(x, |t| t.prod_dim(axis));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::ClampMin(desc) => {
+                let x = self.take(&desc.lhs)?;
+                let scalar: burn::tensor::Scalar = desc.rhs.into();
+                let value = if desc.lhs.dtype.is_float() {
+                    let bound: f32 = scalar.elem();
+                    numeric_unary!(x, |t| t.clamp_min(bound))
+                } else {
+                    let bound: i64 = scalar.elem();
+                    numeric_unary!(x, |t| t.clamp_min(bound))
+                };
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::ClampMax(desc) => {
+                let x = self.take(&desc.lhs)?;
+                let scalar: burn::tensor::Scalar = desc.rhs.into();
+                let value = if desc.lhs.dtype.is_float() {
+                    let bound: f32 = scalar.elem();
+                    numeric_unary!(x, |t| t.clamp_max(bound))
+                } else {
+                    let bound: i64 = scalar.elem();
+                    numeric_unary!(x, |t| t.clamp_max(bound))
+                };
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::Greater(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = align_dtype(self.take(&desc.rhs)?, dtype(&lhs))?;
+                let value = compare_rank!(lhs, rhs, |a, b| a.greater(b));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::GreaterEqual(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = align_dtype(self.take(&desc.rhs)?, dtype(&lhs))?;
+                let value = compare_rank!(lhs, rhs, |a, b| a.greater_equal(b));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::Lower(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = align_dtype(self.take(&desc.rhs)?, dtype(&lhs))?;
+                let value = compare_rank!(lhs, rhs, |a, b| a.lower(b));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::LowerEqual(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = align_dtype(self.take(&desc.rhs)?, dtype(&lhs))?;
+                let value = compare_rank!(lhs, rhs, |a, b| a.lower_equal(b));
+                self.insert(&desc.out, value);
+            }
+            other => return Err(unsupported_operation("numeric", other)),
+        }
+        Ok(())
+    }
+
+    fn float(&mut self, op: &FloatOperationIr) -> IspResult<()> {
+        match op {
+            FloatOperationIr::Exp(desc) => {
+                let x = self.take(&desc.input)?;
+                self.insert(&desc.out, float_rank!(x, |t| t.exp()));
+            }
+            FloatOperationIr::Log(desc) => {
+                let x = self.take(&desc.input)?;
+                self.insert(&desc.out, float_rank!(x, |t| t.log()));
+            }
+            FloatOperationIr::Sqrt(desc) => {
+                let x = self.take(&desc.input)?;
+                self.insert(&desc.out, float_rank!(x, |t| t.sqrt()));
+            }
+            FloatOperationIr::Recip(desc) => {
+                let x = self.take(&desc.input)?;
+                self.insert(&desc.out, float_rank!(x, |t| t.recip()));
+            }
+            FloatOperationIr::Tanh(desc) => {
+                let x = self.take(&desc.input)?;
+                self.insert(&desc.out, float_rank!(x, |t| t.tanh()));
+            }
+            FloatOperationIr::Powf(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = self.take(&desc.rhs)?;
+                let value = match (lhs, rhs) {
+                    (Value::Float1(a), Value::Float1(b)) => Value::Float1(a.powf(b)),
+                    (Value::Float2(a), Value::Float2(b)) => Value::Float2(a.powf(b)),
+                    (Value::Float3(a), Value::Float3(b)) => Value::Float3(a.powf(b)),
+                    (Value::Float4(a), Value::Float4(b)) => Value::Float4(a.powf(b)),
+                    _ => return Err(mismatch("powf operands")),
+                };
+                self.insert(&desc.out, value);
+            }
+            FloatOperationIr::Matmul(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = self.take(&desc.rhs)?;
+                let value = numeric_rank!(lhs, rhs, |a, b| a.matmul(b));
+                self.insert(&desc.out, value);
+            }
+            other => return Err(unsupported_operation("float", other)),
+        }
+        Ok(())
+    }
+
+    fn bool_op(&mut self, op: &BoolOperationIr) -> IspResult<()> {
+        match op {
+            BoolOperationIr::And(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = self.take(&desc.rhs)?;
+                let value = bool_rank!(lhs, rhs, |a, b| a.bool_and(b));
+                self.insert(&desc.out, value);
+            }
+            BoolOperationIr::Or(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = self.take(&desc.rhs)?;
+                let value = bool_rank!(lhs, rhs, |a, b| a.bool_or(b));
+                self.insert(&desc.out, value);
+            }
+            BoolOperationIr::Xor(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = self.take(&desc.rhs)?;
+                let value = bool_rank!(lhs, rhs, |a, b| a.bool_xor(b));
+                self.insert(&desc.out, value);
+            }
+            BoolOperationIr::Not(desc) => {
+                let x = self.take(&desc.input)?;
+                let value = match x {
+                    Value::Bool1(t) => Value::Bool1(t.bool_not()),
+                    Value::Bool2(t) => Value::Bool2(t.bool_not()),
+                    Value::Bool3(t) => Value::Bool3(t.bool_not()),
+                    Value::Bool4(t) => Value::Bool4(t.bool_not()),
+                    _ => return Err(mismatch("bool not operand")),
+                };
+                self.insert(&desc.out, value);
+            }
+            other => return Err(unsupported_operation("bool", other)),
+        }
+        Ok(())
+    }
+
+    fn module(&mut self, op: &ModuleOperationIr) -> IspResult<()> {
+        match op {
+            ModuleOperationIr::Conv2d(desc) => {
+                let x = match self.take(&desc.x)? {
+                    Value::Float4(t) => t,
+                    _ => return Err(mismatch("conv2d input")),
+                };
+                let weight = match self.take(&desc.weight)? {
+                    Value::Float4(t) => t,
+                    _ => return Err(mismatch("conv2d weight")),
+                };
+                let bias = match &desc.bias {
+                    Some(tensor) => match self.take(tensor)? {
+                        Value::Float1(t) => Some(t),
+                        _ => return Err(mismatch("conv2d bias")),
+                    },
+                    None => None,
+                };
+                let options = &desc.options;
+                let conv = burn::tensor::ops::ConvOptions::new_with_padding(
+                    options.stride,
+                    options.padding,
+                    options.dilation,
+                    options.groups,
+                );
+                let out = burn::tensor::module::conv2d(x, weight, bias, conv);
+                self.insert(&desc.out, Value::Float4(out));
+            }
+            ModuleOperationIr::AvgPool2d(desc) => {
+                let x = match self.take(&desc.x)? {
+                    Value::Float4(t) => t,
+                    _ => return Err(mismatch("avg_pool2d input")),
+                };
+                let options = burn::tensor::ops::AvgPoolOptions::new(desc.kernel_size)
+                    .with_stride(desc.stride)
+                    .with_padding(desc.padding)
+                    .with_count_include_pad(desc.count_include_pad)
+                    .with_ceil_mode(desc.ceil_mode);
+                let out = burn::tensor::module::avg_pool2d(x, options);
+                self.insert(&desc.out, Value::Float4(out));
+            }
+            ModuleOperationIr::MaxPool2d(desc) => {
+                let x = match self.take(&desc.x)? {
+                    Value::Float4(t) => t,
+                    _ => return Err(mismatch("max_pool2d input")),
+                };
+                let options = burn::tensor::ops::MaxPoolOptions::new(desc.kernel_size)
+                    .with_stride(desc.stride)
+                    .with_padding(desc.padding)
+                    .with_dilation(desc.dilation)
+                    .with_ceil_mode(desc.ceil_mode);
+                let out = burn::tensor::module::max_pool2d(x, options);
+                self.insert(&desc.out, Value::Float4(out));
+            }
+            ModuleOperationIr::Interpolate(desc) => {
+                let x = match self.take(&desc.x)? {
+                    Value::Float4(t) => t,
+                    _ => return Err(mismatch("interpolate input")),
+                };
+                let mode = match desc.options.mode {
+                    burn_ir::InterpolateModeIr::Nearest
+                    | burn_ir::InterpolateModeIr::NearestExact => {
+                        burn::tensor::ops::InterpolateMode::Nearest
+                    }
+                    burn_ir::InterpolateModeIr::Bilinear => {
+                        burn::tensor::ops::InterpolateMode::Bilinear
+                    }
+                    burn_ir::InterpolateModeIr::Bicubic => {
+                        burn::tensor::ops::InterpolateMode::Bicubic
+                    }
+                    burn_ir::InterpolateModeIr::Lanczos3 => {
+                        burn::tensor::ops::InterpolateMode::Lanczos3
+                    }
+                };
+                let options = burn::tensor::ops::InterpolateOptions::new(mode)
+                    .with_output_size(desc.output_size)
+                    .with_align_corners(desc.options.align_corners);
+                let out = burn::tensor::module::interpolate(x, options);
+                self.insert(&desc.out, Value::Float4(out));
+            }
+            other => return Err(unsupported_operation("module", other)),
+        }
+        Ok(())
+    }
+
+    fn activation(&mut self, op: &ActivationOperationIr) -> IspResult<()> {
+        match op {
+            ActivationOperationIr::Relu(desc) => {
+                let x = self.take(&desc.input)?;
+                self.insert(
+                    &desc.out,
+                    float_rank!(x, |t| burn::tensor::activation::relu(t)),
+                );
+            }
+            ActivationOperationIr::Sigmoid(desc) => {
+                let x = self.take(&desc.input)?;
+                self.insert(
+                    &desc.out,
+                    float_rank!(x, |t| burn::tensor::activation::sigmoid(t)),
+                );
+            }
+            ActivationOperationIr::Softmax(desc) => {
+                let axis = desc.axis;
+                let x = self.take(&desc.input)?;
+                self.insert(
+                    &desc.out,
+                    float_rank!(x, |t| burn::tensor::activation::softmax(t, axis)),
+                );
+            }
+            other => return Err(unsupported_operation("activation", other)),
+        }
+        Ok(())
+    }
+}
+
+fn as_float1(value: Value) -> IspResult<Tensor<1>> {
+    match value {
+        Value::Float1(t) => Ok(t),
+        _ => Err(mismatch("output rank 1")),
+    }
+}
+
+fn as_float2(value: Value) -> IspResult<Tensor<2>> {
+    match value {
+        Value::Float2(t) => Ok(t),
+        _ => Err(mismatch("output rank 2")),
+    }
+}
+
+fn as_float4(value: Value) -> IspResult<Tensor<4>> {
+    match value {
+        Value::Float4(t) => Ok(t),
+        _ => Err(mismatch("output rank 4")),
+    }
+}
+
+/// A pipeline graph lowered once and executed per frame.
+pub(crate) struct RuntimeProgram {
+    lowered: LoweredGraph,
+    kind: PipelineKind,
+}
+
+impl RuntimeProgram {
+    pub(crate) fn new(kind: PipelineKind, graph: &OnnxGraph) -> IspResult<Self> {
+        let lowered =
+            lower(graph).map_err(|error| IspError::Config(format!("runtime graph: {error}")))?;
+        Ok(Self { lowered, kind })
+    }
+
+    /// Compose the ONNX graph from the block chain and lower it.
+    ///
+    /// The chain must be configured for the frame size it will run: shapes the
+    /// ONNX graph infers statically (squeeze/reshape targets, pool windows)
+    /// are baked into the lowered IR.
+    pub(crate) fn from_blocks(
+        kind: PipelineKind,
+        blocks: &[&dyn cam_isp::pipeline::IspBlock],
+        opset: i64,
+    ) -> IspResult<Self> {
+        let composed = cam_isp::pipeline::GraphComposer::compose_from_vec_with_mode(
+            blocks,
+            &[],
+            opset,
+            Some(cam_isp::pipeline::BlockOpsetMode::Primitive),
+        )
+        .map_err(|error| IspError::Config(format!("runtime graph: compose ONNX: {error}")))?;
+        let normalized = crate::onnx_compat::lift_squeeze_axes(&composed)
+            .and_then(|bytes| crate::onnx_compat::lift_concat_shapes(&bytes))
+            .and_then(|bytes| crate::onnx_compat::cast_bool_comparisons(&bytes))
+            .map_err(|error| IspError::Config(format!("runtime graph: normalize ONNX: {error}")))?;
+        let pruned = crate::onnx_compat::select_graph_outputs(&normalized, kind.outputs())
+            .map_err(|error| IspError::Config(format!("runtime graph: prune ONNX: {error}")))?;
+        let graph = onnx_ir::OnnxGraphBuilder::new()
+            .parse_bytes(&pruned)
+            .map_err(|error| IspError::Config(format!("runtime graph: parse ONNX: {error}")))?;
+        Self::new(kind, &graph)
+    }
+
+    /// Run one frame. `frame` is the packed RAW input the generated models
+    /// received; the remaining inputs come from the block-bound specs.
+    pub(crate) fn run(
+        &self,
+        frame: Tensor<4, Int>,
+        inputs: &Inputs,
+        device: &Device,
+    ) -> IspResult<(OutputTensors, Tensor<4>)> {
+        let mut interpreter = Interpreter::new();
+        for init in &self.lowered.initializers {
+            interpreter.insert(&init.tensor, from_data(&init.data, device)?);
+        }
+        for binding in &self.lowered.inputs {
+            let value = if binding.name == self.kind.frame_input() {
+                Value::Int4(frame.clone())
+            } else {
+                let spec = inputs.spec(&binding.name)?;
+                let data = spec_data(spec, &binding.tensor)?;
+                from_data(&data, device)?
+            };
+            interpreter.insert(&binding.tensor, value);
+        }
+        for (index, op) in self.lowered.graph.operations.iter().enumerate() {
+            interpreter.run(op).map_err(|error| {
+                IspError::Config(format!("runtime graph: op {index} ({op:?}): {error}"))
+            })?;
+        }
+
+        // `select_graph_outputs` kept exactly the engine's outputs in order,
+        // so the position is the contract (`kind.outputs()` documents it).
+        let names = self.kind.outputs();
+        let mut take = |index: usize| -> IspResult<Value> {
+            names.get(index).ok_or_else(|| {
+                IspError::Config(format!("runtime graph: missing output {index}"))
+            })?;
+            let binding = self.lowered.outputs.get(index).ok_or_else(|| {
+                IspError::Config(format!("runtime graph: output {index} not lowered"))
+            })?;
+            interpreter.output(&binding.tensor)
+        };
+        let calibration = as_float2(take(0)?)?;
+        let rgb = as_float4(take(1)?)?;
+        let zone = as_float4(take(2)?)?;
+        let channel = as_float2(take(3)?)?;
+        let tone = if names.len() > 4 {
+            Some(as_float1(take(4)?)?)
+        } else {
+            None
+        };
+        let histogram = if names.len() > 5 {
+            Some(as_float1(take(5)?)?)
+        } else {
+            None
+        };
+        Ok((
+            OutputTensors {
+                calibration,
+                zone,
+                channel,
+                tone,
+                histogram,
+            },
+            rgb,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{apply_runtime_inputs, canonical_blocks, BurnPipeline};
+    use cam_isp::controller::IspController;
+    use cam_isp::engine::{OutputFormat, ProcessParams};
+    use cam_isp::isp_params::IspParams;
+    use std::sync::Mutex;
+
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 64;
+
+    fn ndarray() -> Device {
+        #[allow(deprecated)]
+        Device::ndarray()
+    }
+
+    fn raw_frame() -> Vec<u8> {
+        let mut raw = Vec::new();
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let value: u16 = 2000 + (x * 37 + y * 11) as u16;
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn runtime_graph_matches_the_generated_models() {
+        for kind in [PipelineKind::Lite, PipelineKind::Med] {
+            runtime_graph_matches(kind);
+        }
+    }
+
+    /// HEAVY and FUSED diverge from the committed models: they were last
+    /// regenerated on 2026-12-12, before the display block changes of
+    /// 2026-12-13/17, so the reference itself is stale. Re-enable once
+    /// `onnx-import` regenerates `src/generated`.
+    #[test]
+    #[ignore = "committed HEAVY/FUSED models predate the display block changes"]
+    fn heavy_and_fused_runtime_graphs_match_the_generated_models() {
+        for kind in [PipelineKind::Heavy, PipelineKind::Fused] {
+            runtime_graph_matches(kind);
+        }
+    }
+
+    fn runtime_graph_matches(kind: PipelineKind) {
+        let device = ndarray();
+        let mut blocks = canonical_blocks(kind);
+        let head = blocks.remove(0);
+        let pipeline =
+            BurnPipeline::new(head.as_ref(), &blocks, device.clone(), 21, false, false).expect("pipeline");
+
+        let raw = raw_frame();
+        let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+        params.sensor_max = 4095.0;
+        params.output_format = OutputFormat::FloatRgb;
+        let controller = Mutex::new(IspController::new());
+
+        let context = pipeline
+            .context(&params, &IspParams::identity(), &controller)
+            .expect("context");
+        let mut inputs = pipeline.inputs.clone();
+        apply_runtime_inputs(&mut inputs, &context);
+
+        let mut composed_blocks = canonical_blocks(kind);
+        let composed_head = composed_blocks.remove(0);
+        let mut all: Vec<Box<dyn cam_isp::pipeline::IspBlock>> = vec![composed_head];
+        all.extend(composed_blocks);
+        let refs: Vec<&dyn cam_isp::pipeline::IspBlock> =
+            all.iter().map(|block| block.as_ref()).collect();
+        let program = RuntimeProgram::from_blocks(kind, &refs, 21).expect("runtime program");
+        let frame = pipeline.frame_tensor(&params).expect("frame");
+        let (_tensors, rgb) = program.run(frame, &inputs, &device).expect("runtime run");
+
+        let output = pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("generated run");
+        let expected = output.float_data.expect("float output");
+        let actual: Vec<f32> = rgb
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("f32 data");
+
+        assert_eq!(actual.len(), expected.len());
+        let mut worst = (0usize, 0.0f32);
+        let mut sum = 0.0f64;
+        for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            let diff = (actual - expected).abs();
+            sum += diff as f64;
+            if diff > worst.1 {
+                worst = (index, diff);
+            }
+        }
+        eprintln!(
+            "{}: {} elements, max diff {:?}, mean diff {:.6}, runtime mean {:.4}, generated mean {:.4}",
+            kind.label(),
+            actual.len(),
+            worst,
+            sum / actual.len() as f64,
+            actual.iter().sum::<f32>() / actual.len() as f32,
+            expected.iter().sum::<f32>() / expected.len() as f32,
+        );
+        assert!(
+            worst.1 < 1e-3,
+            "{} element {}: runtime {} vs generated {}",
+            kind.label(),
+            worst.0,
+            actual[worst.0],
+            expected[worst.0]
+        );
+    }
+}

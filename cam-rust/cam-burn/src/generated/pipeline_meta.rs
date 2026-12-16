@@ -23,7 +23,7 @@ pub const PIPELINE_LITE_INPUTS: &[&str] = &[
     "tone_block_inv_gamma",
     "calibration_block_eps",
 ];
-#[cfg(test)]
+#[cfg(any(test, feature = "burn-runtime-graph"))]
 pub const PIPELINE_LITE_OUTPUTS: &[&str] = &[
     "CalibrationBlock/frame",
     "aux_hook_out/out",
@@ -62,7 +62,7 @@ pub const PIPELINE_MED_INPUTS: &[&str] = &[
     "tone_stats_block_shadow_thresh",
     "calibration_block_eps",
 ];
-#[cfg(test)]
+#[cfg(any(test, feature = "burn-runtime-graph"))]
 pub const PIPELINE_MED_OUTPUTS: &[&str] = &[
     "CalibrationBlock/frame",
     "saturation/output",
@@ -123,7 +123,7 @@ pub const PIPELINE_HEAVY_INPUTS: &[&str] = &[
     "coarse_histogram_block_e15",
     "calibration_block_eps",
 ];
-#[cfg(test)]
+#[cfg(any(test, feature = "burn-runtime-graph"))]
 pub const PIPELINE_HEAVY_OUTPUTS: &[&str] = &[
     "CalibrationBlock/frame",
     "SharpenBlock/frame",
@@ -175,7 +175,7 @@ pub const PIPELINE_FUSED_INPUTS: &[&str] = &[
     "coarse_histogram_block_e15",
     "calibration_block_eps",
 ];
-#[cfg(test)]
+#[cfg(any(test, feature = "burn-runtime-graph"))]
 pub const PIPELINE_FUSED_OUTPUTS: &[&str] = &[
     "CalibrationBlock/frame",
     "saturation/output",

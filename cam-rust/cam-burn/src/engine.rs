@@ -851,12 +851,18 @@ impl IspEngine for BurnEngine {
             block.set_opset_mode(BlockOpsetMode::Primitive);
         }
         let device = self.backend_device()?;
+        // `SOFTISP_BURN_RUNTIME_GRAPH` runs the ONNX graph lowered at launch
+        // instead of the build-time generated models (see
+        // docs/architecture/CAM_BURN_RUNTIME_GRAPH_PLAN.md).
+        let runtime_graph = cfg!(feature = "burn-runtime-graph")
+            && std::env::var_os("SOFTISP_BURN_RUNTIME_GRAPH").is_some();
         let pipeline = BurnPipeline::new(
             pipeline_head.as_ref(),
             &aux_blocks,
             device.clone(),
             opset_version,
             self.backend.quantize_on_gpu(),
+            runtime_graph,
         )?;
         let config = RectifierConfig { device };
         pipeline.set_stats_stride(stats_stride_from_env());
