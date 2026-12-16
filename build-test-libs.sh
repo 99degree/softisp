@@ -155,6 +155,8 @@ if [ "${DIRECT_VULKAN:-0}" = "1" ]; then
 fi
 
 cargo apk2 -- build -p softisp-anw "${EXTRA_FEATURES[@]}"
+# The Burn engine is loaded at runtime, not linked into the core.
+cargo build -p cam-burn --features wgpu
 sync
 
 # cam-isp's build script may have refreshed MNN libs from the MNN build tree

@@ -161,6 +161,8 @@ mkdir -p .tmp/shim-debug
         esac
         printf '%s %s\n' "$name" "$(md5sum "$so" | cut -d' ' -f1)"
     done
+    [ -f "$BURN_ENGINE" ] && printf '%s %s\n' "libcam_burn.so" \
+        "$(md5sum "$BURN_ENGINE" | cut -d' ' -f1)"
 } | sort -u > .tmp/shim-debug/pushed-libs.txt
 echo "  wrote .tmp/shim-debug/pushed-libs.txt ($(wc -l < .tmp/shim-debug/pushed-libs.txt) libraries)"
 echo "  now reload the installed app with: ./shim-debug.sh reload"

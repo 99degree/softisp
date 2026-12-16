@@ -57,6 +57,13 @@ for DIST in cam-rust/lib/arm64-v8a cam-rust/lib/aarch64-v8a; do
     rm -f "$DIST/libcam_camera_app.so" "$DIST/libsoftisp.so"
 done
 
+# 2b. Build the Burn engine shared library and ship it as a runtime lib: the
+#     core loads it with dlopen instead of linking it.
+cargo build -p cam-burn --features wgpu
+for DIST in cam-rust/lib/arm64-v8a cam-rust/lib/aarch64-v8a; do
+    cp -f target/aarch64-linux-android/debug/libcam_burn.so "$DIST/"
+done
+
 # 3. Build the APK with cargo-apk2 (default debug profile). It compiles
 #    softisp-anw, packages its cdylib from target/, and reads the manifest and
 #    resources from android-app/. RUSTC_WRAPPER retunes the cdylib's libc++
