@@ -337,14 +337,16 @@ impl Preview {
             black_level,
             bayer_pattern,
         };
+        let engine_label = engine_a.backend_name();
         let runner =
             PipelineRunner::new(session, [engine_a, engine_b], config, Arc::clone(&show_raw));
         crate::set_pipeline_handle(runner.handle());
         let ahb_present = runner.ahb_present();
 
         log::info!(
-            "pipeline built: profile {} at {}x{}px{} (two ISP workers)",
+            "pipeline built: profile {} with {} at {}x{}px{} (two ISP workers)",
             profile.label,
+            engine_label,
             pipeline_width,
             pipeline_height,
             match profile.post_ccm_downscale {

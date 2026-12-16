@@ -244,7 +244,12 @@ impl IspEngine for TractEngine {
         drop(all);
 
         log::info!("tract: composed {} bytes of ONNX", model_bytes.len());
+        // The composer emits fully symbolic N,C,H,W value infos for the
+        // intermediate tensors. They are hints, but tract unifies them with the
+        // concrete shapes its ops infer and refuses (Sym(N) vs Val(1)), so the
+        // parser is told to ignore them.
         let model = tract_onnx::onnx()
+            .with_ignore_value_info(true)
             .model_for_read(&mut Cursor::new(&model_bytes))
             .and_then(|model| model.into_typed())
             .map_err(|e| IspError::Onnx(format!("tract parse: {e:?}")))?;
