@@ -2,7 +2,7 @@
 
 ## Overview
 
-SoftISP is a complete camera ISP (Image Signal Processor) pipeline implemented in Rust, with GPU acceleration via Vulkan/MNN. It processes raw Bayer sensor data into display-ready images.
+SoftISP is a complete camera ISP (Image Signal Processor) pipeline implemented in Rust, with GPU acceleration via Vulkan (MNN, and Burn over wgpu) and a CPU fallback (pure Rust, or the tract ONNX interpreter). It processes raw Bayer sensor data into display-ready images.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -64,15 +64,23 @@ let params = ctrl.analyze_and_update(&frame);
 
 ### 3. Engine System
 
-Engines execute pipelines on different backends:
+Engines execute pipelines on different backends and share one process-level
+contract (`IspEngine`): the app selects one by name, builds it from the block
+chain, and calls `process()` per frame.
 
-```rust
-// Vulkan GPU engine
-let mut engine = select_engine_by_name("mnn_vulkan").unwrap();
+| Engine | Backend | Notes |
+|--------|---------|-------|
+| `burn_wgpu` / `burn_vulkan` / `burn_cpu` | Burn over wgpu (Vulkan on Android) | the app default; executes the graph as standard ONNX primitive ops |
+| `mnn_vulkan` | MNN + Vulkan | fused `isp.*` opset |
+| `tract` | tract ONNX interpreter (CPU; wgpu/Vulkan backend planned) | runs the composed primitive ONNX graph |
+| `cpu` | pure Rust | authoritative semantics, SIMD backends |
 
-// CPU fallback
-let mut engine = select_engine_by_name("mnn_cpu").unwrap();
-```
+The Burn and tract engines are built as separate shared objects
+(`libcam_burn.so`, `libcam_tract.so`) and loaded at startup by
+`anw/src/engine_loader.rs`, so rebuilding an engine does not relink the camera
+core. Each library pushes its factories into the host registry through the
+repr-C table in `cam-types::dynamic`; see
+[DYNAMIC_ENGINE_ABI.md](DYNAMIC_ENGINE_ABI.md) for the boundary rules.
 
 ## Data Flow
 

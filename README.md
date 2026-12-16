@@ -9,9 +9,15 @@ Raw Sensor → Unpack → BLC → WB → Demosaic → CCM → Tone → Denoise �
 ```
 
 The pipeline is data-driven: every stage is an `IspBlock` that can be composed,
-converted to ONNX, fused into GPU "Extra" ops, and executed on CPU (pure Rust)
-or on the GPU (MNN Vulkan). Per-frame parameters (gain, saturation, sharpen,
+converted to ONNX, fused into GPU "Extra" ops, and executed on CPU (pure Rust,
+or the tract ONNX interpreter) or on the GPU (MNN Vulkan, or Burn over
+wgpu/Vulkan). Per-frame parameters (gain, saturation, sharpen,
 gamma, CCM weights, tone curve, warp grid, …) are feedable at runtime.
+
+Inference engines are loaded from their own shared objects at startup
+(`libcam_burn.so`, `libcam_tract.so`), so an engine can be rebuilt or replaced
+without relinking the camera core. See
+[`docs/architecture/DYNAMIC_ENGINE_ABI.md`](docs/architecture/DYNAMIC_ENGINE_ABI.md).
 
 > **Note on ONNX usage:** The ONNX graph is an *optimization/dispatch pattern*,
 > not a guaranteed-correct algorithm specification. softISP emits ONNX primarily
@@ -335,12 +341,14 @@ per-block micro-benchmarks taken before the MNN DCE and fused-opset work. They
 measured a chain that did not run the same ops this one does; the numbers above
 supersede them.
 
-## Architecture (10 crates)
+## Architecture (main crates)
 
 | Crate | Purpose |
 |-------|---------|
-| `cam-types` | Core types: Frame, FrameFormat, ToneParams, BlockDef |
+| `cam-types` | Core types: Frame, FrameFormat, ToneParams, BlockDef, the dynamic engine ABI |
 | `cam-isp` | ISP engine: CpuEngine, MnnEngine, OnnxEngine, 52 blocks, controllers, deshake, HAL integration |
+| `cam-burn` | Burn-based engine (`libcam_burn.so`): executes the ISP graph with Burn/wgpu |
+| `cam-tract` | tract-based engine (`libcam_tract.so`): runs the composed ONNX graph with tract |
 | `cam-hal` | Hardware abstraction: `ICameraAdapter` trait, buffer management |
 | `cam-hal-linux` | V4L2 adapter via `rscam` |
 | `cam-hal-android` | Android Camera2 HAL3 (camera3.h FFI, AHardwareBuffer) |
@@ -348,7 +356,8 @@ supersede them.
 | `cam-onnx` | ONNX Runtime bindings (`ort` v2.0.0-rc.12) |
 | `cam-motion` | MotionCompensator (EIS/deshake glue) |
 | `cam-binder` | Android AIDL-style binder HAL + ISP session integration |
-| `anw` | Camera app cdylib `libsoftisp.so` (NativeActivity, ISP pipeline driver) |
+| `anw` | Camera app cdylib `libsoftisp.so` (NativeActivity, ISP pipeline driver, engine loader) |
+| `android-shim-app` | Launcher shim `libsoftisp_shim.so`: stages the core and runtime libs from the public directory into memfds |
 
 ## Status
 
@@ -425,6 +434,7 @@ the full workflow, including §9 on debugging the MNN Vulkan backend
 ## Documentation
 
 - **[Architecture](docs/architecture/ARCHITECTURE.md)** — system design
+- **[Dynamic Engine ABI](docs/architecture/DYNAMIC_ENGINE_ABI.md)** — how engines are built as loadable shared objects
 - **[Summary](docs/overview/SUMMARY.md)** — detailed overview
 - **[Pipeline Blocks](docs/architecture/PIPELINE_BLOCKS.md)** — block reference
 - **[Runtime Params](docs/api/RUNTIME_PARAMS.md)** — per-frame parameter API
