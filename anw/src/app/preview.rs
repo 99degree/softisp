@@ -48,6 +48,15 @@ impl Preview {
         let mut engine: Box<dyn IspEngine> = select_engine_by_name(engine_name)
             .or_else(cam_isp::engine::select_engine)
             .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
+        // Direct Vulkan and the CPU engine are backend test engines. Reaching
+        // one here means every real engine failed to register or build, which
+        // a normal run must never hide.
+        assert!(
+            !crate::engine_loader::is_test_only_engine(engine.backend_name())
+                || crate::engine_loader::is_test_only_engine(engine_name),
+            "fell back to the test-only engine '{}' (requested '{engine_name}')",
+            engine.backend_name()
+        );
         log::info!("ISP engine: {}", engine.backend_name());
 
         // Determine profile based on camera capabilities

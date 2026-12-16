@@ -175,15 +175,30 @@ pub(crate) fn register() {
     });
 }
 
+/// Engines that exist for backend tests only: the direct Vulkan engine and the
+/// CPU reference engine. A normal run never selects them; only an explicit
+/// request may.
+pub(crate) fn is_test_only_engine(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.starts_with("direct_vulkan") || lower.starts_with("cpu")
+}
+
+/// Whether `requested` names `engine` explicitly (not via `"auto"`).
+fn requested_engine(requested: &str, name: &str) -> bool {
+    requested != "auto" && name.to_lowercase().contains(&requested.to_lowercase())
+}
+
 /// Engine names to try, best first.
 ///
 /// The requested engine comes first when it matches a registered one, then
 /// every other registered engine in priority order, so a high-priority engine
-/// that fails to build falls through to the next.
+/// that fails to build falls through to the next. Test-only engines are not
+/// candidates unless they are the explicit request.
 pub(crate) fn candidate_names(requested: &str) -> Vec<String> {
     let mut names: Vec<String> = cam_isp::engine::engine_names()
         .into_iter()
         .map(str::to_string)
+        .filter(|name| !is_test_only_engine(name) || requested_engine(requested, name))
         .collect();
     if requested != "auto" {
         let lower = requested.to_lowercase();
