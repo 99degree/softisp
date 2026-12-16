@@ -43,6 +43,11 @@
   models (or assert against another reference), verify the statistics outputs
   and the wgpu backend, measure interpreter overhead, then remove
   `src/generated` and the `onnx-import` path.
+- TODO (tract): the FUSED profile does not plan under tract - the
+  `ToneStatsBlock/frame` `Concat` unifies a rank-0 input with rank-2 ones
+  ("Impossible to unify 0 with 2"). The FUSED tract tests are `#[ignore]`d in
+  `cam-rust/cam-tract/src/engine.rs` with that reason; LITE plans and runs on
+  `Backend::Wgpu` (asserted on the Adreno host).
 
 ## Status (2026-12-15) — neural tone no longer crushes the Burn frame
 
