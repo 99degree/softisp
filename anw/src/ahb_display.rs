@@ -35,6 +35,7 @@ type PfnAsurfaceTransactionSetBuffer = extern "C" fn(
     *mut ASurfaceTransaction,
     *mut ASurfaceControl,
     *mut c_void, /*AHardwareBuffer*/
+    i32,         /*acquire_fence_fd, -1 for none; the framework takes ownership*/
 );
 type PfnAsurfaceTransactionApply = extern "C" fn(*mut ASurfaceTransaction);
 
@@ -246,7 +247,10 @@ impl AhbDisplay {
             return Err("ASurfaceTransaction_create returned null".into());
         }
 
-        (self.loader.txn_set_buffer)(txn, self.control, ahb);
+        // No acquire fence: the AHB write has completed before present, and the
+        // framework takes ownership of whatever fd is passed (a garbage 4th
+        // argument used to abort in fdsan).
+        (self.loader.txn_set_buffer)(txn, self.control, ahb, -1);
 
         // Optionally set a desired present time (VSYNC-aligned). We skip it
         // here for simplicity; SurfaceFlinger presents on the next VSYNC.
