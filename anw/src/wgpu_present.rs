@@ -750,9 +750,16 @@ impl SurfacePresenter {
     }
 }
 
-/// Whether the surface presentation path is enabled by env or marker file.
+/// Whether the surface presentation path is enabled.
+///
+/// It is the default: the AHB path re-presents one buffer per worker, and the
+/// compositor only latches the first one, so the preview froze on its first
+/// frame. An explicit `0`/`off` in the flag still selects the AHB path.
 pub(crate) fn enabled() -> bool {
-    crate::runtime_config::BURN_SURFACE.enabled()
+    match crate::runtime_config::BURN_SURFACE.value() {
+        Some(value) => cam_isp::runtime_config::Flag::is_enabled(Some(&value)),
+        None => true,
+    }
 }
 
 /// Whether the coordinate proof pattern is requested.
