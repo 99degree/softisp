@@ -93,6 +93,8 @@ struct Runtime {
     frame_datum: DatumType,
     /// Index of the display tensor in the plan's outputs.
     output: usize,
+    /// Whether the plan runs on the wgpu device or the CPU.
+    backend: Backend,
 }
 
 /// ISP engine that executes the composed ONNX graph with tract.
@@ -396,6 +398,7 @@ impl IspEngine for TractEngine {
             layout,
             frame_datum,
             output,
+            backend,
         });
         Ok(())
     }
@@ -691,8 +694,12 @@ mod tests {
     use cam_isp::profile::PipelineProfile;
 
     /// The app's engine-facing profile setup for the tract backend.
-    fn lite_blocks(width: u32, height: u32) -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
-        let mut profile = PipelineProfile::LITE;
+    fn profile_blocks(
+        profile: PipelineProfile,
+        width: u32,
+        height: u32,
+    ) -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
+        let mut profile = profile;
         profile.force_input16 = true;
         profile.output_format = OutputFormat::PackedRgb;
         let mut blocks = profile.build_blocks(width, height, 2);
@@ -702,15 +709,14 @@ mod tests {
         (head, blocks)
     }
 
-    /// The LITE chain has to survive tract's type analysis - that is where an
-    /// ONNX fragment with inconsistent shapes shows up.
-    #[test]
-    fn lite_profile_plans_with_tract() {
-        let (head, blocks) = lite_blocks(320, 240);
+    /// A chain has to survive tract's type analysis - that is where an ONNX
+    /// fragment with inconsistent shapes shows up.
+    fn plans_with_tract(profile: PipelineProfile, name: &str) {
+        let (head, blocks) = profile_blocks(profile, 320, 240);
         let mut engine = TractEngine::new();
         engine.set_normalizes_at_input(true);
         if let Err(error) = engine.build(head, blocks, None, 21) {
-            panic!("tract refused the LITE graph: {error}");
+            panic!("tract refused the {name} graph: {error}");
         }
         assert!(engine.is_loaded());
     }
@@ -718,13 +724,14 @@ mod tests {
     /// One synthetic frame goes through the plan and comes back as display
     /// bytes: this exercises the frame input, the parameter binding and the
     /// output decoding together.
-    #[test]
-    fn lite_profile_processes_a_frame() {
+    fn processes_a_frame(profile: PipelineProfile) {
         let (width, height) = (320u32, 240u32);
-        let (head, blocks) = lite_blocks(width, height);
+        let (head, blocks) = profile_blocks(profile, width, height);
         let mut engine = TractEngine::new();
         engine.set_normalizes_at_input(true);
         engine.build(head, blocks, None, 21).expect("plan");
+        let backend = engine.runtime.lock().unwrap().as_ref().map(|r| r.backend);
+        eprintln!("backend: {backend:?}");
 
         // A mid-range gradient in RAW16, the layout the camera hands over.
         let buf: Vec<u8> = (0..width as usize * height as usize)
@@ -755,5 +762,46 @@ mod tests {
             frame.data.iter().any(|&byte| byte != 0),
             "the display frame is all black"
         );
+    }
+
+    #[test]
+    fn lite_profile_plans_with_tract() {
+        plans_with_tract(PipelineProfile::LITE, "LITE");
+    }
+
+    #[test]
+    #[ignore = "FUSED does not plan under tract: ToneStatsBlock/frame Concat unifies rank 0 with rank 2"]
+    fn fused_profile_plans_with_tract() {
+        plans_with_tract(PipelineProfile::FUSED, "FUSED");
+    }
+
+    #[test]
+    fn lite_profile_processes_a_frame() {
+        processes_a_frame(PipelineProfile::LITE);
+    }
+
+    /// On a host with a wgpu adapter the LITE plan must actually take the
+    /// wgpu transform, not silently stay on the CPU.
+    #[test]
+    fn lite_profile_uses_wgpu_when_available() {
+        if tract_wgpu::try_wgpu_context().is_err() {
+            eprintln!("no wgpu adapter; skipping the wgpu assertion");
+            return;
+        }
+        let (head, blocks) = profile_blocks(PipelineProfile::LITE, 320, 240);
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        engine.build(head, blocks, None, 21).expect("plan");
+        let backend = engine.runtime.lock().unwrap().as_ref().map(|r| r.backend);
+        assert!(
+            matches!(backend, Some(Backend::Wgpu)),
+            "tract did not select the wgpu backend: {backend:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "FUSED does not plan under tract: ToneStatsBlock/frame Concat unifies rank 0 with rank 2"]
+    fn fused_profile_processes_a_frame() {
+        processes_a_frame(PipelineProfile::FUSED);
     }
 }
