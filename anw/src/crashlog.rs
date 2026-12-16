@@ -418,6 +418,90 @@ fn abort_message_range(maps: &[u8]) -> Option<(usize, usize)> {
         .and_then(maps_range)
 }
 
+/// Dump the fd table (number -> target) at crash time: an fdsan abort names
+/// only the owner type, so the descriptor's identity has to come from here.
+unsafe fn write_fd_table(fd: c_int) {
+    let dir = libc::open(c"/proc/self/fd".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+    if dir < 0 {
+        return;
+    }
+    let mut buf = [0u8; 4096];
+    let mut target = [0u8; 256];
+    loop {
+        let read = libc::syscall(libc::SYS_getdents64, dir, buf.as_mut_ptr(), buf.len());
+        if read <= 0 {
+            break;
+        }
+        let mut offset = 0usize;
+        while offset < read as usize {
+            let entry = buf.as_ptr().add(offset).cast::<libc::dirent64>();
+            let name = (*entry).d_name.as_ptr();
+            let mut number = 0i32;
+            let mut valid = false;
+            let mut index = 0usize;
+            loop {
+                let byte = *name.add(index) as u8;
+                if byte == 0 {
+                    break;
+                }
+                if !byte.is_ascii_digit() {
+                    valid = false;
+                    break;
+                }
+                number = number * 10 + (byte - b'0') as i32;
+                valid = true;
+                index += 1;
+            }
+            if valid {
+                let mut path = *b"/proc/self/fd/000\0";
+                let mut digits = [0u8; 3];
+                let mut count = 0usize;
+                let mut value = number;
+                loop {
+                    digits[count] = b'0' + (value % 10) as u8;
+                    count += 1;
+                    value /= 10;
+                    if value == 0 || count == digits.len() {
+                        break;
+                    }
+                }
+                let mut position = 14;
+                for digit in digits[..count].iter().rev() {
+                    path[position] = *digit;
+                    position += 1;
+                }
+                let len = libc::readlink(
+                    path.as_ptr().cast(),
+                    target.as_mut_ptr().cast(),
+                    target.len() - 1,
+                );
+                if len > 0 {
+                    write_all(fd, b"FATAL fd ");
+                    let mut text = [0u8; 8];
+                    let mut text_len = 0usize;
+                    let mut value = number;
+                    loop {
+                        text[text_len] = b'0' + (value % 10) as u8;
+                        text_len += 1;
+                        value /= 10;
+                        if value == 0 {
+                            break;
+                        }
+                    }
+                    for digit in text[..text_len].iter().rev() {
+                        write_all(fd, core::slice::from_ref(digit));
+                    }
+                    write_all(fd, b" -> ");
+                    write_all(fd, &target[..len as usize]);
+                    write_all(fd, b"\n");
+                }
+            }
+            offset += (*entry).d_reclen as usize;
+        }
+    }
+    libc::close(dir);
+}
+
 extern "C" fn fatal_signal(signal: c_int, info: *mut libc::siginfo_t, ucontext: *mut c_void) {
     let fd = LOG_FD.load(Ordering::Relaxed);
     if fd >= 0 {
@@ -462,6 +546,7 @@ extern "C" fn fatal_signal(signal: c_int, info: *mut libc::siginfo_t, ucontext: 
                 write_hex(fd, b"FATAL fault=", (*info).si_addr() as u64);
             }
             write_maps(fd);
+            write_fd_table(fd);
             write_abort_message(fd);
             let mut frames = [std::ptr::null_mut(); 32];
             let count = backtrace(frames.as_mut_ptr(), frames.len() as c_int);
