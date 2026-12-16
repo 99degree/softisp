@@ -701,7 +701,17 @@ mod tests {
         params.output_format = OutputFormat::PackedRgb;
 
         let frame = engine.process(&params).expect("inference");
+        eprintln!(
+            "frame: {}x{} {} bytes",
+            frame.width,
+            frame.height,
+            frame.data.len()
+        );
         assert!(!frame.data.is_empty(), "no display bytes");
+        assert!(
+            frame.width > 1 && frame.height > 1,
+            "display is a 1x1 tensor"
+        );
         assert!(
             frame.data.iter().any(|&byte| byte != 0),
             "the display frame is all black"

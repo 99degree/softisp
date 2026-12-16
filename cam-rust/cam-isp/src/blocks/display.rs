@@ -594,14 +594,16 @@ impl IspBlock for DisplayBlock {
                     let packed = format!("{}/packed", ns);
                     nodes.push(Proto::node("Mul", &[&prev, &scale_255], &[&scaled], &[]));
                     nodes.push(Proto::node("Mul", &[&scaled, &pack_w], &[&wweighted], &[]));
+                    // Since opset 13 `axes` is an *input*, not an attribute.
+                    // MNN tolerates the attribute, but a spec-following
+                    // runtime ignores it and reduces over every axis - which
+                    // collapses the display to a single [1,1,1,1] pixel.
+                    let axes = format!("{}/rsum_axes", ns);
                     nodes.push(Proto::node(
                         "ReduceSum",
-                        &[&wweighted],
+                        &[&wweighted, &axes],
                         &[&rsum],
-                        &[
-                            Proto::attribute_ints("axes", &[1]),
-                            Proto::attribute_int("keepdims", 1),
-                        ],
+                        &[Proto::attribute_int("keepdims", 1)],
                     ));
                     nodes.push(Proto::node(
                         "Cast",
@@ -646,6 +648,10 @@ impl IspBlock for DisplayBlock {
             out.push(Proto::tensor_proto_int32_scalar(
                 &format!("{}/alpha", self.tensor_ns()),
                 Self::PACKED_RGB_ALPHA,
+            ));
+            out.push(Proto::tensor_proto_int64(
+                &format!("{}/rsum_axes", self.tensor_ns()),
+                &[1],
             ));
         }
         // The Conv(1×1) permutation must be a constant: MNN's Vulkan backend
