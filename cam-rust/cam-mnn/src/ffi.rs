@@ -39,6 +39,9 @@ pub unsafe extern "C" fn softisp_mnn_register(host: *const EngineHost) -> i32 {
     let Some(host) = host.as_ref() else {
         return -1;
     };
+    // This shared object has its own `log` facade: route its records to the
+    // host logger, or every log call in this library is dropped.
+    cam_types::dynamic::install_host_logger(host.log);
     // The Vulkan backend has to be registered with the MNN runtime before any
     // session is created. The runtime lives in libMNN_Vulkan.so (preloaded by
     // the shim), so this registration is shared; it is a no-op if it already

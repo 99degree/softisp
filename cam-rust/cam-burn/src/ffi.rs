@@ -50,6 +50,9 @@ pub unsafe extern "C" fn softisp_burn_register(host: *const EngineHost) -> i32 {
     let Some(host) = host.as_ref() else {
         return -1;
     };
+    // This shared object has its own `log` facade: route its records to the
+    // host logger, or every log call in this library is dropped.
+    cam_types::dynamic::install_host_logger(host.log);
     let register = host.register;
     // GPU variants first: equal priorities are ordered by registration, and
     // the CPU variant must only win when no GPU backend is registered.

@@ -40,6 +40,9 @@ pub unsafe extern "C" fn softisp_tract_register(host: *const EngineHost) -> i32 
     let Some(host) = host.as_ref() else {
         return -1;
     };
+    // This shared object has its own `log` facade: route its records to the
+    // host logger, or every log call in this library is dropped.
+    cam_types::dynamic::install_host_logger(host.log);
     (host.register)(c"tract".as_ptr(), TRACT_PRIORITY, create_tract);
     0
 }

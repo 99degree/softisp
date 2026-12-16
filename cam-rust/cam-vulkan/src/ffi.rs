@@ -43,6 +43,9 @@ pub unsafe extern "C" fn softisp_vulkan_register(host: *const EngineHost) -> i32
     let Some(host) = host.as_ref() else {
         return -1;
     };
+    // This shared object has its own `log` facade: route its records to the
+    // host logger, or every log call in this library is dropped.
+    cam_types::dynamic::install_host_logger(host.log);
     let register = host.register;
     // Same names and priorities as `DirectVulkanEngine::register_factories`.
     // The engine reports priority 0, so only an explicit selection uses it.

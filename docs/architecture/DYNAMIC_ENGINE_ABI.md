@@ -10,6 +10,11 @@ the app.
 - ABI types: `cam-types::dynamic` (`EngineBox`, `EngineHost`,
   `EngineFactory`, `RegisterEngine`, `RegisterEngines`). Plain repr-C data
   only.
+- Logging crosses the boundary too: `EngineHost` carries a `log` callback,
+  and each library installs it over its own copy of the `log` facade at
+  registration (`cam_types::dynamic::install_host_logger`). Without it,
+  every log call inside an engine library is silently dropped - each shared
+  object links its own `log` statics and never sees the core's logger.
 - Each engine library does its own native pre-initialisation before it
   publishes factories: MNN registers its Vulkan runtime
   (`ensure_mnn_vulkan_registered`) in `softisp_mnn_register`, because the

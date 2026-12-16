@@ -6,9 +6,9 @@
 //! rather than assume they agree.
 
 use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
-/// Raw parts of a `Box<dyn IspEngine>`.
-///
+/// Raw parts of a `Box<dyn IspEngine>`.///
 /// The engine lives in the shared object, so the host rebuilds the trait
 /// object from its data and vtable pointers instead of naming the type. Both
 /// sides must be built by the same compiler from the same sources for the
@@ -34,6 +34,64 @@ pub type RegisterEngine =
 #[repr(C)]
 pub struct EngineHost {
     pub register: RegisterEngine,
+    pub log: LogRecord,
+}
+
+/// Forwards one log record from a loaded engine library to the host logger.
+///
+/// `level` is 1 error, 2 warn, 3 info, 4 debug, 5 trace; `target` and
+/// `message` are NUL-terminated C strings valid only for the call.
+pub type LogRecord =
+    unsafe extern "C" fn(level: i32, target: *const c_char, message: *const c_char);
+
+/// Routes this shared object's log records to the host logger.
+///
+/// Every shared object links its own copy of the `log` facade, so a logger
+/// installed by the core is invisible here. An engine library calls this once
+/// from its registration entry point - otherwise all of its log calls are
+/// dropped.
+pub fn install_host_logger(host: LogRecord) {
+    HOST_LOG.store(host as *mut (), Ordering::Relaxed);
+    let _ = log::set_logger(&HOST_LOGGER);
+    log::set_max_level(log::LevelFilter::Info);
+}
+
+static HOST_LOG: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+static HOST_LOGGER: HostLogger = HostLogger;
+
+struct HostLogger;
+
+impl log::Log for HostLogger {
+    fn enabled(&self, _metadata: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        let pointer = HOST_LOG.load(Ordering::Relaxed);
+        if pointer.is_null() {
+            return;
+        }
+        // SAFETY: `install_host_logger` stored a `LogRecord` there, and the
+        // host keeps it callable for the process lifetime.
+        let host: LogRecord = unsafe { std::mem::transmute(pointer) };
+        let (Ok(target), Ok(message)) = (
+            std::ffi::CString::new(record.target()),
+            std::ffi::CString::new(format!("{}", record.args())),
+        ) else {
+            return;
+        };
+        let level = match record.level() {
+            log::Level::Error => 1,
+            log::Level::Warn => 2,
+            log::Level::Info => 3,
+            log::Level::Debug => 4,
+            log::Level::Trace => 5,
+        };
+        unsafe { host(level, target.as_ptr(), message.as_ptr()) };
+    }
+
+    fn flush(&self) {}
 }
 
 /// Exported by an engine shared object to fill the host's registry.

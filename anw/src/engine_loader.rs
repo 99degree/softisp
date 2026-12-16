@@ -102,6 +102,36 @@ unsafe extern "C" fn host_register(name: *const c_char, priority: i32, factory: 
     });
 }
 
+/// Forwards a loaded library's log records into the core logger.
+///
+/// Each shared object links its own copy of the `log` facade, so the library
+/// cannot see the logger installed here; it sends records back through this
+/// callback instead.
+unsafe extern "C" fn host_log(level: i32, target: *const c_char, message: *const c_char) {
+    let target = if target.is_null() {
+        "engine".to_string()
+    } else {
+        unsafe { CStr::from_ptr(target) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let message = if message.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let level = match level {
+        1 => log::Level::Error,
+        2 => log::Level::Warn,
+        3 => log::Level::Info,
+        4 => log::Level::Debug,
+        _ => log::Level::Trace,
+    };
+    log::log!(target: &target, level, "{message}");
+}
+
 /// Open one library and let it register its engines.
 fn load(name: &str, entry: &str) -> Result<*mut c_void, String> {
     let handle = dlopen_path(Path::new(name))?;
@@ -116,6 +146,7 @@ fn load(name: &str, entry: &str) -> Result<*mut c_void, String> {
     let register_fn: RegisterEngines = unsafe { std::mem::transmute(symbol) };
     let host = EngineHost {
         register: host_register,
+        log: host_log,
     };
     // SAFETY: the host table outlives the call (it is a local the library only
     // reads during registration).
