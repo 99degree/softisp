@@ -17,6 +17,17 @@ pub(super) fn android_main(app: AndroidApp) {
     init_logger();
     crate::runtime_config::log_resolved();
 
+    // Persist the wgpu driver pipeline cache across launches: the Adreno
+    // SPIR-V -> ISA compile is the expensive part of the first frame, and the
+    // app's private directory is the one cache root it is guaranteed to own
+    // (the process has no HOME). The engine logs and ignores a failure.
+    if let Some(dir) = app.internal_data_path() {
+        std::env::set_var(
+            "SOFTISP_PIPELINE_CACHE_DIR",
+            dir.join("wgpu-pipeline-cache"),
+        );
+    }
+
     // Register the ISP engines and builtin blocks before anything selects one.
     // The registry starts empty: without this call `select_engine_by_name`
     // matches nothing, and the first frame dies with "no ISP engine matching

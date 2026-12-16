@@ -1,6 +1,6 @@
 # Vendored `cubecl-wgpu` (softisp patch)
 
-This is `cubecl-wgpu` 0.11.4 copied from crates.io, patched in three places and
+This is `cubecl-wgpu` 0.11.4 copied from crates.io, patched in four places and
 selected through `[patch.crates-io]` in the workspace `Cargo.toml`.
 
 ## Patch 1: enable the AHB device extension (native Vulkan path)
@@ -51,6 +51,32 @@ the first shader module - `the wgpu device was lost (Unknown): Unexpected
 error variant (driver implementation is at fault)` - and the process then
 segfaulted writing through a mapping the driver had torn down. With the WGSL
 compiler the same Burn workload runs to completion.
+
+## Patch 4: optional persistent driver pipeline cache
+
+`src/compute/pipeline_cache.rs` creates one `wgpu::PipelineCache` per
+`WgpuServer` and passes it as `ComputePipelineDescriptor::cache`
+(`src/backend/base.rs::create_pipeline`). The cache is the driver's
+SPIR-V -> ISA compilation state, so a later launch can skip recompiling the same
+kernels on the GPU.
+
+Configuration is optional and read from the environment:
+
+- `SOFTISP_PIPELINE_CACHE_DIR` - directory for the cache file. When unset (or
+  when the adapter has no pipeline cache key, i.e. is not Vulkan, or the device
+  lacks the `PIPELINE_CACHE` feature), no cache is created and behaviour is
+  exactly as before.
+- The file is `wgpu_pipeline_cache_vulkan_<vendor>_<device>` inside that
+  directory, the name `wgpu::util::pipeline_cache_key` derives from the adapter.
+  The directory is created on save if missing.
+- The cache is loaded at server creation (with `fallback: true`, so stale or
+  foreign data is ignored by the driver) and written back atomically (temp file
+  + rename) when the server is dropped. I/O errors are logged as warnings and
+  never panic.
+
+On Android the app has no writable default cache location, so the caller must
+point the variable at an app-writable directory (for example the app's files
+directory) for the cache to be used.
 
 ## Keeping it
 

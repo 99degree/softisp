@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use super::graph::WgpuGraph;
+use super::pipeline_cache::PersistentPipelineCache;
 use super::storage::{WgpuResource, WgpuStorage};
 use crate::WgpuCompiler;
 use crate::backend::ModuleSource;
@@ -83,6 +84,10 @@ pub enum CompilerInfo {
 /// Wgpu compute server.
 #[derive(Debug)]
 pub struct WgpuServer<C: WgpuCompiler> {
+    /// Driver pipeline cache, persisted across launches when
+    /// `SOFTISP_PIPELINE_CACHE_DIR` is set. Declared before the device so it is
+    /// dropped (and saved) while the device is still alive.
+    pub(crate) pipeline_cache: PersistentPipelineCache,
     pub(crate) device: wgpu::Device,
     // A buffer that can be used to store stream id without extra allocations.
     streams_pool: Vec<StreamId>,
@@ -172,9 +177,12 @@ impl<C: WgpuCompiler> WgpuServer<C> {
         #[cfg(not(feature = "spirv"))]
         let pipelines = CompilationCache::unbound();
 
+        let pipeline_cache = PersistentPipelineCache::new(&device);
+
         Self {
             compilation_options,
             streams_pool: Vec::new(),
+            pipeline_cache,
             device,
             pipelines,
             scheduler: SchedulerMultiStream::new(

@@ -327,7 +327,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
                         zero_initialize_workgroup_memory: false,
                         ..Default::default()
                     },
-                    cache: None,
+                    cache: self.pipeline_cache.get(),
                 });
             Arc::new(pipeline)
         };
