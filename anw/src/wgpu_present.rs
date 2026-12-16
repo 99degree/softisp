@@ -512,9 +512,15 @@ impl SurfacePresenter {
         // The caller drops the source tensor as soon as this returns; wait for
         // the render so cubecl cannot reuse its buffer mid-read (which showed
         // as colour corruption and horizontal bands).
+        let wait_t0 = std::time::Instant::now();
+        log::info!("surface pack: submitted, waiting for the GPU");
         device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|error| format!("waiting for the surface pass: {error}"))?;
+        log::info!(
+            "surface pack: presented in {} ms",
+            wait_t0.elapsed().as_millis()
+        );
         if let Some((buffer, padded)) = capture_target {
             write_surface_capture(
                 device,
@@ -756,6 +762,11 @@ impl SurfacePresenter {
 /// compositor only latches the first one, so the preview froze on its first
 /// frame. An explicit `0`/`off` in the flag still selects the AHB path.
 pub(crate) fn enabled() -> bool {
+    // A marker can only turn a `Flag` on, but this path needs an off switch
+    // too: touch this file to fall back to the AHB output path.
+    if std::path::Path::new("/sdcard/download/softisp-burn-surface-off").exists() {
+        return false;
+    }
     match crate::runtime_config::BURN_SURFACE.value() {
         Some(value) => cam_isp::runtime_config::Flag::is_enabled(Some(&value)),
         None => true,

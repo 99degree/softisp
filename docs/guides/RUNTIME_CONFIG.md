@@ -56,8 +56,12 @@ touch /sdcard/download/softisp-input-ahb-off
 | `engine` | `SOFTISP_ENGINE` | `debug.softisp.engine` | — |
 | `verbose` | `SOFTISP_VERBOSE` | `debug.softisp.verbose` | `softisp-verbose` |
 
-### Choosing the ISP engine
+The Burn surface presentation path is on by default. Marker files can only
+turn a flag on, so its off switch is checked directly: create
+`/sdcard/download/softisp-burn-surface-off` to fall back to the AHB output
+path.
 
+### Choosing the ISP engine
 `engine` takes a name instead of on/off: `burn`, `tract`, `mnn`, `cpu`,
 `vulkan`, or `auto` (the default, highest priority first). Every engine
 library staged by the shim is registered at startup, so one core image can run
