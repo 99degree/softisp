@@ -885,7 +885,11 @@ mod tests {
         let ops: Vec<&str> = nodes.iter().map(|node| op_type(node)).collect();
         assert!(ops.contains(&"Cast"), "{ops:?}");
         assert!(ops.contains(&"Add"), "alpha must follow the cast: {ops:?}");
-        assert_eq!(block.initializers().len(), 1, "alpha initializer");
+        assert_eq!(
+            block.initializers().len(),
+            2,
+            "alpha and rsum_axes initializers"
+        );
     }
 
     fn op_type(node: &[u8]) -> &str {
