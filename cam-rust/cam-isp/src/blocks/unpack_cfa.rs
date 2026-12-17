@@ -367,16 +367,18 @@ impl IspBlock for UnpackCfaBlock {
             }
             UnpackMode::NativeInt16 | UnpackMode::NativeFloat => {
                 if self.use_fast_unpack {
-                    let w: Vec<f32> = if sw <= 1 {
-                        vec![1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
-                    } else {
-                        let mut w2 = vec![0.0f32; 4 * 2 * sw as usize];
-                        w2[0] = 1.0;
-                        w2[sw as usize / 2] = 1.0;
-                        w2[sw as usize] = 1.0;
-                        w2[sw as usize + sw as usize / 2] = 1.0;
-                        w2
-                    };
+                    // Kernel [4, 1, 2, sw]: flat index = oc·2·sw + kh·sw + kw.
+                    // Each output channel takes exactly one Bayer site of the
+                    // 2×sw window, in the TL, TR, BL, BR order the demosaic
+                    // block expects. With sw = 2 that window is one full Bayer
+                    // quad; a larger sw averages horizontally around the centre
+                    // column of each site.
+                    let s = sw as usize;
+                    let mut w = vec![0.0f32; 4 * 2 * s];
+                    w[0] = 1.0; // oc 0 (R):  top-left
+                    w[2 * s + s / 2] = 1.0; // oc 1 (Gr): top-centre
+                    w[4 * s + s] = 1.0; // oc 2 (Gb): bottom-left
+                    w[6 * s + s + s / 2] = 1.0; // oc 3 (B):  bottom-centre
                     defaults.push((
                         format!("{}/unpack_w", ns).to_string(),
                         w.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>(),
@@ -874,5 +876,40 @@ mod tests {
             "Fast unpack pipeline should compose: {:?}",
             result.err()
         );
+    }
+
+    #[test]
+    fn test_unpack_cfa_fast_weights_take_one_site_per_channel() {
+        // Kernel [4, 1, 2, sw] with sw = 2: every output channel must take
+        // exactly one of the four Bayer sites (TL, TR, BL, BR). A channel with
+        // no tap produces a zero plane, which the demosaic turns into a
+        // constant colour for the whole frame.
+        let block = UnpackCfaBlock::new()
+            .with_mode(UnpackMode::NativeFloat)
+            .with_fast_unpack(true)
+            .with_downscale(2)
+            .with_concrete_dims(48, 64);
+        let (_, bytes) = block
+            .extra_input_defaults()
+            .into_iter()
+            .find(|(name, _)| name.ends_with("/unpack_w"))
+            .expect("fast unpack declares its conv weights");
+        let weights: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_ne_bytes(*chunk))
+            .collect();
+        assert_eq!(weights.len(), 16, "4 channels x [2, 2]");
+        let positions: Vec<usize> = (0..4)
+            .map(|channel| {
+                let taps: Vec<usize> = (0..4)
+                    .filter(|tap| weights[channel * 4 + tap] != 0.0)
+                    .collect();
+                assert_eq!(taps.len(), 1, "channel {channel} taps {taps:?}");
+                taps[0]
+            })
+            .collect();
+        assert_eq!(positions, vec![0, 1, 2, 3], "TL, TR, BL, BR");
     }
 }

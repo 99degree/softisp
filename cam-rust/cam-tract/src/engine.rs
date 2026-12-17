@@ -184,6 +184,14 @@ impl TractEngine {
             names::TONE_BRIGHTNESS_ALIASES,
             &f32s(&[tone.brightness]),
         );
+        // Saturation is a per-channel multiply; the same clamp the MNN and
+        // Burn engines use keeps a wild controller estimate from inverting
+        // the colours.
+        put(
+            &mut values,
+            ["saturation/scale"],
+            &f32s(&[tone.saturation.clamp(0.0, 2.0); 3]),
+        );
 
         values
     }
@@ -741,12 +749,19 @@ mod tests {
         let backend = engine.runtime.lock().unwrap().as_ref().map(|r| r.backend);
         eprintln!("backend: {backend:?}");
 
-        // A mid-range gradient in RAW16, the layout the camera hands over.
+        // A [0,1] period-3 column pattern in RAW16 counts. The engine is told
+        // the graph normalizes at its head, so the frame is in the normalized
+        // domain; larger values would be clamped to one by every Clip stage
+        // and the picture would collapse to a constant no matter what the
+        // stages did. Every 2x2 window contains at least one 1, so a conv
+        // that sums the window into a single plane still clips to a constant,
+        // while a correct per-Bayer-site extraction keeps the 3-column period
+        // visible.
         let buf: Vec<u8> = (0..width as usize * height as usize)
-            .flat_map(|i| (((i % 1024) as u16) * 4).to_le_bytes())
+            .flat_map(|i| (((i % width as usize) % 3 != 0) as u16).to_le_bytes())
             .collect();
         let mut params = ProcessParams::new(width, height, &buf);
-        params.sensor_max = 1023.0;
+        params.sensor_max = 1.0;
         params.bayer_pattern = 2;
         params.target_width = width / 2;
         params.target_height = height / 2;
@@ -770,6 +785,16 @@ mod tests {
             frame.data.iter().any(|&byte| byte != 0),
             "the display frame is all black"
         );
+        // A constant display means a stage collapsed the image (a zero conv
+        // plane, an unbound parameter, a wrong reduction). Count whole words,
+        // not bytes: one packed word already has four distinct bytes.
+        let words: std::collections::BTreeSet<[u8; 4]> =
+            frame.data.as_chunks::<4>().0.iter().copied().collect();
+        assert!(
+            words.len() > 1,
+            "the display frame is one constant word ({words:?}): {}",
+            summarize(outputs.get(display).expect("display output"))
+        );
     }
 
     #[test]
@@ -786,6 +811,27 @@ mod tests {
     #[test]
     fn lite_profile_processes_a_frame() {
         processes_a_frame(PipelineProfile::LITE);
+    }
+
+    /// The saturation stage reads its factor as a runtime tensor; the engine
+    /// must bind it, or the block falls back to its own default.
+    #[test]
+    fn overrides_bind_the_saturation_scale() {
+        let engine = TractEngine::new();
+        let buf = [0u8; 16];
+        let mut params = ProcessParams::new(4, 4, &buf);
+        params.tone_params.saturation = 1.5;
+        let values = engine.overrides(&params);
+        let bytes = values
+            .get("saturation/scale")
+            .expect("saturation scale is bound");
+        let scale: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_ne_bytes(*chunk))
+            .collect();
+        assert_eq!(scale, vec![1.5f32; 3]);
     }
 
     /// On a host with a wgpu adapter the LITE plan must actually take the

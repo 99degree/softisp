@@ -225,6 +225,20 @@ impl IspBlock for SaturationBlock {
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         vec![("saturation/scale".into(), 1, vec![1, 3, 1, 1])]
     }
+
+    fn extra_input_defaults(&self) -> Vec<(String, Vec<u8>)> {
+        // The scale is a runtime input so the engine can tune it per frame.
+        // The block's own factor is the fallback for engines that do not
+        // bind one; without it the tensor has no value at all and the
+        // multiply cannot be planned.
+        vec![(
+            "saturation/scale".into(),
+            [self.saturation; 3]
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect(),
+        )]
+    }
 }
 
 #[cfg(test)]
@@ -296,5 +310,23 @@ mod tests {
         assert_eq!(block.vibrance, 0.3);
         let inits: Vec<u8> = block.initializers().concat();
         assert!(String::from_utf8_lossy(&inits).contains("vibrance"));
+    }
+
+    #[test]
+    fn test_saturation_scale_default_tracks_field() {
+        let block = SaturationBlock::new(1.5);
+        let defaults = block.extra_input_defaults();
+        let (name, bytes) = defaults
+            .iter()
+            .find(|(name, _)| name == "saturation/scale")
+            .expect("the runtime scale input needs a default");
+        assert_eq!(name, "saturation/scale");
+        let values: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_ne_bytes(*chunk))
+            .collect();
+        assert_eq!(values, vec![1.5f32; 3]);
     }
 }
