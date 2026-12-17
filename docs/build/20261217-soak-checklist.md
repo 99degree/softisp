@@ -1,0 +1,102 @@
+# Device soak checklist — 2026-12-17 batch
+
+What to assert after the next `./shim-debug.sh core` build + reload
+(`/sdcard/download/softisp-app.log` + logcat). Covers: memmap2 host
+buffers, in-graph LSC, the four color-cast fixes (S1–S4), the MNN
+histogram/LSC fixes, and the stats-slot feed. User-side install only
+(AGENTS §1.7); logs are read from the shared locations above.
+
+## 1. Startup / registration
+
+- Core loads; `dynamic engine:` lines register the staged libraries
+  (burn, tract, MNN when present). Engine selected: Burn (priority 120).
+- No `fell back to the test-only engine` assert fires.
+- `neural CCM [...] is not neutral-preserving; using the controller CCM,
+  AWB and tone` appears **exactly once per process** with the committed
+  rectifier model (proves `validated_ccm` rejects the degenerate CCM and
+  the controller branch feeds the frame). Absent ⇒ check
+  `/sdcard/download/softisp-burn-rectifier-off` / `SOFTISP_BURN_RECTIFIER_OFF`.
+
+## 2. Color-cast fixes (S1–S4)
+
+- **S1 (histogram fractions):** if the AE-latch/trap line ever fires, its
+  `hist=[...]` must show 16 **fractions** (each ≤ 1.0, sum ≈ 1.0), not
+  thousands-scale counts; `tone=[c b g]` with **g ≈ 2.2** (S4: the neural
+  path no longer forces γ=1.0); `gain` not pinned at the 0.3 floor across
+  consecutive traps.
+- **S4 (parametric tone):** the frame no longer looks "linear,
+  exposure-only" — γ 2.2 + contrast visible; identical tone with
+  `SOFTISP_BURN_RECTIFIER_OFF` on/off (parity test pins this offline).
+- **S3 (stats slot → rectifier features):** scene/lighting changes move
+  WB/CCM within a few stats frames instead of constant predictions.
+  **Self-verifying log line landed (`c0ea397e`):** every 30 feature
+  extractions, INFO
+  `rectifier metadata seq=N bright=… contrast=… noise=… | slot: valid=… hist_sum=… source=…`.
+  Assert during the soak: `source=slot` once stats frames exist (sustained
+  `source=raw` after startup = the regression this catches); `hist_sum ≈ 1.0`
+  (fractions contract — ≈1e5/4096 would mean a raw counts feed, the S1 /
+  MNN-histogram regression signature); `bright`/`contrast` spread across
+  scenes instead of pinning at the 0.5/0.5/0.333 placeholder defaults.
+  Note: the 16→256 expansion is blocky, so `noise` (metadata[10]) reads
+  lower than the per-pixel path — interpret rectifier noise output
+  accordingly.
+- **S2 (zone stats):** internal bookkeeping only (the AWB overwrite was
+  stripped); no visual assertion. The honest decode + feed re-addition
+  (landed `e8186454`) restores the zone bookkeeping without
+  touching AWB.
+
+## 3. LSC in-graph (20.1 MB/frame churn removed)
+
+- `burn phases:` telemetry (frames 0–2, then every 10th): **prep** time
+  should drop vs the pre-change baseline (the host-side gain-map build +
+  3 copies + 20 MB upload are gone; a 4-byte strength scalar is bound
+  instead); **forward** roughly constant (the map now computes on-GPU in
+  5 unfused dispatches, ~+1–2 ms estimated). Compare before/after from
+  this batch's first logs; direction matters more than absolute numbers.
+- Corner brightness under LSC strength > 0.001: unchanged vs the host-map
+  path within ~1e-6 (formula-equivalence unit test pins the math).
+
+## 4. Memory (memmap2 batch)
+
+- `build-resources` line: `VmRSS` vs the 217284 kB baseline (2026-12-17
+  04:37 run). Expect the per-frame 10–40 MB heap churn (RAW16 copies,
+  warp grid, staging planes, decode planes, AHB placeholder) to show as
+  flatter RSS growth over minutes of preview; scudo quarantine no longer
+  accumulates the freed chunks.
+- AHB skip-CPU frames: no `raw_stats` zero-scan warning patterns; the
+  placeholder mapping is gone entirely (`ahb_capacity_bytes` rides on the
+  frame).
+
+## 5. MNN path (when MNN is the selected/secondary engine)
+
+- LSC gain map refreshes when `lsc_strength` crosses a 1/512 bucket
+  (no more freeze-until-resize); steady state costs one scalar compare.
+- Histogram normalized to fractions before `update_histogram` (the
+  re-anchor still fires; AE convergence may differ slightly from counts —
+  this is the intended fix; watch for black-frame regressions).
+- CallerBuffer output home: no 5 MB/frame host copy (frame uses
+  `external_data`).
+
+## 6. General regression sweep
+
+- `burn stats readback still in flight; skipping this frame` under stride
+  is normal (`SOFTISP_BURN_STATS_STRIDE`).
+- Preview smoothness: no new stutter from the 5 unfused LSC dispatches
+  (if it regresses, the Option A host-cache fallback is designed and
+  documented in `docs/isp/20261217-lsc-ingraph-gain-map-design.md`).
+- Rotation/orientation: PackedRgb rotation path changed (MmapVec planes +
+  dead-arm removal) — verify portrait/landscape presentation.
+- Crash log / fd table unchanged.
+
+## Follow-ups spawned by this batch
+
+- `log::debug!` dump of `features.metadata[8..11]` + slot histogram
+  sum/validity (self-verifying S3 soak).
+- MNN staged zone decode (staged.rs:1213-1236) still misdecodes the
+  channel-major tensor — dead data (no readers), same fix shape as the
+  Burn honest decode.
+- `process_tone` still neural-driven when `validated_ccm` accepts
+  (engine.rs:554 vs :575) — dormant with the committed model; a retrained
+  model that passes validation reintroduces the split.
+- FrameBytes phases 2–6 (IspFrame.data migration) — phase 1 type landed
+  on branch `agent-frame-bytes`.
