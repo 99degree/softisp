@@ -175,7 +175,11 @@ branches under a running build:
   workspace sources' mtimes** — `find . -name '*.rs' -not -path './target/*'
   -exec touch {} +` — so workspace crates always rebuild from their own
   sources; registry deps stay content-cached. Never trust a verification run
-  that skipped the touch.
+  that skipped the touch. In chained commands, `export CARGO_TARGET_DIR=...`
+  once at the top — a per-command inline assignment (`CARGO_TARGET_DIR=...
+  cargo test ...`) does NOT carry to later commands in the chain, which then
+  silently build into a worktree-local `target/` (gigabytes of duplicate
+  storage; observed 2026-12-17).
 * **Landing.** Verify inside the worktree (fmt + scoped check/test), commit
   atomically there, then land from the main checkout: rebase the task branch
   onto the latest `origin/master` (fetch first — the same rebase as the
