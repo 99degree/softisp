@@ -1,9 +1,14 @@
-//! Gives the cdylib a SONAME so the core can `dlopen` it by name.
-//!
-//! The shim preloads `libcam_vulkan.so` (memfd) before the core starts; the Android
-//! linker registers a loaded library under its `DT_SONAME`, so without one
-//! the name lookup fails even though the library is already mapped.
-
 fn main() {
-    println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,libcam_vulkan.so");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "android" {
+        // direct_vulkan.cpp (compiled into cam-isp) calls
+        // AHardwareBuffer_getNativeHandle, exported by libandroid.so. A plain
+        // -landroid is dropped by --as-needed because it comes before the
+        // objects that reference it, so keep it forced and record DT_NEEDED;
+        // without it the engine cdylib carries the symbol as undefined and the
+        // loader rejects it at dlopen.
+        println!("cargo:rustc-link-arg=-Wl,--push-state,--no-as-needed");
+        println!("cargo:rustc-link-arg=-landroid");
+        println!("cargo:rustc-link-arg=-Wl,--pop-state");
+    }
 }

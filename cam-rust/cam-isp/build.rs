@@ -370,6 +370,10 @@ fn link_direct_vulkan() {
         println!("cargo:rustc-link-search=native={}", abi_dir().display());
         println!("cargo:rustc-link-lib=softisp_vulkan");
         println!("cargo:rustc-link-lib=c++_shared");
+        // direct_vulkan.cpp calls AHardwareBuffer_getNativeHandle, exported by
+        // libandroid.so on device. Without this the engine cdylib (libcam_vulkan)
+        // records the symbol as undefined and the loader rejects it at dlopen.
+        println!("cargo:rustc-link-lib=android");
     } else {
         // Desktop Linux: link the system loader from libvulkan-dev.
         println!("cargo:rustc-link-lib=vulkan");
