@@ -3,8 +3,9 @@
 //!
 //! The tensor-free rotate/f16/narrow core lives in `cam-engine-common`;
 //! what stays here is the `OutputFormat`-dispatching pack family and the GPU
-//! quantize fast path, because `OutputFormat` is a cam-isp type and cam-burn
-//! sits above cam-isp (see the crate's `display` module doc).
+//! quantize fast path, because `OutputFormat` is a cam-isp type and
+//! cam-engine-common sits below cam-isp (see the crate's `display` module
+//! doc).
 
 use super::*;
 use cam_engine_common::display::f32_to_f16;
