@@ -66,7 +66,69 @@ impl FrameLayout {
 struct Param {
     datum: DatumType,
     dims: Vec<usize>,
+    /// Static block default; empty for a gain map, which is always derived.
     bytes: Vec<u8>,
+    /// The tensor is a lens-shading / vignetting gain map the controller
+    /// tunes, so its value is rebuilt per frame instead of baked as default.
+    gain_map: bool,
+    /// Last gain map built, keyed by the strength it encodes.
+    gain_cache: Option<(f32, Vec<u8>)>,
+}
+
+impl Param {
+    /// Gain-map bytes for this frame, cached by strength.
+    ///
+    /// Below the threshold MNN and Burn use, the map is the identity (all
+    /// ones) exactly; above it, it is the same radial lens model they build.
+    fn gain_map_bytes(&mut self, strength: f32) -> IspResult<&[u8]> {
+        let strength = if strength <= 0.001 {
+            0.0
+        } else {
+            strength.clamp(0.0, 1.0)
+        };
+        let cached = matches!(&self.gain_cache, Some((cached, _)) if *cached == strength);
+        if !cached {
+            self.gain_cache = Some((strength, build_gain_map(&self.dims, strength)?));
+        }
+        Ok(&self.gain_cache.as_ref().expect("cached above").1)
+    }
+}
+
+/// Whether a plan input is a lens-shading / vignetting gain map.
+///
+/// Both `VignettingBlock` instances name theirs `.../gain_map`: one radial
+/// f32 map, `[1, channels, h, w]`, multiplied plane by plane. A neutral
+/// default at pipeline resolution would be megabytes baked for a value the
+/// controller tunes, so the engine binds these per frame instead.
+fn is_gain_map(name: &str, datum: DatumType, dims: &[usize]) -> bool {
+    name.ends_with("/gain_map")
+        && datum == DatumType::F32
+        && dims.len() == 4
+        && dims[0] == 1
+        && dims.iter().all(|&d| d > 0)
+}
+
+/// Serialize the `[1, channels, h, w]` gain map a `VignettingBlock` input
+/// expects, as little-endian f32.
+fn build_gain_map(dims: &[usize], strength: f32) -> IspResult<Vec<u8>> {
+    if dims.len() != 4 || dims[0] != 1 || dims.iter().any(|&d| d == 0) {
+        return Err(IspError::Onnx(format!(
+            "tract: gain map shape {dims:?} is not a non-empty [1, channels, h, w]"
+        )));
+    }
+    let (channels, height, width) = (dims[1], dims[2], dims[3]);
+    let values = if strength == 0.0 {
+        vec![1.0f32; channels * height * width]
+    } else {
+        cam_isp::blocks::VignettingBlock::gain_map_channels(
+            height as u32,
+            width as u32,
+            strength,
+            2.0,
+            channels as u32,
+        )
+    };
+    Ok(values.iter().flat_map(|v| v.to_le_bytes()).collect())
 }
 
 /// A parameter tensor as the chain declares it, with its default bytes.
@@ -199,25 +261,40 @@ impl TractEngine {
     /// Feed one frame through the plan and return every output, plus the
     /// index of the display tensor.
     fn infer(&self, p: &ProcessParams) -> IspResult<(TVec<TValue>, usize)> {
-        let guard = self
+        // Read the controller before taking the runtime lock: gain maps are
+        // the only values sourced from it, and keeping the two locks apart
+        // leaves no lock-order question for process().
+        let lsc_strength = self
+            .controller()
+            .lock()
+            .map(|c| c.get_lsc_strength())
+            .unwrap_or(0.0);
+
+        let mut guard = self
             .runtime
             .lock()
             .map_err(|_| IspError::Config("tract runtime mutex poisoned".into()))?;
-        let Some(runtime) = guard.as_ref() else {
+        let Some(runtime) = guard.as_mut() else {
             return Err(IspError::Config("tract engine not built".into()));
         };
 
         let overrides = self.overrides(p);
         let mut values: TVec<TValue> = TVec::new();
-        for input in &runtime.inputs {
-            let tensor = match &input.param {
+        for input in &mut runtime.inputs {
+            let tensor = match &mut input.param {
                 None => frame_tensor(runtime.layout, runtime.frame_datum, p)?,
                 Some(param) => {
-                    let bytes = overrides
-                        .get(&input.name)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(&param.bytes);
-                    tensor_from_bytes(param.datum, &param.dims, bytes)?
+                    let datum = param.datum;
+                    let dims = param.dims.clone();
+                    if param.gain_map {
+                        tensor_from_bytes(datum, &dims, param.gain_map_bytes(lsc_strength)?)?
+                    } else {
+                        let bytes = overrides
+                            .get(&input.name)
+                            .map(|v| v.as_slice())
+                            .unwrap_or(&param.bytes);
+                        tensor_from_bytes(datum, &dims, bytes)?
+                    }
                 }
             };
             values.push(tensor.into());
@@ -363,25 +440,46 @@ impl IspEngine for TractEngine {
                 inputs.push(Input { name, param: None });
                 continue;
             }
-            let Some(bytes) = defaults.remove(&name) else {
-                return Err(IspError::Onnx(format!(
-                    "tract: no value for graph input '{name}'"
-                )));
-            };
             let Some((_, elem, dims)) = declared.iter().find(|(n, _, _)| *n == name) else {
                 return Err(IspError::Onnx(format!(
                     "tract: graph input '{name}' is not declared by any block"
                 )));
             };
             let datum = datum_from_onnx(*elem)?;
-            log::info!("tract: parameter input '{name}' ({datum:?} {dims:?})");
+            let dims: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
+            let param = match defaults.remove(&name) {
+                Some(bytes) => {
+                    log::info!("tract: parameter input '{name}' ({datum:?} {dims:?})");
+                    Param {
+                        datum,
+                        dims,
+                        bytes,
+                        gain_map: false,
+                        gain_cache: None,
+                    }
+                }
+                None if is_gain_map(&name, datum, &dims) => {
+                    log::info!(
+                        "tract: gain-map input '{name}' ({datum:?} {dims:?}) bound from the controller"
+                    );
+                    Param {
+                        datum,
+                        dims,
+                        bytes: Vec::new(),
+                        gain_map: true,
+                        gain_cache: None,
+                    }
+                }
+                None => {
+                    return Err(IspError::Onnx(format!(
+                        "tract: no value for graph input '{name}' \
+                         (no block default and the engine cannot bind it)"
+                    )))
+                }
+            };
             inputs.push(Input {
                 name,
-                param: Some(Param {
-                    datum,
-                    dims: dims.iter().map(|&d| d.max(0) as usize).collect(),
-                    bytes,
-                }),
+                param: Some(param),
             });
         }
 
@@ -803,7 +901,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "TractEngine::build rejects FUSED before planning: lsc/gain_map and saturation/scale are runtime-bound inputs with no block default"]
     fn fused_profile_plans_with_tract() {
         plans_with_tract(PipelineProfile::FUSED, "FUSED");
     }
@@ -813,25 +910,128 @@ mod tests {
         processes_a_frame(PipelineProfile::LITE);
     }
 
+    fn f32_values(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect()
+    }
+
     /// The saturation stage reads its factor as a runtime tensor; the engine
-    /// must bind it, or the block falls back to its own default.
+    /// must bind it per channel, clamped like MNN and Burn do.
     #[test]
     fn overrides_bind_the_saturation_scale() {
         let engine = TractEngine::new();
         let buf = [0u8; 16];
         let mut params = ProcessParams::new(4, 4, &buf);
-        params.tone_params.saturation = 1.5;
-        let values = engine.overrides(&params);
-        let bytes = values
-            .get("saturation/scale")
-            .expect("saturation scale is bound");
-        let scale: Vec<f32> = bytes
+        for (requested, expected) in [(1.5f32, 1.5f32), (3.0, 2.0), (-1.0, 0.0)] {
+            params.tone_params.saturation = requested;
+            let values = engine.overrides(&params);
+            let bytes = values
+                .get("saturation/scale")
+                .expect("saturation scale is bound");
+            assert_eq!(bytes.len(), 3 * 4, "one f32 per RGB channel");
+            assert_eq!(
+                f32_values(bytes),
+                vec![expected; 3],
+                "saturation {requested}"
+            );
+        }
+    }
+
+    /// A gain map is the identity without correction and a radial boost once
+    /// the controller asks for lens shading; the planes share one radial map.
+    #[test]
+    fn gain_maps_follow_the_lens_model() {
+        let dims = [1usize, 4, 8, 8];
+        let neutral = f32_values(&build_gain_map(&dims, 0.0).expect("neutral map"));
+        assert_eq!(neutral.len(), 4 * 8 * 8);
+        assert!(
+            neutral.iter().all(|v| *v == 1.0),
+            "strength 0 must be the identity"
+        );
+
+        let shaded = f32_values(&build_gain_map(&dims, 0.5).expect("shaded map"));
+        let at = |y: usize, x: usize| shaded[y * 8 + x];
+        assert!((at(4, 4) - 1.0).abs() < 1e-5, "centre {}", at(4, 4));
+        assert!(
+            at(0, 0) > at(4, 4),
+            "corner {} must be boosted past centre {}",
+            at(0, 0),
+            at(4, 4)
+        );
+        for channel in 1..4 {
+            assert_eq!(
+                &shaded[channel * 64..(channel + 1) * 64],
+                &shaded[..64],
+                "every plane carries the same radial map"
+            );
+        }
+    }
+
+    #[test]
+    fn gain_map_inputs_are_recognized() {
+        assert!(is_gain_map(
+            "vignetting_lsc/gain_map",
+            DatumType::F32,
+            &[1, 4, 120, 160]
+        ));
+        assert!(is_gain_map(
+            "vignetting/gain_map",
+            DatumType::F32,
+            &[1, 3, 60, 80]
+        ));
+        assert!(!is_gain_map(
+            "saturation/scale",
+            DatumType::F32,
+            &[1, 3, 1, 1]
+        ));
+        assert!(!is_gain_map(
+            "vignetting_lsc/gain_map",
+            DatumType::I32,
+            &[1, 4, 120, 160]
+        ));
+        assert!(!is_gain_map(
+            "vignetting_lsc/gain_map",
+            DatumType::F32,
+            &[1, 4, 0, 160]
+        ));
+    }
+
+    /// Planar RGB ramps must decode to many distinct packed words. One
+    /// constant word is the failure mode where the decoder keeps a single
+    /// channel or plane (the constant-green bug class).
+    #[test]
+    fn display_decodes_a_gradient_to_distinct_words() {
+        let (height, width) = (4usize, 8usize);
+        let mut values = Vec::new();
+        for channel in 0..3 {
+            for y in 0..height {
+                for x in 0..width {
+                    values.push((channel * 40 + y * 7 + x) as f32);
+                }
+            }
+        }
+        let tensor = Tensor::from_shape(&[3, height, width], &values).expect("tensor");
+        let value: TValue = tensor.into();
+        let frame = frame_from_output(&value).expect("decode");
+        assert_eq!(
+            (frame.width as usize, frame.height as usize),
+            (width, height)
+        );
+        let words: std::collections::BTreeSet<[u8; 4]> =
+            frame.data.as_chunks::<4>().0.iter().copied().collect();
+        assert!(words.len() > 1, "gradient collapsed to one word: {words:?}");
+        let reds: std::collections::BTreeSet<u8> = frame
+            .data
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|chunk| f32::from_ne_bytes(*chunk))
+            .map(|word| word[2])
             .collect();
-        assert_eq!(scale, vec![1.5f32; 3]);
+        assert!(reds.len() > 1, "red channel is constant: {reds:?}");
     }
 
     /// On a host with a wgpu adapter the LITE plan must actually take the
@@ -854,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "TractEngine::build rejects FUSED before planning: lsc/gain_map and saturation/scale are runtime-bound inputs with no block default"]
+    #[ignore = "FUSED now plans (gain maps bind per frame from the controller), but its first frame has not been run yet: re-enable once a run has confirmed it, and record the next blocker with the run's error text if it fails"]
     fn fused_profile_processes_a_frame() {
         processes_a_frame(PipelineProfile::FUSED);
     }
