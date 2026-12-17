@@ -135,6 +135,41 @@ You must process every single engineering task through this strict, non-negotiab
 - Cloned provider names auto-generated as `-N` suffix
 - Session ID injected into system prompts for Mistral compatibility
 
+### 1.10 MULTI-WORKTREE PARALLEL WORKFLOW
+
+When several independent TODOs must progress at once, or subagents work in
+parallel with the main checkout, use git worktrees instead of switching
+branches under a running build:
+
+* **Fetch before branching.** `git fetch origin` first, then create every
+  worktree from the latest `origin/master`, never a stale local HEAD:
+  `git worktree add /data/data/com.termux/files/usr/tmp/agent-wt-<task> -b agent-<task> origin/master`.
+  Worktrees live in the Termux temp area (`/tmp` does not exist on Android);
+  never inside the repo tree (nested checkouts pollute `git status` and risk
+  being staged) and never under `/sdcard`.
+* **One workstream per worktree.** Each worktree owns exactly one logical
+  change (one feature/regression, a disjoint file set). Never mix unrelated
+  TODOs, and never edit the same files from two worktrees.
+* **Division of labor.** The main agent (main checkout) runs every compile,
+  test suite, device build, push, and reload. Subagents run read-only
+  audits/reviews/design analysis and light checks (`cargo fmt`,
+  `cargo clippy`); subagents may edit files only inside their own worktree.
+* **Shared target directory.** Worktrees reuse the main checkout's `target/`
+  via `CARGO_TARGET_DIR=<main-checkout>/target`. Cargo serializes builds with
+  the directory lock — never start two heavy builds at once, and do not edit
+  sources in a worktree while a build is consuming those crates. Switching
+  worktrees re-fingerprints workspace crates (registry deps stay cached);
+  this is the accepted cost over per-worktree target dirs, which would burn
+  gigabytes of device storage.
+* **Landing.** Verify inside the worktree (fmt + scoped check/test), commit
+  atomically there, then land on master from the main checkout: rebase the
+  task branch onto `origin/master`, fast-forward master, push with the §1.4
+  one-liner, then `git worktree remove <path>` (plus `git worktree prune` for
+  stale entries left by interrupted sessions).
+* **Keep the main checkout clean.** The main checkout stays on `master` with
+  a clean tree whenever possible, so device builds and CI-equivalent gates
+  always run against a known, pushed state.
+
 ---
 
 ## 2. Repo layout
