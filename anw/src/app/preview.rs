@@ -720,7 +720,6 @@ impl Preview {
         }
         let (w, h, kind) = (*w, *h, *kind);
         let view = ahb.clone();
-        let fallback = data.clone();
         if let Some(view) = view {
             if let Some(display) = self.ahb_display.as_mut() {
                 let _ = unsafe { display.present_ahb_raw(view.ahb_ptr(), &[], w, h, None) };
@@ -728,7 +727,10 @@ impl Preview {
             }
             let _ = present_frame(target, view.bytes(), w, h, kind);
         } else {
-            let _ = present_frame(target, &fallback, w, h, kind);
+            // Present in place: `data` borrows only `self.last_frame`, which is
+            // disjoint from the `ahb_display` borrow above, and nothing mutates
+            // `self` here — a clone would copy ~5 MB on every idle repaint.
+            let _ = present_frame(target, data, w, h, kind);
         }
     }
 }
