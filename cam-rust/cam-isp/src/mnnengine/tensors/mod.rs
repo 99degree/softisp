@@ -3,6 +3,8 @@
 
 use super::*;
 
+use cam_engine_common::folding;
+
 mod bayer;
 mod binder;
 mod ccm;
@@ -35,37 +37,14 @@ impl MnnEngine {
 
         self.write_block_defaults(&mut binder, input_scale);
 
-        // DEMOSAICCCMBLOCK/W [3,4,1,1] — fused CCM × demosaic weights
+        // DEMOSAICCCMBLOCK/W [3,4,1,1] — fused CCM × demosaic weights.
         //
-        // The demosaic operation extracts 2×2 Bayer quadrants into 3 RGB
-        // output channels.  The weights depend on the sensor's Bayer pattern:
-        //
-        //   Pattern 0 (RGGB):  R=[1,0,0,0]  G=[0,½,½,0]  B=[0,0,0,1]
-        //   Pattern 1 (GRBG):  R=[0,1,0,0]  G=[½,0,0,½]  B=[0,0,1,0]
-        //   Pattern 2 (GBRG):  R=[0,0,1,0]  G=[½,0,0,½]  B=[0,1,0,0]
-        //   Pattern 3 (BGGR):  R=[0,0,0,1]  G=[0,½,½,0]  B=[1,0,0,0]
-        //
-        // fused[i,j] = Σₖ ccm[i,k] * demo[k,j]   (i=RGB, j=quadrant)
-        const DEMO_RGGB: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0];
-        const DEMO_BGGR: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0];
-        const DEMO_GRBG: [f32; 12] = [0.0, 1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0];
-        const DEMO_GBRG: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0];
-
-        // Select demosaic weights by pattern.
-        //
-        // The encoding is Android's `SENSOR_INFO_COLOR_FILTER_ARRANGEMENT`:
-        // 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR (`softisp_anw::camera::cfa_to_bayer`).
-        // This match previously answered 1->BGGR, 2->GRBG, 3->GBRG, which
-        // rotates the three non-RGGB patterns by one — so a GRBG sensor got
-        // BGGR weights and swapped red and blue outright. The pair chosen must
-        // be the one whose planes hold the colours the table assumes, i.e. the
-        // table's own name.
-        let demo: &[f32; 12] = match bayer_pattern & 3 {
-            1 => &DEMO_GRBG,
-            2 => &DEMO_GBRG,
-            3 => &DEMO_BGGR,
-            _ => &DEMO_RGGB,
-        };
+        // fused[i,j] = Σₖ ccm[i,k] * demo[k,j]   (i=RGB, j=quadrant). The
+        // per-pattern 3×4 demosaic weight table lives in
+        // `folding::demo_table`, shared with Burn (the pattern encoding is
+        // Android's `SENSOR_INFO_COLOR_FILTER_ARRANGEMENT`, masked to two
+        // bits).
+        let demo = folding::demo_table(bayer_pattern);
 
         // White balance has several possible sinks. Pick the one that survived
         // conversion from the *session*, not from the profile declaration: a
@@ -101,7 +80,7 @@ impl MnnEngine {
 
         self.write_fused_ccm(
             &mut binder,
-            demo,
+            &demo,
             &ccm_base,
             &wb_gains,
             wb_folded,
@@ -120,11 +99,17 @@ impl MnnEngine {
             blc_values,
         );
 
-        self.write_tone_aliases(&mut binder, isp_params, white_level, input_scale);
+        self.write_tone_aliases(
+            &mut binder,
+            isp_params,
+            white_level,
+            input_scale,
+            exposure_gain,
+        );
 
         self.write_bayer_gains(
             &mut binder,
-            demo,
+            &demo,
             &wb_gains,
             wb_folded,
             fused_ccm_sink,
@@ -191,7 +176,14 @@ impl MnnEngine {
 
         self.write_clip_bounds(&mut binder, input_scale);
 
-        self.write_isp_overrides(&mut binder, isp_params, ccm, input_scale, white_level);
+        self.write_isp_overrides(
+            &mut binder,
+            isp_params,
+            ccm,
+            input_scale,
+            white_level,
+            exposure_gain,
+        );
 
         self.write_warp(&mut binder, warp_grid, warp_shading);
 

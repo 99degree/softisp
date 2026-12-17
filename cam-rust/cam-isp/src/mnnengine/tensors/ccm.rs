@@ -21,35 +21,26 @@ impl MnnEngine {
         // Fused CCM weights: w[i,j] = Σₖ ccm[i,k] · demo[k,j] · wb[j].
         // The WB fold belongs here only when this fused tensor is the real sink;
         // when the primitive demosaic survives, folding it below into
-        // DemosaicBlock/w keeps the same exact per-plane scale.
+        // DemosaicBlock/w keeps the same exact per-plane scale. The math is
+        // shared with Burn (`folding::fused_demosaic_ccm`, moved verbatim);
+        // `tone_stage_present` must stay a parameter — folding tone
+        // unconditionally would apply it twice on chains where ToneBlock
+        // reads its own contrast further down.
         if fused_ccm_sink {
-            let mut fused = [0.0f32; 12];
-            for i in 0..3 {
-                for j in 0..4 {
-                    let mut s = 0.0;
-                    for k in 0..3 {
-                        s += ccm_base[i * 3 + k] * demo[k * 4 + j];
-                    }
-                    if wb_folded {
-                        s *= wb_gains[j];
-                    }
-                    fused[i * 4 + j] = if tone_stage_present {
-                        s
-                    } else {
-                        s * tone.contrast
-                    };
-                }
-            }
+            let (fused, demosaic_bias) = folding::fused_demosaic_ccm(
+                ccm_base,
+                demo,
+                wb_gains,
+                tone.contrast,
+                tone.brightness,
+                wb_folded,
+                tone_stage_present,
+            );
             for name in tensor_names::DEMOSAIC_CCM_W_ALIASES {
                 binder.write_array(name, &fused);
             }
             // DEMOSAICCCMBLOCK/B [3] — CCM bias, plus tone brightness when the
             // tone stage is not there to add it itself.
-            let demosaic_bias = if tone_stage_present {
-                [0.0f32; 3]
-            } else {
-                [tone.brightness; 3]
-            };
             for name in tensor_names::DEMOSAIC_CCM_B_ALIASES {
                 binder.write_array(name, &demosaic_bias);
             }

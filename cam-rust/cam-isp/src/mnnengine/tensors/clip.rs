@@ -10,6 +10,11 @@ impl MnnEngine {
         // DisplayBlock (and BayerWbBlock/CcmBlock_ccm/SaturationBlock/BlcBlock_dpc
         // in non-fused profiles). Canonical-first aliases cover the registered
         // namespaces; the loop below adds the namespaces the aliases don't.
+        //
+        // Kept divergence: the upper bound follows `input_scale` (the pipeline
+        // defers the divide to the display Conv when it is not 1.0). The
+        // shared `ToneScalars::clip_one` pins Burn's 1.0; MNN does not adopt
+        // it (the fused RAW heads work in raw counts).
         if input_scale != 1.0 {
             let one = input_scale;
             for name in crate::tensor_names::CLIP_ONE_ALIASES {

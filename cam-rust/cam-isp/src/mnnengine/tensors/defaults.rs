@@ -16,10 +16,15 @@ impl MnnEngine {
         // SaturationBlock/scale [3] — per-channel saturation, from the tone
         // controller. Its `tone_saturation` was previously ignored here, so the
         // stage always ran at 1.0 and the controller's tuning never reached the
-        // picture.
-        let sat = tone.saturation.clamp(0.0, 2.0);
-        binder.write_array("saturation/scale", &[sat; 3]);
+        // picture. The clamp is shared (`folding::saturation_scale`).
+        binder.write_array(
+            "saturation/scale",
+            &folding::saturation_scale(tone.saturation),
+        );
         // ToneBlock/exposure [1] — AE gain, applied before contrast/brightness.
+        // Kept split (see `write_tone_aliases`): the legacy alias carries the
+        // floored gain; the shared `ToneScalars::exposure` computes the same
+        // value for the engines that write it to every alias.
         binder.write_f32("ToneBlock/exposure", exposure_gain.max(0.05));
         // Sharpen/strength [1] — sharpening strength
         binder.write_f32("Sharpen/strength", 1.0);
@@ -56,20 +61,24 @@ impl MnnEngine {
         ccm: Option<&[f32; 9]>,
         input_scale: f32,
         white_level: f32,
+        exposure_gain: f32,
     ) {
         // GammaBlock — inv_gamma, min, max, lift, norm; AutoContrastBlock;
         // DisplayBlock — clip bounds and white level. These all overlap the
         // canonical-first aliases written above for `isp_params`; writing them
         // here too keeps primitive-only profiles (which may skip ToneBlock)
-        // covered for whichever block they actually declare.
+        // covered for whichever block they actually declare. The inv_gamma /
+        // contrast scalars come from the shared `folding::tone_scalar_set`
+        // (same expression as `write_tone_aliases`).
         if let Some(isp) = isp_params {
-            let inv_gamma = if isp.tone.gamma > 0.0 {
-                1.0 / isp.tone.gamma
-            } else {
-                1.0
-            };
+            let scalars = folding::tone_scalar_set(
+                isp.tone.gamma,
+                isp.tone.contrast,
+                isp.tone.brightness,
+                exposure_gain,
+            );
             for name in crate::tensor_names::TONE_INV_GAMMA_ALIASES {
-                binder.write_f32(name, inv_gamma);
+                binder.write_f32(name, scalars.inv_gamma);
             }
             binder.write_f32("Gamma/min", isp.tone.black_crush);
             binder.write_f32("Gamma/max", isp.tone.white_clip);
@@ -79,9 +88,11 @@ impl MnnEngine {
             binder.write_f32("AutoContrast/lift", isp.tone.black_crush);
             binder.write_f32("AutoContrast/half", 0.5);
             for name in crate::tensor_names::TONE_CONTRAST_ALIASES {
-                binder.write_f32(name, isp.tone.contrast);
+                binder.write_f32(name, scalars.contrast);
             }
-            // SaturationBlock/scale [3] — from saturation.factor
+            // SaturationBlock/scale [3] — from saturation.factor. Kept
+            // verbatim (not `folding::saturation_scale`): this override path
+            // deliberately does not clamp, unlike the default path above.
             binder.write_array("saturation/scale", &[isp.saturation.factor; 3]);
             // Sharpen/strength [1] — from sharpen.amount
             binder.write_f32("Sharpen/strength", isp.sharpen.amount);
