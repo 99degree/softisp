@@ -77,7 +77,7 @@ pub fn create_isp_processor(
                 result.data.len(),
                 proc_elapsed.as_secs_f64() * 1000.0
             );
-            Ok(result.data)
+            Ok(result.data.into_vec())
         },
     );
 
