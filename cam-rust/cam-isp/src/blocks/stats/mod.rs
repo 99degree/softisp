@@ -5,8 +5,10 @@
 //! estimation (white balance gains, exposure, tone curve).
 //!
 //! Blocks:
-//! - `ZoneStatsBlock` — per-zone RGB means `[1, 3, rows, cols]`
-//! - `ChannelMeansBlock` — global channel means `[1, 3]`
+//! - `ZoneStatsBlock` — per-zone means `[1, 4, rows, cols]` (the statistics
+//!   tap carries the 4-plane CFA quad; AveragePool preserves channels)
+//! - `ChannelMeansBlock` — global channel means `[1, 4]` (one mean per CFA
+//!   plane; the consumers fold them into `[R, G, B]`)
 //! - `ToneStatsBlock` — luma mean, min, max, clipped/shadows `[6]`
 //! - `CoarseHistogramBlock` — 16-bin luminance histogram `[16]`
 
