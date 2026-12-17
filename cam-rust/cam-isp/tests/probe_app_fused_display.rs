@@ -57,7 +57,7 @@ fn render(bayer: i32, sensor_max: f32) -> Result<Vec<u8>, String> {
 
     engine
         .process(&params)
-        .map(|f| f.data)
+        .map(|f| f.data.into_vec())
         .map_err(|e| e.to_string())
 }
 

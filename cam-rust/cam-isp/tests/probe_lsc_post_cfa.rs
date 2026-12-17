@@ -125,7 +125,7 @@ fn render(lsc: bool) -> Option<Vec<u8>> {
     };
 
     let f = engine.process(&params).ok()?;
-    Some(f.data)
+    Some(f.data.into_vec())
 }
 
 #[test]
