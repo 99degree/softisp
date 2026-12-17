@@ -498,7 +498,7 @@ impl BurnEngine {
         Ok(output)
     }
 
-    fn tuned_params<'a>(
+    pub(crate) fn tuned_params<'a>(
         &self,
         params: &'a ProcessParams<'a>,
         predicted: &RectifierOutput,
@@ -532,7 +532,22 @@ impl BurnEngine {
         };
         let (ccm, wb, process_tone) = match neural {
             Some(ccm) => {
-                tuned_isp.tone = predicted.to_isp_tone_params(&isp_params.tone);
+                // Keep the controller's parametric tone, mirroring the
+                // rectifier-off branch below. The seven sigmoid outputs are
+                // ToneLut curve control points that nothing in cam-burn reads
+                // (`curve_lut` is consumed only by the MNN binder), and
+                // forcing contrast/brightness/gamma neutral here presented a
+                // linear, exposure-only frame while the MNN classical path
+                // applies the controller's gamma/contrast/brightness. The
+                // curve stays reserved for a future ToneLutBlock workstream.
+                tuned_isp.tone = cam_isp::isp_params::ToneParams {
+                    contrast: controller_tone.contrast,
+                    brightness: controller_tone.brightness,
+                    gamma: controller_tone.gamma,
+                    black_crush: 0.0,
+                    white_clip: 1.0,
+                    curve_lut: Vec::new(),
+                };
                 (
                     ccm,
                     normalize_wb(predicted.wb),
@@ -1425,5 +1440,113 @@ mod tests {
             None,
             "a visible frame is never a trap"
         );
+    }
+
+    /// Controller state for the `tuned_params` tests: a parametric tone and
+    /// AWB gains distinct from both the base ISP params and the rectifier
+    /// output, so each source is tellable apart.
+    fn mock_tuned_controller(engine: &BurnEngine) {
+        let mut controller = engine.controller.lock().unwrap();
+        controller.tone_contrast = 1.15;
+        controller.tone_brightness = 0.02;
+        controller.tone_gamma = 2.2;
+        controller.awb_gains = [2.5, 1.0, 3.0];
+    }
+
+    #[test]
+    fn neural_path_keeps_the_controller_parametric_tone() {
+        let engine = BurnEngine::new(BurnBackend::Cpu);
+        mock_tuned_controller(&engine);
+        // Identity CCM (neutral-preserving, so the neural CCM/WB branch stays
+        // active) with a distinctive WB; the seven tone outputs are irrelevant
+        // to the ISP tone stage now.
+        let predicted = RectifierOutput::from_raw(
+            &[0.4, 0.0, 0.8],
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            &[0.0; 7],
+            &[0.0],
+        )
+        .expect("rectifier output");
+        let raw = vec![0u8; 64 * 64 * 2];
+        let params = ProcessParams::new(64, 64, &raw);
+        let base = cam_isp::isp_params::IspParams::identity();
+        let tuned = engine.tuned_params(&params, &predicted, &base);
+        let isp = tuned.isp_params.expect("tuned isp params");
+        // The ISP tone is the controller's parametric one (gamma 2.2 +
+        // contrast + brightness), not the sigmoid curve: cam-burn has no
+        // ToneLut reader for `curve_lut`.
+        assert!(
+            (isp.tone.gamma - 2.2).abs() < 1e-6,
+            "gamma={}",
+            isp.tone.gamma
+        );
+        assert!(
+            (isp.tone.contrast - 1.15).abs() < 1e-6,
+            "contrast={}",
+            isp.tone.contrast
+        );
+        assert!(
+            (isp.tone.brightness - 0.02).abs() < 1e-6,
+            "brightness={}",
+            isp.tone.brightness
+        );
+        assert!(
+            isp.tone.curve_lut.is_empty(),
+            "curve_lut={:?}",
+            isp.tone.curve_lut
+        );
+        // WB and CCM still come from the prediction, not the controller.
+        let expected_wb = [0.4f32.exp(), 1.0, 0.8f32.exp()];
+        let wb = tuned.awb_gains.expect("awb gains");
+        for (got, want) in wb.iter().zip(&expected_wb) {
+            assert!((got - want).abs() < 1e-6, "wb {got} != {want}");
+        }
+        assert_eq!(
+            tuned.ccm_matrix,
+            Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+        );
+    }
+
+    #[test]
+    fn tone_is_identical_with_the_neural_path_on_and_off() {
+        let engine = BurnEngine::new(BurnBackend::Cpu);
+        mock_tuned_controller(&engine);
+        let raw = vec![0u8; 64 * 64 * 2];
+        let params = ProcessParams::new(64, 64, &raw);
+        let base = cam_isp::isp_params::IspParams::identity();
+        let neural = RectifierOutput::from_raw(
+            &[0.0, 0.0, 0.0],
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            &[0.0; 7],
+            &[0.0],
+        )
+        .expect("neural output");
+        // The committed rectifier's current CCM: its rows sum far from one,
+        // so `validated_ccm` rejects it and the controller branch takes over
+        // — the same arm the rectifier-off switch feeds, without touching
+        // process-global env or marker files.
+        let off_prediction = RectifierOutput::from_raw(
+            &[0.0, 0.0, 0.0],
+            &[
+                0.037, -0.290, -0.352, //
+                -0.093, -0.230, 0.263, //
+                -0.614, 0.479, -0.149,
+            ],
+            &[0.0; 7],
+            &[0.0],
+        )
+        .expect("off output");
+        let on = engine.tuned_params(&params, &neural, &base);
+        let off = engine.tuned_params(&params, &off_prediction, &base);
+        let on_tone = &on.isp_params.expect("on isp params").tone;
+        let off_tone = &off.isp_params.expect("off isp params").tone;
+        assert!((on_tone.gamma - off_tone.gamma).abs() < 1e-6);
+        assert!((on_tone.contrast - off_tone.contrast).abs() < 1e-6);
+        assert!((on_tone.brightness - off_tone.brightness).abs() < 1e-6);
+        assert!(on_tone.curve_lut.is_empty());
+        assert!(off_tone.curve_lut.is_empty());
+        // And both are the controller's tone, not the neutral 1.0/0.0/1.0.
+        assert!((on_tone.gamma - 2.2).abs() < 1e-6);
+        assert!((off_tone.gamma - 2.2).abs() < 1e-6);
     }
 }
