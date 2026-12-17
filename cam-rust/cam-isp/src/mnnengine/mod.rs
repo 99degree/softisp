@@ -198,6 +198,17 @@ pub struct MnnEngine {
     /// MNN interpreter + session pool.
     #[cfg(feature = "mnn")]
     pool: Option<SessionPool>,
+    /// Strength bucket the applied LSC gain map holds, per session, keyed by
+    /// the session's MNN handle — stable for the session's lifetime, and the
+    /// pool never destroys a session while the engine is alive.
+    ///
+    /// The controller's `lsc_strength` is an EMA that moves every frame, but
+    /// the gain map used to be rebuilt only inside the `resizeSession` branch
+    /// of `prepare()`, so the applied LSC froze at whatever strength the last
+    /// resize saw. Each frame compares the current quantised bucket against
+    /// this map and rebuilds the map when the 3A drifts it across a boundary.
+    #[cfg(feature = "mnn")]
+    lsc_buckets: Mutex<HashMap<usize, u32>>,
     /// Pipeline-aligned output buffer pool.
     /// Pre-allocated at build(), recycled every frame via acquire/release.
     #[cfg(feature = "mnn")]
@@ -289,6 +300,8 @@ impl MnnEngine {
             pool_size,
             #[cfg(feature = "mnn")]
             pool: None,
+            #[cfg(feature = "mnn")]
+            lsc_buckets: Mutex::new(HashMap::new()),
             #[cfg(feature = "mnn")]
             // Each engine owns one worker with at most one frame in flight,
             // so a single recycled output buffer is sufficient. Three fp32
@@ -892,7 +905,10 @@ impl MnnEngine {
 
     /// Resize + fill the vignetting gain map extra input for the current
     /// pipeline size (post-demosaic dims `h/2 × w/2`). Must run BEFORE
-    /// `resizeSession` so the Mul broadcast check sees consistent shapes.
+    /// `resizeSession` so the Mul broadcast check sees consistent shapes; on
+    /// a session already sized for this geometry it re-fills the map in place
+    /// through the same host-write path the per-frame tensors use, which is
+    /// how the refresh follows the controller's LSC strength.
     #[cfg(feature = "mnn")]
     fn write_vignetting_gain(
         pool: &[(String, crate::mnn_sys::MnnTensorSafe)],
@@ -945,6 +961,24 @@ impl MnnEngine {
             // Lens shading on the post-CFA quad.
             "vignetting_lsc/gain_map" => Some((4, 2)),
             _ => None,
+        }
+    }
+
+    /// Quantised LSC strength bucket for the per-session gain-map refresh.
+    ///
+    /// The gain map is a smooth function of strength and the controller's EMA
+    /// moves it every frame, so refreshing on every tick would rebuild and
+    /// re-upload a multi-megabyte map per frame. Bucketing at 1/512 keeps a
+    /// steady AE/VCM at one scalar compare per frame and still rebuilds the
+    /// map well below a perceptible gain step. Strengths at or below the
+    /// 0.001 "no correction" threshold — the same one `write_vignetting_gain`
+    /// and the Burn path use — collapse to bucket 0, whose map is the flat
+    /// 1.0 they emit.
+    fn lsc_strength_bucket(strength: f32) -> u32 {
+        if strength <= 0.001 {
+            0
+        } else {
+            (strength * 512.0).round() as u32
         }
     }
 }

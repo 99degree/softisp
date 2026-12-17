@@ -148,3 +148,68 @@ fn test_derive_output_layout_raw_float_and_fallback() {
     assert_eq!(fallback.graph_elem, 2);
     assert!(!fallback.channel_mismatch);
 }
+
+#[test]
+fn lsc_strength_bucket_collapses_sub_threshold_to_flat() {
+    // `write_vignetting_gain` (and the Burn path) emit a flat 1.0 map for any
+    // strength <= 0.001, so all of those must share bucket 0 — otherwise the
+    // EMA jittering around the threshold would rebuild the map every frame.
+    for s in [0.0f32, 0.0005, 0.001] {
+        assert_eq!(MnnEngine::lsc_strength_bucket(s), 0, "strength {s}");
+    }
+    // Just above the threshold the first real bucket appears.
+    assert_eq!(MnnEngine::lsc_strength_bucket(0.0011), 1);
+}
+
+#[test]
+fn lsc_strength_bucket_quantizes_at_512_steps() {
+    // 0.5 and 0.5009 land in the same bucket: their map difference is far
+    // below one quantisation step, so no refresh may happen between them.
+    let b_half = MnnEngine::lsc_strength_bucket(0.5);
+    assert_eq!(b_half, 256);
+    assert_eq!(MnnEngine::lsc_strength_bucket(0.5009), b_half);
+    // Crossing the step boundary (0.501 * 512 = 256.5 -> 257) must trigger a
+    // refresh: the stored bucket differs.
+    assert_eq!(MnnEngine::lsc_strength_bucket(0.501), 257);
+    assert_eq!(MnnEngine::lsc_strength_bucket(1.0), 512);
+    // Monotonic across the controller's clamped [0, 1] range.
+    let mut prev = MnnEngine::lsc_strength_bucket(0.0);
+    let mut s = 0.0f32;
+    while s <= 1.0 {
+        let b = MnnEngine::lsc_strength_bucket(s);
+        assert!(b >= prev, "bucket went backwards at {s}");
+        prev = b;
+        s += 0.001;
+    }
+}
+
+#[test]
+fn lsc_refresh_state_updates_the_stored_bucket_on_rebuild() {
+    // Mirrors prepare()'s per-session decision: the stored map is
+    // session handle -> applied bucket. A frame refreshes only when the
+    // controller's bucket differs from the stored one, and a rebuild records
+    // the new bucket so the next frame at the same bucket costs nothing
+    // beyond the scalar compare.
+    let mut applied: HashMap<usize, u32> = HashMap::new();
+    let sess = 0x5eed_usize;
+
+    // First frame for this session: nothing stored -> refresh needed.
+    let bucket = MnnEngine::lsc_strength_bucket(0.30);
+    assert_ne!(applied.get(&sess).copied(), Some(bucket));
+    applied.insert(sess, bucket);
+
+    // Steady EMA inside the same bucket: no refresh, stored bucket unchanged.
+    assert_eq!(applied.get(&sess).copied(), Some(bucket));
+    assert_eq!(MnnEngine::lsc_strength_bucket(0.3009), bucket);
+    assert_eq!(applied.get(&sess).copied(), Some(bucket));
+
+    // EMA crosses the bucket: refresh and update the stored bucket.
+    let next = MnnEngine::lsc_strength_bucket(0.31);
+    assert_ne!(next, bucket);
+    assert_ne!(applied.get(&sess).copied(), Some(next));
+    applied.insert(sess, next);
+    assert_eq!(applied.get(&sess).copied(), Some(next));
+
+    // A different session keeps its own state (pool slots are independent).
+    assert_eq!(applied.get(&(sess + 1)).copied(), None);
+}

@@ -324,6 +324,9 @@ impl MnnEngine {
             );
             self.pool = Some(pool);
             self.missing_inputs_reported.lock().unwrap().clear();
+            // A rebuild swaps the pool: the recorded buckets describe sessions
+            // that no longer exist.
+            self.lsc_buckets.lock().unwrap().clear();
             // Cache block-provided default values for extra inputs (formerly
             // baked as Const initializers).  These are written before each
             // inference; isp_params per-frame values take precedence.

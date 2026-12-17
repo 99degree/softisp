@@ -13,6 +13,10 @@ pub(super) struct ControllerState {
     pub(super) frames: u32,
     /// Auto-exposure gain, already including the histogram constraint.
     pub(super) exposure_gain: f32,
+    /// Lens-shading strength EMA the gain map is built from. Sampled with the
+    /// rest of the 3A state so the per-frame refresh check needs no second
+    /// controller lock.
+    pub(super) lsc: f32,
 }
 
 /// The per-frame ISP parameters after 3A precedence is applied.

@@ -21,6 +21,7 @@ impl MnnEngine {
             tone: c.get_tone_params(),
             frames: c.frame_count,
             exposure_gain: c.get_effective_exposure_gain(),
+            lsc: c.get_lsc_strength(),
         });
         let params = FrameParamsBuilder {
             normalizes_at_input: self.normalizes_at_input,
@@ -139,6 +140,12 @@ impl MnnEngine {
         // propagate shapes when this slot has not seen this geometry before.
         let t_tensor_before = Instant::now();
         let needs_resize = slot.resized_for != Some((w, h));
+        // The gain map follows the controller's LSC EMA, not the geometry.
+        // Quantise it so a steady 3A costs one scalar compare per frame while
+        // a real lens-shading change still rebuilds the map.
+        let lsc_strength = ctrl.as_ref().map_or(0.0, |c| c.lsc);
+        let lsc_bucket = Self::lsc_strength_bucket(lsc_strength);
+        let sess_key = slot.sess.as_ptr() as usize;
         if needs_resize {
             if input_ahb {
                 let frame_input_c = self
@@ -184,12 +191,13 @@ impl MnnEngine {
                     );
                 }
             }
-            let lsc_strength = self
-                .controller
-                .lock()
-                .map(|c| c.get_lsc_strength())
-                .unwrap_or(0.0);
+            // Must run BEFORE `resizeSession` so the Mul broadcast check sees
+            // consistent shapes (see `write_vignetting_gain`).
             Self::write_vignetting_gain(&slot.tensor_pool, interp, &slot.sess, h, w, lsc_strength);
+            self.lsc_buckets
+                .lock()
+                .unwrap()
+                .insert(sess_key, lsc_bucket);
             let frame_t = interp
                 .get_input(&slot.sess, self.frame_input_name.as_deref().unwrap_or(""))
                 .or_else(|| interp.get_first_input(&slot.sess));
@@ -206,6 +214,17 @@ impl MnnEngine {
             }
             slot.resized_for = Some((w, h));
             slot.refresh_tensors(interp);
+        } else if self.lsc_buckets.lock().unwrap().get(&sess_key).copied() != Some(lsc_bucket) {
+            // Geometry is unchanged but the 3A moved the lens-shading target
+            // across a bucket: rebuild the map and re-upload it through the
+            // same host-write path the resize uses (`set_shape` +
+            // `upload_f32`, never the dedup cache). No `resizeSession` — the
+            // tensor shapes already match this geometry.
+            Self::write_vignetting_gain(&slot.tensor_pool, interp, &slot.sess, h, w, lsc_strength);
+            self.lsc_buckets
+                .lock()
+                .unwrap()
+                .insert(sess_key, lsc_bucket);
         }
 
         let (tensors, cache) = slot.extra_inputs();
