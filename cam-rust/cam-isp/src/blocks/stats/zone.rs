@@ -10,7 +10,9 @@ use crate::pipeline::IspBlock;
 
 /// Zone statistics block — per-zone RGB averages via AveragePool.
 ///
-/// Graph: AveragePool(kernel=H/rows, stride=H/rows) → `[1, 3, rows, cols]`
+/// Graph: AveragePool(kernel=H/rows, stride=H/rows) → `[1, 4, rows, cols]`
+/// (the statistics tap carries the 4-plane CFA quad; AveragePool
+/// preserves channels).
 ///
 /// Kernel sizes are computed from concrete dims set via `with_concrete_dims()`.
 /// The pipeline builder passes the target resolution at model-build time,
@@ -114,9 +116,11 @@ impl IspBlock for ZoneStatsBlock {
     }
 
     fn input_value_info(&self) -> Option<Vec<u8>> {
+        // The statistics tap carries a CFA quad (4 planes), the same tensor
+        // `ToneStatsBlock` and `CalibrationBlock` read.
         let dims = vec![
             Proto::tensor_dim_value(1),
-            Proto::tensor_dim_value(3),
+            Proto::tensor_dim_value(4),
             Proto::tensor_dim_param("H"),
             Proto::tensor_dim_param("W"),
         ];
@@ -124,9 +128,11 @@ impl IspBlock for ZoneStatsBlock {
     }
 
     fn output_value_info(&self) -> Option<Vec<u8>> {
+        // AveragePool preserves channels: one pooled value per zone per
+        // plane, so the output keeps the 4-plane CFA quad.
         let dims = vec![
             Proto::tensor_dim_value(1),
-            Proto::tensor_dim_value(3),
+            Proto::tensor_dim_value(4),
             Proto::tensor_dim_value(self.zone_rows),
             Proto::tensor_dim_value(self.zone_cols),
         ];
@@ -154,5 +160,100 @@ impl IspBlock for ZoneStatsBlock {
 
     fn graph_output_name(&self) -> Option<&str> {
         Some(&self.frame_tensor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_varint(buf: &[u8], i: &mut usize) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0;
+        loop {
+            let b = buf[*i];
+            *i += 1;
+            value |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    fn fields(bytes: &[u8]) -> Vec<(u64, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let key = read_varint(bytes, &mut i);
+            let (field, wire) = (key >> 3, key & 7);
+            match wire {
+                0 => {
+                    let start = i;
+                    read_varint(bytes, &mut i);
+                    out.push((field, wire, bytes[start..i].to_vec()));
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut i) as usize;
+                    out.push((field, wire, bytes[i..i + len].to_vec()));
+                    i += len;
+                }
+                5 => {
+                    out.push((field, wire, bytes[i..i + 4].to_vec()));
+                    i += 4;
+                }
+                other => panic!("unexpected wire type {other}"),
+            }
+        }
+        out
+    }
+
+    /// Decode the declared shape of a `ValueInfoProto`. Concrete dims come
+    /// back as `Some(n)`; symbolic `dim_param` dims as `None`. Mirrors the
+    /// field layout `Proto::value_info`/`tensor_type` encode (and the
+    /// decoder in `tone.rs` tests): vi.type=2 → tensor_type=1 → shape=2 →
+    /// repeated dim=1 → dim_value=1 / dim_param=2.
+    fn value_info_dims(vi: &[u8]) -> Vec<Option<i64>> {
+        let f = fields(vi);
+        let type_proto = f.iter().find(|x| x.0 == 2).expect("type").2.clone();
+        let tensor = fields(&type_proto)
+            .into_iter()
+            .find(|x| x.0 == 1)
+            .expect("tensor type")
+            .2;
+        let shape = fields(&tensor)
+            .into_iter()
+            .find(|x| x.0 == 2)
+            .expect("shape")
+            .2;
+        fields(&shape)
+            .iter()
+            .filter(|x| x.0 == 1)
+            .map(|d| {
+                let dim = fields(&d.2);
+                match dim.into_iter().find(|x| x.0 == 1) {
+                    Some(v) => {
+                        let mut j = 0;
+                        Some(read_varint(&v.2, &mut j) as i64)
+                    }
+                    None => None,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_zone_value_info_declares_cfa_quad_channels() {
+        let b = ZoneStatsBlock::new(6, 8);
+
+        // Input: [1, 4, H, W] — H/W are symbolic dim_params. The stats tap
+        // carries the 4-plane CFA quad (see histogram.rs); a stale 3 here
+        // is the metadata lie that desynced the zone-stats decode.
+        let in_dims = value_info_dims(&b.input_value_info().unwrap());
+        assert_eq!(in_dims, vec![Some(1), Some(4), None, None]);
+
+        // Output: [1, 4, rows, cols] — AveragePool preserves channels.
+        let out_dims = value_info_dims(&b.output_value_info().unwrap());
+        assert_eq!(out_dims, vec![Some(1), Some(4), Some(6), Some(8)]);
     }
 }
