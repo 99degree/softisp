@@ -18,14 +18,19 @@ MNN_DIRS=(cam-rust/lib/arm64-v8a cam-rust/lib/aarch64-v8a)
 
 usage() {
     cat <<'EOF'
-Usage: ./build-test-libs.sh [--core-only|--engines-only|--loader-only]
+Usage: ./build-test-libs.sh [--core-only|--engines-only|--core|--engine NAME|--loader-only]
 
 Build the libraries used by softisp-test.apk without building the APK.
 
-  (no flags)     Build MNN, strip/retune it, then build libsoftisp.so
+  (no flags)     Build MNN, strip/retune it, then build libsoftisp.so + engines
   --core-only    Rebuild libsoftisp.so + engines; keep the current MNN libs
   --engines-only Rebuild only the runtime engine libraries (skip the core)
+  --core         Rebuild only libsoftisp.so
+  --engine NAME  Rebuild only one engine (burn|tract|mnn|cpu|vulkan); repeatable
   --loader-only  Regenerate and rebuild vulkan.*.so loader wrappers only
+
+Change in the core → --core; change in one engine → --engine NAME. cargo
+skips any package whose inputs are unchanged, so the no-op legs cost seconds.
 
 Environment:
   DIRECT_VULKAN=1  Build the direct-Vulkan engine
@@ -36,14 +41,29 @@ EOF
 MNN_BUILD=1
 LOADER_ONLY=0
 ENGINES_ONLY=0
-case "${1:-}" in
-    "") ;;
-    --core-only|--no-mnn) MNN_BUILD=0 ;;
-    --engines-only) ENGINES_ONLY=1; MNN_BUILD=0 ;;
-    --loader-only) LOADER_ONLY=1; MNN_BUILD=0 ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "ERROR: unknown option '$1'" >&2; usage >&2; exit 2 ;;
-esac
+CORE_ONLY=0
+# Engines explicitly requested with --engine; empty means "all" (default /
+# --core-only) or "none" (--engines-only without --engine, --core).
+ENGINES=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --core-only|--no-mnn) MNN_BUILD=0 ;;
+        --engines-only) ENGINES_ONLY=1; MNN_BUILD=0 ;;
+        --core) CORE_ONLY=1; MNN_BUILD=0 ;;
+        --engine)
+            shift
+            case "${1:-}" in
+                burn|tract|mnn|cpu|vulkan) ENGINES+=("$1") ;;
+                *) echo "ERROR: --engine needs one of burn|tract|mnn|cpu|vulkan" >&2; exit 2 ;;
+            esac
+            MNN_BUILD=0
+            ;;
+        --loader-only) LOADER_ONLY=1; MNN_BUILD=0 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "ERROR: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
 
 # Retry a cargo invocation on transient filesystem errors. ETXTBSY ("Text file
 # busy") happens on Android when another process briefly holds a freshly built
@@ -58,11 +78,6 @@ retry() {
     done
     return 1
 }
-if [ "$#" -gt 1 ]; then
-    echo "ERROR: too many arguments" >&2
-    usage >&2
-    exit 2
-fi
 
 strip_mnn_libs() {
     local strip dist so
@@ -163,7 +178,7 @@ if [ "$MNN_BUILD" -eq 1 ]; then
     ./scripts/build_mnn_libs.sh arm64-v8a
     strip_mnn_libs
 else
-    echo "  keeping current MNN libs (--core-only)"
+    echo "  keeping current MNN libs"
 fi
 
 EXTRA_FEATURES=()
@@ -177,18 +192,36 @@ if [ "${DIRECT_VULKAN:-0}" = "1" ]; then
 fi
 
 if [ "$ENGINES_ONLY" -eq 0 ]; then
-    retry cargo apk2 -- build -p softisp-anw "${EXTRA_FEATURES[@]}"
+    if [ "${APK2_CORE:-0}" = "1" ]; then
+        retry cargo apk2 -- build -p softisp-anw "${EXTRA_FEATURES[@]}"
+    else
+        # Plain cargo build, aligned with the engine builds: same target
+        # tree and no apk2-only configuration, so shared dependency units
+        # are reused instead of being recompiled under apk2's own flags.
+        # apk2 is only needed to PACKAGE the APK (build-apk.sh); this script
+        # produces libraries only. The linker comes from the NDK toolchain
+        # (the .cargo/config.toml recipe), matching the metadata min_sdk 24.
+        export PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+        retry cargo build -p softisp-anw "${EXTRA_FEATURES[@]}" \
+            --config 'target.aarch64-linux-android.linker="aarch64-linux-android24-clang"'
+    fi
 else
     echo "  skipping the core build (--engines-only)"
 fi
 # The engines are loaded at runtime, not linked into the core, so each is an
-# independent build. Order them tract first and Burn last: a later failure
-# never invalidates the engines already built.
-retry cargo build -p cam-tract
-retry cargo build -p cam-mnn
-retry cargo build -p cam-cpu
-retry cargo build -p cam-vulkan
-retry cargo build -p cam-burn --features wgpu,burn-runtime-graph
+# independent build. Build the requested engines tract first and Burn last: a
+# later failure never invalidates the engines already built.
+if [ "$CORE_ONLY" -eq 1 ]; then
+    ENGINES=()
+elif [ "${#ENGINES[@]}" -eq 0 ] && [ "$ENGINES_ONLY" -eq 0 ]; then
+    ENGINES=(tract mnn cpu vulkan burn)
+fi
+for engine in "${ENGINES[@]}"; do
+    case "$engine" in
+        burn) retry cargo build -p cam-burn --features wgpu,burn-runtime-graph ;;
+        *) retry cargo build -p "cam-$engine" ;;
+    esac
+done
 sync
 
 # cam-isp's build script may have refreshed MNN libs from the MNN build tree
