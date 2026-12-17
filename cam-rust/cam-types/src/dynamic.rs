@@ -8,7 +8,8 @@
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-/// Raw parts of a `Box<dyn IspEngine>`.///
+/// Raw parts of a `Box<dyn IspEngine>`.
+///
 /// The engine lives in the shared object, so the host rebuilds the trait
 /// object from its data and vtable pointers instead of naming the type. Both
 /// sides must be built by the same compiler from the same sources for the
@@ -35,10 +36,12 @@ pub struct EngineBox {
 ///
 /// # Safety
 ///
-/// `T` must be an unsized trait object (e.g. `dyn IspEngine`) — passing a
-/// `Box` of a sized type reads past the pointer. The halves are only valid
-/// when reassembled by a host built by the same compiler from the same
-/// sources (see [`EngineBox`]).
+/// `T` must be an unsized trait object (e.g. `dyn IspEngine`) — the
+/// `::<dyn IspEngine>` turbofish at every call site is mandatory: passing a
+/// `Box` of a sized type leaves the vtable half uninitialized (garbage the
+/// host would call through). The halves are only valid when reassembled by
+/// a host built by the same compiler from the same sources (see
+/// [`EngineBox`]).
 pub unsafe fn engine_box<T: ?Sized>(engine: Box<T>) -> EngineBox {
     let raw = Box::into_raw(engine);
     let [data, vtable] = unsafe { std::mem::transmute_copy::<*mut T, [*mut c_void; 2]>(&raw) };
