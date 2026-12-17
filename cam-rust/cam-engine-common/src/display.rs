@@ -212,7 +212,7 @@ mod tests {
         // Transpose of [[a,b],[c,d]] is [[a,c],[b,d]]; HFlip: [[c,a],[d,b]].
         assert_eq!(
             rotated.as_slice(),
-            &[0x2222_2222, 0x1111_1111, 0x4444_4444, 0x3333_3333]
+            &[0x3333_3333, 0x1111_1111, 0x4444_4444, 0x2222_2222]
         );
     }
 
