@@ -52,7 +52,16 @@ Per-engine shape (abridged):
   (`with_ignore_value_info`), no compat normalization; host `p.buf` only
   (no AHB/stride/`input_buffer`); a third, simpler param dialect — no WB/CCM
   folding, BLC written RAW (no `/sensor_max`), ignores `isp_params` entirely;
-  no stats; raw/planar output dump, no rotate/OutputFormat.
+  no stats; raw/planar output dump, no rotate/OutputFormat. LSC param dialect
+  (fix on branch `agent-tract-lsc`, verification pending): the in-graph
+  form's `{ns}/strength` scalar is bound per frame from the controller with
+  the MNN/Burn 0.001 threshold (the block's build-time default is no longer
+  frozen into the plan input), and the dead transitional `{ns}/gain_map`
+  declaration gets a one-time static identity map instead of a per-frame host
+  rebuild; a legacy-form chain (no strength sibling in the namespace) keeps
+  the controller-bound map rebuild. The matcher is an allow-list of the
+  vignetting namespaces — `SharpenBlock`/`LdciBlock` declare their own
+  `/strength` scalars and must not pick up the LSC value.
 
 ## 2. Reuse matrix
 

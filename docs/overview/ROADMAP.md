@@ -52,14 +52,19 @@
   cam-engine-common steps 0+1 (`2b2c2b67`), anw lint cleanup (`dbdc038d`),
   `FrameBytes` phase 1 (`ded9712d`), anw `engine_loader` cfg-gating fix
   (`444a12fe`), Burn rectifier metadata soak log (`c0ea397e`), anw
-  `--no-default-features` warning cleanup (this commit).
+  `--no-default-features` warning cleanup (`b8984936`).
 - **In progress:** P2h (engine-common crate): steps 0+1 + step 2 (display
   core) landed; step 3a (histogram counts→fractions unified into
   `cam-engine-common::stats`; Burn + MNN/cam-isp delegate, merged semantics
   tests, CPU `compute_histogram` left on its own pixel-count contract)
   landed (`acfb4a29`); tract checksum golden landed (`354b44b5`); tract LSC
-  strength fix verified, landing queued. Analysis:
+  strength fix lands with this commit (per-frame in-graph `{ns}/strength`
+  binding + static identity dead map, build-time mechanism test). Analysis:
   `docs/architecture/ENGINE_COMMON_ANALYSIS.md`.
+- **Follow-up:** tract I32-Planar frame-layout support — `frame_tensor`
+  feeds Planar-f32/I16 + Packed-I32 only; the FUSED head `isp_unpack32_blc`
+  needs I32 planar, so `fused_profile_processes_a_frame` stays ignored and
+  the LSC coverage is build-time only.
 - **Next:** drain the queue → full §3 gate → device build → soak per the
   checklist → P2h steps 2+ → FrameBytes phases 2–6.
 

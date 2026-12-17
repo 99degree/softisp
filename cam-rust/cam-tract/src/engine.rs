@@ -66,26 +66,34 @@ impl FrameLayout {
 struct Param {
     datum: DatumType,
     dims: Vec<usize>,
-    /// Static block default; empty for a gain map, which is always derived.
+    /// Static bytes fed every frame: the block default, or — for a gain map
+    /// that is dead in the in-graph LSC form — the one-time identity map
+    /// built at plan time. Empty for the controller-bound cases below.
     bytes: Vec<u8>,
+    /// The tensor is the in-graph LSC strength scalar, bound per frame from
+    /// the controller (MNN/Burn threshold semantics); the block's
+    /// build-time default is ignored.
+    strength: bool,
     /// The tensor is a lens-shading / vignetting gain map the controller
     /// tunes, so its value is rebuilt per frame instead of baked as default.
+    /// Only the legacy runtime-input form takes this path: in the in-graph
+    /// form the graph computes the map from the strength scalar and the
+    /// declared gain map is dead (fed the static `bytes` instead).
     gain_map: bool,
-    /// Last gain map built, keyed by the strength it encodes.
+    /// Last gain map built, keyed by the strength it encodes. Legacy form
+    /// only; the in-graph form never rebuilds a host map.
     gain_cache: Option<(f32, Vec<u8>)>,
 }
 
 impl Param {
-    /// Gain-map bytes for this frame, cached by strength.
+    /// Gain-map bytes for this frame, cached by strength. Legacy
+    /// runtime-input form only; the in-graph form binds the strength scalar
+    /// and never builds a host map.
     ///
     /// Below the threshold MNN and Burn use, the map is the identity (all
     /// ones) exactly; above it, it is the same radial lens model they build.
     fn gain_map_bytes(&mut self, strength: f32) -> IspResult<&[u8]> {
-        let strength = if strength <= 0.001 {
-            0.0
-        } else {
-            strength.clamp(0.0, 1.0)
-        };
+        let strength = threshold_lsc_strength(strength);
         let cached = matches!(&self.gain_cache, Some((cached, _)) if *cached == strength);
         if !cached {
             self.gain_cache = Some((strength, build_gain_map(&self.dims, strength)?));
@@ -99,13 +107,48 @@ impl Param {
 /// Both `VignettingBlock` instances name theirs `.../gain_map`: one radial
 /// f32 map, `[1, channels, h, w]`, multiplied plane by plane. A neutral
 /// default at pipeline resolution would be megabytes baked for a value the
-/// controller tunes, so the engine binds these per frame instead.
+/// controller tunes. The legacy runtime-input form reads the map, so the
+/// engine binds it per frame; the in-graph form's copy of the declaration is
+/// dead and gets a one-time static identity (see `build`).
 fn is_gain_map(name: &str, datum: DatumType, dims: &[usize]) -> bool {
     name.ends_with("/gain_map")
         && datum == DatumType::F32
         && dims.len() == 4
         && dims[0] == 1
         && dims.iter().all(|&d| d > 0)
+}
+
+/// Whether a plan input is the in-graph LSC strength scalar.
+///
+/// `VignettingBlock`'s Primitive (in-graph) form computes the gain map from
+/// a `{ns}/strength` f32 `[1]` input, which the engine binds per frame from
+/// the controller instead of the block's build-time default. The name check
+/// is an allow-list of the vignetting namespaces (`vignetting`,
+/// `vignetting_*`): `SharpenBlock` and `LdciBlock` also declare a
+/// `/strength` scalar and take their own controller values (Burn binds them
+/// from `isp_sharpen` / `ldci_strength`), so a bare `/strength` suffix would
+/// misbind them.
+fn is_strength(name: &str, datum: DatumType, dims: &[usize]) -> bool {
+    let vignetting_strength = match name.split_once('/') {
+        Some((ns, "strength")) => ns == "vignetting" || ns.starts_with("vignetting_"),
+        _ => false,
+    };
+    vignetting_strength
+        && datum == DatumType::F32
+        && !dims.is_empty()
+        && dims.iter().product::<usize>() == 1
+}
+
+/// The LSC strength a graph input receives: the MNN/Burn contract. At or
+/// below the 0.001 "no correction" threshold the value is exactly 0.0 — the
+/// bit-exact identity gain — and above it the value is clamped to [0, 1] so
+/// a wild controller estimate cannot invert the correction.
+fn threshold_lsc_strength(strength: f32) -> f32 {
+    if strength <= 0.001 {
+        0.0
+    } else {
+        strength.clamp(0.0, 1.0)
+    }
 }
 
 /// Serialize the `[1, channels, h, w]` gain map a `VignettingBlock` input
@@ -264,9 +307,10 @@ impl TractEngine {
     /// Feed one frame through the plan and return every output, plus the
     /// index of the display tensor.
     fn infer(&self, p: &ProcessParams) -> IspResult<(TVec<TValue>, usize)> {
-        // Read the controller before taking the runtime lock: gain maps are
-        // the only values sourced from it, and keeping the two locks apart
-        // leaves no lock-order question for process().
+        // Read the controller before taking the runtime lock: the LSC
+        // strength (and the legacy gain maps derived from it) are the only
+        // values sourced from it, and keeping the two locks apart leaves no
+        // lock-order question for process().
         let lsc_strength = self
             .controller()
             .lock()
@@ -289,7 +333,13 @@ impl TractEngine {
                 Some(param) => {
                     let datum = param.datum;
                     let dims = param.dims.clone();
-                    if param.gain_map {
+                    if param.strength {
+                        // The in-graph LSC form: bind the controller's
+                        // strength with the MNN/Burn threshold so strength 0
+                        // stays a bit-exact identity gain.
+                        let bytes = threshold_lsc_strength(lsc_strength).to_le_bytes();
+                        tensor_from_bytes(datum, &dims, &bytes)?
+                    } else if param.gain_map {
                         tensor_from_bytes(datum, &dims, param.gain_map_bytes(lsc_strength)?)?
                     } else {
                         let bytes = overrides
@@ -435,6 +485,23 @@ impl IspEngine for TractEngine {
             .and_then(|model| model.into_runnable())
             .map_err(|e| IspError::Onnx(format!("tract load: {e:?}")))?;
 
+        // Declared inputs the engine binds as the in-graph LSC strength
+        // scalar. Collected before the input loop because a gain map's
+        // deadness depends on its own namespace having one of these, and the
+        // plan's input order is not guaranteed to put a strength before its
+        // gain map.
+        let strength_inputs: Vec<String> = declared
+            .iter()
+            .filter(|(name, elem, dims)| {
+                let Ok(datum) = datum_from_onnx(*elem) else {
+                    return false;
+                };
+                let dims: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
+                is_strength(name, datum, &dims)
+            })
+            .map(|(name, _, _)| name.clone())
+            .collect();
+
         let mut inputs = Vec::new();
         for outlet in &plan.model().inputs {
             let name = plan.model().node(outlet.node).name.clone();
@@ -450,34 +517,93 @@ impl IspEngine for TractEngine {
             };
             let datum = datum_from_onnx(*elem)?;
             let dims: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
-            let param = match defaults.remove(&name) {
-                Some(bytes) => {
-                    log::info!("tract: parameter input '{name}' ({datum:?} {dims:?})");
-                    Param {
-                        datum,
-                        dims,
-                        bytes,
-                        gain_map: false,
-                        gain_cache: None,
-                    }
+            // The strength check runs before the default lookup on purpose:
+            // the in-graph form pins a build-time strength default (the
+            // block's static fallback), and consuming it here would freeze
+            // the controller's value at build time — the staleness this
+            // binding exists to prevent.
+            let param = if is_strength(&name, datum, &dims) {
+                log::info!(
+                    "tract: LSC strength input '{name}' ({datum:?} {dims:?}) bound from the controller"
+                );
+                Param {
+                    datum,
+                    dims,
+                    bytes: Vec::new(),
+                    strength: true,
+                    gain_map: false,
+                    gain_cache: None,
                 }
-                None if is_gain_map(&name, datum, &dims) => {
-                    log::info!(
-                        "tract: gain-map input '{name}' ({datum:?} {dims:?}) bound from the controller"
-                    );
-                    Param {
-                        datum,
-                        dims,
-                        bytes: Vec::new(),
-                        gain_map: true,
-                        gain_cache: None,
+            } else {
+                match defaults.remove(&name) {
+                    Some(bytes) => {
+                        log::info!("tract: parameter input '{name}' ({datum:?} {dims:?})");
+                        Param {
+                            datum,
+                            dims,
+                            bytes,
+                            strength: false,
+                            gain_map: false,
+                            gain_cache: None,
+                        }
                     }
-                }
-                None => {
-                    return Err(IspError::Onnx(format!(
-                        "tract: no value for graph input '{name}' \
-                         (no block default and the engine cannot bind it)"
-                    )))
+                    None if is_gain_map(&name, datum, &dims) => {
+                        // In the in-graph form the graph computes the map
+                        // from the namespace's `/strength` scalar, so this
+                        // declaration is dead — no node reads it, yet tract
+                        // still lists it as a plan input. Rebuilding it per
+                        // frame would burn a host-side [1,C,H,W] build and
+                        // binding for a value nothing consumes; the static
+                        // identity (all ones) satisfies the input once, at
+                        // build time. A legacy form (no strength sibling in
+                        // the same namespace) keeps the per-frame
+                        // controller-bound rebuild.
+                        //
+                        // Limitation: a Primitive block with a custom falloff
+                        // declares the strength scalar but keeps the legacy
+                        // `Mul` on `gain_map`; no profile builds one today
+                        // (`with_falloff` is test-only), and such a chain
+                        // would get the static identity here instead of the
+                        // controller-bound map.
+                        let ns = name
+                            .strip_suffix("/gain_map")
+                            .expect("is_gain_map guarantees the suffix");
+                        let in_graph = strength_inputs
+                            .iter()
+                            .any(|strength| strength.strip_suffix("/strength") == Some(ns));
+                        if in_graph {
+                            let bytes = build_gain_map(&dims, 0.0)?;
+                            log::info!(
+                                "tract: gain-map input '{name}' is dead in the in-graph LSC form; feeding a static identity map"
+                            );
+                            Param {
+                                datum,
+                                dims,
+                                bytes,
+                                strength: false,
+                                gain_map: false,
+                                gain_cache: None,
+                            }
+                        } else {
+                            log::info!(
+                                "tract: gain-map input '{name}' ({datum:?} {dims:?}) bound from the controller"
+                            );
+                            Param {
+                                datum,
+                                dims,
+                                bytes: Vec::new(),
+                                strength: false,
+                                gain_map: true,
+                                gain_cache: None,
+                            }
+                        }
+                    }
+                    None => {
+                        return Err(IspError::Onnx(format!(
+                            "tract: no value for graph input '{name}' \
+                             (no block default and the engine cannot bind it)"
+                        )))
+                    }
                 }
             };
             inputs.push(Input {
@@ -1047,6 +1173,113 @@ mod tests {
             DatumType::F32,
             &[1, 4, 0, 160]
         ));
+    }
+
+    /// The in-graph LSC form's scalar input, and the names that must not be
+    /// mistaken for it (Sharpen/LDCI `/strength`, wrong type, wrong shape).
+    #[test]
+    fn strength_inputs_are_recognized() {
+        assert!(is_strength("vignetting_lsc/strength", DatumType::F32, &[1]));
+        assert!(is_strength("vignetting/strength", DatumType::F32, &[1]));
+        // A numel-1 shape also counts.
+        assert!(is_strength(
+            "vignetting_lsc/strength",
+            DatumType::F32,
+            &[1, 1]
+        ));
+        // Sharpen and LDCI declare their own `/strength` scalars and take
+        // their own controller values; binding the LSC strength into them
+        // would corrupt both stages.
+        assert!(!is_strength("Sharpen/strength", DatumType::F32, &[1]));
+        assert!(!is_strength("LdciBlock/strength", DatumType::F32, &[1]));
+        // Wrong datum, wrong shape, or no vignetting namespace.
+        assert!(!is_strength(
+            "vignetting_lsc/strength",
+            DatumType::I32,
+            &[1]
+        ));
+        assert!(!is_strength(
+            "vignetting_lsc/strength",
+            DatumType::F32,
+            &[4]
+        ));
+        assert!(!is_strength("vignetting_lsc/strength", DatumType::F32, &[]));
+        assert!(!is_strength(
+            "vignetting_lsc/gain",
+            DatumType::F32,
+            &[1, 1, 8, 8]
+        ));
+    }
+
+    /// The MNN/Burn contract the bound scalar and the legacy host map share:
+    /// at or below 0.001 the strength is exactly 0.0 (bit-exact identity);
+    /// above it, clamped to [0, 1].
+    #[test]
+    fn lsc_strength_threshold_matches_mnn_and_burn() {
+        for raw in [f32::NEG_INFINITY, -0.5, 0.0, 0.0005, 0.001] {
+            assert_eq!(threshold_lsc_strength(raw), 0.0, "raw {raw}");
+        }
+        for (raw, expected) in [(0.0011f32, 0.0011f32), (0.5, 0.5), (1.0, 1.0), (2.5, 1.0)] {
+            assert_eq!(threshold_lsc_strength(raw), expected, "raw {raw}");
+        }
+    }
+
+    /// The in-graph LSC form binds its strength from the controller every
+    /// frame: the same plan at strength 0.0 and 0.5 must produce different
+    /// display bytes (0.0 is the bit-exact identity gain, 0.5 applies the
+    /// radial map). This is the regression test for the frozen strength —
+    /// before the fix both runs fed the build-time default and produced
+    /// identical output. Tract's optimized plan is opaque, so the bound value
+    /// itself cannot be asserted through it; the differ assertion plus the
+    /// build-time "bound from the controller" log line are the guard.
+    #[test]
+    fn lsc_strength_reaches_the_graph() {
+        let (width, height) = (320u32, 240u32);
+        // Fixed ramp, normalized to [~0.24, ~0.40] at sensor_max 4095: low
+        // enough that the ~2x corner boost at strength 0.5 stays under the
+        // Clip stages' 1.0 ceiling, so the difference survives to the display
+        // instead of being clamped away.
+        let buf: Vec<u8> = (0..width as usize * height as usize)
+            .map(|i| {
+                let (x, y) = (i % width as usize, i / width as usize);
+                (1000 + (x * 7 + y * 3) % 640) as u16
+            })
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        let (head, blocks) = profile_blocks(PipelineProfile::FUSED, width, height);
+        engine.build(head, blocks, None, 21).expect("plan");
+
+        let run = |strength: f32| -> Vec<u8> {
+            engine.controller().lock().expect("controller").lsc_strength = strength;
+            let mut params = ProcessParams::new(width, height, &buf);
+            params.sensor_max = 4095.0;
+            params.bayer_pattern = 2;
+            params.target_width = width / 2;
+            params.target_height = height / 2;
+            params.output_format = OutputFormat::PackedRgb;
+            engine.process(&params).expect("process").data
+        };
+
+        let identity = run(0.0);
+        let corrected = run(0.5);
+        assert!(!identity.is_empty(), "no display bytes");
+        assert!(
+            identity.iter().any(|&byte| byte != 0),
+            "the identity frame is all black"
+        );
+        assert_eq!(identity.len(), corrected.len(), "display size changed");
+        let differing = identity
+            .iter()
+            .zip(&corrected)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            differing > 0,
+            "the controller's LSC strength never reached the graph"
+        );
     }
 
     /// Planar RGB ramps must decode to many distinct packed words. One
