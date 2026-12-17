@@ -1114,4 +1114,80 @@ mod tests {
             expected[worst.0]
         );
     }
+
+    /// Spike for the in-graph LSC gain map (design doc
+    /// `20261217-lsc-ingraph-gain-map-design.md` §2.1): the one unproven
+    /// combination — mixed-rank initializers plus a runtime strength scalar
+    /// inside a lowered chain — must lower to Burn IR and run. The HEAVY
+    /// canonical chain at 64x64 runs at strength 0.0 and 0.5; the corrected
+    /// frame must differ from the identity frame.
+    #[test]
+    fn in_graph_lsc_subgraph_lowers_and_runs() {
+        let device = ndarray();
+        let kind = PipelineKind::Heavy;
+
+        let mut blocks = canonical_blocks(kind);
+        let head = blocks.remove(0);
+        let pipeline = BurnPipeline::new(head.as_ref(), &blocks, device.clone(), 21, false, false)
+            .expect("pipeline");
+
+        let mut composed_blocks = canonical_blocks(kind);
+        let composed_head = composed_blocks.remove(0);
+        let mut all: Vec<Box<dyn cam_isp::pipeline::IspBlock>> = vec![composed_head];
+        all.extend(composed_blocks);
+        let refs: Vec<&dyn cam_isp::pipeline::IspBlock> =
+            all.iter().map(|block| block.as_ref()).collect();
+        let program = RuntimeSession::from_blocks(kind, &refs, 21, device.clone())
+            .expect("runtime session: the in-graph LSC subgraph must lower");
+
+        let raw = raw_frame();
+        let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+        params.sensor_max = 4095.0;
+        params.output_format = OutputFormat::FloatRgb;
+        let controller = Mutex::new(IspController::new());
+
+        let identity = run_heavy_frame(&pipeline, &program, &params, &controller, 0.0);
+        let corrected = run_heavy_frame(&pipeline, &program, &params, &controller, 0.5);
+
+        assert!(!identity.is_empty());
+        assert!(identity.iter().all(|value| value.is_finite()));
+        assert!(corrected.iter().all(|value| value.is_finite()));
+        // A zero gain map (the legacy form reading an unbound default) would
+        // pass the finiteness checks but black out the frame.
+        assert!(
+            identity.iter().any(|value| *value > 0.0),
+            "the identity frame must not be blank"
+        );
+        let worst = identity
+            .iter()
+            .zip(&corrected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst > 1e-4,
+            "strength 0.5 must apply a non-identity LSC; worst diff {worst:?}"
+        );
+    }
+
+    fn run_heavy_frame(
+        pipeline: &BurnPipeline,
+        program: &RuntimeSession,
+        params: &ProcessParams<'_>,
+        controller: &Mutex<IspController>,
+        strength: f32,
+    ) -> Vec<f32> {
+        controller.lock().expect("controller").lsc_strength = strength;
+        let context = pipeline
+            .context(params, &IspParams::identity(), controller)
+            .expect("context");
+        let mut inputs = pipeline.inputs.clone();
+        // true: the runtime graph reads the strength scalar; no host map build.
+        apply_runtime_inputs(&mut inputs, &context, true);
+        let frame = pipeline.frame_tensor(params).expect("frame");
+        let (_tensors, rgb) = program.run(frame, &inputs).expect("runtime run");
+        rgb.into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("f32 data")
+    }
 }
