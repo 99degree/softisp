@@ -496,18 +496,10 @@ impl MnnEngine {
     /// the returned buffer is exactly `W*H*channels` bytes, which is what
     /// `WindowTarget::present` and the HAL bridges read.
     ///
-    /// Values are clamped to `[0,255]` before truncation: Vulkan FP16 kernels
-    /// can overshoot slightly on saturated pixels, and an unclamped cast
-    /// wraps negatives to ~255 instead of 0.
+    /// The clamp-then-truncate math is shared in
+    /// [`cam_engine_common::display::f32_to_u8`].
     fn f32_to_u8(raw: &[u8]) -> Vec<u8> {
-        // A `Vec<u8>` only guarantees byte alignment, so reading it as `[f32]`
-        // would be UB. Decode each element by value instead — the compiler
-        // lowers `from_le_bytes` to a single unaligned load on aarch64.
-        raw.as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b).clamp(0.0, 255.0) as u8)
-            .collect()
+        cam_engine_common::display::f32_to_u8(raw)
     }
 
     /// Start background GPU hang watchdog.

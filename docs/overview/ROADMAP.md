@@ -2,6 +2,31 @@
 
 > Last updated: 2026-12-17. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-17) — cam-engine-common display core (P2h step 2)
+
+- Step 2 of the P2h migration, coded on stacked branch `agent-engine-display`
+  (on top of `agent-engine-common`; verification + landing pending). The
+  tensor-free display core moved verbatim to
+  `cam-rust/cam-engine-common/src/display.rs`: `rotate_steps`/
+  `rotate_frame<T: Pod>` (the `RotateBlock` ONNX-decomposition replay),
+  `f32_to_f16`, and `f32_to_u8` (MNN clamp-then-truncate). The crate's
+  `rotate_frame` surfaces `std::io::Error` (mmap failure is the only error
+  path); cam-burn's `decode.rs` wrapper maps it back to `IspError::Memory`
+  with the original message, and `MnnEngine::f32_to_u8` delegates. The
+  `OutputFormat`-dispatching pack family stays in cam-burn — `OutputFormat`
+  is a cam-isp type and the crate sits below cam-isp, so moving the pack
+  functions would invert the dependency direction.
+- Cam-burn gains a `cam-engine-common` dependency (Cargo.lock edge added by
+  hand; the next cargo build normalizes it). Test split: the orientation
+  test's permutation assertions moved to the crate alongside new every-mode,
+  multi-plane i32, clamp/truncate/NaN and f16 vector coverage — 9 new crate
+  tests; cam-burn keeps chain detection (renamed
+  `detects_orientation_block_and_reports_its_mode`); all existing cam-burn
+  decode tests unchanged.
+- No behavioral change intended: the moved expressions are verbatim,
+  including the NaN edge (`f32::clamp` passes NaN through and the saturating
+  `as u8` cast maps it to 0 — now pinned by a crate test).
+
 ## Status (2026-12-17, batch 2) — LSC implementation, color fixes, memory batch
 
 - **Landed — in-graph LSC gain map** (`ac026aba` + fold workaround
@@ -22,15 +47,15 @@
   (`7be4a4a8`), MNN LSC staleness fix (`95d39ba0`), onnx-import restore
   (`76a64316`), tract lint fix (`696ea8a7`), yaw clamp test (`a3ff32d9`),
   preview repaint clone removal (`e631a94a`), AGENTS multi-worktree rules.
-- **In the verification/landing queue (clean-first protocol, §1.10):**
-  honest zone decode + feed re-addition, MNN histogram normalization,
-  cam-engine-common steps 0+1, anw lint cleanup, `FrameBytes` phase 1,
-  Burn rectifier metadata + slot soak log (`agent-metadata-log`,
-  verification pending).
-- **In progress:** P2h (engine-common crate): steps 0+1 on branch, step 2
-  (display core) stacked on top, tract checksum golden in flight. Analysis:
-  `docs/architecture/ENGINE_COMMON_ANALYSIS.md`. Pending commit: anw
-  `engine_loader` cfg-gating fix (doc-gate blocker, verified).
+- **Landed (verification queue drained):** honest zone decode + feed
+  re-addition (`e8186454`), MNN histogram normalization (`3a0f1fe4`),
+  cam-engine-common steps 0+1 (`2b2c2b67`), anw lint cleanup (`dbdc038d`),
+  `FrameBytes` phase 1 (`ded9712d`), anw `engine_loader` cfg-gating fix
+  (`444a12fe`), Burn rectifier metadata soak log (`c0ea397e`).
+- **In progress:** P2h (engine-common crate): steps 0+1 landed, step 2
+  (display core) lands with this commit; tract checksum golden + tract LSC
+  strength fix verified, landing queued. Analysis:
+  `docs/architecture/ENGINE_COMMON_ANALYSIS.md`.
 - **Next:** drain the queue → full §3 gate → device build → soak per the
   checklist → P2h steps 2+ → FrameBytes phases 2–6.
 
@@ -1427,17 +1452,18 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
     `agent-engine-common` (`5f473884`+`89b02bcf`+polish `de8bbd50`),
     independent review verdict LAND (unsafe fat-pointer helper audited,
     turbofish discipline verified at all 8 call sites, ABI bit-identical);
-    clean-first verification queued.
-  - Step 2 (display core): stacked branch `agent-engine-display`, in
-    flight (OutputFormat stays in cam-isp — the crate moves only
-    tensor-free rotate/narrow helpers).
+    landed (`2b2c2b67`).
+  - Step 2 (display core): stacked branch `agent-engine-display`
+    (rebased onto master; verification + landing queued) — OutputFormat
+    stays in cam-isp; the crate moves only tensor-free rotate/narrow
+    helpers.
   - Step 5 prerequisite (tract checksum golden): branch
-    `agent-tract-golden`, in flight.
-  - Step 3's MNN histogram normalization lands independently first
-    (branch `agent-mnn-hist`, in verification) — the live drift fix.
+    `agent-tract-golden` (review pending; golden constant to fill from a
+    serialized run).
+  - Step 3's MNN histogram normalization landed independently first
+    (`3a0f1fe4`) — the live drift fix.
   - Step 6 (zone honest decode) prerequisite landed: Burn honest decode +
-    feed re-addition on branch `agent-zone-decode`, review LAND, in
-    verification.
+    feed re-addition (`e8186454`), review LAND.
 - Fixed per-engine today (motivation recap): stats-tap metadata lies
   (`00e3a641`/`a38540b7`), zone AWB guard (`93a53ebe`), histogram
   normalization (`5a64a552`), neural tone parametric guard (`5df53ff8`),

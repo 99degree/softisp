@@ -13,3 +13,4 @@
 //! adapters) stays in the engine crates.
 
 pub mod bayer;
+pub mod display;

@@ -114,8 +114,12 @@ cam-engine-common/src/
                    source of truth = MNN math; tract opts IN (drift fix)
   stats.rs       ← channel_means_from(values, pattern), histogram_fraction_normalize,
                    StatsLayout-lite section builder
-  display.rs     ← rotate_steps/rotate_frame<T: Pod>, pack_u8_into, packed_u8_len,
-                   f32_to_f16, f32_to_u8 (MNN clamp-then-truncate semantics)
+  display.rs     ← rotate_steps/rotate_frame<T: Pod>, f32_to_f16,
+                   f32_to_u8 (MNN clamp-then-truncate semantics). The pack
+                   family does NOT move: pack_u8/pack_u8_into/packed_u8_len
+                   take OutputFormat (a cam-isp type) and pack_display_words
+                   needs Burn tensors — the crate sits below cam-isp, so they
+                   stay in cam-burn (see the crate's display module doc).
 ```
 
 Stays engine-specific: AHB paths, session pools, `ExternalBuffer` wrappers,
@@ -134,6 +138,18 @@ controller-feed adapters, black-frame traps, rectifier features,
 | 4 | `frame_input.rs` unified strided split; MNN split modes gain stride/`input_buffer` awareness; tract strided accessor | Burn `input_buffer_unpacks_with_row_stride`; tract LITE test; MNN black-frame (packed geometry unchanged) |
 | 5 | `folding.rs`: MNN + Burn delegate; tract opts into folding + BLC normalization + exposure | **largest step** — Burn `runtime_graph_matches_the_generated_models` (LITE/MED, 1e-3) must stay bit-close (move expressions verbatim); tract: add a fixed-input checksum golden BEFORE migrating (its LITE test only asserts non-black) |
 | 6 | zone honest decode → `stats.rs`; re-enable Burn zone feed behind the inverted guard test | blocked on the honest decoder (S2 follow-up design exists) |
+
+Step status (2026-12-17): step 2 implemented on stacked branch
+`agent-engine-display` (pending central verification). The moved expressions
+are verbatim; the crate's `rotate_frame` surfaces `std::io::Error` (mmap
+failure is the only error path) and cam-burn's wrapper maps it back to
+`IspError::Memory` with the original message. `MnnEngine::f32_to_u8` keeps a
+delegating wrapper. NaN edge: `f32::clamp` passes NaN through and the
+saturating `as u8` cast maps it to 0 — the behaviour the MNN engine always
+had, now pinned by a crate test. `detects_orientation_block_and_replays_it`
+split: detection stays in cam-burn (renamed
+`detects_orientation_block_and_reports_its_mode`), the permutation
+assertions moved to the crate.
 
 Do NOT touch: AHB/GPU buffer contracts, `ExternalBuffer` semantics, MNN
 session pool / fp16 pool-capping, `model_source` memfd lifecycle,

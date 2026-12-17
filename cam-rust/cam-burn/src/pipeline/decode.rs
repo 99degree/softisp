@@ -1,7 +1,13 @@
 //! Display decode: rotate, quantize and pack the RGB tensor into the
 //! output bytes. Split out of `pipeline/mod.rs`.
+//!
+//! The tensor-free rotate/f16/narrow core lives in `cam-engine-common`;
+//! what stays here is the `OutputFormat`-dispatching pack family and the GPU
+//! quantize fast path, because `OutputFormat` is a cam-isp type and cam-burn
+//! sits above cam-isp (see the crate's `display` module doc).
 
 use super::*;
+use cam_engine_common::display::f32_to_f16;
 
 /// One decoded display frame: bytes, optional float data, width, height and
 /// the number of bytes written into a caller buffer (when one was supplied).
@@ -12,84 +18,17 @@ pub(super) type DecodedDisplay = (Vec<u8>, Option<Vec<f32>>, usize, usize, Optio
 /// buffer when one was supplied.
 type DecodedRgb = (Vec<u8>, Option<Vec<f32>>, usize, usize, Option<usize>);
 
-/// One orientation step, matching `RotateBlock`'s ONNX decomposition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RotateStep {
-    Transpose,
-    HFlip,
-    VFlip,
-}
-
-fn rotate_steps(mode: i32) -> &'static [RotateStep] {
-    match mode {
-        1 => &[RotateStep::Transpose, RotateStep::HFlip],
-        2 => &[RotateStep::HFlip, RotateStep::VFlip],
-        3 => &[RotateStep::Transpose, RotateStep::VFlip],
-        4 => &[RotateStep::HFlip],
-        5 => &[RotateStep::VFlip],
-        _ => &[],
-    }
-}
-
-/// Replay `RotateBlock`'s permutation on a planar `[3,H,W]` f32 buffer.
-///
-/// The same steps run per plane: `Transpose` swaps H/W (perm `[0,1,3,2]`),
-/// `HFlip` reverses each row, `VFlip` reverses the row order. Keeping the
-/// decomposition identical to the ONNX block is what makes the Burn output
-/// match the MNN path pixel for pixel.
+/// Replay `RotateBlock`'s permutation on a planar `[3,H,W]` buffer through the
+/// shared core in `cam-engine-common`, mapping its mmap failure into the
+/// engine's memory error.
 pub(super) fn rotate_frame<T: Pod>(
     values: &[T],
     height: usize,
     width: usize,
     mode: i32,
 ) -> IspResult<(MmapVec<T>, usize, usize)> {
-    let mmap_err =
-        |error: std::io::Error| IspError::Memory(format!("frame rotation mmap failed: {error}"));
-    let mut current = MmapVec::from_slice(values).map_err(mmap_err)?;
-    let mut height = height;
-    let mut width = width;
-    for step in rotate_steps(mode) {
-        match step {
-            RotateStep::Transpose => {
-                let plane = height * width;
-                let planes = current.len() / plane;
-                let mut transposed = MmapVec::zeroed(current.len()).map_err(mmap_err)?;
-                for p in 0..planes {
-                    let source = &current.as_slice()[p * plane..(p + 1) * plane];
-                    let target = &mut transposed.as_mut_slice()[p * plane..(p + 1) * plane];
-                    for y in 0..height {
-                        for x in 0..width {
-                            target[x * height + y] = source[y * width + x];
-                        }
-                    }
-                }
-                std::mem::swap(&mut height, &mut width);
-                current = transposed;
-            }
-            RotateStep::HFlip => {
-                for row in current.as_mut_slice().chunks_exact_mut(width) {
-                    row.reverse();
-                }
-            }
-            RotateStep::VFlip => {
-                let plane = height * width;
-                let planes = current.len() / plane;
-                let mut flipped = MmapVec::zeroed(current.len()).map_err(mmap_err)?;
-                for p in 0..planes {
-                    for y in 0..height {
-                        let source =
-                            &current.as_slice()[p * plane + y * width..p * plane + (y + 1) * width];
-                        let target = &mut flipped.as_mut_slice()[p * plane
-                            + (height - 1 - y) * width
-                            ..p * plane + (height - y) * width];
-                        target.copy_from_slice(source);
-                    }
-                }
-                current = flipped;
-            }
-        }
-    }
-    Ok((current, height, width))
+    cam_engine_common::display::rotate_frame(values, height, width, mode)
+        .map_err(|error| IspError::Memory(format!("frame rotation mmap failed: {error}")))
 }
 
 /// Pack the 3-plane float display tensor into one BGRA word per pixel on the
@@ -440,32 +379,4 @@ fn pack_u8(
         Some(_) => bytes,
         None => Vec::new(),
     }
-}
-
-fn f32_to_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let mantissa = bits & 0x7f_ffff;
-    if exponent <= 0 {
-        if exponent < -10 {
-            return sign;
-        }
-        let shifted = (mantissa | 0x80_0000) >> (14 - exponent);
-        let rounded = ((shifted + 1) >> 1) << 1;
-        return sign | (rounded as u16 >> 1);
-    }
-    if exponent >= 31 {
-        return sign | 0x7c00;
-    }
-    let mut rounded = (mantissa + 0x1000) >> 13;
-    let mut adjusted = exponent;
-    if rounded == 0x800 {
-        rounded = 0;
-        adjusted += 1;
-        if adjusted >= 31 {
-            return sign | 0x7c00;
-        }
-    }
-    sign | (((adjusted as u16) << 10) | rounded as u16)
 }

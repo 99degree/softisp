@@ -13,6 +13,7 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 cam-isp = { path = "../cam-isp" }
 cam-types = { path = "../cam-types" }
+cam-engine-common = { path = "../cam-engine-common" }
 libc = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }

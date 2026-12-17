@@ -7,7 +7,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 cam-types = { path = "../cam-types" }
-# Reserved for the later P2h steps (folding/stats/display use them); the
-# bayer move alone needs neither.
+# Reserved for the later P2h steps (folding/stats use them); bayer and
+# display need neither — the display core surfaces std::io::Error as-is.
 log = { workspace = true }
 thiserror = { workspace = true }

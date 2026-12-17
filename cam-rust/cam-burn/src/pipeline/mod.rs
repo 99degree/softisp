@@ -451,7 +451,9 @@ mod tests {
     }
 
     #[test]
-    fn detects_orientation_block_and_replays_it() {
+    fn detects_orientation_block_and_reports_its_mode() {
+        // The permutation replay itself lives in cam-engine-common's display
+        // module and is tested there; this keeps the chain-detection half.
         let mut blocks = canonical_blocks(PipelineKind::Fused);
         let rotate = cam_isp::blocks::RotateBlock::new(1, 8, 8);
         let position = blocks
@@ -464,15 +466,6 @@ mod tests {
             .unwrap_or_else(|error| panic!("rotated chain not detected: {error}"));
         assert_eq!(kind, PipelineKind::Fused);
         assert_eq!(rotate_mode, Some(1));
-
-        // 2x3 image, one plane repeated: rot90 swaps the dimensions.
-        let values: Vec<f32> = (0..18).map(|value| value as f32).collect();
-        let (rotated, height, width) = rotate_frame(&values, 2, 3, 1).unwrap();
-        assert_eq!((height, width), (3, 2));
-        // Transpose of [[0,1,2],[3,4,5]] is [[0,3],[1,4],[2,5]];
-        // HFlip then gives [[3,0],[4,1],[5,2]].
-        let first_plane: Vec<f32> = rotated[..6].to_vec();
-        assert_eq!(first_plane, vec![3.0, 0.0, 4.0, 1.0, 5.0, 2.0]);
     }
 
     #[test]

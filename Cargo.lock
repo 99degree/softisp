@@ -1325,6 +1325,7 @@ dependencies = [
  "burn-store",
  "burn-wgpu",
  "bytes",
+ "cam-engine-common",
  "cam-isp",
  "cam-types",
  "cubecl",
