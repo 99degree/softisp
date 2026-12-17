@@ -895,7 +895,14 @@ impl RuntimeSession {
             }
         }
 
+        // onnx-ir 0.22's constant folder materialises a folded binary result
+        // with the broadcast output shape but the shorter operand's element
+        // count, which panics on the thin-grid `Add(grid_x2, grid_y2)` (both
+        // initializers). The chain is composed here — no exported-model
+        // weight-rearrangement chains need the folding pass — so parse with
+        // simplification off; the lowerer consumes every remaining node.
         let graph = onnx_ir::OnnxGraphBuilder::new()
+            .simplify(false)
             .parse_bytes(&pruned)
             .map_err(|error| IspError::Config(format!("runtime graph: parse ONNX: {error}")))?;
         let lowered = std::sync::Arc::new(

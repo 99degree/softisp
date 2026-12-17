@@ -36,7 +36,10 @@ fn main() {
             .and_then(|bytes| onnx_compat::cast_bool_comparisons(&bytes))
             .unwrap_or_else(|error| panic!("{label}: normalize failed: {error}"));
 
+        // Same as the runtime session: the composed chain's constant+constant
+        // `Add` trips onnx-ir 0.22's broadcast-unaware constant folder.
         let graph = onnx_ir::OnnxGraphBuilder::new()
+            .simplify(false)
             .parse_bytes(&normalized)
             .unwrap_or_else(|error| panic!("{label}: onnx-ir parse failed: {error}"));
         match onnx_ir_burn_ir::lower(&graph) {
