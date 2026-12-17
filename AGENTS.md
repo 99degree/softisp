@@ -115,6 +115,7 @@ You must process every single engineering task through this strict, non-negotiab
 
 ### 1.7 SESSION & ENVIRONMENT
 
+* **Never write to the Termux system tree** (`/data/data/com.termux/files/usr/`) — not for worktrees, not for temp files, not even briefly. Worktrees go in `~/worktree/` (§1.10), scratch in the repo-local `.tmp/` (§1.1).
 * **Session created**: 2026-06-21
 * All work executes in the Pi harness inside Termux on Android. The Rust toolchain is pinned via `rust-toolchain.toml` (stable, with `rustfmt` + `clippy` components).
 * **No adb on the device:** Termux/Android is the test machine — there is no `adb`. **The user owns installation:** build the APK but never run `install-apk.sh`, `pm install`, `pm uninstall`, `pm clear`, `am force-stop`, `am kill`, or any other package/process lifecycle command yourself. Tell the user the APK path and let them install it through the normal Android flow; then launch with `am start` and read diagnostics from `/sdcard/download/softisp-app.log` plus `logcat`. Reference `docs/build/DEBUG_APK.md` and `docs/build/20261126-apk-shim-hotload-experiment.md`.
