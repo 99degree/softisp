@@ -163,12 +163,10 @@ impl IspBlock for HdrMergeBlock {
         ));
         nodes.push(Proto::node(
             "ReduceSum",
-            &[&lum_3ch],
+            // Since opset 13 the reduction axes are an input, not an attribute.
+            &[&lum_3ch, &format!("{}/reduce_axes", ns)],
             &[&lum_1ch],
-            &[
-                Proto::attribute_ints("axes", &[1]),
-                Proto::attribute_int("keepdims", 1),
-            ],
+            &[Proto::attribute_int("keepdims", 1)],
         ));
         nodes.push(Proto::node(
             "Clip",
@@ -290,7 +288,10 @@ impl IspBlock for HdrMergeBlock {
     }
 
     fn initializers(&self) -> Vec<Vec<u8>> {
-        vec![]
+        vec![Proto::tensor_proto_int64(
+            &format!("{}/reduce_axes", self.tensor_ns()),
+            &[1],
+        )]
     }
 
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
@@ -395,6 +396,23 @@ mod tests {
             11,
             "expected 11 initializers, got {}",
             inits.len()
+        );
+
+        // The ReduceSum axes are an input initializer (opset 13+), not an
+        // attribute a spec-following runtime would ignore.
+        let baked = block.initializers();
+        assert_eq!(baked.len(), 1);
+        assert!(
+            String::from_utf8_lossy(&baked.concat()).contains("HdrMergeBlock/reduce_axes"),
+            "the axes initializer must be emitted"
+        );
+        let reduce = nodes
+            .iter()
+            .find(|n| String::from_utf8_lossy(n).contains("ReduceSum"))
+            .expect("ReduceSum node");
+        assert!(
+            String::from_utf8_lossy(reduce).contains("HdrMergeBlock/reduce_axes"),
+            "ReduceSum must take the axes as an input"
         );
 
         // Extra inputs: under + over

@@ -425,6 +425,15 @@ impl ColorSpaceBlock {
             _ => {}
         }
 
+        // The RGB→HSV graph reduces the channel axis; opset 18 takes the axes
+        // as an input (see `rgb_to_hsv_nodes`).
+        if matches!(self.conversion, ColorSpace::RgbToHsv) {
+            out.push(Proto::tensor_proto_int64(
+                &format!("{ns}/reduce_axes"),
+                &[1],
+            ));
+        }
+
         match self.conversion {
             ColorSpace::RgbToLab => {
                 // D65 XYZ matrix from linear sRGB, rows pre-divided by the
@@ -573,12 +582,16 @@ impl ColorSpaceBlock {
         }
 
         let (v, mn) = (c("v"), c("mn"));
-        let reduce = [
-            Proto::attribute_ints("axes", &[1]),
-            Proto::attribute_int("keepdims", 1),
-        ];
-        nodes.push(Proto::node("ReduceMax", &[&input], &[&v], &reduce));
-        nodes.push(Proto::node("ReduceMin", &[&input], &[&mn], &reduce));
+        // Since opset 18 the reduction axes are an input, not an attribute.
+        let axes = c("reduce_axes");
+        let keepdims = [Proto::attribute_int("keepdims", 1)];
+        nodes.push(Proto::node("ReduceMax", &[&input, &axes], &[&v], &keepdims));
+        nodes.push(Proto::node(
+            "ReduceMin",
+            &[&input, &axes],
+            &[&mn],
+            &keepdims,
+        ));
 
         let delta = c("delta");
         nodes.push(Proto::node("Sub", &[&v, &mn], &[&delta], &[]));
@@ -1367,6 +1380,45 @@ mod tests {
                     block.id()
                 );
             }
+        }
+    }
+
+    /// AttributeProto.name is field 1 (tag 0x0A) followed by the name bytes.
+    fn has_attribute(node: &[u8], name: &str) -> bool {
+        let mut needle = vec![0x0A, name.len() as u8];
+        needle.extend_from_slice(name.as_bytes());
+        node.windows(needle.len())
+            .any(|window| window == needle.as_slice())
+    }
+
+    /// Since opset 18 the reduction axes are inputs; a spec-following runtime
+    /// ignores an `axes` attribute and reduces over every axis instead.
+    #[test]
+    fn rgb_to_hsv_reduces_take_axes_as_input() {
+        let block = ColorSpaceBlock::rgb_to_hsv();
+        let inits = String::from_utf8_lossy(&block.initializers().concat()).into_owned();
+        assert!(
+            inits.contains("ColorSpaceRgbToHsv/reduce_axes"),
+            "the axes initializer must be emitted"
+        );
+        let reduces: Vec<Vec<u8>> = block
+            .nodes()
+            .into_iter()
+            .filter(|n| matches!(op_type(n), "ReduceMax" | "ReduceMin"))
+            .collect();
+        assert_eq!(reduces.len(), 2);
+        for node in reduces {
+            let text = String::from_utf8_lossy(&node);
+            assert!(
+                text.contains("ColorSpaceRgbToHsv/reduce_axes"),
+                "{} must take axes as an input",
+                op_type(&node)
+            );
+            assert!(
+                !has_attribute(&node, "axes"),
+                "{} must not carry an axes attribute",
+                op_type(&node)
+            );
         }
     }
 

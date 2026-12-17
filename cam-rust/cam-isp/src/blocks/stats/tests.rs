@@ -57,6 +57,45 @@ fn test_channel_means_nodes() {
     assert_eq!(ChannelMeansBlock::new().nodes().len(), 1);
 }
 
+/// Since opset 18 the reduction axes are inputs; a spec-following runtime
+/// ignores an `axes` attribute and reduces over every axis instead.
+#[test]
+fn test_channel_means_reduce_axes_are_inputs() {
+    let b = ChannelMeansBlock::new();
+    let node = &b.nodes()[0];
+    assert!(
+        String::from_utf8_lossy(node).contains("ChannelMeansBlock/reduce_axes"),
+        "ReduceMean must take the axes as an input"
+    );
+    assert!(
+        String::from_utf8_lossy(&b.initializers().concat())
+            .contains("ChannelMeansBlock/reduce_axes"),
+        "the axes initializer must be emitted"
+    );
+}
+
+// ── CalibrationBlock ──
+/// The spatial and channel reductions each read their axes from an input
+/// initializer, not from an `axes` attribute (opset 18).
+#[test]
+fn test_calibration_reduce_axes_are_inputs() {
+    let b = CalibrationBlock::new();
+    let nodes = String::from_utf8_lossy(&b.nodes().concat()).into_owned();
+    assert_eq!(
+        nodes.matches("CalibrationBlock/reduce_axes_hw").count(),
+        4,
+        "spatial ReduceMean/Min/Max (and their second Mean) take axes [2,3]"
+    );
+    assert_eq!(
+        nodes.matches("CalibrationBlock/reduce_axes_c").count(),
+        4,
+        "the channel reductions take axes [1]"
+    );
+    let inits = String::from_utf8_lossy(&b.initializers().concat()).into_owned();
+    assert!(inits.contains("CalibrationBlock/reduce_axes_hw"));
+    assert!(inits.contains("CalibrationBlock/reduce_axes_c"));
+}
+
 #[test]
 fn test_channel_means_pipeline() {
     let mut blocks: Vec<Box<dyn IspBlock>> = vec![

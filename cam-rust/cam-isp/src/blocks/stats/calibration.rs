@@ -147,54 +147,28 @@ impl IspBlock for CalibrationBlock {
         let fmax = ns("fmax"); // frame max
         let c_all = ns("c_all");
         let out = &self.frame_tensor;
+        // Since opset 18 the reduction axes are inputs, not attributes:
+        // a spec-following runtime ignores the attribute and reduces over
+        // every axis (see display.rs).
+        let axes_hw = ns("reduce_axes_hw");
+        let axes_c = ns("reduce_axes_c");
+        let keepdims = [P::attribute_int("keepdims", 1)];
 
         vec![
             // 1. X² = Mul(x, x)
             P::node("Mul", &[x, x], &[&x2], &[]),
             // 2. E[X] = ReduceMean(x, axes=[2,3])
-            P::node(
-                "ReduceMean",
-                &[x],
-                &[&e_x],
-                &[
-                    P::attribute_ints("axes", &[2, 3]),
-                    P::attribute_int("keepdims", 1),
-                ],
-            ),
+            P::node("ReduceMean", &[x, &axes_hw], &[&e_x], &keepdims),
             // 3. E[X²] = ReduceMean(x², axes=[2,3])
-            P::node(
-                "ReduceMean",
-                &[&x2],
-                &[&e_x2],
-                &[
-                    P::attribute_ints("axes", &[2, 3]),
-                    P::attribute_int("keepdims", 1),
-                ],
-            ),
+            P::node("ReduceMean", &[&x2, &axes_hw], &[&e_x2], &keepdims),
             // 4. E[X]² = Mul(E[X], E[X])
             P::node("Mul", &[&e_x, &e_x], &[&e_x_2], &[]),
             // 5. Var = E[X²] - E[X]²
             P::node("Sub", &[&e_x2, &e_x_2], &[&var], &[]),
             // 6. Min = ReduceMin(x, axes=[2,3])
-            P::node(
-                "ReduceMin",
-                &[x],
-                &[&min],
-                &[
-                    P::attribute_ints("axes", &[2, 3]),
-                    P::attribute_int("keepdims", 1),
-                ],
-            ),
+            P::node("ReduceMin", &[x, &axes_hw], &[&min], &keepdims),
             // 7. Max = ReduceMax(x, axes=[2,3])
-            P::node(
-                "ReduceMax",
-                &[x],
-                &[&max],
-                &[
-                    P::attribute_ints("axes", &[2, 3]),
-                    P::attribute_int("keepdims", 1),
-                ],
-            ),
+            P::node("ReduceMax", &[x, &axes_hw], &[&max], &keepdims),
             // 8. Range_pre = Max - Min
             P::node("Sub", &[&max, &min], &[&r_pre], &[]),
             // 9. Max_safe = Max + ε (avoid div-by-zero)
@@ -202,42 +176,10 @@ impl IspBlock for CalibrationBlock {
             // 10. Range = Range_pre / Max_safe
             P::node("Div", &[&r_pre, &r_max], &[&range], &[]),
             // 11-14. Scalar frame stats (ReduceMean/Min/Max on axis=1 of [1,4,1,1])
-            P::node(
-                "ReduceMean",
-                &[&e_x],
-                &[&lum],
-                &[
-                    P::attribute_ints("axes", &[1]),
-                    P::attribute_int("keepdims", 1),
-                ],
-            ),
-            P::node(
-                "ReduceMean",
-                &[&var],
-                &[&noise],
-                &[
-                    P::attribute_ints("axes", &[1]),
-                    P::attribute_int("keepdims", 1),
-                ],
-            ),
-            P::node(
-                "ReduceMin",
-                &[&min],
-                &[&fmin],
-                &[
-                    P::attribute_ints("axes", &[1]),
-                    P::attribute_int("keepdims", 1),
-                ],
-            ),
-            P::node(
-                "ReduceMax",
-                &[&max],
-                &[&fmax],
-                &[
-                    P::attribute_ints("axes", &[1]),
-                    P::attribute_int("keepdims", 1),
-                ],
-            ),
+            P::node("ReduceMean", &[&e_x, &axes_c], &[&lum], &keepdims),
+            P::node("ReduceMean", &[&var, &axes_c], &[&noise], &keepdims),
+            P::node("ReduceMin", &[&min, &axes_c], &[&fmin], &keepdims),
+            P::node("ReduceMax", &[&max, &axes_c], &[&fmax], &keepdims),
             // 15. Concat all 9 tensors along axis=1
             //   [1,4,1,1] ×5 + [1,1,1,1] ×4 → [1,24,1,1]
             P::node(
@@ -259,7 +201,12 @@ impl IspBlock for CalibrationBlock {
     }
 
     fn initializers(&self) -> Vec<Vec<u8>> {
-        vec![]
+        let ns = |name: &str| format!("CalibrationBlock/{}", name);
+        vec![
+            // Reduction axes as INT64 initializers (opset 18 input form).
+            Proto::tensor_proto_int64(&ns("reduce_axes_hw"), &[2, 3]),
+            Proto::tensor_proto_int64(&ns("reduce_axes_c"), &[1]),
+        ]
     }
 
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {

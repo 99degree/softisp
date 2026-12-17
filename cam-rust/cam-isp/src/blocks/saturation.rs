@@ -126,22 +126,23 @@ impl IspBlock for SaturationBlock {
         };
         let ns = self.tensor_ns();
         let n = |suffix: &str| format!("{ns}/{suffix}");
-        let reduce_channels = [
-            Proto::attribute_ints("axes", &[1]),
-            Proto::attribute_int("keepdims", 1),
-        ];
+        // Since opset 18 the reduction axes are an input, not an attribute:
+        // a spec-following runtime ignores the attribute and reduces over
+        // every axis (see display.rs).
+        let axes = n("reduce_axes");
+        let keepdims = [Proto::attribute_int("keepdims", 1)];
         vec![
             // Luma Y = 0.299R + 0.587G + 0.114B.
             Proto::node("Mul", &[input, &n("luma_w")], &[&n("luma_c")], &[]),
             Proto::node(
                 "ReduceSum",
-                &[&n("luma_c")],
+                &[&n("luma_c"), &axes],
                 &[&n("luma")],
-                &reduce_channels,
+                &keepdims,
             ),
             // Per-pixel saturation S = (max - min) / max.
-            Proto::node("ReduceMax", &[input], &[&n("max_c")], &reduce_channels),
-            Proto::node("ReduceMin", &[input], &[&n("min_c")], &reduce_channels),
+            Proto::node("ReduceMax", &[input, &axes], &[&n("max_c")], &keepdims),
+            Proto::node("ReduceMin", &[input, &axes], &[&n("min_c")], &keepdims),
             Proto::node("Max", &[&n("max_c"), &n("eps")], &[&n("max_safe")], &[]),
             Proto::node("Sub", &[&n("max_c"), &n("min_c")], &[&n("range")], &[]),
             Proto::node(
@@ -181,9 +182,9 @@ impl IspBlock for SaturationBlock {
             // Mean gain = s·V, used to preserve luma: out = (1 − sV)·Y + sV·C.
             Proto::node(
                 "ReduceMean",
-                &[&n("weighted")],
+                &[&n("weighted"), &axes],
                 &[&n("mean_weight")],
-                &reduce_channels,
+                &keepdims,
             ),
             Proto::node(
                 "Sub",
@@ -219,6 +220,8 @@ impl IspBlock for SaturationBlock {
             Proto::tensor_proto_float_scalar(&format!("{ns}/one"), 1.0),
             Proto::tensor_proto_float_scalar(&format!("{ns}/eps"), 1e-6),
             Proto::tensor_proto_float_scalar(&format!("{ns}/vibrance"), self.vibrance),
+            // Reduction axes as an INT64 initializer (opset 18 input form).
+            Proto::tensor_proto_int64(&format!("{ns}/reduce_axes"), &[1]),
         ]
     }
 
@@ -328,5 +331,123 @@ mod tests {
             .map(|chunk| f32::from_ne_bytes(*chunk))
             .collect();
         assert_eq!(values, vec![1.5f32; 3]);
+    }
+
+    struct TestNode {
+        op: String,
+        inputs: Vec<String>,
+        attrs: Vec<Vec<u8>>,
+    }
+
+    fn read_varint(buf: &[u8], i: &mut usize) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0;
+        loop {
+            let b = buf[*i];
+            *i += 1;
+            value |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    fn fields(bytes: &[u8]) -> Vec<(u64, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let key = read_varint(bytes, &mut i);
+            let (field, wire) = (key >> 3, key & 7);
+            match wire {
+                0 => {
+                    let start = i;
+                    read_varint(bytes, &mut i);
+                    out.push((field, wire, bytes[start..i].to_vec()));
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut i) as usize;
+                    out.push((field, wire, bytes[i..i + len].to_vec()));
+                    i += len;
+                }
+                5 => {
+                    out.push((field, wire, bytes[i..i + 4].to_vec()));
+                    i += 4;
+                }
+                other => panic!("unexpected wire type {other}"),
+            }
+        }
+        out
+    }
+
+    fn as_string(bytes: &[u8]) -> String {
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn parse_node(bytes: &[u8]) -> TestNode {
+        let f = fields(bytes);
+        TestNode {
+            op: as_string(&f.iter().find(|x| x.0 == 4).expect("op_type").2),
+            inputs: f
+                .iter()
+                .filter(|x| x.0 == 1)
+                .map(|x| as_string(&x.2))
+                .collect(),
+            attrs: f.iter().filter(|x| x.0 == 5).map(|x| x.2.clone()).collect(),
+        }
+    }
+
+    fn attr_names(attr: &[u8]) -> Vec<String> {
+        fields(attr)
+            .iter()
+            .filter(|x| x.0 == 1 && x.1 == 2)
+            .map(|x| as_string(&x.2))
+            .collect()
+    }
+
+    /// Since opset 18 the reduction axes are inputs; a spec-following runtime
+    /// ignores an `axes` attribute and reduces over every axis instead.
+    #[test]
+    fn test_saturation_reduces_take_axes_as_input() {
+        let block = SaturationBlock::new_default();
+        let init_names: Vec<String> = block
+            .initializers()
+            .iter()
+            .map(|t| {
+                as_string(
+                    &fields(t)
+                        .into_iter()
+                        .find(|x| x.0 == 8 && x.1 == 2)
+                        .expect("initializer name")
+                        .2,
+                )
+            })
+            .collect();
+        let nodes: Vec<TestNode> = block.nodes().iter().map(|n| parse_node(n)).collect();
+        let reduces: Vec<&TestNode> = nodes
+            .iter()
+            .filter(|n| n.op.starts_with("Reduce"))
+            .collect();
+        assert_eq!(reduces.len(), 4);
+        for r in reduces {
+            assert_eq!(
+                r.inputs.len(),
+                2,
+                "{} must take axes as an input at opset 18",
+                r.op
+            );
+            assert!(
+                init_names.contains(&r.inputs[1]),
+                "{} axes must be a baked initializer",
+                r.op
+            );
+            assert!(
+                !r.attrs
+                    .iter()
+                    .any(|a| attr_names(a).iter().any(|n| n == "axes")),
+                "{} must not carry an axes attribute",
+                r.op
+            );
+        }
     }
 }

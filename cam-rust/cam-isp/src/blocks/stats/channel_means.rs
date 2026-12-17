@@ -150,16 +150,20 @@ impl IspBlock for ChannelMeansBlock {
         // twice and quietly change the answer.
         vec![Proto::node(
             "ReduceMean",
-            &[&self.input_source],
-            &[&self.frame_tensor],
+            // Since opset 18 the reduction axes are an input, not an attribute.
             &[
-                Proto::attribute_ints("axes", &[2, 3]),
-                Proto::attribute_int("keepdims", 0),
+                &self.input_source,
+                &format!("{}/reduce_axes", self.tensor_ns()),
             ],
+            &[&self.frame_tensor],
+            &[Proto::attribute_int("keepdims", 0)],
         )]
     }
     fn initializers(&self) -> Vec<Vec<u8>> {
-        vec![]
+        vec![Proto::tensor_proto_int64(
+            &format!("{}/reduce_axes", self.tensor_ns()),
+            &[2, 3],
+        )]
     }
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
         vec![]
