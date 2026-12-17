@@ -139,10 +139,10 @@ fn is_strength(name: &str, datum: DatumType, dims: &[usize]) -> bool {
         && dims.iter().product::<usize>() == 1
 }
 
-/// The LSC strength a graph input receives: the MNN/Burn contract. At or
-/// below the 0.001 "no correction" threshold the value is exactly 0.0 — the
-/// bit-exact identity gain — and above it the value is clamped to [0, 1] so
-/// a wild controller estimate cannot invert the correction.
+/// The LSC strength a graph input receives. The 0.001 "no correction"
+/// threshold is the MNN/Burn one: at or below it the value is exactly 0.0 —
+/// the bit-exact identity gain. The [0, 1] clamp is tract-side defence in
+/// depth (the controller clamps upstream; MNN/Burn bind the raw value).
 fn threshold_lsc_strength(strength: f32) -> f32 {
     if strength <= 0.001 {
         0.0
@@ -1211,9 +1211,9 @@ mod tests {
         ));
     }
 
-    /// The MNN/Burn contract the bound scalar and the legacy host map share:
-    /// at or below 0.001 the strength is exactly 0.0 (bit-exact identity);
-    /// above it, clamped to [0, 1].
+    /// The shared 0.001 threshold (MNN/Burn) plus tract's defensive [0, 1]
+    /// clamp: at or below 0.001 the strength is exactly 0.0 (bit-exact
+    /// identity); above it, the value passes through until clamped at 1.
     #[test]
     fn lsc_strength_threshold_matches_mnn_and_burn() {
         for raw in [f32::NEG_INFINITY, -0.5, 0.0, 0.0005, 0.001] {
@@ -1273,7 +1273,7 @@ mod tests {
         assert_eq!(identity.len(), corrected.len(), "display size changed");
         let differing = identity
             .iter()
-            .zip(&corrected)
+            .zip(corrected.iter())
             .filter(|(a, b)| a != b)
             .count();
         assert!(
@@ -1341,7 +1341,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "FUSED now plans (gain maps bind per frame from the controller), but its first frame has not been run yet: re-enable once a run has confirmed it, and record the next blocker with the run's error text if it fails"]
     fn fused_profile_processes_a_frame() {
         processes_a_frame(PipelineProfile::FUSED);
     }
