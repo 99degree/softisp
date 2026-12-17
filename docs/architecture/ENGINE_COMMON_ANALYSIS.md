@@ -1,0 +1,163 @@
+# Common engine logic — analysis & crate proposal (P2h phase 1)
+
+Date: 2026-12-17. Base analyzed: master `93a53ebe` (read-only survey; the
+tree has since gained `a38540b7`/`552111ec` and the upstream tract work in
+`d1a667b1`). Roadmap entry: P2h in `docs/overview/ROADMAP.md`. No code has
+moved; this document is the phase-2 gate.
+
+## 1. Engine inventory
+
+Five engine crates, three of which are FFI shims:
+
+| Crate | Real engine? | Contents |
+|---|---|---|
+| `cam-isp` | yes — 3 engines | `MnnEngine` (`src/mnnengine/`, feature `mnn`), `CpuEngine` (`src/cpu.rs`), `DirectVulkanEngine` (`src/direct_vulkan.rs`) |
+| `cam-burn` | yes | `BurnEngine` (burn_cpu / burn_vulkan / burn_wgpu), `src/engine.rs` + `src/pipeline/*` |
+| `cam-tract` | yes | `TractEngine`, `src/engine.rs` |
+| `cam-mnn` / `cam-cpu` / `cam-vulkan` | no — shims | ~60-line `src/ffi.rs` packaging an engine as `libcam_<name>.so`; the `engine_box` transmute is copy-pasted in all five `ffi.rs` files |
+| `onnx-ir-burn-ir` | no — support lib | ONNX→Burn IR lowerer, consumed only by cam-burn's runtime graph |
+
+`IspEngine`/`GpuEngine` traits, the registry and `ProcessParams` live in
+`cam-isp/src/engine.rs` (single copy; `GpuEngine` is implemented by Burn
+only). Priorities: Burn 120 → tract 110 → MNN Vulkan 99 → direct_vulkan
+(explicit opt-in) → CPU 70.
+
+Per-engine shape (abridged):
+
+- **MnnEngine** (~4.3 kln, 17 files): compose → in-process ONNX→MNN convert
+  → session pool; staged prepare/run/finish; AHB input/output zero-copy;
+  `InputMode` Raw/Split variants — split modes ignore `input_row_stride` /
+  `input_buffer` (read packed `p.buf`); param folding in
+  `mnnengine/tensors/*` (DEMO tables, fused CCM×WB×tone, BLC domain rules);
+  stats per-name reads in `finish` — channel means 3-or-4 +
+  `planes_to_rgb`, histogram copied RAW (not normalized — live drift, §2 #8),
+  zone decoded interleaved-RGB (same misdecode Burn guards against),
+  controller feed via rolling slots + `hist_constrained_gain` re-anchor;
+  output: graph does the display work, host only narrows f32→u8.
+- **CpuEngine** (546 ln): fixed 16-stage Rust pipeline, no tensors/ONNX;
+  stats computed from true RGB (`cam-isp/src/stats.rs`, histogram normalized
+  at compute); always BGRA; `IspParams::default()`; try_lock controller.
+- **DirectVulkanEngine** (263 ln): fixed Vulkan compute chain AHB→AHB; no
+  model/stats/params; reuse surface: none beyond the trait.
+- **BurnEngine** (~9.7 kln): forces Primitive opset; runtime graph (default)
+  or generated models; `onnx_compat` normalization + `select_graph_outputs`
+  + process-wide lowered cache; `simplify(false)` parse (constant-fold
+  workaround `ac026aba`); the only engine honoring `input_row_stride` /
+  `input_buffer`; even/odd u16→i32 split into `MmapVec` planes; param
+  folding mirrors MNN (`pipeline/runtime.rs:91-311`); batched stats readback
+  + `StatsLayout` + reader thread; full 11-format display decoder
+  (`pipeline/decode.rs`, rotate/quantize/pack on `MmapVec`); phase telemetry;
+  neural rectifier (features/model/gatekeepers).
+- **TractEngine** (861 ln): forces Primitive; compose → tract plan
+  (`with_ignore_value_info`), no compat normalization; host `p.buf` only
+  (no AHB/stride/`input_buffer`); a third, simpler param dialect — no WB/CCM
+  folding, BLC written RAW (no `/sensor_max`), ignores `isp_params` entirely;
+  no stats; raw/planar output dump, no rotate/OutputFormat.
+
+## 2. Reuse matrix
+
+`=` identical copies (pure de-dup), `≈` same intent minor drift,
+`≠` real drift (extraction is a behavior-fix vehicle — the actual
+motivation).
+
+| # | Component | Copies | Verdict |
+|---|---|---|---|
+| 1 | `IspEngine`/registry/`ProcessParams` | cam-isp (canonical) | already shared |
+| 2 | FFI `engine_box` transmute | ×5 shims, `=` | **go (trivial)** — one helper in `cam_types::dynamic` |
+| 3 | RAW16 de-interleave / lane split | MNN `staged.rs:585-661`, Burn `exec.rs:743-777`, tract `engine.rs:568-579` | **go — fixes real drift**: only Burn honors row stride / `input_buffer`; MNN split modes and tract silently misread row-padded mappings |
+| 4 | AHB import/rebind/fences | MNN deep, Burn wgpu staging | engine-specific — do NOT touch |
+| 5 | Tensor-name aliasing | `cam-isp/src/tensor_names.rs` | already shared |
+| 6 | **Param folding (WB/CCM/tone/BLC/white-level/clip)** | MNN `tensors/*` ≈ Burn `runtime.rs:91-311` (two ~200-line mirrors incl. the `tone_stage_present` double-application trap); tract `overrides()` ≠ (no folding, raw BLC, no isp_params) | **strongest go** — tract opts in as a drift fix |
+| 7 | Stats channel-mean decode (3-or-4 + `planes_to_rgb`) | MNN `staged.rs:1167-1194` ≡ Burn `stats.rs:94-111` | **go** (shared slice-level decoders) |
+| 8 | Histogram counts→fractions | Burn `5a64a552`; CPU normalized; **MNN missing — feeds raw counts to `update_histogram`** (masked today by the `hist_constrained_gain` re-anchor) | **go — live MNN bug fix, not just de-dup** |
+| 9 | Zone stats decode | three disagreeing copies (interleaved-RGB vs 4-plane CFA reality; CPU true RGB) | **defer** until the honest `[1,C,rows,cols]` decoder lands (design: S2 follow-up); extraction now would cement the wrong layout |
+| 10 | Controller-feed adapters | intentional per-engine divergence (the guards) | no-go as a crate; at most a cam-isp-internal helper |
+| 11 | Display rotate/pack/f16/f32→u8 core | Burn `decode.rs` (tensor-free core) ≈ MNN `mod.rs:502-511` | **qualified go** — slice-level core only; GPU/tensor paths stay Burn-specific |
+| 12 | Output buffer / `ExternalBuffer` plumbing | contract-critical SAFETY wrappers differ per backend | no-go (zero-copy contract) |
+| 13 | ONNX compose + normalize | composer shared (cam-isp); `onnx_compat` has one consumer engine (cam-burn, two call sites) | no-go for a new crate |
+| 14 | Lifecycle/warm-up scaffolding | ~1.5 engines | no-go (churn) |
+| 15 | Telemetry / phase timing | mechanism differs per engine for real reasons; `FramePhaseTimings` already shared | marginal — defer |
+| 16 | Neural-controller feature vectors | different models/contracts | no-go |
+
+Already shared via cam-types / cam-isp (wrong homes for a new crate):
+`ToneParams`, `AhbBinding`/fences, `MmapVec`/`Pod`, `bayer_planes`,
+`isp_params`, `rolling_stats`, `tensor_names`, `FramePhaseTimings`,
+`ExternalBuffer`, `GraphComposer`, `IspController`.
+
+## 3. Crate proposal
+
+**`cam-engine-common`** at `cam-rust/cam-engine-common/`, GPL-3.0-or-later,
+deps: `cam-types` + `log` + `thiserror` — zero new external dependencies,
+no async. It may only own pure functions over arrays / `cam_types::ToneParams`
+and must sit below cam-isp:
+
+```
+cam-types ◄── cam-engine-common ◄── cam-isp (re-exports)
+                   ▲    ▲
+             cam-burn  cam-tract   (transitive via cam-isp)
+```
+
+Honest framing: the matrix shows only components 2, 3, 6, 7, 8, 11 have ≥2
+real copies, and five of those are pure functions over arrays. A new crate
+is justified if that math should live physically outside cam-isp; otherwise
+the same drift fixes land as cam-isp modules (`tensor_folding.rs`,
+`stats_decode.rs`) with zero workspace-structure change. The crate is
+proposed per the user direction; the modules below are the content either way.
+
+```
+cam-engine-common/src/
+  bayer.rs       ← MOVE cam-isp/src/bayer_planes.rs verbatim (re-export in cam-isp)
+  frame_input.rs ← split_raw16_lanes (+ explicit row_stride; i32/i16/f32 variants),
+                   strided RAW16 window accessor (Burn's validation)
+  folding.rs     ← demo_table, fused_demosaic_ccm, demosaic_wb_fold, ccm_wb_fold,
+                   blc_normalized, tone_scalar_set, saturation_scale —
+                   source of truth = MNN math; tract opts IN (drift fix)
+  stats.rs       ← channel_means_from(values, pattern), histogram_fraction_normalize,
+                   StatsLayout-lite section builder
+  display.rs     ← rotate_steps/rotate_frame<T: Pod>, pack_u8_into, packed_u8_len,
+                   f32_to_f16, f32_to_u8 (MNN clamp-then-truncate semantics)
+```
+
+Stays engine-specific: AHB paths, session pools, `ExternalBuffer` wrappers,
+wgpu handoff, `model_source`, `onnx_compat`, `TensorBinder`/`Inputs`,
+controller-feed adapters, black-frame traps, rectifier features,
+`GraphComposer`.
+
+## 4. Migration plan (each step: fmt + scoped clippy + scoped tests)
+
+| Step | Content | Risk / parity gates |
+|---|---|---|
+| 0 | crate + workspace member; move `bayer_planes` (re-export) | trivial; unit tests move with it; update the §3 clippy loop list in the same commit |
+| 1 | `engine_box()` into `cam_types::dynamic`; five shims call it | trivial; shim compile; must not change trait/type identity across .so boundaries |
+| 2 | `display.rs` core; Burn `decode.rs` + MNN `f32_to_u8` delegate | Burn decode tests (`decodes_every_output_format`, `packed_display_word_is_bgra`, `packed_rgb_rotation_permutes_pixels`, `writes_display_frame_into_output_buffer`) |
+| 3 | `stats.rs` helpers; **add normalization to MNN `finish()`** (drift fix) | Burn stats tests; MNN: behavior change on device AE — black-frame tests + sums-to-1 unit test; device soak; never ride in a "pure move" commit |
+| 4 | `frame_input.rs` unified strided split; MNN split modes gain stride/`input_buffer` awareness; tract strided accessor | Burn `input_buffer_unpacks_with_row_stride`; tract LITE test; MNN black-frame (packed geometry unchanged) |
+| 5 | `folding.rs`: MNN + Burn delegate; tract opts into folding + BLC normalization + exposure | **largest step** — Burn `runtime_graph_matches_the_generated_models` (LITE/MED, 1e-3) must stay bit-close (move expressions verbatim); tract: add a fixed-input checksum golden BEFORE migrating (its LITE test only asserts non-black) |
+| 6 | zone honest decode → `stats.rs`; re-enable Burn zone feed behind the inverted guard test | blocked on the honest decoder (S2 follow-up design exists) |
+
+Do NOT touch: AHB/GPU buffer contracts, `ExternalBuffer` semantics, MNN
+session pool / fp16 pool-capping, `model_source` memfd lifecycle,
+`onnx_compat`, upload-cache dedup policy, the resolution-locked runtime-graph
+compose path (step 5 changes host-side values only, never composed ONNX).
+
+## 5. Risks
+
+1. **Bit-parity during folding migration** — runtime graph bakes shapes,
+   generated models bake weights; any fold-math rounding change breaks the
+   1e-3 parity gate or shifts MNN output. Move expressions verbatim first.
+2. **MNN histogram normalization is a live behavior change**, not a refactor
+   (AE convergence on device will differ — it should: counts latched
+   `highlight_ratio`). Needs a device soak; atomic-commit separate.
+3. **Feature gates** — the crate must be always-on and import nothing
+   feature-gated; MNN paths stay `#[cfg(feature = "mnn")]`.
+4. **tract's weak test gate** for step 5 — checksum golden first.
+5. **Shim ABI** — step 1 must not change `dyn IspEngine` vtable/type identity
+   across .so boundaries (re-exports fine; moving `ProcessParams` not).
+6. **Shared-target verification** (§AGENTS 1.10) — touch + exported
+   `CARGO_TARGET_DIR` for every step; the new member joins the §3 clippy loop.
+
+## 6. Effort
+
+Steps 0+1 ≈ 0.5 day; 2 ≈ 0.5–1 day; 3 ≈ 1 day (+ device soak); 4 ≈ 1 day;
+5 ≈ 2–3 days; 6 ≈ 1 day after its blocker. Total ≈ 5–7 working days across
+~10–14 atomic commits.
