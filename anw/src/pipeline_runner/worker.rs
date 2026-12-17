@@ -636,8 +636,10 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         #[cfg(feature = "burn-wgpu")]
         let mut gpu_ahb_written = false;
         // The worker presented the frame through the window surface.
-        #[allow(unused_mut)]
+        #[cfg(feature = "burn-wgpu")]
         let mut surface_presented = false;
+        #[cfg(not(feature = "burn-wgpu"))]
+        let surface_presented = false;
         // The Burn engine wrote this frame into the caller's AHB (GPU pack, or
         // the CPU window fallback), so the presenter must consume the handle -
         // the same signal MNN raises through `external_data`.
@@ -819,7 +821,10 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     params.input_ahb = Some(binding);
                 }
             }
+            #[cfg(feature = "burn-wgpu")]
             let mut gpu_ahb_used = false;
+            #[cfg(not(feature = "burn-wgpu"))]
+            let gpu_ahb_used = false;
             if let Some(slot) = state.ahb_slot.as_ref() {
                 // Wait only for this worker's presenter handoff; the other
                 // engine keeps running. Marking busy here prevents the GPU

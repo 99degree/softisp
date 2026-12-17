@@ -51,13 +51,14 @@
   re-addition (`e8186454`), MNN histogram normalization (`3a0f1fe4`),
   cam-engine-common steps 0+1 (`2b2c2b67`), anw lint cleanup (`dbdc038d`),
   `FrameBytes` phase 1 (`ded9712d`), anw `engine_loader` cfg-gating fix
-  (`444a12fe`), Burn rectifier metadata soak log (`c0ea397e`).
+  (`444a12fe`), Burn rectifier metadata soak log (`c0ea397e`), anw
+  `--no-default-features` warning cleanup (this commit).
 - **In progress:** P2h (engine-common crate): steps 0+1 + step 2 (display
   core) landed; step 3a (histogram counts→fractions unified into
   `cam-engine-common::stats`; Burn + MNN/cam-isp delegate, merged semantics
   tests, CPU `compute_histogram` left on its own pixel-count contract)
-  lands with this commit; tract checksum golden + tract LSC strength fix
-  verified, landing queued. Analysis:
+  landed (`acfb4a29`); tract checksum golden landed (`354b44b5`); tract LSC
+  strength fix verified, landing queued. Analysis:
   `docs/architecture/ENGINE_COMMON_ANALYSIS.md`.
 - **Next:** drain the queue → full §3 gate → device build → soak per the
   checklist → P2h steps 2+ → FrameBytes phases 2–6.
