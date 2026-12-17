@@ -159,10 +159,18 @@ branches under a running build:
 * **Shared target directory.** Worktrees reuse the main checkout's `target/`
   via `CARGO_TARGET_DIR=<main-checkout>/target`. Cargo serializes builds with
   the directory lock — never start two heavy builds at once, and do not edit
-  sources in a worktree while a build is consuming those crates. Switching
-  worktrees re-fingerprints workspace crates (registry deps stay cached);
-  this is the accepted cost over per-worktree target dirs, which would burn
-  gigabytes of device storage.
+  sources in a worktree while a build is consuming those crates. Per-worktree
+  target dirs would burn gigabytes of device storage; the shared dir has one
+  sharp edge instead: cargo artifact hashes are path-independent but
+  freshness is mtime-based, so worktree A's build can link worktree B's
+  newer rlib for the same crate+features and silently test B's code (observed
+  2026-12-17: a decode-branch test binary ran another worktree's crate and
+  panicked on code the branch did not contain). **Rule: before every
+  verification build in any checkout sharing the target dir, refresh the
+  workspace sources' mtimes** — `find . -name '*.rs' -not -path './target/*'
+  -exec touch {} +` — so workspace crates always rebuild from their own
+  sources; registry deps stay content-cached. Never trust a verification run
+  that skipped the touch.
 * **Landing.** Verify inside the worktree (fmt + scoped check/test), commit
   atomically there, then land on master from the main checkout: rebase the
   task branch onto `origin/master`, fast-forward master, push with the §1.4
