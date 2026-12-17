@@ -213,7 +213,7 @@ pub(super) fn decode_rgb(
     let r = &values[..plane];
     let g = &values[plane..plane * 2];
     let b = &values[plane * 2..plane * 3];
-    let mut bytes = FrameBytes::default();
+    let bytes;
     let mut floats = None;
     let mut written = None;
 
