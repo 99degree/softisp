@@ -426,9 +426,10 @@ fn link_mnn() {
         .map(PathBuf::from)
         .or_else(|| {
             // No MNN checkout: fall back to the wrapper archived by the last
-            // MNN build, if there is one.
+            // MNN build, if there is one. The vendored fallback headers are
+            // not enough - the wrapper needs the checkout's generated schema.
             let archived = abi_dir.join("libmnn_wrapper.a");
-            (!mnn_include.exists() && archived.exists()).then_some(archived)
+            (!mnn_root.exists() && archived.exists()).then_some(archived)
         });
     if let Some(prebuilt) = prebuilt_wrapper {
         println!("cargo:rerun-if-env-changed=MNN_PREBUILT_WRAPPER");
