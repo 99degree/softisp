@@ -180,6 +180,15 @@ branches under a running build:
   cargo test ...`) does NOT carry to later commands in the chain, which then
   silently build into a worktree-local `target/` (gigabytes of duplicate
   storage; observed 2026-12-17).
+  Touch alone is NOT enough: cargo's fingerprint dirs and artifact names are
+  path-independent too, so another checkout's build can leave a "fresh"
+  fingerprint that makes a worktree's unit skip its rebuild and execute the
+  wrong binary (observed 2026-12-17: a branch's `burn-runtime-graph` test run
+  executed master's stale test binary in 1.9 s). **Before every worktree
+  verification, clean the workspace packages involved** —
+  `cargo clean -p <crate-under-test> -p <workspace deps>` (registry deps stay
+  content-cached) — and never run worktree verifications concurrently with
+  other builds of the same crates; serialize the queue.
 * **Landing.** Verify inside the worktree (fmt + scoped check/test), commit
   atomically there, then land from the main checkout: rebase the task branch
   onto the latest `origin/master` (fetch first — the same rebase as the
