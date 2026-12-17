@@ -162,8 +162,17 @@ branches under a running build:
   TODOs, and never edit the same files from two worktrees.
 * **Division of labor.** The main agent (main checkout) runs every compile,
   test suite, device build, push, and reload. Subagents run read-only
-  audits/reviews/design analysis and light checks (`cargo fmt`,
-  `cargo clippy`); subagents may edit files only inside their own worktree.
+  audits/reviews/design analysis, and they also **implement**: a subagent may
+  edit code inside its own worktree and run `cargo fmt`, but **never
+  `cargo build/check/test/clippy`** — verification builds hold the serialized
+  target-dir lock and belong to the main agent. Because a subagent cannot
+  compile, every change it makes must arrive with an explicit assumption list
+  (API signatures, partial-move legality, feature-gated arms, line numbers
+  after rebase); the central verification turns those assumptions into facts.
+  A finishing subagent reports its commit hash, file list, and assumptions; it
+  does **not** push, rebase onto master, or land — landing is the main agent's
+  job (§1.10 Landing below). Keep two subagent slots active: top one up as
+  each completes, with non-overlapping file sets.
 * **Shared target directory.** Worktrees reuse the main checkout's `target/`
   via `CARGO_TARGET_DIR=<main-checkout>/target`. Cargo serializes builds with
   the directory lock — never start two heavy builds at once, and do not edit
@@ -207,6 +216,34 @@ branches under a running build:
   rebase the local `master` branch itself onto a task branch** (this rewrites
   pushed history and was an observed mistake — reset `master` to
   `origin/master` and rebase the task branch instead).
+* **Verify the scope CI does not.** The canonical `--lib` gates miss
+  examples, integration tests, and alternate feature combos. Any type change
+  that ripples across crates (e.g. `IspFrame.data: Vec<u8>` → `FrameBytes`)
+  must be verified with `cargo check --all-targets` **and** the feature matrix
+  (`--features burn-wgpu`, `--no-default-features --features burn`,
+  `--all-features`) before landing — a suite green under one combo can hide an
+  API gap that only surfaces under another (observed 2026-12-17: `Vec::as_slice`
+  has no `[u8]`/`FrameBytes` equivalent, so deref-to-`[u8]` did NOT make the
+  `.as_slice()` call sites compile; two `preview.rs` sites broke only once the
+  boundary type changed). Prefer adding the missing accessor to the shared type
+  over patching every call site when the type is the new canonical boundary.
+* **Land in dependency order; rebase onto the moved master each time.** When
+  branches own files a later branch builds on (e.g. FrameBytes phase 6 must
+  land before the held `agent-bgra-mmap` can rebase), land the dependency
+  first, then `git fetch origin` + rebase the next branch onto the new
+  `origin/master` before verifying/landing it. Disjoint file sets still rebase
+  cleanly, but always re-fetch — `origin/master` moves with every landing.
+* **Doc/ROADMAP conflicts are routine — never commit conflict markers.**
+  Nearly every branch appends to the same `docs/overview/ROADMAP.md` batch /
+  status block, so rebasing onto a moved `origin/master` almost always
+  conflicts there. Resolve by merging the landed state into the branch's
+  bullet (never dropping the other side's entries), and **always confirm the
+  marker count is zero before staging**: `grep -c '<<<<<<<\|>>>>>>>' <file>`
+  must print `0`. Never chain `git add` + `git rebase --continue` after a
+  resolution script whose assertion failed — observed 2026-12-17 a phase-2
+  rebase committed `<<<<<<< HEAD` markers to `master` because the resolver's
+  `assert` threw but the `&&`-chain still staged and continued. If markers
+  reach `master`, fix them with a dedicated `docs(roadmap): resolve …` commit.
 * **Keep the main checkout clean.** The main checkout stays on `master` with
   a clean tree whenever possible, so device builds and CI-equivalent gates
   always run against a known, pushed state.
@@ -309,7 +346,7 @@ There is **no `rustfmt.toml` and no `clippy.toml`** — defaults only. Do not ad
 
 * Unit and integration tests in `cam-isp/tests/`, `cam-core/tests/`, etc. are **hermetic** — no network, no API keys, no GPU required (CPU `CpuEngine` path). Keep them that way.
 * MNN-dependent or GPU-only tests are gated behind `#[cfg(feature = "mnn")]` or `#[ignore]`. Do not add GPU/network requirements to the default `cargo test` path.
-* If you add a test that needs the real MNN libs or a device, gate it with `#[ignore]` and document how to run it.
+* If you add a test that needs the real MNN libs or a device, gate it with `#[ignore]` and document how to run it. When you re-`#[ignore]` a test that was expected to pass, the ignore reason **must quote the actual blocker with the run's error text** (e.g. `frame input I32 Planar` unsupported, or the constant-value assertion that fails and why) — not a guess — so the next agent knows the real gap and whether a fix is in scope. Do not delete or weaken a failing test to force a green run (§1.2); capture the blocker instead.
 
 ### Install (Android APK)
 
