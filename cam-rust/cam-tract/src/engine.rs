@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use cam_isp::controller::IspController;
 use cam_isp::engine::{IspEngine, ProcessParams};
 use cam_isp::error::{IspError, IspResult};
-use cam_isp::pipeline::{GraphComposer, IspBlock, IspFrame};
+use cam_isp::pipeline::{BlockOpsetMode, GraphComposer, IspBlock, IspFrame};
 use cam_types::FrameFormat;
 use tract_core::internal::SimplePlan;
 use tract_onnx::prelude::*;
@@ -265,6 +265,14 @@ impl IspEngine for TractEngine {
         let mut all: Vec<Box<dyn IspBlock>> = Vec::with_capacity(aux_blocks.len() + 1);
         all.push(pipeline_head);
         all.extend(aux_blocks);
+
+        // Profiles may request MNN's fused `isp.*` ops, but tract executes
+        // standard ONNX only - an unknown op parses as an `UnimplementedOp`
+        // that cannot be made typed. Retarget the chain to the primitive form
+        // of the same stages, exactly as the Burn engine does.
+        for block in &mut all {
+            block.set_opset_mode(BlockOpsetMode::Primitive);
+        }
 
         let head = all[0].as_ref();
         let frame_name = head.graph_input_name().map(str::to_string);
@@ -770,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "FUSED does not plan under tract: ToneStatsBlock/frame Concat unifies rank 0 with rank 2"]
+    #[ignore = "TractEngine::build rejects FUSED before planning: lsc/gain_map and saturation/scale are runtime-bound inputs with no block default"]
     fn fused_profile_plans_with_tract() {
         plans_with_tract(PipelineProfile::FUSED, "FUSED");
     }
@@ -800,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "FUSED does not plan under tract: ToneStatsBlock/frame Concat unifies rank 0 with rank 2"]
+    #[ignore = "TractEngine::build rejects FUSED before planning: lsc/gain_map and saturation/scale are runtime-bound inputs with no block default"]
     fn fused_profile_processes_a_frame() {
         processes_a_frame(PipelineProfile::FUSED);
     }
