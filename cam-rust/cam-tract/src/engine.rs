@@ -111,7 +111,7 @@ fn is_gain_map(name: &str, datum: DatumType, dims: &[usize]) -> bool {
 /// Serialize the `[1, channels, h, w]` gain map a `VignettingBlock` input
 /// expects, as little-endian f32.
 fn build_gain_map(dims: &[usize], strength: f32) -> IspResult<Vec<u8>> {
-    if dims.len() != 4 || dims[0] != 1 || dims.iter().any(|&d| d == 0) {
+    if dims.len() != 4 || dims[0] != 1 || dims.contains(&0) {
         return Err(IspError::Onnx(format!(
             "tract: gain map shape {dims:?} is not a non-empty [1, channels, h, w]"
         )));
@@ -156,6 +156,9 @@ struct Runtime {
     /// Index of the display tensor in the plan's outputs.
     output: usize,
     /// Whether the plan runs on the wgpu device or the CPU.
+    // Diagnostic state: the backend-selection tests read it; production
+    // logs the local value at plan time.
+    #[allow(dead_code)]
     backend: Backend,
 }
 
