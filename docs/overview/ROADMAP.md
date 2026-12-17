@@ -2,6 +2,36 @@
 
 > Last updated: 2026-12-17. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-17, batch 2) — LSC implementation, color fixes, memory batch
+
+- **Landed — in-graph LSC gain map** (`ac026aba` + fold workaround
+  `4386eec9`→rebased `ac026aba`): the 20.1 MB per-frame host build/copy/
+  upload on the default runtime-graph path is gone; the graph computes the
+  map from the 4-byte `lsc_strength` scalar + ~9 KB session initializers.
+  Design: `docs/isp/20261217-lsc-ingraph-gain-map-design.md`. Spike test
+  proves the lowering; generated models + MNN keep the legacy host-map form.
+- **Landed — color-cast fixes (investigation: `.agent/briefs/burn-color-investigation.md`):**
+  S1 histogram counts→fractions (`5a64a552`), S2 zone AWB guard (`93a53ebe`)
+  + stats-tap metadata truth (`00e3a641`, `a38540b7`) + AWB-overwrite strip
+  (`80c54edd`), S3 rolling-stats slot fill (`552111ec`), S4 parametric tone
+  guard (`5df53ff8`). Reviews: engine_box LAND, engine-tone no-blockers,
+  zone-decode LAND. Soak checklist: `docs/build/20261217-soak-checklist.md`.
+- **Landed — memory batch:** memmap2 host buffers + `Pod` hardening
+  (`f436c8ac` etc.), AHB placeholder/stats-scan removal (`81fb6d91`), decode
+  quantize planes mmap (`eba1aa88`), MNN CallerBuffer copy removal
+  (`7be4a4a8`), MNN LSC staleness fix (`95d39ba0`), onnx-import restore
+  (`76a64316`), tract lint fix (`696ea8a7`), yaw clamp test (`a3ff32d9`),
+  preview repaint clone removal (`e631a94a`), AGENTS multi-worktree rules.
+- **In the verification/landing queue (clean-first protocol, §1.10):**
+  honest zone decode + feed re-addition, MNN histogram normalization,
+  cam-engine-common steps 0+1, anw lint cleanup, `FrameBytes` phase 1.
+- **In progress:** P2h (engine-common crate): steps 0+1 on branch, step 2
+  (display core) stacked on top, tract checksum golden in flight. Analysis:
+  `docs/architecture/ENGINE_COMMON_ANALYSIS.md`. Pending commit: anw
+  `engine_loader` cfg-gating fix (doc-gate blocker, verified).
+- **Next:** drain the queue → full §3 gate → device build → soak per the
+  checklist → P2h steps 2+ → FrameBytes phases 2–6.
+
 ## Status (2026-12-17) — LSC in-graph gain-map design; MmapVec hardening
 
 - Designed the replacement for the largest remaining per-frame host churn
@@ -1367,7 +1397,7 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   a user-side check (the assistant does not install or share the APK). Full
   plan: `docs/ipa/ANW_SPLIT_PLAN.md`.
 
-### P2h — Common engine logic crate (phase 1 done; phase 2 gated)
+### P2h — Common engine logic crate (phase 1 done; steps 0–2 in flight)
 
 - **User direction 2026-12-17:** analyse all cam engines and create a new
   workspace crate for common logic to enable reuse. §4 bans new crates
@@ -1384,14 +1414,28 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   `hist_constrained_gain` re-anchor) — Burn normalizes since `5a64a552`;
   MNN split modes and tract ignore `input_row_stride`/`input_buffer`;
   tract writes BLC raw (no `/sensor_max`) and ignores `isp_params`.
-- **Phase 2 (gated on this entry):** migration steps 0–6 in the analysis
-  doc; each step is fmt + scoped clippy + scoped tests, parity gates:
-  cam-burn LITE/MED runtime-graph parity (1e-3), MNN black-frame tests,
-  tract LITE plan (+ a new fixed-input checksum golden BEFORE the folding
-  step), the §3 CI loop. Zone honest-decode step is blocked on the S2
-  follow-up design. Do-not-touch list: AHB/GPU contracts, ExternalBuffer,
-  session pools, `onnx_compat`, upload-cache policy, resolution-locked
-  compose path.
+- **Phase 2 (in flight):** migration steps 0–6 in the analysis doc; each
+  step is fmt + scoped clean-first verification + scoped tests, parity
+  gates: cam-burn LITE/MED runtime-graph parity (1e-3), MNN black-frame
+  tests, tract LITE plan (+ the fixed-input checksum golden BEFORE the
+  folding step), the §3 CI loop. Do-not-touch list: AHB/GPU contracts,
+  ExternalBuffer, session pools, `onnx_compat`, upload-cache policy,
+  resolution-locked compose path.
+  - Step 0+1 (crate skeleton + bayer move + shared `engine_box`): branch
+    `agent-engine-common` (`5f473884`+`89b02bcf`+polish `de8bbd50`),
+    independent review verdict LAND (unsafe fat-pointer helper audited,
+    turbofish discipline verified at all 8 call sites, ABI bit-identical);
+    clean-first verification queued.
+  - Step 2 (display core): stacked branch `agent-engine-display`, in
+    flight (OutputFormat stays in cam-isp — the crate moves only
+    tensor-free rotate/narrow helpers).
+  - Step 5 prerequisite (tract checksum golden): branch
+    `agent-tract-golden`, in flight.
+  - Step 3's MNN histogram normalization lands independently first
+    (branch `agent-mnn-hist`, in verification) — the live drift fix.
+  - Step 6 (zone honest decode) prerequisite landed: Burn honest decode +
+    feed re-addition on branch `agent-zone-decode`, review LAND, in
+    verification.
 - Fixed per-engine today (motivation recap): stats-tap metadata lies
   (`00e3a641`/`a38540b7`), zone AWB guard (`93a53ebe`), histogram
   normalization (`5a64a552`), neural tone parametric guard (`5df53ff8`),

@@ -187,8 +187,13 @@ branches under a running build:
   executed master's stale test binary in 1.9 s). **Before every worktree
   verification, clean the workspace packages involved** —
   `cargo clean -p <crate-under-test> -p <workspace deps>` (registry deps stay
-  content-cached) — and never run worktree verifications concurrently with
-  other builds of the same crates; serialize the queue.
+  content-cached). Clean-first alone is NOT enough when several verification
+  jobs run at once: their clean+build sequences interleave (one job's clean
+  finds nothing, another's build writes a fresh fingerprint, and the first
+  then executes the wrong binary — observed 2026-12-17: a frame-bytes leg
+  ran the engine-common 7-test binary instead of its own 13-test one).
+  **Run all pending worktree verifications as ONE serialized job**, or at
+  most one job per crate family with no overlapping packages.
 * **Landing.** Verify inside the worktree (fmt + scoped check/test), commit
   atomically there, then land from the main checkout: rebase the task branch
   onto the latest `origin/master` (fetch first — the same rebase as the
@@ -691,8 +696,13 @@ commands, key files) lives in **[`docs/overview/ROADMAP.md`](docs/overview/ROADM
 
 When starting a new task, consult `docs/overview/ROADMAP.md` first and keep it in sync:
 - Mark items `done` as they land; append new findings under the relevant priority.
-- After each completed work item, update the "Status" block with the current
-  test count and any behavioral change.
+- **Per-task completion sequence (mandatory):** when a task completes:
+  (1) write or update the task's markdown document — design/analysis/findings
+  under `docs/` (graduated from the `.agent/briefs/` scratch once the work is
+  complete, per §1.1); (2) update the ROADMAP entry and the dated "Status"
+  block to reflect the new state, including test counts and behavioral
+  changes; (3) commit both together with the code (or immediately after, per
+  §1.3). No task is "done" until its md trail and the ROADMAP say so.
 - Outstanding priorities (see doc for detail):
   - **P1** — Wire `AndroidHalIspBridge` / `V4l2IspBridge` into `cam-hal-android`
     and `cam-binder` (requires Android/NDK target; not buildable in Termux).
