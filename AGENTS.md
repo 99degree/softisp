@@ -143,10 +143,11 @@ branches under a running build:
 
 * **Fetch before branching.** `git fetch origin` first, then create every
   worktree from the latest `origin/master`, never a stale local HEAD:
-  `git worktree add /data/data/com.termux/files/usr/tmp/agent-wt-<task> -b agent-<task> origin/master`.
-  Worktrees live in the Termux temp area (`/tmp` does not exist on Android);
-  never inside the repo tree (nested checkouts pollute `git status` and risk
-  being staged) and never under `/sdcard`.
+  `git worktree add .tmp/agent-wt-<task> -b agent-<task> origin/master`.
+  Worktrees live in the repo-local `.tmp/` scratch dir — gitignored, never
+  committed (§1.1), and gitignored nesting cannot pollute `git status` or get
+  staged. Never put worktrees outside the repo, under `/sdcard`, or in any
+  non-gitignored location.
 * **One workstream per worktree.** Each worktree owns exactly one logical
   change (one feature/regression, a disjoint file set). Never mix unrelated
   TODOs, and never edit the same files from two worktrees.
