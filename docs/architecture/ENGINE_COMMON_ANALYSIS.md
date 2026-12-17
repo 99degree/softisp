@@ -55,8 +55,10 @@ Per-engine shape (abridged):
   FUSED head `isp_unpack32_blc`, whose Primitive form (forced before layout
   resolution) re-declares the boundary as the same `[1,2,H,W/2]` even/odd-lane
   tensor (landed); a third, simpler param dialect — WB/CCM/tone/BLC
-  folding now lands via P2h step 5 (d) on branch `agent-folding-5d`
-  (verification pending; `isp_params` still ignored for tone sourcing); no
+  folding landed via P2h step 5 (a)-(d) on master (`a02bfa8c`/`c27bdc2c`/
+  `07c03182`/`af77643d`; shared `cam-engine-common::folding` — design:
+  `docs/isp/20261217-param-folding-migration-design.md`; `isp_params` still
+  ignored for tone sourcing); no
   stats; raw/planar output dump, no rotate/OutputFormat. LSC param dialect
   (landed): the in-graph form's `{ns}/strength` scalar is bound per frame
   from the controller with the MNN/Burn 0.001 threshold (the block's
@@ -179,8 +181,9 @@ would be a behavior change, not a move. **3b — channel-means decode (row
 7): deferred** — the `staged.rs` channel-means/zone decode unification is
 owned by a sibling branch right now; a shared decoder landing here would
 collide with it.
-**Step 5 status (2026-12-17, split into (a)-(d)):** **(a)-(c) landed;
-(d) implemented on branch `agent-folding-5d`, verification pending.**
+**Step 5 status (2026-12-17, split into (a)-(d)):** **(a)-(d) landed**
+(`a02bfa8c`/`c27bdc2c`/`07c03182`/`af77643d`; design graduated to
+`docs/isp/20261217-param-folding-migration-design.md`).
 (a) added `cam_engine_common::folding` — the MNN `tensors/*` expressions
 moved verbatim, not re-derived (`demo_table`, `fused_demosaic_ccm`,
 `demosaic_wb_fold`, `ccm_wb_fold`, `blc_normalized`, `tone_scalar_set` →
@@ -225,17 +228,16 @@ hermetic `overrides()` unit tests pin the BLC-normalized bytes (+ white
 level floor + zero guard), the `DemosaicBlock/w` fold with/without the
 WB-gains input, the fused weights ± tone stage, the last-resort CCM fold,
 and the tone scalars incl. the 0.05 exposure floor. Gate: cam-tract
-fmt/clippy/tests. **Golden deferral:** the design's golden interaction
-says the LITE checksum is UNCHANGED (BLC zeros identical, WB identity
-no-op, CCM last-resort skipped, tone folded away on the pin chain), but
-the golden cannot run in the subagent worktree — the re-fill procedure
-(baseline vs post run → mean/min/max bands → per-byte attribution before
-touching `GOLDEN_CHECKSUM`) is deferred to central verification. The one
-binding whose value changes on the golden chain is the new exposure alias
-(the controller's default effective gain is 1.5 — `exposure_gain` 1.0 ×
-`hist_constrained_gain` 1.5 — versus the block default 1.0); if
-`ToneBlock/exposure` survives tract's optimizer on the LITE pin chain the
-checksum moves and the attribution step applies.
+fmt/clippy/tests. **Golden interaction:** the design says the LITE
+checksum is UNCHANGED (BLC zeros identical, WB identity no-op, CCM
+last-resort skipped, tone folded away on the pin chain). Central
+verification ran the LITE golden and the checksum did not move — the new
+exposure alias lands on a tensor the pin chain folds away — so no
+re-fill was needed (the re-fill procedure — baseline vs post run →
+mean/min/max bands → per-byte attribution before touching
+`GOLDEN_CHECKSUM` — is documented in the graduated design at
+`docs/isp/20261217-param-folding-migration-design.md` for any future
+change that does move the golden).
 
 Do NOT touch: AHB/GPU buffer contracts, `ExternalBuffer` semantics, MNN
 session pool / fp16 pool-capping, `model_source` memfd lifecycle,

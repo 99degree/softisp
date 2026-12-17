@@ -33,9 +33,9 @@ Rows 9-14 landed 2026-12-17 (batch 2): in-graph LSC `98652548` + `940f46ce`
 + `211b2241` (with the `ac026aba` fold workaround), decode planes `eba1aa88`,
 repaint clone `e631a94a`, MNN CallerBuffer copy removal `7be4a4a8`, MNN LSC
 staleness fix `95d39ba0`, MNN histogram normalization `3a0f1fe4`.
-Rows 15-16 (FrameBytes phases 3-4, the zero-copy producers) are implemented
-on branch `agent-phase34` (on top of the phase-2 landing `aa5dbb12`),
-verification pending.
+Rows 15-16 (FrameBytes phases 3-4, the zero-copy producers) landed on master:
+`dc69e119` (phase 3 — MNN staged `PoolBuffer` arms) + `dde042d1` (phase 4 — Burn
+decode + `PipelineOutput.data`), on top of the phase-2 landing `aa5dbb12`.
 
 `MmapVec<T>` is a typed anonymous `mmap` buffer: page-aligned, zero-filled on
 creation, length rounded up to a multiple of 4096 (the kernel rounds up
@@ -147,20 +147,21 @@ PackedRgb display:
      `IspFrame.data: FrameBytes`; producers keep the heap path via
      `FrameBytes::from(vec)`; owned-`Vec` boundaries use `into_vec()`; anw
      `Done.data` stays `Vec<u8>` until phase 6.
-  3. **Phases 3-4 (zero-copy producers) — implemented on branch
-     `agent-phase34`, verification pending**: staged.rs `PoolBuffer` arms →
-     mapping-backed bytes + `new_external` frame construction (row 15);
-     cam-burn PackedRgb fast path/`pack_u8_mapped` + `PipelineOutput.data` →
-     mapping-backed `FrameBytes` (row 16); `f32_to_u8_into` single-sources the
-     clamp-then-truncate math in `cam-engine-common`
-     (`display.rs:170`).
-  4. **Phases 5-6 — pending**: cam-tract/cam-binder adapters; anw
-     `LastFrame`/preview. Full plan in `.agent/briefs/ispframe-bytes-design.md`
-     and `.agent/briefs/ispframe-phases-3-4-design.md` (graduate to `docs/isp/`
-     with the landing).
+  3. **Phases 3-4 (zero-copy producers) — landed** (`dc69e119` + `dde042d1`):
+     staged.rs `PoolBuffer` arms → mapping-backed bytes + `new_external` frame
+     construction (row 15); cam-burn PackedRgb fast path/`pack_u8_mapped` +
+     `PipelineOutput.data` → mapping-backed `FrameBytes` (row 16);
+     `f32_to_u8_into` single-sources the clamp-then-truncate math in
+     `cam-engine-common` (`display.rs:170`).
+  4. **Phases 5-6 — landed**: cam-tract/cam-binder adapters landed in phase 2 as
+     heap-path producers (frame_bytes.rs; `aa5dbb12`); anw `Done.data`/`LastFrame`
+     carry `FrameBytes` with no `into_vec()` copy in the worker arms
+     (`9ead67ee` + bgra-mmap `799cf40f`). Full plan in
+     `docs/isp/20261217-frame-bytes-design.md` and
+     `docs/isp/20261217-frame-bytes-phases-3-4.md`.
 - `decode_rgb` host f32->u8 arm — resolved: the three quantize planes moved
   into one `MmapVec<u8>` (row 10, `eba1aa88`), and the packed output is
-  mapping-backed too (row 16, branch `agent-phase34`: `pack_u8_mapped` at
+  mapping-backed too (row 16, phase 4 `dde042d1`: `pack_u8_mapped` at
   `decode.rs:392-404` replaces the heap `pack_u8`; the PackedRgb fast path at
   `decode.rs:108-118` writes into a pre-sized mapping). The `quantize_on_gpu`
   branch already borrows slices and allocates no planes; on wgpu
@@ -182,14 +183,15 @@ PackedRgb display:
 - MNN staged output — resolved: the `CallerBuffer` copy is gone (row 12,
   `7be4a4a8` — `staged.rs:933-940` keeps `frame.data` empty and references
   the caller's buffer through `external_data`), and the `PoolBuffer` arms now
-  produce mapping-backed `FrameBytes` (row 15, branch `agent-phase34`:
+  produce mapping-backed `FrameBytes` (row 15, phase 3 `dc69e119`:
   `staged.rs:941-971` — narrow `MmapVec::zeroed` + `f32_to_u8_into`, wide
   `MmapVec::from_slice`; `staged.rs:1088-1105` builds the frame via
   `new_external`, so the discarded `IspFrame::new` zero-fill is gone).
-- Debug `raw_to_grayscale_bgra` (`anw/src/app/mod.rs:127-169`) still
-  allocates its full-resolution BGRA `Vec<u8>` (20.1 MB at 2592x1940; the
-  `vec![0u8; samples * 4]` at `mod.rs:148`). Debug-only path, never the
-  production APK flow.
+- Debug `raw_to_grayscale_bgra` (`anw/src/app/mod.rs:127-169`) is
+  mmap-backed (`MmapVec<u8>` + `FrameBytes::from_mmap`; `799cf40f`) — a 20.1 MB
+  heap `Vec<u8>` per debug frame at 2592x1940 would churn the scudo quarantine;
+  a failed mapping degrades to an empty frame with a warning. Debug-only path,
+  never the production APK flow.
 - `spec_data` (`runtime_graph.rs:348-384`) still clones every bound input per
   frame, but after the in-graph LSC landing (row 9) the largest bound input is
   the 27-f32 edge kernel — the 20.1 MB map no longer flows through here and

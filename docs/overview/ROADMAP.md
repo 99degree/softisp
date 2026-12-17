@@ -524,7 +524,7 @@
   burn reads the f32 RGB tensor back to the host every frame (**23.6 ms**
   measured) and only then writes the decoded bytes into the locked AHB. The
   readback is the cost; the final copy is not (the direct-write into
-  `output_buffer` landed in `7480ffcd` and already removes the extra host
+  `output_buffer` landed in `0fa80bd8` and already removes the extra host
   Vec/copy).
   Verified 2026-12-13: with `burn-vulkan` enabled, `cubecl-wgpu/spirv` *is*
   compiled (`burn-wgpu/vulkan → cubecl/vulkan → wgpu-spirv`) and
@@ -1518,7 +1518,9 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
     (c) Burn `apply_runtime_inputs` delegation — **landed** (gates were:
     Burn LITE/MED 1e-3 parity + `channel_order_survives_the_fused_chain` +
     normalized-BLC; cam-isp rectifier; the MNN fused-CCM probe depends on
-    the verbatim move).
+    the verbatim move). Design:
+    `docs/isp/20261217-param-folding-migration-design.md` (graduated from
+    `.agent/briefs/folding-migration-design.md`).
   - Step 5 (d) tract opt-in: **landed** (`af77643d`). `cam-tract`'s
     `overrides()` consumes the
     shared folding fns; sink detection threads the plan's declared input

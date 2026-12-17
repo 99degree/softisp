@@ -16,8 +16,8 @@
 //!
 //! Phase 1 of the `IspFrame.data` → mmap-backed migration: this module is the
 //! type only. Consumers (`IspFrame.data`, the staged/decode producers, the
-//! anw `LastFrame`/preview path) migrate in later phases per the design brief
-//! (`.agent/briefs/ispframe-bytes-design.md`, graduating to `docs/isp/`).
+//! anw `LastFrame`/preview path) migrated in later phases per the design doc
+//! (`docs/isp/20261217-frame-bytes-design.md`).
 //!
 //! # Aliasing
 //!

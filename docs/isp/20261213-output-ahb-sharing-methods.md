@@ -54,7 +54,7 @@ Legend for **copy**: `none` = the GPU writes directly into shared memory,
 
 | # | Method | Copy | Status |
 |---|--------|------|--------|
-| H1 | Read tensor back, `memcpy` into the locked AHB (`ProcessParams::output_buffer`) | host | landed (`7480ffcd`) |
+| H1 | Read tensor back, `memcpy` into the locked AHB (`ProcessParams::output_buffer`) | host | landed (`0fa80bd8`) |
 | H2 | GPU-pack the display tensor to BGRA words before the readback | host, 3x smaller | landed (`6c095c22`) |
 | H3 | Defer/overlap the readback with presentation (double-buffer the AHB) | host, hidden | TODO |
 | H4 | `into_data_async` + a second worker so the readback runs while the next frame computes | host, hidden | partly inherent in the dual-worker design |
@@ -139,7 +139,7 @@ Burn 0.22 erases the backend (`BridgeTensor` → `DispatchTensor`). With the
 
 ## 5. What is already landed
 
-- `7480ffcd` - display frame written straight into the locked output buffer.
+- `0fa80bd8` - display frame written straight into the locked output buffer.
 - `6c095c22` - GPU pack to BGRA words, 4 B/px readback.
 - `09636038`, `dbd288fc` - primitive `DisplayBlock` ARGB8888 alignment.
 - `301dc4f9` - vendored `cubecl-wgpu` AHB device-extension patch.
