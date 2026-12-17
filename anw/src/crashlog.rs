@@ -443,7 +443,7 @@ unsafe fn write_fd_table(fd: c_int) {
             let mut valid = false;
             let mut index = 0usize;
             loop {
-                let byte = *name.add(index) as u8;
+                let byte = *name.add(index);
                 if byte == 0 {
                     break;
                 }
@@ -468,10 +468,8 @@ unsafe fn write_fd_table(fd: c_int) {
                         break;
                     }
                 }
-                let mut position = 14;
-                for digit in digits[..count].iter().rev() {
+                for (position, digit) in (14..).zip(digits[..count].iter().rev()) {
                     path[position] = *digit;
-                    position += 1;
                 }
                 let len = libc::readlink(
                     path.as_ptr().cast(),

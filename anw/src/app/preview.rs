@@ -36,6 +36,9 @@ struct BuildContext {
     rotate_mode: i32,
 }
 
+/// The two ping-pong ISP engines (A / B) built for one pipeline attempt.
+type EnginePair = (Box<dyn IspEngine>, Box<dyn IspEngine>);
+
 impl Preview {
     /// Build the two ping-pong engines for `engine_name`.
     ///
@@ -44,7 +47,7 @@ impl Preview {
     fn build_engines(
         engine_name: &str,
         ctx: &BuildContext,
-    ) -> Result<(Box<dyn IspEngine>, Box<dyn IspEngine>, PipelineProfile), String> {
+    ) -> Result<(EnginePair, PipelineProfile), String> {
         let mut engine: Box<dyn IspEngine> = select_engine_by_name(engine_name)
             .or_else(cam_isp::engine::select_engine)
             .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
@@ -208,7 +211,7 @@ impl Preview {
             .map_err(|e| format!("engine.build failed: {e}"))?;
         log_build_resources("engine B build done");
 
-        Ok((engine_a, engine_b, profile))
+        Ok(((engine_a, engine_b), profile))
     }
 }
 
@@ -330,7 +333,7 @@ impl Preview {
                 }
             }
         }
-        let Some((engine_a, engine_b, profile)) = built else {
+        let Some(((engine_a, engine_b), profile)) = built else {
             return Err(format!(
                 "no ISP engine could build the pipeline (tried {})",
                 candidates.join(", ")
