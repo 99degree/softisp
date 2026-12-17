@@ -88,6 +88,14 @@ the app.
   Vulkan backend with the runtime and publishes `mnn_vulkan_a` /
   `mnn_vulkan_b`. The MNN runtime libs stay the shim's business (vulkan
   loader, libc++, retuned RUNPATH).
+- Landed: MNN is linked only into `libcam_mnn.so`. `libsoftisp.so` has no
+  `libMNN*.so` NEEDED entries (verified with `readelf`); `cam-ipa` no longer
+  enables `cam-isp/mnn`, its `EngineManager` selects any registered engine
+  (`mnn`/`tract`/`cpu`) by name with a priority fallback and shares the 3A
+  controller through `IspEngine::share_controller`, and anw's MNN-only worker
+  branches (`PreparedFrame`, `prepare`/`run_prepared`) are behind anw's `mnn`
+  feature. Without an MNN checkout the `cam-isp` build script reuses the
+  archived `libmnn_wrapper.a` instead of compiling the wrapper.
 
 ### 4. Direct Vulkan / CPU
 - Landed: `libcam_cpu.so` and `libcam_vulkan.so` export the same registration
