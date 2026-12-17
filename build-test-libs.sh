@@ -196,14 +196,15 @@ if [ "$ENGINES_ONLY" -eq 0 ]; then
         retry cargo apk2 -- build -p softisp-anw "${EXTRA_FEATURES[@]}"
     else
         # Plain cargo build, aligned with the engine builds: same target
-        # tree and no apk2-only configuration, so shared dependency units
-        # are reused instead of being recompiled under apk2's own flags.
-        # apk2 is only needed to PACKAGE the APK (build-apk.sh); this script
-        # produces libraries only. The linker comes from the NDK toolchain
-        # (the .cargo/config.toml recipe), matching the metadata min_sdk 24.
-        export PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
-        retry cargo build -p softisp-anw "${EXTRA_FEATURES[@]}" \
-            --config 'target.aarch64-linux-android.linker="aarch64-linux-android24-clang"'
+        # tree, no apk2-only configuration and the default `cc` linker
+        # (Termux's clang, target-native here since the host triple is
+        # aarch64-linux-android), so shared dependency units are reused
+        # instead of being recompiled under apk2's own flags. Do NOT point
+        # the linker at the NDK toolchain: its clang is an x86_64 host
+        # binary and cannot execute on this aarch64 device. apk2 is only
+        # needed to PACKAGE the APK (build-apk.sh); this script produces
+        # libraries only.
+        retry cargo build -p softisp-anw "${EXTRA_FEATURES[@]}"
     fi
 else
     echo "  skipping the core build (--engines-only)"
