@@ -144,15 +144,19 @@ pub(crate) fn raw_to_grayscale_bgra(frame: &RawFrame) -> Vec<u8> {
     );
     let w = frame.width as usize;
     let h = frame.height as usize;
-    let mut bgra = vec![0u8; w * h * 4];
+    let samples = w * h;
+    let mut bgra = vec![0u8; samples * 4];
     let mut min_val = u16::MAX;
     let mut max_val = u16::MIN;
-    for &sample in frame.data.iter() {
+    // Clamp to the frame geometry: the display buffer is exactly `w * h`
+    // pixels, so padded or oversized sample counts must not index past it.
+    // An AHB skip-CPU frame (`data` empty) renders fully black.
+    for &sample in frame.data.iter().take(samples) {
         min_val = min_val.min(sample);
         max_val = max_val.max(sample);
     }
     let range = (max_val.saturating_sub(min_val)).max(1) as u32;
-    for (i, &sample) in frame.data.iter().enumerate() {
+    for (i, &sample) in frame.data.iter().take(samples).enumerate() {
         let normalized = ((sample.saturating_sub(min_val)) as u32 * 255) / range;
         let gray = normalized as u8;
         let idx = i * 4;
@@ -385,5 +389,45 @@ mod raw_stats_tests {
     #[test]
     fn empty_is_handled() {
         assert_eq!(raw_stats(&[]).max, 0);
+    }
+}
+
+#[cfg(test)]
+mod raw_to_grayscale_bgra_tests {
+    use super::raw_to_grayscale_bgra;
+    use crate::camera::RawFrame;
+    use cam_types::mmap_buffer::MmapVec;
+
+    #[test]
+    fn ahb_skip_cpu_frame_renders_black_without_a_host_copy() {
+        // An AHB frame carries no host samples any more (the zero-filled
+        // placeholder is gone): the debug view must render a fully black
+        // frame instead of scanning a ~10 MB mapping that never existed.
+        let frame = RawFrame::ahb_skip_cpu(4, 2, 0, 4 * 2 * 2, None);
+        let bgra = raw_to_grayscale_bgra(&frame);
+        assert_eq!(bgra.len(), 4 * 2 * 4);
+        assert!(bgra.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn padded_sample_counts_are_clamped_to_the_frame_geometry() {
+        // The display buffer is exactly `w * h` pixels. The old AHB
+        // placeholder carried the padded stride length, so iterating it
+        // unclamped indexed past the buffer; only the first `w * h` samples
+        // may be read.
+        let frame = RawFrame {
+            data: MmapVec::from_slice(&[0x0000, 0x8000, 0xFFFF]).unwrap(),
+            width: 2,
+            height: 1,
+            timestamp_ns: 0,
+            ahb_capacity_bytes: 0,
+            ahb: None,
+        };
+        let bgra = raw_to_grayscale_bgra(&frame);
+        assert_eq!(bgra.len(), 2 * 4);
+        // min 0, max 0x8000 over the first two samples: they normalize to
+        // 0 and 255; the third (padded) sample must not appear.
+        assert_eq!(&bgra[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&bgra[4..8], &[255, 255, 255, 255]);
     }
 }

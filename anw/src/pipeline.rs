@@ -97,6 +97,7 @@ impl PipelineConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::raw_stats;
     use crate::camera::RawFrame;
     use cam_types::mmap_buffer::MmapVec;
 
@@ -107,6 +108,7 @@ mod tests {
             width: 2,
             height: 1,
             timestamp_ns: 0,
+            ahb_capacity_bytes: 0,
             ahb: None,
         };
         assert_eq!(frame.data_bytes(), &[0x02, 0x01, 0x00, 0xFF]);
@@ -119,9 +121,35 @@ mod tests {
             width: 0,
             height: 0,
             timestamp_ns: 0,
+            ahb_capacity_bytes: 0,
             ahb: None,
         };
         assert!(frame.data_bytes().is_empty());
+    }
+
+    #[test]
+    fn ahb_skip_cpu_frame_carries_capacity_without_host_copy() {
+        // The skip-CPU frame keeps the binding capacity the worker reports for
+        // the AHB, with no host mapping behind it: `data` stays empty, so the
+        // old ~10 MB zero-filled placeholder mapping is gone.
+        let frame = RawFrame::ahb_skip_cpu(2592, 1940, 42, 2592 * 1940 * 2, None);
+        assert!(frame.data.is_empty());
+        assert!(frame.data_bytes().is_empty());
+        assert_eq!(frame.ahb_capacity_bytes, 2592 * 1940 * 2);
+        assert_eq!(frame.width, 2592);
+        assert_eq!(frame.height, 1940);
+        assert_eq!(frame.timestamp_ns, 42);
+    }
+
+    #[test]
+    fn raw_stats_of_an_ahb_skip_cpu_frame_is_the_no_data_result() {
+        // The worker's per-frame stats scan is O(1) on such a frame and
+        // reports the same no-data result the zero placeholder produced.
+        let frame = RawFrame::ahb_skip_cpu(64, 32, 0, 64 * 32 * 2, None);
+        let stats = raw_stats(&frame.data);
+        assert_eq!(stats.min, 0);
+        assert_eq!(stats.max, 0);
+        assert_eq!(stats.mean, 0.0);
     }
 
     #[test]

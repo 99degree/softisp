@@ -13,7 +13,7 @@ contract (`AHardwareBuffer`) and stay AHB.
 | # | Site | Buffer | Size/frame | Before | After |
 |---|------|--------|-----------|--------|-------|
 | 1 | `anw/src/camera/mod.rs::copy_pixels` | packed RAW16 | 10.1 MB | heap `Vec<u16>` | `MmapVec<u16>` |
-| 2 | `anw/src/camera/mod.rs::next_frame` (AHB skip-cpu placeholder) | zeroed RAW16 | 10.1 MB | heap `Vec<u16>` | `MmapVec<u16>` |
+| 2 | `anw/src/camera/mod.rs::next_frame` (AHB skip-cpu frame) | zeroed RAW16 placeholder | 10.1 MB → 0 | heap `Vec<u16>` | no host mapping at all: `RawFrame.data` stays `MmapVec::empty()`; the binding capacity rides on `RawFrame::ahb_capacity_bytes` (see below) |
 | 3 | `anw/src/proximity.rs::WarpStabilizer::grid` | `[1,H,W,2]` f32 | 40.2 MB | per-frame `Vec<f32>` from `compute_warp_grid` | `MmapVec<f32>` + `EisEngine::write_warp_grid` |
 | 4 | `cam-burn/src/pipeline/exec.rs::frame_tensor` | 2 i32 Bayer planes | 20.1 MB transient (2592x1940) | two `Vec<i32>` + `extend` realloc | `MmapVec<i32>` → `bytes::Bytes::from_owner` → burn `Bytes::from_shared` → `TensorData::from_bytes` |
 | 5 | `cam-burn/src/pipeline/exec.rs::warm_up` | zero RAW frame | 10.1 MB | `vec![0u8; w*h*2]` | `MmapVec<u8>` |
@@ -32,6 +32,32 @@ before dropping the old one, so a failed growth leaves the buffer intact;
 keep zero-copy ownership of the staging bytes. Fresh mappings pay first-touch
 page faults on the staging write — the accepted trade for returning the memory
 to the kernel on drop instead of letting scudo quarantine it.
+
+### AHB skip-cpu frame: no placeholder at all (row 2, resolved)
+
+The AHB skip-cpu path used to allocate a zero-filled `MmapVec<u16>` placeholder
+(~10.4 MB map + first-touch faults + munmap per frame) whose only real jobs
+were carrying `capacity = frame.data.len() * 2` for the MNN `AhbBinding`
+(`worker.rs`) and feeding `raw_stats`, which scanned 10 MB of zeros every AHB
+frame. The placeholder is gone:
+
+- `RawFrame` carries `ahb_capacity_bytes: usize` explicitly (set from the AHB
+  descriptor's padded size on the skip-cpu path, from the packed host copy on
+  the fallback path), and `RawFrame::data` stays `MmapVec::empty()` — zero
+  allocation per AHB frame.
+- `raw_stats(&frame.data)` is O(1) on the empty slice and returns the same
+  no-data result (`min 0 / max 0 / mean 0.0`) the zeros produced after a full
+  scan; the periodic status line is unchanged. Nothing else consumes host raw
+  stats on the AHB path — the 3A controller runs inside the engines on the real
+  pixels.
+- The worker fails a frame that is AHB-backed with no host copy *and* no AHB
+  input path instead of feeding an engine zeros or a stale input slot (only
+  reachable on debug configurations such as `RAW_AHB_SKIP_CPU` with a
+  host-upload engine; the production Burn path always binds the AHB).
+- `dump_raw_frame` skips (with a warning) instead of writing a 10 MB file of
+  zeros, and the `show_raw` grayscale view clamps its iteration to the frame
+  geometry — the placeholder's padded length could once index past the
+  `w*h`-sized display buffer.
 
 ## AHB / GPU buffers — unchanged (kept AHB)
 
@@ -74,12 +100,6 @@ PackedRgb display:
   built or uploaded per frame; an interim host-side cache keyed by
   `(name, gain_h, gain_w, channels, quantized strength)` with a cached device
   tensor (Burn `Tensor` clone is an Arc bump on wgpu) is the fallback.
-- Camera AHB skip-cpu placeholder: it exists only to carry
-  `capacity = frame.data.len() * 2` (`worker.rs:743`) and is read by
-  `raw_stats` (`worker.rs:530`), which scans 10 MB of zeros every AHB frame.
-  Record the AHB byte capacity separately and skip host stats when
-  `ahb.is_some()`. The placeholder is now an anonymous mapping (`camera/mod.rs:670`)
-  but still maps/unmaps ~10.4 MB per AHB frame.
 - `IspFrame.data: Vec<u8>` forces a final heap output Vec on the host path
   (AHB output path already writes straight into the locked AHB). Production
   `PackedRgb` with no mapped output buffer allocates 5.03 MB at

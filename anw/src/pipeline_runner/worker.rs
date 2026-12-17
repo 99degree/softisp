@@ -15,6 +15,7 @@ struct WorkerState<'a> {
     empty_polls: u64,
     capture_errors: u64,
     camera_lock_warned: bool,
+    ahb_no_copy_warned: bool,
     stabilizer: WarpStabilizer,
     reading: SensorReading,
     #[cfg(feature = "burn-wgpu")]
@@ -86,6 +87,16 @@ fn raw_dump_requested() -> bool {
 /// Kept out of the repository: the dump contains captured imagery and is
 /// deleted after the offline analysis (AGENTS.md §6).
 fn dump_raw_frame(frame: &RawFrame) {
+    if frame.data.is_empty() {
+        // An AHB skip-CPU frame carries no host pixels; the old zero-filled
+        // placeholder would have written a ~10 MB file of zeros.
+        log::warn!(
+            "raw dump skipped: AHB frame {}x{} carries no host copy",
+            frame.width,
+            frame.height
+        );
+        return;
+    }
     let path = format!(
         "/sdcard/download/raw_frame_{}x{}.bin",
         frame.width, frame.height
@@ -141,6 +152,7 @@ fn with_synth_input(mut frame: RawFrame, config: &PipelineConfig) -> RawFrame {
     }
     frame.data = data;
     frame.ahb = None;
+    frame.ahb_capacity_bytes = 0;
     frame
 }
 
@@ -361,6 +373,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         empty_polls: 0,
         capture_errors: 0,
         camera_lock_warned: false,
+        ahb_no_copy_warned: false,
         stabilizer: WarpStabilizer::new(),
         reading: SensorReading::default(),
         #[cfg(feature = "burn-wgpu")]
@@ -527,6 +540,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // assigned sequence must reach the presenter: skipping one would stall
         // `PipelineRunner::poll()` forever at that missing sequence.
         let s = seq.fetch_add(1, Ordering::SeqCst);
+        // `raw_stats` is O(1) on the empty `data` of an AHB skip-CPU frame and
+        // returns the same no-data result the zero-filled placeholder used to
+        // produce after a full scan of its ~10 MB of zeros.
         let raw = raw_stats(&frame.data);
         if raw_dump_requested() {
             dump_raw_frame(&frame);
@@ -544,6 +560,49 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         } else {
             frame.ahb.as_ref().map(|ahb| ahb.ptr())
         };
+        // An AHB skip-CPU frame this worker can neither bind (no AHB input
+        // path) nor stage (no host copy) has no pixels at all. Fail the frame
+        // instead of feeding the engine zeros or a stale input slot; the
+        // production Burn path always binds the AHB above, so this only fires
+        // on debug configurations (e.g. RAW_AHB_SKIP_CPU with a host-upload
+        // engine). The raw-grayscale debug view renders its own frame and is
+        // exempt.
+        if frame.ahb.is_some()
+            && frame.data.is_empty()
+            && camera_ahb.is_none()
+            && !show_raw.load(Ordering::Relaxed)
+        {
+            if !state.ahb_no_copy_warned {
+                state.ahb_no_copy_warned = true;
+                log::warn!(
+                    "worker {worker}: AHB frame has no host copy and no AHB input path; \
+                     failing frames until the capture configuration changes"
+                );
+            }
+            let done = Done {
+                seq: s,
+                worker,
+                raw,
+                t_capture_ns: capture_ns,
+                t_stage_ns: 0,
+                t_mnn_prepare_ns: 0,
+                t_mnn_inference_ns: 0,
+                t_mnn_output_ns: 0,
+                error: Some(
+                    "camera AHB frame carries no host copy and this worker cannot bind it".into(),
+                ),
+                data: Vec::new(),
+                presented: false,
+                ahb: None,
+                width: frame.width,
+                height: frame.height,
+                kind: FrameKind::Bgra,
+            };
+            if tx.send(done).is_err() || stop.load(Ordering::Acquire) {
+                break;
+            }
+            continue;
+        }
         // The `u16` samples are already little-endian bytes in memory; expose
         // them without a second widening pass. A camera AHB is bound directly
         // to MNN, so this slice is only the fallback upload source.
@@ -739,8 +798,10 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 } else {
                     // MediaNDK owns the frame AHB; `AhbRef` keeps it alive
                     // through inference. `run_prepared` rebinds when this
-                    // pointer changes.
-                    let capacity = frame.data.len().saturating_mul(2);
+                    // pointer changes. The capacity rides on the frame
+                    // itself: a skip-CPU frame has no host mapping to derive
+                    // it from.
+                    let capacity = frame.ahb_capacity_bytes;
                     params.input_ahb = Some(cam_types::AhbBinding::new(
                         ahb as *mut std::ffi::c_void,
                         capacity,

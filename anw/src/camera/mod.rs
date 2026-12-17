@@ -586,7 +586,8 @@ impl CameraSession {
     /// The returned `RawFrame` carries de-strided `u16` pixels as a valid host
     /// fallback. For a tight RAW16 plane it also carries an acquired reference
     /// to the reader's AHB, which the worker binds directly; the reference
-    /// outlives `AImage_delete`.
+    /// outlives `AImage_delete`. When the CPU path is skipped the frame carries
+    /// no host copy at all — only the AHB reference and its byte capacity.
     pub fn next_frame(&self) -> CamResult<Option<RawFrame>> {
         let mut image: *mut sys::AImage = null_mut();
         // `acquireLatestImage` drops everything but the newest queued frame, so
@@ -661,18 +662,20 @@ impl CameraSession {
                 let padded = (desc.stride as usize).saturating_mul(height as usize);
                 let mut ts = 0i64;
                 let ts_ok = unsafe { sys::AImage_getTimestamp(image, &mut ts) };
-                return Ok(Some(RawFrame {
-                    timestamp_ns: if ts_ok == sys::media_status_t::AMEDIA_OK {
+                // No host copy: the pixels live only in the AHB. The binding
+                // capacity the worker needs is the padded sample count, which
+                // used to ride along as a zero-filled placeholder mapping.
+                return Ok(Some(RawFrame::ahb_skip_cpu(
+                    width as u32,
+                    height as u32,
+                    if ts_ok == sys::media_status_t::AMEDIA_OK {
                         ts.max(0) as u64
                     } else {
                         0
                     },
-                    data: MmapVec::<u16>::zeroed(padded.max(tight))
-                        .map_err(|error| format!("AHB frame placeholder mmap failed: {error}"))?,
-                    width: width as u32,
-                    height: height as u32,
-                    ahb: Some(AhbRef(candidate)),
-                }));
+                    padded.max(tight).saturating_mul(2),
+                    Some(AhbRef(candidate)),
+                )));
             }
         }
 
@@ -698,6 +701,11 @@ impl CameraSession {
         };
 
         copied.map(|mut frame| {
+            if ahb.is_some() {
+                // Same capacity the worker used to derive from the sample
+                // count: the packed host copy's byte size.
+                frame.ahb_capacity_bytes = frame.data.len().saturating_mul(2);
+            }
             frame.ahb = ahb;
             Some(frame)
         })
@@ -822,6 +830,7 @@ impl CameraSession {
             data: out,
             width: w as u32,
             height: h as u32,
+            ahb_capacity_bytes: 0,
             ahb: None,
         })
     }

@@ -17,8 +17,9 @@ impl Drop for ImageGuard {
 }
 /// A tightly packed Bayer frame ready for the ISP.
 pub struct RawFrame {
-    /// At least `width * height` little-endian `u16` samples; AHB zero-copy
-    /// frames include row padding and expose only a zero-filled placeholder.
+    /// At least `width * height` little-endian `u16` samples. AHB skip-CPU
+    /// frames carry no host copy at all — the pixels live only in the AHB and
+    /// `ahb_capacity_bytes` carries the size the binding needs.
     pub data: MmapVec<u16>,
     /// Frame width in pixels.
     pub width: u32,
@@ -26,11 +27,39 @@ pub struct RawFrame {
     pub height: u32,
     /// Capture timestamp in nanoseconds, or 0 when the sensor gave none.
     pub timestamp_ns: u64,
+    /// Byte capacity reported for the frame's AHB binding: the AHB's padded
+    /// size on the skip-CPU path, the packed host copy's size on the fallback
+    /// path; zero when the frame carries no AHB. A skip-CPU frame has no host
+    /// mapping, so this is the only place its size exists.
+    pub ahb_capacity_bytes: usize,
     /// Acquired MediaNDK AHB to bind directly as MNN input. Only set for a
     /// tight RAW16 plane; YUV and padded RAW frames stay on the host path.
     pub(crate) ahb: Option<AhbRef>,
 }
 impl RawFrame {
+    /// An AHB skip-CPU frame: the pixels live only in the acquired AHB, with
+    /// no host copy and no placeholder mapping.
+    ///
+    /// `ahb_capacity_bytes` is the binding capacity the worker reports for the
+    /// AHB; the zero-filled placeholder mapping this replaces used to carry it
+    /// as `data.len() * 2` and cost a ~10 MB mmap plus first-touch faults per
+    /// frame.
+    pub(crate) fn ahb_skip_cpu(
+        width: u32,
+        height: u32,
+        timestamp_ns: u64,
+        ahb_capacity_bytes: usize,
+        ahb: Option<AhbRef>,
+    ) -> Self {
+        Self {
+            data: MmapVec::empty(),
+            width,
+            height,
+            timestamp_ns,
+            ahb_capacity_bytes,
+            ahb,
+        }
+    }
     /// View the samples as the little-endian byte stream MNN expects.
     ///
     /// The pipeline runs only on little-endian Android targets, so the in-memory
