@@ -68,11 +68,16 @@
   models (or assert against another reference), verify the statistics outputs
   and the wgpu backend, measure interpreter overhead, then remove
   `src/generated` and the `onnx-import` path.
-- TODO (tract): the FUSED profile does not plan under tract - the
-  `ToneStatsBlock/frame` `Concat` unifies a rank-0 input with rank-2 ones
-  ("Impossible to unify 0 with 2"). The FUSED tract tests are `#[ignore]`d in
-  `cam-rust/cam-tract/src/engine.rs` with that reason; LITE plans and runs on
-  `Backend::Wgpu` (asserted on the Adreno host).
+- TODO (tract): FUSED now plans under tract (`fused_profile_plans_with_tract`
+  passes): the chain is lowered to primitive opsets, Reduce axes are inputs at
+  opset 18+, and `cam-tract` binds runtime gain maps per frame from the
+  controller's LSC strength (see `docs/isp/20261217-tract-fused-runtime-inputs.md`).
+  `fused_profile_processes_a_frame` is still `#[ignore]`d in
+  `cam-rust/cam-tract/src/engine.rs` - first-frame execution is unverified;
+  LITE plans and runs on `Backend::Wgpu` (asserted on the Adreno host).
+  Leftover opset bug: `CalibrationBlock`'s final `Squeeze` still uses an `axes`
+  attribute (an input since opset 13), so tract squeezes `[1,24,1,1]` to
+  `[24]` instead of `[1,24]`.
 
 ## Status (2026-12-15) — neural tone no longer crushes the Burn frame
 
