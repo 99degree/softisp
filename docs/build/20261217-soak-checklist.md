@@ -14,7 +14,8 @@ the shared locations above.
 ## 1. Startup / registration
 
 - Core loads; `dynamic engine:` lines register the staged libraries
-  (burn, tract, MNN when present). Engine selected: Burn (priority 120).
+  (`burn_wgpu`/`burn_vulkan`/`burn_cpu`, `libcam_tract.so`, MNN when
+  present). Engine selected: Burn (priority 120).
 - No `fell back to the test-only engine` assert fires.
 - `neural CCM [...] is not neutral-preserving; using the controller CCM,
   AWB and tone` appears **exactly once per process** with the committed
@@ -52,12 +53,13 @@ the shared locations above.
 
 ## 3. LSC in-graph (20.1 MB/frame churn removed)
 
-- `burn phases:` telemetry (frames 0–2, then every 10th): **prep** time
-  should drop vs the pre-change baseline (the host-side gain-map build +
-  3 copies + 20 MB upload are gone; a 4-byte strength scalar is bound
-  instead); **forward** roughly constant (the map now computes on-GPU in
-  5 unfused dispatches, ~+1–2 ms estimated). Compare before/after from
-  this batch's first logs; direction matters more than absolute numbers.
+- `burn phases:` telemetry (frames 0–2, then every 10th): the prep-phase
+  time prints under the **`tuned`** label (plus `run upload`) — it should
+  drop vs the pre-change baseline (the host-side gain-map build + 3 copies
+  + 20 MB upload are gone; a 4-byte strength scalar is bound instead);
+  **forward** roughly constant (the map now computes on-GPU in 5 unfused
+  dispatches, ~+1–2 ms estimated). Compare before/after from this batch's
+  first logs; direction matters more than absolute numbers.
 - Corner brightness under LSC strength > 0.001: unchanged vs the host-map
   path within ~1e-6 (formula-equivalence unit test pins the math).
 
@@ -109,8 +111,9 @@ then revert with `echo burn > …` when done.
 
 ## 6. General regression sweep
 
-- `burn stats readback still in flight; skipping this frame` under stride
-  is normal (`SOFTISP_BURN_STATS_STRIDE`).
+- `Burn stats readback still in flight; skipping this frame` under stride
+  is normal (`SOFTISP_BURN_STATS_STRIDE`); it is `log::debug!`, so observe
+  it only with `SOFTISP_VERBOSE`/`softisp-verbose` (default level INFO).
 - Preview smoothness: no new stutter from the 5 unfused LSC dispatches
   (if it regresses, the Option A host-cache fallback is designed and
   documented in `docs/isp/20261217-lsc-ingraph-gain-map-design.md`).
