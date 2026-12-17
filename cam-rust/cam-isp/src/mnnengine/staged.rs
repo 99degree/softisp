@@ -919,21 +919,20 @@ impl MnnEngine {
         let graph_elem = layout.graph_elem;
         let valid_bytes = out_elems * graph_elem;
         let narrow = !(layout.packed_u32 || layout.is_raw_output || layout.packed_display);
-        let data_out = match output_home(meta.output_ahb, meta.zero_copy) {
+        let home = output_home(meta.output_ahb, meta.zero_copy);
+        let data_out = match home {
             // MNN wrote the frame straight into the caller's AHB; the pixels
             // are not in host memory and the presenter reads the handle.
             OutputHome::Ahb => Vec::new(),
-            // The output went to the caller's host-mapped buffer because the
-            // AHB binding was unusable. Copy it out: returning an empty frame
-            // here is what made the CPU-blit presenter show black.
-            OutputHome::CallerBuffer => {
-                let raw = unsafe { std::slice::from_raw_parts(out_ptr as *const u8, valid_bytes) };
-                if narrow {
-                    Self::f32_to_u8(raw)
-                } else {
-                    raw.to_vec()
-                }
-            }
+            // The AHB binding was unusable, so MNN wrote into the caller's
+            // host-mapped buffer. The returned frame references that buffer
+            // through `external_data` (zero_copy implies `output_buffer`,
+            // re-verified above) and `frame.data` stays empty — copying the
+            // bytes into a host Vec was ~5 MB/frame of churn that only the
+            // diagnostics below sampled and then dropped. Sample the buffer
+            // in place instead. The final host-output allocation is the
+            // IspFrame.data item of MMAP_BUFFER_AUDIT.md.
+            OutputHome::CallerBuffer => Vec::new(),
             OutputHome::PoolBuffer if narrow => {
                 let id = meta.buf_id.expect("pool buffer id");
                 let buf = buf_guard.buffer_mut(id);
@@ -947,14 +946,26 @@ impl MnnEngine {
                 let buf = buf_guard.buffer_mut(id);
                 let buf_bytes =
                     unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, valid_bytes) };
+                // The pool buffer is engine scratch the buf_guard returns for
+                // reuse, so the frame must own its bytes: this Vec is the
+                // IspFrame host-output contract (`data: Vec<u8>`). A shared /
+                // mmap-backable frame buffer is the IspFrame.data item of
+                // MMAP_BUFFER_AUDIT.md, not this call site.
                 buf_bytes.to_vec()
             }
+        };
+        // Borrowed view of the finished pixels for the diagnostics below:
+        // the buffer MNN wrote for the Ahb/CallerBuffer homes, the owned
+        // frame bytes for the pool home.
+        let out_probe: &[u8] = match home {
+            OutputHome::PoolBuffer => &data_out[..],
+            _ => unsafe { std::slice::from_raw_parts(out_ptr as *const u8, valid_bytes) },
         };
         let t_output_copy = Instant::now();
 
         OUTPUT_WORDS.report(|| {
-            if !narrow && data_out.len() >= 32 {
-                let words: Vec<i32> = data_out[..32]
+            if !narrow && home != OutputHome::Ahb && out_probe.len() >= 32 {
+                let words: Vec<i32> = out_probe[..32]
                     .as_chunks::<4>()
                     .0
                     .iter()
@@ -964,11 +975,11 @@ impl MnnEngine {
                 let n = interp.read_output_floats(sess, "DisplayBlock/frame", &mut probe);
                 let direct: Vec<i32> = probe.iter().take(8).map(|v| v.to_bits() as i32).collect();
                 info!(
-                    "output words: data_out[0..8]={:?} tensor[0..8]={:?} (read n={:?}, {} words)",
+                    "output words: out[0..8]={:?} tensor[0..8]={:?} (read n={:?}, {} words)",
                     &words[..8],
                     direct,
                     n,
-                    data_out.len() / 4
+                    out_probe.len() / 4
                 );
                 for iname in ["DisplayBlock/pack_pair_w", "DisplayBlock/pack_pair_b"] {
                     if let Some(t) = interp.get_input(sess, iname) {
@@ -1018,16 +1029,16 @@ impl MnnEngine {
                     disp_max
                 );
             }
-        } else if meta.output_ahb && valid_bytes > 0 {
-            // The GPU wrote into the AHB, so the only way to tell a black
-            // result from a lost binding is to sample the mapping we handed
-            // MNN. A silent all-zero AHB presents as an all-black screen.
-            let lane = unsafe { std::slice::from_raw_parts(out_ptr as *const u8, valid_bytes) };
-            let step = (lane.len() / 128).max(1) | 1;
-            if lane.iter().step_by(step).all(|&b| b == 0) {
+        } else if !out_probe.is_empty() {
+            // The GPU wrote into the AHB (or the caller-buffer fallback), so
+            // the only way to tell a black result from a lost binding is to
+            // sample the mapping we handed MNN. A silent all-zero buffer
+            // presents as an all-black screen.
+            let step = (out_probe.len() / 128).max(1) | 1;
+            if out_probe.iter().step_by(step).all(|&b| b == 0) {
                 warn!(
-                    "black AHB output: bytes={valid_bytes} out_elems={out_elems} graph={ow}x{oh} \
-                     map={:p} generation={} needs_resize={}",
+                    "black output: bytes={valid_bytes} home={home:?} out_elems={out_elems} \
+                     graph={ow}x{oh} map={:p} generation={} needs_resize={}",
                     out_ptr,
                     meta.output_generation,
                     meta.w != p.width || meta.h != p.height
