@@ -776,6 +776,42 @@ fn frame_from_output(value: &TValue) -> IspResult<IspFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::MutexGuard;
+
+    use cam_isp::isp_params::IspParams;
+    use cam_types::ToneParams;
+
+    /// Serializes the tests that mutate the process environment: the
+    /// checksum golden forces `SOFTISP_TRACT_CPU=1` for its whole body, and
+    /// `lite_profile_uses_wgpu_when_available` must build against the
+    /// unmodified environment. Every test that touches the variable takes
+    /// this lock first; nobody holds it across a blocking operation.
+    static BACKEND_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Holds [`BACKEND_ENV_LOCK`] and forces the pure-CPU plan
+    /// (`SOFTISP_TRACT_CPU=1`) until it drops — including on panic, and
+    /// before the lock is released, so the wgpu-selection test can never
+    /// observe the forcing.
+    struct CpuPlanGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl CpuPlanGuard {
+        fn new() -> Self {
+            // A panicking test must not poison the lock for the others.
+            let lock = BACKEND_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::env::set_var("SOFTISP_TRACT_CPU", "1");
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for CpuPlanGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("SOFTISP_TRACT_CPU");
+        }
+    }
 
     /// dtype, shape, range and spread of one output tensor.
     fn summarize(value: &TValue) -> String {
@@ -1041,6 +1077,11 @@ mod tests {
     /// wgpu transform, not silently stay on the CPU.
     #[test]
     fn lite_profile_uses_wgpu_when_available() {
+        // The checksum golden mutates SOFTISP_TRACT_CPU under this lock;
+        // this test must observe the environment without it.
+        let _env_lock = BACKEND_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if tract_wgpu::try_wgpu_context().is_err() {
             eprintln!("no wgpu adapter; skipping the wgpu assertion");
             return;
@@ -1060,5 +1101,189 @@ mod tests {
     #[ignore = "FUSED now plans (gain maps bind per frame from the controller), but its first frame has not been run yet: re-enable once a run has confirmed it, and record the next blocker with the run's error text if it fails"]
     fn fused_profile_processes_a_frame() {
         processes_a_frame(PipelineProfile::FUSED);
+    }
+
+    /// Golden checksum of the fixed-input LITE run below. PLACEHOLDER: the
+    /// first verification run fails with `golden mismatch: actual 0x…`; fill
+    /// the constant from that output (the determinism and range guards pass
+    /// without it). P2h step 5 (`docs/architecture/ENGINE_COMMON_ANALYSIS.md`
+    /// §4-§5) migrates tract onto the shared param folding — this constant is
+    /// the safety net that turns any fold-math drift into a failing golden
+    /// instead of a silent output change.
+    const GOLDEN_CHECKSUM: u64 = 0;
+
+    /// The fixed RAW16 frame: diagonal two-value stripes `((x + 2y) % 4 < 2)`.
+    ///
+    /// A pure function of the pixel coordinates — no randomness, no
+    /// timestamps. Exactly half the samples are 1 (every row of 320 columns
+    /// carries 160 ones for either parity of `y`), and every 2x2 CFA quad is
+    /// `[1,1,0,0]` or `[0,0,1,1]`, so all four Bayer planes stay 50% ones and
+    /// the demosaic has real interpolation work on every quad. The values live
+    /// in [0,1] on purpose: the LITE head widens RAW16 to FLOAT without
+    /// normalizing (the `force_input16` chain has no `NormalizeBlock`), and
+    /// the BLC `Clip(0,1)` would collapse any larger counts to a constant.
+    fn golden_raw_frame(width: usize, height: usize) -> Vec<u8> {
+        (0..width * height)
+            .flat_map(|i| {
+                let (x, y) = (i % width, i / width);
+                u16::from((x + 2 * y) % 4 < 2).to_le_bytes()
+            })
+            .collect()
+    }
+
+    /// The fixed parameter set for the golden run: every value explicit, so
+    /// the golden cannot drift when a block default or the controller moves.
+    ///
+    /// What tract actually consumes today (its `overrides()` dialect): BLC,
+    /// the CCM matrix, the Bayer WB gains, and the tone contrast/brightness/
+    /// inverse-gamma. `sensor_max` binds to the white-level aliases only when
+    /// a block declares them — the `force_input16` chain has none — so it is
+    /// inert here but pinned to a realistic value for the step-5 BLC
+    /// normalization. `isp_params` is ignored by tract today (documented
+    /// drift); identity is pinned so the migration that starts honoring it
+    /// cannot shift the golden silently.
+    fn golden_params(buf: &[u8], width: u32, height: u32) -> ProcessParams<'_> {
+        let mut params = ProcessParams::new(width, height, buf);
+        params.sensor_max = 1023.0;
+        params.bayer_pattern = 2;
+        params.target_width = width / 2;
+        params.target_height = height / 2;
+        params.output_format = OutputFormat::PackedRgb;
+        params.blc_values = Some([0.0, 0.0, 0.0, 0.0]);
+        params.bayer_gains = Some([1.0, 1.0, 1.0, 1.0]);
+        // Identity-ish: unit row sums keep the mean stable, the small
+        // cross-terms keep the matrix live (an exact identity would hide a
+        // dropped or transposed binding).
+        params.ccm_matrix = Some([1.1, -0.05, -0.05, -0.05, 1.1, -0.05, -0.05, -0.05, 1.1]);
+        params.tone_params = ToneParams {
+            contrast: 1.2,
+            brightness: 0.05,
+            gamma: 2.2,
+            shadow_lift: 0.0,
+            highlight_roll: 0.0,
+            sharpness: 1.0,
+            saturation: 1.0,
+        };
+        params.analog_gain = 1.0;
+        params.timestamp_ns = 0;
+        params.isp_params = Some(IspParams::identity());
+        params
+    }
+
+    /// FNV-1a (64-bit) over the display bytes: dependency-free, and every
+    /// byte the plan produced feeds the hash.
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// (mean, min, max) over the colour bytes of the packed display: the B,
+    /// G and R of every BGRA word. The alpha byte is the constant 255 the
+    /// pack stage adds after the INT32 cast; it carries no image information.
+    fn color_byte_summary(bytes: &[u8]) -> (f64, u8, u8) {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        let mut min = u8::MAX;
+        let mut max = 0u8;
+        for word in bytes.chunks_exact(4) {
+            for &byte in &word[..3] {
+                sum += u64::from(byte);
+                count += 1;
+                min = min.min(byte);
+                max = max.max(byte);
+            }
+        }
+        assert!(count > 0, "no display bytes to summarize");
+        (sum as f64 / count as f64, min, max)
+    }
+
+    /// The P2h step-5 safety net (`docs/architecture/ENGINE_COMMON_ANALYSIS.md`
+    /// §4-§5): one fixed RAW16 frame through the LITE plan, checksummed. The
+    /// existing LITE test only asserts non-black/non-constant — too weak to
+    /// catch fold-math drift when tract opts into the shared folding — so
+    /// this pins the exact output bytes with FNV-1a plus mean/min/max sanity
+    /// bounds, and guards determinism by processing the same input twice on
+    /// one engine.
+    ///
+    /// Hermetic: the CPU plan is forced (`SOFTISP_TRACT_CPU=1`, serialized by
+    /// [`CpuPlanGuard`]) so the checksum does not depend on a GPU; no device,
+    /// network or timestamp anywhere in the input.
+    #[test]
+    fn lite_profile_fixed_input_matches_the_golden_checksum() {
+        let _cpu = CpuPlanGuard::new();
+
+        let (width, height) = (320u32, 240u32);
+        let (head, blocks) = profile_blocks(PipelineProfile::LITE, width, height);
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        engine.build(head, blocks, None, 21).expect("plan");
+        let backend = engine.runtime.lock().unwrap().as_ref().map(|r| r.backend);
+        assert_eq!(
+            backend,
+            Some(Backend::Cpu),
+            "the golden must run on the forced CPU plan, got {backend:?}"
+        );
+
+        // Determinism guard: one engine, one input, two runs. The controller
+        // and the plan are both stateless between frames on this chain (no
+        // stats feed, no gain maps), so any difference is drift.
+        let buf = golden_raw_frame(width as usize, height as usize);
+        let params = golden_params(&buf, width, height);
+        let first = engine.process(&params).expect("first frame");
+        let second = engine.process(&params).expect("second frame");
+        let checksum = fnv1a_64(&first.data);
+        let second_checksum = fnv1a_64(&second.data);
+        assert_eq!(
+            second_checksum, checksum,
+            "the same engine produced different bytes for the same input"
+        );
+
+        // The CFA/demosaic pair halves both edges: 320x240 in, 160x120 packed
+        // BGRA words out (4 bytes per pixel).
+        assert_eq!(
+            (first.width, first.height),
+            (160, 120),
+            "display geometry drifted"
+        );
+        assert_eq!(first.data.len(), 4 * 160 * 120, "display byte count");
+
+        // Range derivation for the fixed input (density-1/2 stripes, unit-row-
+        // sum CCM, tone clip(1.2x + 0.05)^(1/2.2), exposure 1.0):
+        // - demosaic keeps RGB in [0,1] with spatial mean ~0.5 (convex
+        //   interpolation of a 50%-ones field); the CCM row sums preserve it;
+        // - mean byte ~ (1.2*0.5 + 0.05)^0.4545 * 255 ~ 209, lifted by the
+        //   concave pow and pulled back by the [0,1] clips -> broad [80,250];
+        // - floor: x >= 0 after the CCM clip -> tone input >= brightness 0.05
+        //   -> 0.05^0.4545 ~ 0.256 -> min >= ~65; a dropped brightness or
+        //   gamma binding would sink it below the bound -> [40,200];
+        // - ceiling: x >= (1 - 0.05)/1.2 ~ 0.79 clips to 1 -> byte 255, and
+        //   the stripe field reaches it -> [180,255].
+        let (mean, min, max) = color_byte_summary(&first.data);
+        eprintln!("golden run: checksum {checksum:#018x} mean {mean:.2} min {min} max {max}");
+        assert!(
+            (80.0..=250.0).contains(&mean),
+            "mean display byte {mean:.2} outside the expected band"
+        );
+        assert!(
+            (40..=200).contains(&min),
+            "min display byte {min} outside the expected band"
+        );
+        assert!(
+            (180..=255).contains(&max),
+            "max display byte {max} outside the expected band"
+        );
+        assert!(min < max, "the display collapsed to a constant");
+
+        // Expected to FAIL until GOLDEN_CHECKSUM is filled from the first
+        // verification run's output above.
+        assert_eq!(
+            checksum, GOLDEN_CHECKSUM,
+            "golden mismatch: actual {checksum:#018x} — fill GOLDEN_CHECKSUM \
+             from this run once the guards above pass"
+        );
     }
 }
