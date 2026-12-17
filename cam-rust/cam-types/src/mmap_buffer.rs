@@ -18,16 +18,43 @@ use memmap2::MmapMut;
 const PAGE_SIZE: usize = 4096;
 
 fn map_anon(bytes: usize) -> io::Result<MmapMut> {
-    // `map_anon` requires a non-zero, page-rounded length. Anonymous pages are
-    // zero-filled by the kernel, so no explicit clear is needed.
-    let len = bytes.max(PAGE_SIZE).next_multiple_of(PAGE_SIZE);
-    MmapMut::map_anon(len)
+    // Round up to 4096, the smallest page size of any supported device; the
+    // kernel rounds the mapping up further on larger-page devices. Anonymous
+    // pages are zero-filled by the kernel, so no explicit clear is needed.
+    let len = bytes
+        .max(PAGE_SIZE)
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "MmapVec length overflow"))?;
+    let map = MmapMut::map_anon(len)?;
+    debug_assert!(map.len() >= bytes);
+    Ok(map)
 }
+
+mod sealed {
+    pub trait Sealed: Copy + Send + 'static {}
+
+    macro_rules! impl_sealed {
+        ($($ty:ty),* $(,)?) => {
+            $(impl Sealed for $ty {})*
+        };
+    }
+
+    impl_sealed!(u8, i8, u16, i16, u32, i32, u64, i64, usize, isize, f32, f64);
+}
+
+/// Element type that can be stored in a [`MmapVec`].
+///
+/// Sealed to primitive integer/float types: this guarantees every bit pattern
+/// in the mapping is a valid value of `T` (no references, no `NonZero`) and
+/// that `T`'s alignment never exceeds the mapping's page alignment.
+pub trait Pod: sealed::Sealed {}
+
+impl<T: sealed::Sealed> Pod for T {}
 
 /// A typed slice stored in an anonymous mapping.
 ///
-/// `T` must be a plain-old-data element (integer, float or byte): the mapping
-/// is page-aligned for element access and zero-filled on creation.
+/// `T` must be a [`Pod`] element: the mapping is page-aligned for element
+/// access and zero-filled when created.
 pub struct MmapVec<T> {
     map: Option<MmapMut>,
     len: usize,
@@ -69,13 +96,13 @@ impl<T> MmapVec<T> {
         self.len == 0
     }
 
-    /// Bytes in the backing mapping (page-rounded; 0 when empty).
+    /// Bytes in the backing mapping (0 when there is no mapping).
     pub fn capacity_bytes(&self) -> usize {
         self.map.as_ref().map_or(0, |map| map.len())
     }
 }
 
-impl<T: Copy> MmapVec<T> {
+impl<T: Pod> MmapVec<T> {
     /// Allocate a zero-filled buffer of `len` elements.
     pub fn zeroed(len: usize) -> io::Result<Self> {
         let mut buffer = Self::empty();
@@ -93,9 +120,9 @@ impl<T: Copy> MmapVec<T> {
 
     /// Set the logical length, growing the mapping when it is too small.
     ///
-    /// Contents are preserved while the existing mapping is large enough and
-    /// unspecified after a reallocation or on a reused mapping; a fresh mapping
-    /// is zero-filled.
+    /// Contents are preserved while the existing mapping is large enough; a
+    /// reallocation produces a fresh zero-filled mapping. On error the buffer
+    /// keeps its previous mapping and length.
     pub fn ensure(&mut self, len: usize) -> io::Result<()> {
         let size = std::mem::size_of::<T>();
         if size == 0 {
@@ -108,8 +135,8 @@ impl<T: Copy> MmapVec<T> {
             io::Error::new(io::ErrorKind::InvalidInput, "MmapVec length overflow")
         })?;
         if self.capacity_bytes() < bytes {
-            self.map = None;
-            self.len = 0;
+            // Map the replacement first: a failed allocation leaves the
+            // previous mapping (and its contents) intact.
             let map = map_anon(bytes)?;
             self.map = Some(map);
         }
@@ -146,7 +173,7 @@ impl<T: Copy> MmapVec<T> {
     }
 }
 
-impl<T: Copy> Deref for MmapVec<T> {
+impl<T: Pod> Deref for MmapVec<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
@@ -154,13 +181,13 @@ impl<T: Copy> Deref for MmapVec<T> {
     }
 }
 
-impl<T: Copy> DerefMut for MmapVec<T> {
+impl<T: Pod> DerefMut for MmapVec<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()
     }
 }
 
-impl<T: Copy + Send + 'static> MmapVec<T> {
+impl<T: Pod> MmapVec<T> {
     /// Consume the buffer as shared `Bytes` without copying.
     ///
     /// The mapping stays alive as the byte owner and is unmapped when the last
@@ -173,7 +200,7 @@ impl<T: Copy + Send + 'static> MmapVec<T> {
     }
 }
 
-impl<T: Copy + Send + 'static> AsRef<[u8]> for MmapVec<T> {
+impl<T: Pod> AsRef<[u8]> for MmapVec<T> {
     fn as_ref(&self) -> &[u8] {
         let slice = self.as_slice();
         // SAFETY: plain-old-data elements form a contiguous byte range of

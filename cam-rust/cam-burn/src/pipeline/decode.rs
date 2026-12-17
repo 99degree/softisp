@@ -37,7 +37,7 @@ fn rotate_steps(mode: i32) -> &'static [RotateStep] {
 /// `HFlip` reverses each row, `VFlip` reverses the row order. Keeping the
 /// decomposition identical to the ONNX block is what makes the Burn output
 /// match the MNN path pixel for pixel.
-pub(super) fn rotate_frame<T: Copy>(
+pub(super) fn rotate_frame<T: Pod>(
     values: &[T],
     height: usize,
     width: usize,

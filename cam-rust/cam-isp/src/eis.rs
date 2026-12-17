@@ -350,6 +350,15 @@ mod tests {
     }
 
     #[test]
+    fn test_write_warp_grid_matches_compute() {
+        let comp = [0.75, -0.5, 2.0];
+        let expected = EisEngine::compute_warp_grid(7, 5, &comp);
+        let mut written = vec![0.0f32; expected.len()];
+        EisEngine::write_warp_grid(7, 5, &comp, &mut written);
+        assert_eq!(written, expected);
+    }
+
+    #[test]
     fn test_eis_reset() {
         let mut eis = EisEngine::new();
         eis.push_sample(GyroSample {

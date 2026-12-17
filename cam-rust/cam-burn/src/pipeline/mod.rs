@@ -27,7 +27,7 @@ use cam_isp::tensor_names::{
     ISP_WHITE_LEVEL_ALIASES, TONE_BRIGHTNESS_ALIASES, TONE_CONTRAST_ALIASES, TONE_EXPOSURE_ALIASES,
     TONE_INV_GAMMA_ALIASES,
 };
-use cam_types::mmap_buffer::MmapVec;
+use cam_types::mmap_buffer::{MmapVec, Pod};
 
 // burn-onnx emits one positional argument per ONNX input. The generated code is
 // machine-written, so its arity is outside the project's normal style rules.
@@ -537,6 +537,28 @@ mod tests {
         assert!(floats.is_none());
         assert_eq!(written, None);
         assert_eq!(bytes, vec![63, 127, 255, 255]);
+    }
+
+    #[test]
+    fn packed_rgb_rotation_permutes_pixels() {
+        let device = ndarray();
+        // k/256 is exact in f32 and floor(k * 255 / 256) = k - 1, so every
+        // channel byte of the 2x3 image is distinct and no pixel saturates.
+        let values: Vec<f32> = (1..=3 * 2 * 3).map(|k| k as f32 / 256.0).collect();
+        let tensor = Tensor::from_data(TensorData::new(values, [1, 3, 2, 3]), &device);
+        let (plain, ..) =
+            decode_rgb(tensor.clone(), OutputFormat::PackedRgb, None, false, None).unwrap();
+        let (rotated, _, width, height, _) =
+            decode_rgb(tensor, OutputFormat::PackedRgb, Some(1), false, None).unwrap();
+        assert_eq!((width, height), (2, 3));
+        // Mode 1 is transpose + HFlip: out[y][x] = in[1 - x][y].
+        let mut expected = Vec::with_capacity(6 * 4);
+        for y in 0..3 {
+            for x in 0..2 {
+                expected.extend_from_slice(&plain[((1 - x) * 3 + y) * 4..][..4]);
+            }
+        }
+        assert_eq!(rotated, expected);
     }
 
     #[test]

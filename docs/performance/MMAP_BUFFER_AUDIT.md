@@ -21,10 +21,17 @@ contract (`AHardwareBuffer`) and stay AHB.
 | 7 | `cam-burn/src/pipeline/decode.rs::decode_rgb` (no-rotation branches) | readback copy | 5-15 MB at preview sizes (up to 24.9 MB at 1080p f32) | `values.to_vec()` | borrows the readback slice (no copy) |
 | 8 | `anw/src/pipeline_runner/worker.rs::with_synth_input` | synthetic RAW16 | 10.1 MB (debug path) | heap `Vec<u16>` | `MmapVec<u16>` |
 
-`MmapVec<T>` is a typed anonymous `mmap` buffer (page-aligned, zero-filled,
-page-rounded). `ensure()` reuses an existing mapping when it is large enough,
-and `into_bytes()` hands the mapping to `bytes::Bytes` without copying so Burn
-can keep zero-copy ownership of the staging bytes.
+`MmapVec<T>` is a typed anonymous `mmap` buffer: page-aligned, zero-filled on
+creation, length rounded up to a multiple of 4096 (the kernel rounds up
+further on larger-page devices). The element type is sealed to primitive
+integers/floats (`cam_types::mmap_buffer::Pod`) so every bit pattern in the
+mapping is valid and alignment never exceeds the page alignment. `ensure()`
+reuses an existing mapping when it is large enough and maps the replacement
+before dropping the old one, so a failed growth leaves the buffer intact;
+`into_bytes()` hands the mapping to `bytes::Bytes` without copying so Burn can
+keep zero-copy ownership of the staging bytes. Fresh mappings pay first-touch
+page faults on the staging write — the accepted trade for returning the memory
+to the kernel on drop instead of letting scudo quarantine it.
 
 ## AHB / GPU buffers — unchanged (kept AHB)
 
@@ -50,15 +57,23 @@ Ordered roughly by per-frame memory impact at 2592x1940 RAW16 / 1296x970
 PackedRgb display:
 
 - **Per-frame LSC/vignetting gain map (largest remaining Burn churn):**
-  `cam-burn/src/pipeline/runtime.rs:277-289` rebuilds the
+  `cam-rust/cam-burn/src/pipeline/runtime.rs:277-289` rebuilds the
   `[1,4,970,1296]` f32 map (20.1 MB) on every frame via `vec![1.0; ...]` or
-  `VignettingBlock::gain_map_channels(...)`. `spec.rs:132` then copies it into
-  the per-frame `Inputs` clone (`values.to_vec()`), and the forward path copies
-  it again: `runtime.rs:27` (`f32`/`TensorData` clone) for generated models or
+  `VignettingBlock::gain_map_channels(...)` (only HEAVY/FUSED declare the map;
+  LITE/MED never bind it). `spec.rs:132` then copies it into the per-frame
+  `Inputs` clone (`values.to_vec()`), and the forward path copies it again:
+  `runtime.rs:27` (`f32`/`TensorData` clone) for generated models or
   `runtime_graph.rs:353` (`spec_data` clone, re-uploaded every frame by
-  `RuntimeSession::run`) on the default runtime-graph path. Cache the map by
-  `(width, height, lsc_strength, channels)` and upload/own it once per session;
-  on resize/strength change rebuild only then.
+  `RuntimeSession::run`) on the default runtime-graph path. The persistent
+  `self.inputs.clone()` (`exec.rs:193`) is *not* an extra copy — the
+  canonical spec holds a 16 KB 32x32 zero default (`canonical_blocks` is built
+  at 64x64; the device chain only reaches the lowered IR shapes).
+  Target design (per direction): generate the map **inside the graph** from
+  lens-character metadata (per-frame scalar `lsc_strength`; falloff/center
+  baked as constants) over constant coordinate grids, so no 20 MB tensor is
+  built or uploaded per frame; an interim host-side cache keyed by
+  `(name, gain_h, gain_w, channels, quantized strength)` with a cached device
+  tensor (Burn `Tensor` clone is an Arc bump on wgpu) is the fallback.
 - Camera AHB skip-cpu placeholder: it exists only to carry
   `capacity = frame.data.len() * 2` (`worker.rs:743`) and is read by
   `raw_stats` (`worker.rs:530`), which scans 10 MB of zeros every AHB frame.
