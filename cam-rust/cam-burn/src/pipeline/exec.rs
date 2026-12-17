@@ -191,7 +191,13 @@ impl BurnPipeline {
         let prep_started = Instant::now();
         let context = self.context(params, isp_params, controller)?;
         let mut inputs = self.inputs.clone();
-        apply_runtime_inputs(&mut inputs, &context);
+        // The runtime graph consumes the in-graph LSC strength scalar; the
+        // generated models consume the host-built gain map instead.
+        #[cfg(feature = "burn-runtime-graph")]
+        let runtime_graph = matches!(self.model, PipelineModel::Runtime(_));
+        #[cfg(not(feature = "burn-runtime-graph"))]
+        let runtime_graph = false;
+        apply_runtime_inputs(&mut inputs, &context, runtime_graph);
 
         let frame = self.frame_tensor(params)?;
         self.last_prep_ns

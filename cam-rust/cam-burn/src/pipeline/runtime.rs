@@ -88,7 +88,11 @@ pub(super) struct OutputTensors {
     pub(super) tone: Option<Tensor<1>>,
     pub(super) histogram: Option<Tensor<1>>,
 }
-pub(super) fn apply_runtime_inputs(inputs: &mut Inputs, context: &RuntimeContext) {
+pub(super) fn apply_runtime_inputs(
+    inputs: &mut Inputs,
+    context: &RuntimeContext,
+    runtime_graph: bool,
+) {
     let pattern = context.bayer_pattern.clamp(0, 3) as usize;
     let demo: &[f32; 12] = match pattern {
         1 => &DEMO_GRBG,
@@ -265,27 +269,44 @@ pub(super) fn apply_runtime_inputs(inputs: &mut Inputs, context: &RuntimeContext
     );
     inputs.set_f32("FcsBlock/bias", &[tone.brightness; 3]);
 
-    for (name, channels, scale) in [
-        ("vignetting_lsc/gain_map", 4i64, 2i64),
-        ("vignetting/gain_map", 3i64, 2i64),
-    ] {
-        if !inputs.has(name) {
-            continue;
+    // The runtime graph computes the LSC gain map in-graph from this 4-byte
+    // scalar (vignetting Primitive form); the generated models keep consuming
+    // the host-built map below. The <= 0.001 threshold keeps strength 0 a
+    // bit-exact identity frame.
+    for name in ["vignetting_lsc/strength", "vignetting/strength"] {
+        if inputs.has(name) {
+            let strength = if context.lsc_strength <= 0.001 {
+                0.0
+            } else {
+                context.lsc_strength
+            };
+            inputs.set_f32(name, &[strength]);
         }
-        let gain_height = (context.height() / scale).max(1);
-        let gain_width = (context.width() / scale).max(1);
-        let gain = if context.lsc_strength <= 0.001 {
-            vec![1.0f32; gain_height as usize * gain_width as usize * channels as usize]
-        } else {
-            VignettingBlock::gain_map_channels(
-                gain_height as u32,
-                gain_width as u32,
-                context.lsc_strength,
-                2.0,
-                channels as u32,
-            )
-        };
-        inputs.set_f32_shaped(name, &gain, &[1, channels, gain_height, gain_width]);
+    }
+
+    if !runtime_graph {
+        for (name, channels, scale) in [
+            ("vignetting_lsc/gain_map", 4i64, 2i64),
+            ("vignetting/gain_map", 3i64, 2i64),
+        ] {
+            if !inputs.has(name) {
+                continue;
+            }
+            let gain_height = (context.height() / scale).max(1);
+            let gain_width = (context.width() / scale).max(1);
+            let gain = if context.lsc_strength <= 0.001 {
+                vec![1.0f32; gain_height as usize * gain_width as usize * channels as usize]
+            } else {
+                VignettingBlock::gain_map_channels(
+                    gain_height as u32,
+                    gain_width as u32,
+                    context.lsc_strength,
+                    2.0,
+                    channels as u32,
+                )
+            };
+            inputs.set_f32_shaped(name, &gain, &[1, channels, gain_height, gain_width]);
+        }
     }
 }
 impl RuntimeContext {

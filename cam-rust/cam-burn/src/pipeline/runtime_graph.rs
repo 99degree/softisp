@@ -1061,7 +1061,9 @@ mod tests {
             .context(&params, &IspParams::identity(), &controller)
             .expect("context");
         let mut inputs = pipeline.inputs.clone();
-        apply_runtime_inputs(&mut inputs, &context);
+        // false: the comparison also runs the generated model, which consumes
+        // the host-bound gain map; the runtime session reads the same specs.
+        apply_runtime_inputs(&mut inputs, &context, false);
 
         let mut composed_blocks = canonical_blocks(kind);
         let composed_head = composed_blocks.remove(0);
