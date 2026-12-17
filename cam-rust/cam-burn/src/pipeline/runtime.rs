@@ -3,6 +3,7 @@
 //! `pipeline/mod.rs`.
 
 use super::*;
+use cam_engine_common::folding;
 
 pub(super) struct RuntimeInputs<'a> {
     pub(super) inputs: &'a Inputs,
@@ -94,12 +95,10 @@ pub(super) fn apply_runtime_inputs(
     runtime_graph: bool,
 ) {
     let pattern = context.bayer_pattern.clamp(0, 3) as usize;
-    let demo: &[f32; 12] = match pattern {
-        1 => &DEMO_GRBG,
-        2 => &DEMO_GBRG,
-        3 => &DEMO_BGGR,
-        _ => &DEMO_RGGB,
-    };
+    // Shared with MNN (`folding::demo_table`); the clamped pattern is already
+    // in 0..=3, so the two-bit mask is a no-op and the selection is
+    // bit-identical to the old local match.
+    let demo = folding::demo_table(pattern as i32);
     let wb_folded = !inputs.has("BAYERWBBLOCK/BAYER_GAINS");
     let fused_ccm = inputs.has("DEMOSAICCCMBLOCK/W");
     let primitive_demosaic = inputs.has("DemosaicBlock/w");
@@ -120,64 +119,41 @@ pub(super) fn apply_runtime_inputs(
         inputs.set_f32(name, &context.bayer);
     }
     if fused_ccm {
-        let mut fused = [0.0f32; 12];
-        for i in 0..3 {
-            for j in 0..4 {
-                let mut value = 0.0f32;
-                for k in 0..3 {
-                    value += context.ccm[i * 3 + k] * demo[k * 4 + j];
-                }
-                if wb_folded {
-                    value *= context.bayer[j];
-                }
-                fused[i * 4 + j] = if tone_stage {
-                    value
-                } else {
-                    value * tone.contrast
-                };
-            }
-        }
+        // Shared with MNN (`folding::fused_demosaic_ccm`, moved verbatim);
+        // `tone_stage` must stay a parameter — folding tone unconditionally
+        // would apply it twice on chains where ToneBlock reads its own
+        // contrast further down.
+        let (fused, bias) = folding::fused_demosaic_ccm(
+            &context.ccm,
+            &demo,
+            &context.bayer,
+            tone.contrast,
+            tone.brightness,
+            wb_folded,
+            tone_stage,
+        );
         for name in DEMOSAIC_CCM_W_ALIASES {
             inputs.set_f32(name, &fused);
         }
-        let bias = if tone_stage {
-            [0.0f32; 3]
-        } else {
-            [tone.brightness; 3]
-        };
         for name in DEMOSAIC_CCM_B_ALIASES {
             inputs.set_f32(name, &bias);
         }
     }
 
-    let mut demo_wb = *demo;
-    if wb_folded && !fused_ccm {
-        for k in 0..3 {
-            for j in 0..4 {
-                demo_wb[k * 4 + j] *= context.bayer[j];
-            }
-        }
-    }
+    // Shared with MNN (`folding::demosaic_wb_fold`, moved verbatim); `apply`
+    // is the resolved sink condition.
+    let demo_wb = folding::demosaic_wb_fold(&demo, &context.bayer, wb_folded && !fused_ccm);
     inputs.set_f32("DemosaicBlock/w", &demo_wb);
     inputs.set_f32("DemosaicBlock/b", &[0.0f32; 3]);
 
-    let mut ccm_matrix = context.ccm;
-    if wb_folded && !fused_ccm && !primitive_demosaic {
-        for i in 0..3 {
-            for k in 0..3 {
-                let mut weighted = 0.0f32;
-                let mut total = 0.0f32;
-                for j in 0..4 {
-                    let weight = demo[k * 4 + j];
-                    weighted += weight * context.bayer[j];
-                    total += weight;
-                }
-                if total > 0.0 {
-                    ccm_matrix[i * 3 + k] *= weighted / total;
-                }
-            }
-        }
-    }
+    // Shared with MNN (`folding::ccm_wb_fold`, moved verbatim); last-resort
+    // fold, only when neither demosaic sink exists.
+    let ccm_matrix = folding::ccm_wb_fold(
+        &context.ccm,
+        &demo,
+        &context.bayer,
+        wb_folded && !fused_ccm && !primitive_demosaic,
+    );
     for name in ccm_matrix_aliases("ccm") {
         inputs.set_f32(&name, &ccm_matrix);
     }
@@ -215,39 +191,37 @@ pub(super) fn apply_runtime_inputs(
         // BLC, so the sensor-count offsets must be normalized by the same
         // white level. Subtracting raw counts from a [0,1] tensor clamps the
         // whole frame to zero (or, through a non-neutral CCM, to magenta).
-        let scale = if context.sensor_max > 0.0 {
-            1.0 / context.sensor_max
-        } else {
-            0.0
-        };
-        let normalized = blc.map(|value| value * scale);
+        // Shared (`folding::blc_normalized`, moved verbatim — Burn semantics;
+        // MNN keeps raw BLC for its fused heads).
+        let normalized = folding::blc_normalized(&blc, context.sensor_max);
         for name in BLC_VALS_ALIASES {
             inputs.set_f32(name, &normalized);
         }
     }
 
-    let inv_gamma = if tone.gamma > 0.0 {
-        1.0 / tone.gamma
-    } else {
-        1.0
-    };
+    // Shared with MNN (`folding::tone_scalar_set`): inv_gamma/contrast/
+    // brightness identical; exposure and the clip pair follow Burn's
+    // semantics (the floored gain to every alias, clip 1.0) — MNN keeps its
+    // own variants at its call site.
+    let scalars =
+        folding::tone_scalar_set(tone.gamma, tone.contrast, tone.brightness, context.exposure);
     for name in TONE_INV_GAMMA_ALIASES {
-        inputs.set_f32(name, &[inv_gamma]);
+        inputs.set_f32(name, &[scalars.inv_gamma]);
     }
     for name in TONE_CONTRAST_ALIASES {
-        inputs.set_f32(name, &[tone.contrast]);
+        inputs.set_f32(name, &[scalars.contrast]);
     }
     for name in TONE_BRIGHTNESS_ALIASES {
-        inputs.set_f32(name, &[tone.brightness]);
+        inputs.set_f32(name, &[scalars.brightness]);
     }
     for name in TONE_EXPOSURE_ALIASES {
-        inputs.set_f32(name, &[context.exposure.max(0.05)]);
+        inputs.set_f32(name, &[scalars.exposure]);
     }
     for name in CLIP_ZERO_ALIASES {
-        inputs.set_f32(name, &[0.0]);
+        inputs.set_f32(name, &[scalars.clip_zero]);
     }
     for name in CLIP_ONE_ALIASES {
-        inputs.set_f32(name, &[1.0]);
+        inputs.set_f32(name, &[scalars.clip_one]);
     }
     for namespace in [
         "BayerWbBlock",
@@ -259,8 +233,10 @@ pub(super) fn apply_runtime_inputs(
         inputs.set_f32(&format!("{namespace}/one"), &[1.0]);
     }
 
-    let sat = context.isp_saturation.clamp(0.0, 2.0);
-    inputs.set_f32("saturation/scale", &[sat; 3]);
+    inputs.set_f32(
+        "saturation/scale",
+        &folding::saturation_scale(context.isp_saturation),
+    );
     inputs.set_f32("Sharpen/strength", &[context.isp_sharpen]);
     inputs.set_f32("LdciBlock/strength", &[context.ldci_strength]);
     inputs.set_f32(

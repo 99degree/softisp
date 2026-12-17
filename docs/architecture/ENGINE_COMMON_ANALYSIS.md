@@ -174,6 +174,28 @@ would be a behavior change, not a move. **3b — channel-means decode (row
 7): deferred** — the `staged.rs` channel-means/zone decode unification is
 owned by a sibling branch right now; a shared decoder landing here would
 collide with it.
+**Step 5 status (2026-12-17, split into (a)-(d)):** **(a)-(c) implemented,
+verification pending** (branch `agent-folding`, base `acfb4a29`). (a) adds
+`cam_engine_common::folding` — the MNN `tensors/*` expressions moved
+verbatim, not re-derived (`demo_table`, `fused_demosaic_ccm`,
+`demosaic_wb_fold`, `ccm_wb_fold`, `blc_normalized`, `tone_scalar_set` →
+`ToneScalars`, `saturation_scale`) with hermetic tests pinning the agreed
+outputs; tone inputs are resolved scalars because the engines hold
+different `ToneParams` types and the crate may only depend on cam-types.
+The API pins Burn's semantics for the three kept divergences (BLC
+normalized, clip 1.0, exposure gain-to-all-aliases) and the doc comments
+say which engine keeps which variant. (b) delegates the MNN
+`set_extra_inputs` writers (`tensors/{mod,ccm,bayer,tone,defaults,clip}.rs`;
+alias detection, raw BLC, the `input_scale` clip and the 1.0-canonical
+exposure split stay engine-side, commented; `staged.rs` untouched —
+sibling branch). (c) delegates Burn's `apply_runtime_inputs` (BLC via
+`blc_normalized`; Inputs plumbing, RgbDownscale sizes, EeBlock, LSC and
+`RuntimeContext` unchanged; the now-dead `DEMO_*` constants leave
+`pipeline/mod.rs`). The pending gates are the Burn LITE/MED 1e-3 parity
+(`runtime_graph_matches_the_generated_models`),
+`channel_order_survives_the_fused_chain`, the normalized-BLC test, and
+cam-isp rectifier tests (the MNN fused-CCM probe depends on the verbatim
+move). (d) tract opt-in + golden re-fill waits for `agent-tract-lsc`.
 
 Do NOT touch: AHB/GPU buffer contracts, `ExternalBuffer` semantics, MNN
 session pool / fp16 pool-capping, `model_source` memfd lifecycle,

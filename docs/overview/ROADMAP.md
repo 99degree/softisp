@@ -1438,7 +1438,7 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   a user-side check (the assistant does not install or share the APK). Full
   plan: `docs/ipa/ANW_SPLIT_PLAN.md`.
 
-### P2h — Common engine logic crate (phase 1 done; steps 0–2 in flight)
+### P2h — Common engine logic crate (phase 1 done; step 5 in flight)
 
 - **User direction 2026-12-17:** analyse all cam engines and create a new
   workspace crate for common logic to enable reuse. §4 bans new crates
@@ -1478,6 +1478,15 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
     (`3a0f1fe4`) — the live drift fix.
   - Step 6 (zone honest decode) prerequisite landed: Burn honest decode +
     feed re-addition (`e8186454`), review LAND.
+  - Step 5 (param folding): branch `agent-folding` — (a) shared
+    `cam_engine_common::folding` (MNN `tensors/*` expressions moved
+    verbatim; Burn semantics pinned for BLC/clip/exposure, MNN's raw BLC /
+    `input_scale` clip / 1.0-canonical exposure kept at their call sites),
+    (b) MNN `tensors/*` delegation, (c) Burn `apply_runtime_inputs`
+    delegation — **implemented, verification pending** (gates: Burn LITE/MED
+    1e-3 parity + `channel_order_survives_the_fused_chain` + normalized-BLC;
+    cam-isp rectifier; the MNN fused-CCM probe depends on the verbatim
+    move). (d) tract opt-in + golden re-fill waits for `agent-tract-lsc`.
 - Fixed per-engine today (motivation recap): stats-tap metadata lies
   (`00e3a641`/`a38540b7`), zone AWB guard (`93a53ebe`), histogram
   normalization (`5a64a552`), neural tone parametric guard (`5df53ff8`),
