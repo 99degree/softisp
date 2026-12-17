@@ -13,11 +13,16 @@
 //! one-workspace build guarantees and a version handshake would have to
 //! enforce across independent builds.
 
+#[cfg(feature = "burn-dynamic")]
 use std::ffi::{c_char, c_void, CStr, CString};
+#[cfg(feature = "burn-dynamic")]
 use std::path::Path;
+#[cfg(feature = "burn-dynamic")]
 use std::sync::OnceLock;
 
+#[cfg(feature = "burn-dynamic")]
 use cam_isp::engine::{register_engine, EngineFactory as HostFactory, IspEngine};
+#[cfg(feature = "burn-dynamic")]
 use cam_types::dynamic::{EngineBox, EngineFactory, EngineHost, RegisterEngines};
 
 /// Engine libraries loaded at startup, each with the registration entry point
@@ -27,6 +32,7 @@ use cam_types::dynamic::{EngineBox, EngineFactory, EngineHost, RegisterEngines};
 /// directory, the same treatment the core itself gets: `libsoftisp.so` is
 /// staged by the shim, and so are these libraries. Loading by name finds the
 /// preloaded copies.
+#[cfg(feature = "burn-dynamic")]
 const ENGINE_LIBRARIES: &[(&str, &str)] = &[
     ("libcam_burn.so", "softisp_burn_register"),
     ("libcam_tract.so", "softisp_tract_register"),
@@ -39,6 +45,7 @@ const ENGINE_LIBRARIES: &[(&str, &str)] = &[
 ///
 /// Kept mapped for the process lifetime: the trait objects it created point
 /// into its code, so it is never `dlclose`d.
+#[cfg(feature = "burn-dynamic")]
 struct Library {
     /// The `dlopen` handle. Never read: holding it is the point, it keeps the
     /// library mapped for the process lifetime.
@@ -48,12 +55,16 @@ struct Library {
 
 // SAFETY: `dlopen` handles are process-wide and safe to use from any thread;
 // these are only ever stored, never closed.
+#[cfg(feature = "burn-dynamic")]
 unsafe impl Send for Library {}
+#[cfg(feature = "burn-dynamic")]
 unsafe impl Sync for Library {}
 
+#[cfg(feature = "burn-dynamic")]
 static LOADED: OnceLock<Vec<Library>> = OnceLock::new();
 
 /// `dlopen` a library by name.
+#[cfg(feature = "burn-dynamic")]
 fn dlopen_path(path: &Path) -> Result<*mut c_void, String> {
     let cpath = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| "engine library path contains a NUL".to_string())?;
@@ -73,6 +84,7 @@ fn dlopen_path(path: &Path) -> Result<*mut c_void, String> {
 }
 
 /// Host callback the engine libraries use to publish their factories.
+#[cfg(feature = "burn-dynamic")]
 unsafe extern "C" fn host_register(name: *const c_char, priority: i32, factory: EngineFactory) {
     if name.is_null() {
         return;
@@ -107,6 +119,7 @@ unsafe extern "C" fn host_register(name: *const c_char, priority: i32, factory: 
 /// Each shared object links its own copy of the `log` facade, so the library
 /// cannot see the logger installed here; it sends records back through this
 /// callback instead.
+#[cfg(feature = "burn-dynamic")]
 unsafe extern "C" fn host_log(level: i32, target: *const c_char, message: *const c_char) {
     let target = if target.is_null() {
         "engine".to_string()
@@ -133,6 +146,7 @@ unsafe extern "C" fn host_log(level: i32, target: *const c_char, message: *const
 }
 
 /// Open one library and let it register its engines.
+#[cfg(feature = "burn-dynamic")]
 fn load(name: &str, entry: &str) -> Result<*mut c_void, String> {
     let handle = dlopen_path(Path::new(name))?;
     let entry =
@@ -162,17 +176,23 @@ fn load(name: &str, entry: &str) -> Result<*mut c_void, String> {
 ///
 /// Missing or unusable libraries leave the registry as it was: the call is a
 /// no-op after the first run, and a warning per library otherwise.
+///
+/// A no-op without `burn-dynamic`: the static-link build registers its
+/// engines at compile time, so there is nothing staged to load.
 pub(crate) fn register() {
-    LOADED.get_or_init(|| {
-        let mut loaded = Vec::new();
-        for (name, entry) in ENGINE_LIBRARIES {
-            match load(name, entry) {
-                Ok(handle) => loaded.push(Library { handle }),
-                Err(error) => log::warn!("no engine library {name} ({error})"),
+    #[cfg(feature = "burn-dynamic")]
+    {
+        LOADED.get_or_init(|| {
+            let mut loaded = Vec::new();
+            for (name, entry) in ENGINE_LIBRARIES {
+                match load(name, entry) {
+                    Ok(handle) => loaded.push(Library { handle }),
+                    Err(error) => log::warn!("no engine library {name} ({error})"),
+                }
             }
-        }
-        loaded
-    });
+            loaded
+        });
+    }
 }
 
 /// Engines that exist for backend tests only: the direct Vulkan engine and the
