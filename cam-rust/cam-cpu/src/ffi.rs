@@ -12,24 +12,14 @@
 
 use cam_isp::cpu::CpuEngine;
 use cam_isp::engine::IspEngine;
-use cam_types::dynamic::{EngineBox, EngineHost};
+use cam_types::dynamic::{engine_box, EngineBox, EngineHost};
 
 /// Matches `cam_isp::cpu::register_cpu_engine`; the registry replaces the
 /// linked factory with this one when the library registers later.
 const CPU_PRIORITY: i32 = 70;
 
-/// Turn a trait object into the raw parts the host rebuilds it from.
-fn engine_box(engine: Box<dyn IspEngine>) -> EngineBox {
-    let raw = Box::into_raw(engine);
-    // A trait object is a (data, vtable) pair. The host reassembles the same
-    // pair with `Box::from_raw`, so both halves must travel verbatim.
-    let [data, vtable] =
-        unsafe { std::mem::transmute::<*mut dyn IspEngine, [*mut core::ffi::c_void; 2]>(raw) };
-    EngineBox { data, vtable }
-}
-
 unsafe extern "C" fn create_cpu() -> EngineBox {
-    engine_box(Box::new(CpuEngine::new()))
+    unsafe { engine_box::<dyn IspEngine>(Box::new(CpuEngine::new())) }
 }
 
 /// Register this library's engine with the host registry.

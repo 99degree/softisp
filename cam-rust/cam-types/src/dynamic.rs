@@ -20,6 +20,31 @@ pub struct EngineBox {
     pub vtable: *mut c_void,
 }
 
+/// Splits a boxed trait object into the raw parts the host rebuilds it from.
+///
+/// The engine lives in the shared object, so the host rebuilds the trait
+/// object from its data and vtable pointers instead of naming the type (see
+/// [`EngineBox`]). A trait object is a (data, vtable) pair; both halves must
+/// travel verbatim, and the host reassembles them with `Box::from_raw`.
+///
+/// The split is spelled with [`std::mem::transmute_copy`] rather than
+/// [`std::mem::transmute`] because `transmute` cannot prove that `*mut T` is
+/// two words wide for a generic `T: ?Sized` (E0512, "dependently-sized
+/// types"); for the unsized trait objects this is used with, the two forms
+/// move the same bits.
+///
+/// # Safety
+///
+/// `T` must be an unsized trait object (e.g. `dyn IspEngine`) — passing a
+/// `Box` of a sized type reads past the pointer. The halves are only valid
+/// when reassembled by a host built by the same compiler from the same
+/// sources (see [`EngineBox`]).
+pub unsafe fn engine_box<T: ?Sized>(engine: Box<T>) -> EngineBox {
+    let raw = Box::into_raw(engine);
+    let [data, vtable] = unsafe { std::mem::transmute_copy::<*mut T, [*mut c_void; 2]>(&raw) };
+    EngineBox { data, vtable }
+}
+
 /// Creates one engine instance. Called once per registered name.
 pub type EngineFactory = unsafe extern "C" fn() -> EngineBox;
 
@@ -98,3 +123,36 @@ impl log::Log for HostLogger {
 ///
 /// Returns 0 on success, negative on a bad host table.
 pub type RegisterEngines = unsafe extern "C" fn(host: *const EngineHost) -> i32;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    trait DynThing {
+        fn name(&self) -> &str;
+    }
+
+    struct Thing;
+
+    impl DynThing for Thing {
+        fn name(&self) -> &str {
+            "thing"
+        }
+    }
+
+    /// The split must be the exact inverse of the host's reassembly
+    /// (`anw/src/engine_loader.rs`): the two words travel as (data, vtable)
+    /// and rebuild the same trait object.
+    #[test]
+    fn engine_box_round_trips_through_the_halves() {
+        let half = unsafe { engine_box::<dyn DynThing>(Box::new(Thing)) };
+        assert!(!half.data.is_null());
+        assert!(!half.vtable.is_null());
+        // SAFETY: the halves came from `Box::into_raw` on a `dyn DynThing`
+        // box above, so they reassemble into the same trait object.
+        unsafe {
+            let raw: *mut dyn DynThing = std::mem::transmute([half.data, half.vtable]);
+            assert_eq!(Box::from_raw(raw).name(), "thing");
+        }
+    }
+}

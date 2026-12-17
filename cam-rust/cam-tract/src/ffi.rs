@@ -11,22 +11,12 @@
 //! which is what makes the vtable line up.
 
 use cam_isp::engine::IspEngine;
-use cam_types::dynamic::{EngineBox, EngineHost};
+use cam_types::dynamic::{engine_box, EngineBox, EngineHost};
 
 use crate::engine::{TractEngine, TRACT_PRIORITY};
 
-/// Turn a trait object into the raw parts the host rebuilds it from.
-fn engine_box(engine: Box<dyn IspEngine>) -> EngineBox {
-    let raw = Box::into_raw(engine);
-    // A trait object is a (data, vtable) pair. The host reassembles the same
-    // pair with `Box::from_raw`, so both halves must travel verbatim.
-    let [data, vtable] =
-        unsafe { std::mem::transmute::<*mut dyn IspEngine, [*mut core::ffi::c_void; 2]>(raw) };
-    EngineBox { data, vtable }
-}
-
 unsafe extern "C" fn create_tract() -> EngineBox {
-    engine_box(Box::new(TractEngine::new()))
+    unsafe { engine_box::<dyn IspEngine>(Box::new(TractEngine::new())) }
 }
 
 /// Register this library's engine with the host registry.
