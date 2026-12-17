@@ -142,9 +142,14 @@ When several independent TODOs must progress at once, or subagents work in
 parallel with the main checkout, use git worktrees instead of switching
 branches under a running build:
 
-* **Fetch before branching.** `git fetch origin` first, then create every
-  worktree from the latest `origin/master`, never a stale local HEAD:
+* **Fetch before branching; base on `origin/master`.** `git fetch origin`
+  first, then create every worktree from the latest **`origin/master`**
+  remote-tracking ref — never the local `master` branch, never a stale local
+  HEAD, never another task branch:
   `git worktree add ~/worktree/<task> -b agent-<task> origin/master`.
+  While a task runs, `origin/master` will move; before verifying or landing,
+  fetch again and rebase the task branch onto the latest `origin/master`
+  (`git fetch origin && git rebase origin/master` inside the worktree).
   Worktrees live in the dedicated `~/worktree/` directory outside the repo —
   they are never committed, so their placement cannot pollute `git status` or
   get staged. The repo-local `.tmp/` (§1.1) stays purely for never-committed
@@ -172,10 +177,15 @@ branches under a running build:
   sources; registry deps stay content-cached. Never trust a verification run
   that skipped the touch.
 * **Landing.** Verify inside the worktree (fmt + scoped check/test), commit
-  atomically there, then land on master from the main checkout: rebase the
-  task branch onto `origin/master`, fast-forward master, push with the §1.4
-  one-liner, then `git worktree remove <path>` (plus `git worktree prune` for
-  stale entries left by interrupted sessions).
+  atomically there, then land from the main checkout: rebase the task branch
+  onto the latest `origin/master` (fetch first — the same rebase as the
+  pre-verify step if nothing moved), fast-forward the local `master` to the
+  branch tip (`git merge --ff-only <branch>`), push with the §1.4 one-liner,
+  then `git worktree remove <path>` and delete the task branch. After every
+  landing the local `master` must be identical to `origin/master`; **never
+  rebase the local `master` branch itself onto a task branch** (this rewrites
+  pushed history and was an observed mistake — reset `master` to
+  `origin/master` and rebase the task branch instead).
 * **Keep the main checkout clean.** The main checkout stays on `master` with
   a clean tree whenever possible, so device builds and CI-equivalent gates
   always run against a known, pushed state.
