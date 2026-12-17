@@ -1362,6 +1362,28 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   a user-side check (the assistant does not install or share the APK). Full
   plan: `docs/ipa/ANW_SPLIT_PLAN.md`.
 
+### P2h — Common engine logic crate (2026-12-17, analysis in progress)
+
+- **User direction 2026-12-17:** analyse all cam engines and create a new
+  workspace crate for common logic to enable reuse. §4 bans new crates
+  without discussion — this entry is that discussion; no code moves until
+  the analysis lands in `docs/architecture/` and a migration plan is
+  recorded here.
+- Phase 1 (running): read-only engine inventory (cam-burn, cam-isp MNN /
+  CPU / direct-vulkan, cam-tract, cam-vulkan, …), a reuse matrix with
+  per-engine file:line, and a crate proposal incl. an honest go/no-go per
+  component (some "common" logic may be engine-specific enough that
+  extraction would be churn).
+- Phase 2 (gated on phase 1): design doc + incremental commit plan; parity
+  gates that must stay green throughout (cam-burn LITE/MED runtime-graph
+  parity, MNN black-frame tests, tract LITE plan, the §3 CI loop).
+- Known per-engine drift that motivates the reuse layer: stats-tap metadata
+  lies (4-plane CFA quad declared as 3 channels — fixed per block in
+  `41fcee43`/`7f6bb3aa`), the zone-stats decode mismatch (guard `025e881d`,
+  honest decode pending), histogram counts-vs-fractions (normalization
+  `71c6f004`), and the dropped neural tone curve (parametric guard in
+  review). Each was fixed per engine today; a shared layer fixes them once.
+
 ### P2g.1 — APK launcher shim experiment (device check pending)
 
 - **User direction recorded 2026-11-26.** Test whether ISP/MNN edits can skip
