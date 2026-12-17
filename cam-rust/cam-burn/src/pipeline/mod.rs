@@ -39,7 +39,7 @@ mod runtime;
 #[cfg(feature = "burn-runtime-graph")]
 mod runtime_graph;
 #[cfg(feature = "burn-runtime-graph")]
-use runtime_graph::RuntimeProgram;
+use runtime_graph::RuntimeSession;
 mod spec;
 mod stats;
 use chain::*;
@@ -489,7 +489,8 @@ mod tests {
                 block.set_opset_mode(mode);
             }
             let head = blocks.remove(0);
-            let Err(error) = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21, false, false) else {
+            let Err(error) = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21, false, false)
+            else {
                 panic!("non-primitive opset must fail")
             };
             assert!(error.to_string().contains("primitive ONNX ops"));
@@ -500,7 +501,8 @@ mod tests {
     fn rejects_unsupported_opset_version() {
         let mut blocks = canonical_blocks(PipelineKind::Lite);
         let head = blocks.remove(0);
-        let Err(error) = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 20, false, false) else {
+        let Err(error) = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 20, false, false)
+        else {
             panic!("opset 20 must fail")
         };
         assert!(error.to_string().contains("opset 21"));

@@ -114,6 +114,29 @@ fn stats_stride_from_env() -> usize {
         .max(1)
 }
 
+/// Runtime switch for the launch-time ONNX graph lowering.
+///
+/// Enabled by `SOFTISP_BURN_RUNTIME_GRAPH`, the Android property
+/// `debug.softisp.burn_runtime_graph`, or
+/// `/sdcard/download/softisp-burn-runtime-graph`. Only read when cam-burn is
+/// built with the `burn-runtime-graph` feature.
+const RUNTIME_GRAPH: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Flag::new(
+    "SOFTISP_BURN_RUNTIME_GRAPH",
+    "debug.softisp.burn_runtime_graph",
+    Some("/sdcard/download/softisp-burn-runtime-graph"),
+);
+
+/// Whether to execute the launch-time ONNX graph.
+///
+/// Default on when the feature is compiled in; an explicit `0`/`off` from any
+/// flag source turns it off for one launch without a rebuild.
+fn runtime_graph_enabled() -> bool {
+    match RUNTIME_GRAPH.value() {
+        Some(value) => cam_isp::runtime_config::Flag::is_enabled(Some(&value)),
+        None => true,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BurnBackend {
     Cpu,
@@ -851,11 +874,17 @@ impl IspEngine for BurnEngine {
             block.set_opset_mode(BlockOpsetMode::Primitive);
         }
         let device = self.backend_device()?;
-        // `SOFTISP_BURN_RUNTIME_GRAPH` runs the ONNX graph lowered at launch
-        // instead of the build-time generated models (see
-        // docs/architecture/CAM_BURN_RUNTIME_GRAPH_PLAN.md).
-        let runtime_graph = cfg!(feature = "burn-runtime-graph")
-            && std::env::var_os("SOFTISP_BURN_RUNTIME_GRAPH").is_some();
+        // Runs the ONNX graph lowered at launch instead of the build-time
+        // generated models (see
+        // docs/architecture/CAM_BURN_RUNTIME_GRAPH_PLAN.md). Compiled in only
+        // with the `burn-runtime-graph` feature, where it is the default.
+        let runtime_graph = cfg!(feature = "burn-runtime-graph") && runtime_graph_enabled();
+        if cfg!(feature = "burn-runtime-graph") {
+            log::info!(
+                "Burn runtime graph: {}",
+                if runtime_graph { "on" } else { "off" }
+            );
+        }
         let pipeline = BurnPipeline::new(
             pipeline_head.as_ref(),
             &aux_blocks,
@@ -1145,8 +1174,11 @@ mod tests {
         assert_eq!(engine.backend_name(), "burn_cpu");
         assert_eq!(engine.priority(), BURN_PRIORITY);
 
-        let width = 8u32;
-        let height = 8u32;
+        // The runtime graph bakes the shapes of the 64x64 chain the engine is
+        // built from, so the frame must match it (the generated models were
+        // shape-agnostic, the lowered IR is not).
+        let width = 64u32;
+        let height = 64u32;
         let raw = test_raw_frame(width, height);
         let frame = engine
             .process(&ProcessParams::new(width, height, &raw))
@@ -1161,8 +1193,8 @@ mod tests {
     #[test]
     fn stats_are_applied_one_frame_late() {
         let engine = build_engine();
-        let raw = test_raw_frame(8, 8);
-        let params = ProcessParams::new(8, 8, &raw);
+        let raw = test_raw_frame(64, 64);
+        let params = ProcessParams::new(64, 64, &raw);
 
         // The first frame has nothing pending, so its aux is honestly empty.
         let first = engine.process(&params).expect("first frame");

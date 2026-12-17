@@ -1402,13 +1402,11 @@ dependencies = [
 name = "cam-ipa"
 version = "0.1.0"
 dependencies = [
- "cam-core",
  "cam-isp",
  "cam-types",
  "libc",
  "log",
  "ndk-sys",
- "parking_lot",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -6859,7 +6857,6 @@ dependencies = [
  "libc",
  "log",
  "ndk-sys",
- "thiserror 2.0.21",
  "wgpu",
 ]
 

@@ -61,7 +61,7 @@ burn-vulkan = ["burn", "cam-burn?/vulkan"]
 
 # Burn wgpu/WGSL backend. Unlike `burn-vulkan` it does not need the native
 # Vulkan storage-buffer extensions, so it works on the Adreno 618.
-burn-wgpu = ["burn", "cam-burn?/wgpu"]
+burn-wgpu = ["burn", "cam-burn?/wgpu", "cam-burn?/burn-runtime-graph"]
 
 # Load the Burn engine from libcam_burn.so instead of linking it (see
 # src/engine_loader.rs). Combine with --no-default-features so cam-burn is

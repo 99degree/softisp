@@ -14,7 +14,6 @@ use burn_ir::{
     NumericOperationIr, OperationIr, TensorId, TensorIr, TensorStatus,
 };
 use cam_isp::error::{IspError, IspResult};
-use onnx_ir::ir::OnnxGraph;
 use onnx_ir_burn_ir::{lower, LoweredGraph};
 
 use super::kind::PipelineKind;
@@ -821,19 +820,45 @@ fn as_float4(value: Value) -> IspResult<Tensor<4>> {
     }
 }
 
-/// A pipeline graph lowered once and executed per frame.
-pub(crate) struct RuntimeProgram {
-    lowered: LoweredGraph,
+/// One executing instance of a lowered graph.
+///
+/// Mirrors the MNN engine's session: the Burn IR is handed over once at build,
+/// the constant tensors (weights and other initializers) are uploaded to the
+/// device once, and each frame reuses both. Per-frame inputs are the only
+/// tensors created afterwards.
+pub(crate) struct RuntimeSession {
+    lowered: std::sync::Arc<LoweredGraph>,
     kind: PipelineKind,
+    device: Device,
+    /// Initializer handles kept for the session's lifetime; a frame clones
+    /// them into its interpreter (a handle clone, not an upload).
+    initializers: HashMap<TensorId, Value>,
 }
 
-impl RuntimeProgram {
-    pub(crate) fn new(kind: PipelineKind, graph: &OnnxGraph) -> IspResult<Self> {
-        let lowered =
-            lower(graph).map_err(|error| IspError::Config(format!("runtime graph: {error}")))?;
-        Ok(Self { lowered, kind })
-    }
+/// Process-wide cache of lowered graphs, keyed by the normalized ONNX bytes.
+///
+/// Every ISP worker builds its own engine, and an engine rebuild (resolution
+/// change, settings) composes the same graph again: parsing and lowering it
+/// once per distinct graph is enough. The entry count is bounded because each
+/// entry keeps its initializer payloads alive.
+fn lowered_cache() -> &'static std::sync::Mutex<HashMap<u64, std::sync::Arc<LoweredGraph>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<u64, std::sync::Arc<LoweredGraph>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
 
+/// How many lowered graphs stay cached.
+const LOWERED_CACHE_CAPACITY: usize = 4;
+
+fn cache_key(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl RuntimeSession {
     /// Compose the ONNX graph from the block chain and lower it.
     ///
     /// The chain must be configured for the frame size it will run: shapes the
@@ -843,6 +868,7 @@ impl RuntimeProgram {
         kind: PipelineKind,
         blocks: &[&dyn cam_isp::pipeline::IspBlock],
         opset: i64,
+        device: Device,
     ) -> IspResult<Self> {
         let composed = cam_isp::pipeline::GraphComposer::compose_from_vec_with_mode(
             blocks,
@@ -857,10 +883,54 @@ impl RuntimeProgram {
             .map_err(|error| IspError::Config(format!("runtime graph: normalize ONNX: {error}")))?;
         let pruned = crate::onnx_compat::select_graph_outputs(&normalized, kind.outputs())
             .map_err(|error| IspError::Config(format!("runtime graph: prune ONNX: {error}")))?;
+
+        let key = cache_key(&pruned);
+        if let Ok(cache) = lowered_cache().lock() {
+            if let Some(lowered) = cache.get(&key) {
+                log::info!(
+                    "Burn runtime graph: reusing the lowered {} graph",
+                    kind.label()
+                );
+                return Self::from_lowered(kind, std::sync::Arc::clone(lowered), device);
+            }
+        }
+
         let graph = onnx_ir::OnnxGraphBuilder::new()
             .parse_bytes(&pruned)
             .map_err(|error| IspError::Config(format!("runtime graph: parse ONNX: {error}")))?;
-        Self::new(kind, &graph)
+        let lowered = std::sync::Arc::new(
+            lower(&graph).map_err(|error| IspError::Config(format!("runtime graph: {error}")))?,
+        );
+        if let Ok(mut cache) = lowered_cache().lock() {
+            if cache.len() >= LOWERED_CACHE_CAPACITY {
+                cache.clear();
+            }
+            cache.insert(key, std::sync::Arc::clone(&lowered));
+        }
+        log::info!(
+            "Burn runtime graph: lowered {} ({} operations)",
+            kind.label(),
+            lowered.graph.operations.len()
+        );
+        Self::from_lowered(kind, lowered, device)
+    }
+
+    /// Open a session on a lowered graph: upload the initializers once.
+    fn from_lowered(
+        kind: PipelineKind,
+        lowered: std::sync::Arc<LoweredGraph>,
+        device: Device,
+    ) -> IspResult<Self> {
+        let mut initializers = HashMap::new();
+        for init in &lowered.initializers {
+            initializers.insert(init.tensor.id, from_data(&init.data, &device)?);
+        }
+        Ok(Self {
+            lowered,
+            kind,
+            device,
+            initializers,
+        })
     }
 
     /// Run one frame. `frame` is the packed RAW input the generated models
@@ -869,19 +939,16 @@ impl RuntimeProgram {
         &self,
         frame: Tensor<4, Int>,
         inputs: &Inputs,
-        device: &Device,
     ) -> IspResult<(OutputTensors, Tensor<4>)> {
         let mut interpreter = Interpreter::new();
-        for init in &self.lowered.initializers {
-            interpreter.insert(&init.tensor, from_data(&init.data, device)?);
-        }
+        interpreter.handles.clone_from(&self.initializers);
         for binding in &self.lowered.inputs {
             let value = if binding.name == self.kind.frame_input() {
                 Value::Int4(frame.clone())
             } else {
                 let spec = inputs.spec(&binding.name)?;
                 let data = spec_data(spec, &binding.tensor)?;
-                from_data(&data, device)?
+                from_data(&data, &self.device)?
             };
             interpreter.insert(&binding.tensor, value);
         }
@@ -981,8 +1048,8 @@ mod tests {
         let device = ndarray();
         let mut blocks = canonical_blocks(kind);
         let head = blocks.remove(0);
-        let pipeline =
-            BurnPipeline::new(head.as_ref(), &blocks, device.clone(), 21, false, false).expect("pipeline");
+        let pipeline = BurnPipeline::new(head.as_ref(), &blocks, device.clone(), 21, false, false)
+            .expect("pipeline");
 
         let raw = raw_frame();
         let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
@@ -1002,9 +1069,10 @@ mod tests {
         all.extend(composed_blocks);
         let refs: Vec<&dyn cam_isp::pipeline::IspBlock> =
             all.iter().map(|block| block.as_ref()).collect();
-        let program = RuntimeProgram::from_blocks(kind, &refs, 21).expect("runtime program");
+        let program =
+            RuntimeSession::from_blocks(kind, &refs, 21, device.clone()).expect("runtime session");
         let frame = pipeline.frame_tensor(&params).expect("frame");
-        let (_tensors, rgb) = program.run(frame, &inputs, &device).expect("runtime run");
+        let (_tensors, rgb) = program.run(frame, &inputs).expect("runtime run");
 
         let output = pipeline
             .run(&params, &IspParams::identity(), &controller)
