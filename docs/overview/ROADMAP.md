@@ -16,15 +16,19 @@
 - All four pipeline ONNX graphs (LITE/MED/HEAVY/FUSED, composed at launch from
   the block chain) lower successfully.
 - `cam-burn` feature `burn-runtime-graph`: a `burn-ir` interpreter executes the
-  lowered graph per frame (`src/pipeline/runtime_graph.rs`), selected at engine
-  build with `SOFTISP_BURN_RUNTIME_GRAPH=1`. LITE and MED produce the same
-  display tensor as the committed generated models (bit-exact on ndarray);
-  HEAVY/FUSED parity is pending because the committed models (last generated
-  2026-12-12) predate the 2026-12-13/17 display-block changes. Re-enable that
-  ignored test after an `onnx-import` regeneration.
+  lowered graph per frame (`src/pipeline/runtime_graph.rs`). It is the default
+  when the feature is compiled in (the `burn-wgpu` app feature enables it), and
+  `SOFTISP_BURN_RUNTIME_GRAPH=0` / `debug.softisp.burn_runtime_graph 0` runs the
+  generated models for one launch. A lowering failure falls back to the
+  generated model with a warning. LITE and MED produce the same display tensor
+  as the committed generated models (bit-exact on ndarray); HEAVY/FUSED parity
+  is pending because the committed models (last generated 2026-12-12) predate
+  the 2026-12-13/17 display-block changes. Re-enable that ignored test after an
+  `onnx-import` regeneration.
 - Remaining work to delete the generated models: regenerate the reference
   models (or assert against another reference), verify the statistics outputs
-  and the wgpu backend, measure interpreter overhead, then flip the default.
+  and the wgpu backend, measure interpreter overhead, then remove
+  `src/generated` and the `onnx-import` path.
 
 ## Status (2026-12-15) — neural tone no longer crushes the Burn frame
 

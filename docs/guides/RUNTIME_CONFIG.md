@@ -87,6 +87,12 @@ These are read inside `cam-isp` / `cam-burn` through the same mechanism:
 | Direct Vulkan mode | `SOFTISP_DIRECT_VULKAN_MODE` | `debug.softisp.direct_vulkan_mode` |
 | Burn rectifier stride | `SOFTISP_BURN_RECTIFIER_STRIDE` | `debug.softisp.burn_rectifier_stride` |
 | Burn stats stride | `SOFTISP_BURN_STATS_STRIDE` | `debug.softisp.burn_stats_stride` |
+| Burn runtime graph | `SOFTISP_BURN_RUNTIME_GRAPH` | `debug.softisp.burn_runtime_graph` |
+
+The Burn runtime graph (executing the ONNX graph lowered at launch instead of
+the generated Rust models) is on by default when cam-burn is built with the
+`burn-runtime-graph` feature. Set the flag to `0` to run the generated models
+for one launch without rebuilding.
 
 ## Code layout
 
