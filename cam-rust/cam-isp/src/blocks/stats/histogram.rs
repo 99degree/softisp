@@ -171,6 +171,12 @@ impl IspBlock for CoarseHistogramBlock {
         // ── Reduce each bin mask to a scalar count ──
         // `Less`/`Greater`/`And` yield BOOL, and ONNX `ReduceSum` has no BOOL
         // type, so each mask is cast to FLOAT before the reduction.
+        //
+        // Since opset 13 `axes` is an input, not an attribute. MNN tolerates
+        // the attribute, but a spec-following runtime ignores it and reduces
+        // over every axis - the [1, num_bins] Concat below then has nothing to
+        // concatenate along axis 1. Emit the axes as an INT64 initializer.
+        let reduce_axes = format!("{}/reduce_axes", ns);
         let mut bin_counts: Vec<String> = Vec::with_capacity(self.num_bins as usize);
         for i in 0..self.num_bins {
             let cnt = format!("{}/c{}", ns, i);
@@ -184,12 +190,9 @@ impl IspBlock for CoarseHistogramBlock {
             ));
             nodes.push(Proto::node(
                 "ReduceSum",
-                &[&mask_f],
+                &[&mask_f, &reduce_axes],
                 &[&cnt],
-                &[
-                    Proto::attribute_ints("axes", &[2, 3]),
-                    Proto::attribute_int("keepdims", 0),
-                ],
+                &[Proto::attribute_int("keepdims", 0)],
             ));
         }
 
@@ -207,7 +210,10 @@ impl IspBlock for CoarseHistogramBlock {
     }
 
     fn initializers(&self) -> Vec<Vec<u8>> {
-        vec![]
+        vec![Proto::tensor_proto_int64(
+            &format!("{}/reduce_axes", self.tensor_ns()),
+            &[2, 3],
+        )]
     }
 
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
@@ -388,6 +394,17 @@ mod tests {
                 producer.get(src).copied(),
                 Some("Cast"),
                 "ReduceSum({src}) must read a FLOAT mask, not BOOL"
+            );
+            assert_eq!(
+                r.inputs.len(),
+                2,
+                "ReduceSum must take axes as an input at opset 13"
+            );
+            assert!(
+                !r.attrs
+                    .iter()
+                    .any(|a| attr_names(a).iter().any(|n| n == "axes")),
+                "ReduceSum must not carry an axes attribute"
             );
         }
         assert!(

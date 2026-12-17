@@ -154,6 +154,13 @@ impl IspBlock for ToneStatsBlock {
         // conv and every reduction below it walk the reduced grid directly.
         let stat_input = self.input_source.as_str();
 
+        // Since opset 18 (13 for ReduceSum) the reduction axes are an *input*,
+        // not an attribute. MNN tolerates the attribute, but a spec-following
+        // runtime ignores it and reduces over every axis - a [1,1,H,W] frame
+        // then collapses to a rank-0 scalar and the Concat below cannot unify
+        // its inputs. Emit the axes as an INT64 initializer (see display.rs).
+        let reduce_axes = format!("{}/reduce_axes", ns);
+
         let mut nodes: Vec<Vec<u8>> = Vec::new();
 
         // Luma weights as a Conv1×1: [1, 3, 1, 1]
@@ -176,32 +183,23 @@ impl IspBlock for ToneStatsBlock {
             // ── Mean luma ──
             Proto::node(
                 "ReduceMean",
-                &[&format!("{}/luma", ns)],
+                &[&format!("{}/luma", ns), &reduce_axes],
                 &[&format!("{}/mean", ns)],
-                &[
-                    Proto::attribute_ints("axes", &[2, 3]),
-                    Proto::attribute_int("keepdims", 0),
-                ],
+                &[Proto::attribute_int("keepdims", 0)],
             ),
             // ── Min luma ──
             Proto::node(
                 "ReduceMin",
-                &[&format!("{}/luma", ns)],
+                &[&format!("{}/luma", ns), &reduce_axes],
                 &[&format!("{}/min", ns)],
-                &[
-                    Proto::attribute_ints("axes", &[2, 3]),
-                    Proto::attribute_int("keepdims", 0),
-                ],
+                &[Proto::attribute_int("keepdims", 0)],
             ),
             // ── Max luma ──
             Proto::node(
                 "ReduceMax",
-                &[&format!("{}/luma", ns)],
+                &[&format!("{}/luma", ns), &reduce_axes],
                 &[&format!("{}/max", ns)],
-                &[
-                    Proto::attribute_ints("axes", &[2, 3]),
-                    Proto::attribute_int("keepdims", 0),
-                ],
+                &[Proto::attribute_int("keepdims", 0)],
             ),
             // ── Clipped mask (luma > 0.95) ──
             Proto::node(
@@ -220,12 +218,9 @@ impl IspBlock for ToneStatsBlock {
             ),
             Proto::node(
                 "ReduceSum",
-                &[&format!("{}/clip_mask_f", ns)],
+                &[&format!("{}/clip_mask_f", ns), &reduce_axes],
                 &[&format!("{}/clip_cnt", ns)],
-                &[
-                    Proto::attribute_ints("axes", &[2, 3]),
-                    Proto::attribute_int("keepdims", 0),
-                ],
+                &[Proto::attribute_int("keepdims", 0)],
             ),
             // ── Shadow mask (luma < 0.05) ──
             Proto::node(
@@ -242,12 +237,9 @@ impl IspBlock for ToneStatsBlock {
             ),
             Proto::node(
                 "ReduceSum",
-                &[&format!("{}/shadow_mask_f", ns)],
+                &[&format!("{}/shadow_mask_f", ns), &reduce_axes],
                 &[&format!("{}/shadow_cnt", ns)],
-                &[
-                    Proto::attribute_ints("axes", &[2, 3]),
-                    Proto::attribute_int("keepdims", 0),
-                ],
+                &[Proto::attribute_int("keepdims", 0)],
             ),
             // ── Total pixel count ──
             //
@@ -301,10 +293,12 @@ impl IspBlock for ToneStatsBlock {
     fn initializers(&self) -> Vec<Vec<u8>> {
         // Reshape target for the `Size` scalar → `[1, 1]`. MNN reads it while
         // propagating shapes, so it must be an initializer, not a runtime input.
-        vec![Proto::tensor_proto_int64(
-            &format!("{}/total_px_shape", self.tensor_ns()),
-            &[1, 1],
-        )]
+        // The reduction axes are an input too (opset 18): spatial axes [2, 3].
+        let ns = self.tensor_ns();
+        vec![
+            Proto::tensor_proto_int64(&format!("{}/total_px_shape", ns), &[1, 1]),
+            Proto::tensor_proto_int64(&format!("{}/reduce_axes", ns), &[2, 3]),
+        ]
     }
 
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
@@ -482,6 +476,50 @@ mod tests {
                 producer.get(src).copied(),
                 Some("Cast"),
                 "ReduceSum({src}) must read a FLOAT mask, not BOOL"
+            );
+        }
+    }
+
+    #[test]
+    fn tone_reduces_take_axes_as_input() {
+        let b = ToneStatsBlock::new();
+        let nodes = nodes_of(&b);
+        let init_names: Vec<String> = b
+            .initializers()
+            .iter()
+            .map(|t| {
+                as_string(
+                    &fields(t)
+                        .into_iter()
+                        .find(|x| x.0 == 8 && x.1 == 2)
+                        .expect("initializer name")
+                        .2,
+                )
+            })
+            .collect();
+        let reduces: Vec<&TestNode> = nodes
+            .iter()
+            .filter(|n| n.op.starts_with("Reduce"))
+            .collect();
+        assert_eq!(reduces.len(), 5);
+        for r in reduces {
+            assert_eq!(
+                r.inputs.len(),
+                2,
+                "{} must take axes as an input at opset 18",
+                r.op
+            );
+            assert!(
+                init_names.contains(&r.inputs[1]),
+                "{} axes must be a baked initializer",
+                r.op
+            );
+            assert!(
+                !r.attrs
+                    .iter()
+                    .any(|a| attr_names(a).iter().any(|n| n == "axes")),
+                "{} must not carry an axes attribute",
+                r.op
             );
         }
     }
