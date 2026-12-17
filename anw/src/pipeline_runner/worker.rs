@@ -652,7 +652,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
             state.prepared = None;
             (
-                FrameBytes::from(raw_to_grayscale_bgra(&frame)),
+                FrameBytes::from_mmap(raw_to_grayscale_bgra(&frame)),
                 frame.width,
                 frame.height,
                 FrameKind::Bgra,

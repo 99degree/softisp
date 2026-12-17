@@ -37,6 +37,7 @@ use cam_isp::engine::{select_engine_by_name, IspEngine};
 use cam_isp::profile::PipelineProfile;
 use cam_isp::{release_native_window, set_native_window};
 use cam_types::frame_bytes::FrameBytes;
+use cam_types::mmap_buffer::MmapVec;
 use preview::*;
 
 /// Frames processed between two stat lines.
@@ -128,7 +129,11 @@ pub(crate) enum FrameKind {
 type LastFrame = (FrameBytes, u32, u32, FrameKind, Option<AhbView>);
 
 /// Convert a raw u16 Bayer frame to grayscale BGRA for the debug preview.
-pub(crate) fn raw_to_grayscale_bgra(frame: &RawFrame) -> Vec<u8> {
+///
+/// Mapping-backed ([`MmapVec`]) instead of a heap `Vec`: 20.1 MB per debug
+/// frame at 2592x1940 would churn the scudo quarantine. A failed mapping
+/// returns an empty frame with a warning instead of failing the frame.
+pub(crate) fn raw_to_grayscale_bgra(frame: &RawFrame) -> MmapVec<u8> {
     // This is a debug-only preview path, never the production APK flow: the
     // real path runs the fused ISP and presents packed BGRA. A line here makes
     // an accidental `set_show_raw(true)` visible instead of silently showing a
@@ -149,7 +154,10 @@ pub(crate) fn raw_to_grayscale_bgra(frame: &RawFrame) -> Vec<u8> {
     let w = frame.width as usize;
     let h = frame.height as usize;
     let samples = w * h;
-    let mut bgra = vec![0u8; samples * 4];
+    let Ok(mut bgra) = MmapVec::<u8>::zeroed(samples * 4) else {
+        log::warn!("raw_to_grayscale_bgra: mmap failed; showing an empty debug frame");
+        return MmapVec::empty();
+    };
     let mut min_val = u16::MAX;
     let mut max_val = u16::MIN;
     // Clamp to the frame geometry: the display buffer is exactly `w * h`
