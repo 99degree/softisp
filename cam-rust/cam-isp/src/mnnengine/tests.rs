@@ -67,13 +67,19 @@ fn test_query_optimal_workgroup() {
     assert!(wx > 0 && wy > 0);
 }
 
+// The narrowing math is single-sourced in cam-engine-common (the engine
+// wrapper was removed once the staged output narrowed straight into a
+// mapping); these pin the shared core through cam-isp's dependency edge.
 #[test]
 fn test_f32_to_u8_narrows_display_output() {
     // The graph hands back f32 [0,255] for the u8 display formats; the
     // engine must narrow it to one byte per element, not reinterpret it.
     let floats: [f32; 4] = [0.0, 127.5, 255.0, 12.25];
     let raw: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
-    assert_eq!(MnnEngine::f32_to_u8(&raw), vec![0u8, 127, 255, 12]);
+    assert_eq!(
+        cam_engine_common::display::f32_to_u8(&raw),
+        vec![0u8, 127, 255, 12]
+    );
 }
 
 #[test]
@@ -82,12 +88,15 @@ fn test_f32_to_u8_clamps_out_of_range() {
     // must clamp to 0 rather than wrap to ~255 on the cast.
     let floats: [f32; 3] = [-8.0, 256.0, 300.5];
     let raw: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
-    assert_eq!(MnnEngine::f32_to_u8(&raw), vec![0u8, 255, 255]);
+    assert_eq!(
+        cam_engine_common::display::f32_to_u8(&raw),
+        vec![0u8, 255, 255]
+    );
 }
 
 #[test]
 fn test_f32_to_u8_empty() {
-    assert!(MnnEngine::f32_to_u8(&[]).is_empty());
+    assert!(cam_engine_common::display::f32_to_u8(&[]).is_empty());
 }
 
 #[test]

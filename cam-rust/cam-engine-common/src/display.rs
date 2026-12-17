@@ -8,8 +8,8 @@
 //!     (transpose / horizontal flip / vertical flip) on a planar buffer;
 //!   * [`f32_to_f16`] — the IEEE binary16 encode behind the float16 output
 //!     formats;
-//!   * [`f32_to_u8`] — the clamp-then-truncate narrowing of the graph's
-//!     `f32 [0,255]` display output to u8 bytes.
+//!   * [`f32_to_u8`] / [`f32_to_u8_into`] — the clamp-then-truncate
+//!     narrowing of the graph's `f32 [0,255]` display output to u8 bytes.
 //!
 //! What stays engine-specific and why: the `OutputFormat`-dispatching pack
 //! family (`pack_u8`, `pack_u8_into`, `packed_u8_len`, `pack_display_words`)
@@ -151,12 +151,29 @@ pub fn f32_to_f16(value: f32) -> u16 {
 /// overshoot slightly on saturated pixels, and an unclamped cast wraps
 /// negatives to ~255 instead of 0. `f32::clamp` passes NaN through unchanged
 /// and the saturating `as u8` cast maps NaN to 0.
+///
+/// The math is single-sourced in [`f32_to_u8_into`]; this is the owned-`Vec`
+/// convenience for callers without a pre-sized target buffer.
 pub fn f32_to_u8(raw: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; raw.len() / 4];
+    f32_to_u8_into(raw, &mut out);
+    out
+}
+
+/// Narrow f32 `[0,255]` display bytes into a caller-provided u8 buffer.
+///
+/// Same clamp-then-truncate math as [`f32_to_u8`], written into `out`
+/// instead of a fresh `Vec` so callers can narrow straight into an anonymous
+/// mapping. One byte is written per complete 4-byte chunk of `raw` — a
+/// trailing partial chunk is ignored — and writing stops at `out.len()`: a
+/// short `out` truncates, a longer one keeps its remaining bytes untouched.
+pub fn f32_to_u8_into(raw: &[u8], out: &mut [u8]) {
     raw.as_chunks::<4>()
         .0
         .iter()
         .map(|b| f32::from_le_bytes(*b).clamp(0.0, 255.0) as u8)
-        .collect()
+        .zip(out)
+        .for_each(|(byte, slot)| *slot = byte);
 }
 
 #[cfg(test)]
@@ -258,6 +275,36 @@ mod tests {
     #[test]
     fn f32_to_u8_empty() {
         assert!(f32_to_u8(&[]).is_empty());
+    }
+
+    // ── f32_to_u8_into ────────────────────────────────────────────────────
+
+    #[test]
+    fn f32_to_u8_into_writes_the_caller_buffer() {
+        let floats: [f32; 4] = [0.0, 127.5, 255.0, 12.25];
+        let raw: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut out = vec![0xFFu8; 4];
+        f32_to_u8_into(&raw, &mut out);
+        assert_eq!(out, vec![0u8, 127, 255, 12]);
+    }
+
+    #[test]
+    fn f32_to_u8_into_writes_only_complete_chunks() {
+        // One full f32 chunk plus two stray bytes: the stray tail is
+        // ignored and the surplus of `out` keeps its previous contents.
+        let raw = vec![0u8; 6];
+        let mut out = vec![0xFFu8; 4];
+        f32_to_u8_into(&raw, &mut out);
+        assert_eq!(out, vec![0u8, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn f32_to_u8_into_truncates_a_short_buffer() {
+        let floats: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+        let raw: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut out = vec![0xFFu8; 2];
+        f32_to_u8_into(&raw, &mut out);
+        assert_eq!(out, vec![1u8, 2]);
     }
 
     // ── f32_to_f16 ────────────────────────────────────────────────────────

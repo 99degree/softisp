@@ -488,20 +488,6 @@ impl MnnEngine {
         self.normalizes_at_input
     }
 
-    /// Narrow the graph's `f32 [0,255]` output to `u8` bytes.
-    ///
-    /// `DisplayBlock` emits every non-`Float*` format as FLOAT: the Conv(1×1)
-    /// already applies the 255 scale and the channel permutation, but ONNX has
-    /// no way to hand a `u8` consumer its bytes. The narrowing happens here so
-    /// the returned buffer is exactly `W*H*channels` bytes, which is what
-    /// `WindowTarget::present` and the HAL bridges read.
-    ///
-    /// The clamp-then-truncate math is shared in
-    /// [`cam_engine_common::display::f32_to_u8`].
-    fn f32_to_u8(raw: &[u8]) -> Vec<u8> {
-        cam_engine_common::display::f32_to_u8(raw)
-    }
-
     /// Start background GPU hang watchdog.
     /// Triggers CPU fallback when GPU execution exceeds threshold.
     pub fn start_watchdog(&self) {

@@ -3,6 +3,11 @@
 
 use super::*;
 use cam_types::frame_bytes::FrameBytes;
+// Only the mnn-gated staged path narrows pool bytes into a mapping.
+#[cfg(feature = "mnn")]
+use cam_engine_common::display::f32_to_u8_into;
+#[cfg(feature = "mnn")]
+use cam_types::mmap_buffer::MmapVec;
 
 impl MnnEngine {
     #[cfg(feature = "mnn")]
@@ -921,26 +926,33 @@ impl MnnEngine {
         let valid_bytes = out_elems * graph_elem;
         let narrow = !(layout.packed_u32 || layout.is_raw_output || layout.packed_display);
         let home = output_home(meta.output_ahb, meta.zero_copy);
-        let data_out = match home {
+        let data_out: FrameBytes = match home {
             // MNN wrote the frame straight into the caller's AHB; the pixels
             // are not in host memory and the presenter reads the handle.
-            OutputHome::Ahb => Vec::new(),
+            OutputHome::Ahb => FrameBytes::default(),
             // The AHB binding was unusable, so MNN wrote into the caller's
             // host-mapped buffer. The returned frame references that buffer
             // through `external_data` (zero_copy implies `output_buffer`,
             // re-verified above) and `frame.data` stays empty — copying the
-            // bytes into a host Vec was ~5 MB/frame of churn that only the
+            // bytes into a host buffer was ~5 MB/frame of churn that only the
             // diagnostics below sampled and then dropped. Sample the buffer
-            // in place instead. The final host-output allocation is the
-            // IspFrame.data item of MMAP_BUFFER_AUDIT.md.
-            OutputHome::CallerBuffer => Vec::new(),
+            // in place instead.
+            OutputHome::CallerBuffer => FrameBytes::default(),
             OutputHome::PoolBuffer if narrow => {
                 let id = meta.buf_id.expect("pool buffer id");
                 let buf = buf_guard.buffer_mut(id);
                 let buf_bytes = unsafe {
                     std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, valid_bytes)
                 };
-                Self::f32_to_u8(buf_bytes)
+                // Narrow the f32 display bytes straight into a fresh mapping:
+                // the same one-byte-per-element write the old heap `Vec`
+                // paid, minus the scudo churn — the mapping's pages return
+                // to the kernel when the frame drops.
+                let mut map = MmapVec::<u8>::zeroed(valid_bytes / 4).map_err(|e| {
+                    crate::error::IspError::Memory(format!("pool output mmap failed: {e}"))
+                })?;
+                f32_to_u8_into(buf_bytes, map.as_mut_slice());
+                FrameBytes::from_mmap(map)
             }
             OutputHome::PoolBuffer => {
                 let id = meta.buf_id.expect("pool buffer id");
@@ -948,12 +960,14 @@ impl MnnEngine {
                 let buf_bytes =
                     unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, valid_bytes) };
                 // The pool buffer is engine scratch the buf_guard returns for
-                // reuse, so the frame must own its bytes: the Vec is handed
-                // to `FrameBytes::from` at assignment — the heap path stays
-                // for now. Moving the allocation into the mapping itself is
-                // the IspFrame.data item of MMAP_BUFFER_AUDIT.md, a later
-                // phase, not this call site.
-                buf_bytes.to_vec()
+                // reuse, so the frame must own its bytes: copy them into an
+                // anonymous mapping — one copy, the same byte count the old
+                // heap `to_vec` paid — and hand the mapping to the frame.
+                MmapVec::<u8>::from_slice(buf_bytes)
+                    .map_err(|e| {
+                        crate::error::IspError::Memory(format!("pool output mmap failed: {e}"))
+                    })
+                    .map(FrameBytes::from_mmap)?
             }
         };
         // Borrowed view of the finished pixels for the diagnostics below:
@@ -1071,11 +1085,12 @@ impl MnnEngine {
             t_frame_done - t_prep_start,
             measure_stats
         );
-        let mut frame = if meta.zero_copy && p.output_buffer.is_some() {
-            IspFrame::new_external(ow as u32, oh as u32, FrameFormat::Rgba8888)
-        } else {
-            IspFrame::new(ow as u32, oh as u32, FrameFormat::Rgba8888)
-        };
+        // Every branch below ends with caller-owned memory (`external_data`)
+        // or the staged `data_out` assigned exactly once. `IspFrame::new`
+        // would zero a w·h·4 buffer that is immediately overwritten (~5 MB
+        // @1080p, ~33 MB @4K per frame), so the frame starts from an empty
+        // `FrameBytes` and receives its payload once.
+        let mut frame = IspFrame::new_external(ow as u32, oh as u32, FrameFormat::Rgba8888);
         if meta.zero_copy {
             if let Some(&(ptr, _)) = p.output_buffer.as_ref() {
                 frame.external_data = Some(ExternalBuffer {
@@ -1083,10 +1098,10 @@ impl MnnEngine {
                     len: out_elems * graph_elem,
                 });
             } else {
-                frame.data = FrameBytes::from(data_out);
+                frame.data = data_out;
             }
         } else {
-            frame.data = FrameBytes::from(data_out);
+            frame.data = data_out;
         }
         frame.params = p.isp_params.clone().unwrap_or_default();
         frame.aux = Some(IspAuxOutput {
