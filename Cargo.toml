@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "isp-rectifier",
     "cam-rust/cam-types",
+    "cam-rust/cam-engine-common",
     "cam-rust/cam-isp",
     "cam-rust/cam-hal",
     "cam-rust/cam-hal-android",

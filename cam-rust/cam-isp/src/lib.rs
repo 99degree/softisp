@@ -11,6 +11,7 @@
 #![allow(clippy::needless_return)] // Some returns are explicit for clarity
 
 pub mod control;
+pub use cam_engine_common::bayer as bayer_planes;
 pub use control::ae;
 pub use control::af;
 pub use control::analyzer as isp_controller;
@@ -22,7 +23,6 @@ pub use control::neural as neural_controller;
 pub use control::scene;
 pub use control::tone as controller_tone;
 pub use control::zone as controller_zone;
-pub mod bayer_planes;
 pub mod blocks;
 pub mod config;
 pub mod controller_api;

@@ -258,7 +258,7 @@ cargo fmt --all -- --check
 
 # Clippy — per-crate loop, warnings are errors (-D warnings).
 # cam-isp gets the `rectifier` feature.
-for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
+for crate in cam-types cam-engine-common cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
   feat=""
   [ "$crate" = "cam-isp" ] && feat="--features rectifier"
   cargo clippy -p "$crate" --lib $feat -- -D warnings 2>&1
@@ -266,7 +266,7 @@ done
 cargo clippy -p softisp-anw --all-features --no-deps -- -D warnings 2>&1
 
 # Unit / lib tests (hermetic — no network, no API keys)
-for crate in cam-types cam-hal cam-core cam-onnx cam-motion cam-native-android; do
+for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android; do
   cargo test -p "$crate" --lib --no-fail-fast 2>&1
 done
 cargo test -p cam-isp --lib --features "rectifier" --no-fail-fast

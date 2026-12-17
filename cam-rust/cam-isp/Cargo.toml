@@ -8,6 +8,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 cam-types = { path = "../cam-types" }
+cam-engine-common = { path = "../cam-engine-common" }
 cam-native-android = { path = "../cam-native-android", optional = true }
 serde = { workspace = true }
 log = { workspace = true }

@@ -1,0 +1,11 @@
+[package]
+name = "cam-engine-common"
+version = "0.1.0"
+edition = "2021"
+description = "Engine logic shared across the softisp ISP engine crates"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+cam-types = { path = "../cam-types" }
+log = { workspace = true }
+thiserror = { workspace = true }

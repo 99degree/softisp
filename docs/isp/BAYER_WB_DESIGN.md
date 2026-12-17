@@ -33,7 +33,7 @@ gate that turns raw sensor channel imbalance into a neutral CFA quad.
 ## 2. The four-plane ordering is sensor-dependent
 
 The block works in **plane order**, not in `[R,G,B]` order. The mapping comes
-from `cam-rust/cam-isp/src/bayer_planes.rs` and uses Android's sensor colour
+from `cam-rust/cam-engine-common/src/bayer.rs` and uses Android's sensor colour
 filter arrangement codes:
 
 | Code | Pattern | Plane order TL, TR, BL, BR |
@@ -194,6 +194,6 @@ silence them, but to:
 - The controller's CCM and the WB fold both come from the same snapshot, so
   they describe the same frame generation.
 
-These invariants are covered by `bayer_planes.rs` tests and by the fused-sink
+These invariants are covered by `cam-engine-common/src/bayer.rs` tests and by the fused-sink
 selection in `mnnengine.rs`. They are the reason a "small" white-balance block
 must be studied together with the controller and the fused demosaic stage.
