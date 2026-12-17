@@ -622,9 +622,23 @@ impl BurnEngine {
         if let Some(histogram) = stats.histogram.as_ref() {
             controller.update_histogram(histogram);
         }
-        if let Some(zone_stats) = stats.zone_stats.as_ref() {
-            controller.update_zone_stats(zone_stats);
-        }
+        // Zone stats are deliberately not fed to the controller. The graph's
+        // zone tensor is channel-major [1, C=4, rows, cols]: the stats tap
+        // carries the 4-plane CFA quad (CoarseHistogramBlock declares
+        // [1,4,H,W], ToneStatsBlock's luma weights are [1,4,1,1]) and the zone
+        // block is a bare AveragePool over that same tap, which preserves
+        // channels — but `PipelineStats.zone_stats` decodes it as per-zone
+        // interleaved [R,G,B], consuming only zones*3 of the C*rows*cols
+        // values. On GBRG those triples are slices of the TL-green / TR-blue /
+        // BL-red plane means, not per-zone RGB, and `update_zone_stats` would
+        // EMA-overwrite `awb_gains[0]`/`[2]` (zone-weighted AWB,
+        // control/zone.rs) right after `update_channel_stats` set them
+        // correctly from the `planes_to_rgb`-decoded channel means: converged
+        // AWB would chase scene garbage. The MNN staged path already avoids
+        // this by parking `zone_rgb` in a rolling slot instead. Follow-up:
+        // decode [1,C,rows,cols] honestly — fold the 4 CFA planes to RGB per
+        // zone via `planes_to_rgb(.., bayer_pattern)` — or fix the stats.rs
+        // decoder, then re-add the feed (`init_zone_stats` above stays for it).
         controller.rotate_stats();
         Ok(())
     }
@@ -1218,6 +1232,44 @@ mod tests {
         assert!(second_aux.calibration_stats.is_some());
         assert!(second_aux.channel_means.is_some());
         assert!(second_aux.zone_stats.is_some());
+    }
+
+    /// AWB must come from the channel-means path alone: the misdecoded zone
+    /// tensor (channel-major [1,4,rows,cols] read as interleaved RGB) must
+    /// never overwrite `awb_gains` through `update_controller`.
+    #[test]
+    fn zone_stats_never_overwrite_channel_awb_gains() {
+        let engine = BurnEngine::new(BurnBackend::Cpu);
+        let means = [0.45f32, 0.5, 0.55];
+        // 48 zones of deliberately red-dominant "RGB": if the zone feed were
+        // wired back in, these would drag the gains away from the reference.
+        let mut zone_stats = Vec::with_capacity(6 * 8 * 3);
+        for _ in 0..48 {
+            zone_stats.extend_from_slice(&[0.9, 0.1, 0.5]);
+        }
+        let stats = PipelineStats {
+            channel_means: Some(means),
+            zone_stats: Some(zone_stats),
+            zone_dims: Some((6, 8)),
+            ..Default::default()
+        };
+        engine.update_controller(&stats).expect("update_controller");
+
+        let mut reference = IspController::new();
+        reference.update_channel_stats(&means);
+        let want = reference.get_awb_gains();
+        assert!(
+            (want[0] - 1.0).abs() > 1e-3 || (want[2] - 1.0).abs() > 1e-3,
+            "vacuous: the channel path did not move the AWB gains"
+        );
+        let got = engine
+            .controller
+            .lock()
+            .expect("controller")
+            .get_awb_gains();
+        for (g, w) in got.iter().zip(want.iter()) {
+            assert!((g - w).abs() < 1e-6, "gain {g} != channel-only {w}");
+        }
     }
 
     #[cfg(feature = "vulkan")]
