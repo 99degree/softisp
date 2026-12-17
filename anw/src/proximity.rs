@@ -555,10 +555,26 @@ mod tests {
     #[test]
     fn imu_integrates_gyro_yaw_without_accel() {
         let mut imu = ImuFusion::new();
-        // 1 rad/s about Z for 1 s → ~57.3° of yaw.
+        // 1 rad/s about Z for 1 s → ~57.3° of yaw. Integrate in 10 × 100 ms
+        // steps so no sample trips ImuFusion's 0.1 s dt clamp (the first
+        // sample only establishes the time reference, dt = 0).
+        let base = 1_000_000_000;
+        imu.update([0.0, 0.0, 1.0], None, base);
+        let mut state = ImuState::default();
+        for i in 1..=10 {
+            state = imu.update([0.0, 0.0, 1.0], None, base + i as i64 * 100_000_000);
+        }
+        assert!((state.yaw_deg - 57.3).abs() < 1.0, "yaw {}", state.yaw_deg);
+    }
+
+    #[test]
+    fn imu_yaw_integration_clamps_large_dt() {
+        let mut imu = ImuFusion::new();
+        // A single 1 s step exceeds the 0.1 s stale-timestamp clamp: only
+        // 0.1 s of rotation integrates → ~5.73°, not 57.3°.
         imu.update([0.0, 0.0, 1.0], None, 1_000_000_000);
         let state = imu.update([0.0, 0.0, 1.0], None, 2_000_000_000);
-        assert!((state.yaw_deg - 57.3).abs() < 1.0, "yaw {}", state.yaw_deg);
+        assert!((state.yaw_deg - 5.73).abs() < 0.01, "yaw {}", state.yaw_deg);
     }
 
     #[test]
