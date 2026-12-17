@@ -14,4 +14,5 @@
 
 pub mod bayer;
 pub mod display;
+pub mod folding;
 pub mod stats;
