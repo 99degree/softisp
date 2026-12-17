@@ -781,19 +781,25 @@ mod tests {
     use cam_isp::isp_params::IspParams;
     use cam_types::ToneParams;
 
-    /// Serializes the tests that mutate the process environment: the
-    /// checksum golden forces `SOFTISP_TRACT_CPU=1` for its whole body, and
-    /// `lite_profile_uses_wgpu_when_available` must build against the
-    /// unmodified environment. Every test that touches the variable takes
-    /// this lock first; nobody holds it across a blocking operation.
+    /// Serializes the tests that observe the backend-selection environment:
+    /// the checksum golden forces `SOFTISP_TRACT_CPU=1` for its whole body,
+    /// and `lite_profile_uses_wgpu_when_available` builds against the
+    /// unmodified environment. Every test that asserts on backend selection
+    /// takes this lock first; the wgpu test holds it across its plan build.
+    /// Tests that merely build without asserting the backend may race the
+    /// env read harmlessly (std env mutation is not thread-safe; the race
+    /// window only shifts which plan they pick, which they never inspect).
     static BACKEND_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// Holds [`BACKEND_ENV_LOCK`] and forces the pure-CPU plan
     /// (`SOFTISP_TRACT_CPU=1`) until it drops — including on panic, and
     /// before the lock is released, so the wgpu-selection test can never
-    /// observe the forcing.
+    /// observe the forcing. The prior value is restored, not deleted: a
+    /// developer running `SOFTISP_TRACT_CPU=1 cargo test` (the documented
+    /// A/B workflow) keeps their environment after the golden.
     struct CpuPlanGuard {
         _lock: MutexGuard<'static, ()>,
+        prior: Option<std::ffi::OsString>,
     }
 
     impl CpuPlanGuard {
@@ -802,14 +808,18 @@ mod tests {
             let lock = BACKEND_ENV_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prior = std::env::var_os("SOFTISP_TRACT_CPU");
             std::env::set_var("SOFTISP_TRACT_CPU", "1");
-            Self { _lock: lock }
+            Self { _lock: lock, prior }
         }
     }
 
     impl Drop for CpuPlanGuard {
         fn drop(&mut self) {
-            std::env::remove_var("SOFTISP_TRACT_CPU");
+            match &self.prior {
+                Some(value) => std::env::set_var("SOFTISP_TRACT_CPU", value),
+                None => std::env::remove_var("SOFTISP_TRACT_CPU"),
+            }
         }
     }
 
@@ -1135,13 +1145,17 @@ mod tests {
     /// the golden cannot drift when a block default or the controller moves.
     ///
     /// What tract actually consumes today (its `overrides()` dialect): BLC,
-    /// the CCM matrix, the Bayer WB gains, and the tone contrast/brightness/
-    /// inverse-gamma. `sensor_max` binds to the white-level aliases only when
-    /// a block declares them — the `force_input16` chain has none — so it is
-    /// inert here but pinned to a realistic value for the step-5 BLC
-    /// normalization. `isp_params` is ignored by tract today (documented
-    /// drift); identity is pinned so the migration that starts honoring it
-    /// cannot shift the golden silently.
+    /// the CCM matrix, and the tone contrast/brightness/inverse-gamma.
+    ///
+    /// Inert here but pinned so the step-5 migration cannot shift the golden
+    /// silently: the Bayer WB gains (identity gains make BayerWbBlock emit an
+    /// Identity passthrough that declares no graph input — the override is
+    /// written but never bound), `sensor_max` (the `force_input16` chain has
+    /// no block declaring a white-level alias), `isp_params` (tract ignores
+    /// it today), plus `analog_gain`, `bayer_pattern` (baked into the
+    /// DemosaicBlock constructor), tone `saturation` (`use_saturation:
+    /// false`), `target_width`/`output_format` (the engine ignores both) and
+    /// `timestamp_ns` (frame metadata only).
     fn golden_params(buf: &[u8], width: u32, height: u32) -> ProcessParams<'_> {
         let mut params = ProcessParams::new(width, height, buf);
         params.sensor_max = 1023.0;
