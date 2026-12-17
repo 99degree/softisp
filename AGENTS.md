@@ -143,11 +143,11 @@ branches under a running build:
 
 * **Fetch before branching.** `git fetch origin` first, then create every
   worktree from the latest `origin/master`, never a stale local HEAD:
-  `git worktree add .tmp/agent-wt-<task> -b agent-<task> origin/master`.
-  Worktrees live in the repo-local `.tmp/` scratch dir — gitignored, never
-  committed (§1.1), and gitignored nesting cannot pollute `git status` or get
-  staged. Never put worktrees outside the repo, under `/sdcard`, or in any
-  non-gitignored location.
+  `git worktree add ~/worktree/<task> -b agent-<task> origin/master`.
+  Worktrees live in the dedicated `~/worktree/` directory outside the repo —
+  they are never committed, so their placement cannot pollute `git status` or
+  get staged. The repo-local `.tmp/` (§1.1) stays purely for never-committed
+  scratch. Never put worktrees under `/sdcard`.
 * **One workstream per worktree.** Each worktree owns exactly one logical
   change (one feature/regression, a disjoint file set). Never mix unrelated
   TODOs, and never edit the same files from two worktrees.
