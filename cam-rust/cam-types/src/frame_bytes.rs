@@ -67,6 +67,17 @@ impl FrameBytes {
         Ok(Self::from_mmap(map))
     }
 
+    /// Read-only byte slice.
+    ///
+    /// Mirrors `Vec::as_slice` so call sites written against the old
+    /// `Vec<u8>` frame payload stay source-compatible now that `FrameBytes`
+    /// is the canonical frame boundary; `Deref<Target = [u8]>` also yields a
+    /// slice, but an explicit accessor keeps `.as_slice()` working where the
+    /// deref target's method set does not (e.g. `[u8]` has no `as_slice`).
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+
     /// Owned copy of the contents, for binder/serialization boundaries.
     pub fn into_vec(self) -> Vec<u8> {
         self.0.as_ref().to_vec()
@@ -131,6 +142,7 @@ mod tests {
     fn from_vec_round_trips() {
         let frame = FrameBytes::from(vec![9, 8, 7]);
         assert_eq!(frame.as_ref(), &[9, 8, 7]);
+        assert_eq!(frame.as_slice(), &[9, 8, 7]);
         assert_eq!(frame.into_vec(), vec![9, 8, 7]);
     }
 
