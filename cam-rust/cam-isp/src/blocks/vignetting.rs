@@ -1,9 +1,23 @@
 //! Vignetting Correction — correct lens brightness falloff.
 //!
 //! Compensates for natural vignetting in camera lenses.
+//!
+//! Two ONNX forms:
+//! - Legacy (`Custom` / `MnnIspMin`): `Mul(frame, gain_map)` with the
+//!   `[1,C,H,W]` gain map as a runtime graph input. MNN sessions resize, so a
+//!   baked map would break shape propagation at non-baked sizes; the engine
+//!   fills the map per geometry. The value-identity promise against the
+//!   engine-written map applies to this form only.
+//! - In-graph (`Primitive`, falloff 2.0): the gain map is computed inside the
+//!   graph from a 4-byte `{ns}/strength` runtime scalar and thin baked 1-D
+//!   grids; the scalar is the only per-frame runtime input. The in-graph math
+//!   divides `dx²/md² + dy²/md²` directly instead of the host `sqrt` → `powf`
+//!   chain, so gains deviate by a few f32 ulps (≤1e-6 absolute on the
+//!   [1.0, ~1.3] range); `strength = 0` is bit-exact identity (`1/1 = 1`).
 
 use crate::onnx::proto::Proto;
 use crate::pipeline::BlockKind;
+use crate::pipeline::BlockOpsetMode;
 use crate::pipeline::IspBlock;
 
 /// Vignetting correction block.
@@ -36,6 +50,9 @@ pub struct VignettingBlock {
     /// Bayer grid); the RGB tail has 3. The gain map is `[1, channels, h, w]`
     /// so the `Mul` broadcasts one map across every plane.
     pub channels: u32,
+    /// Override the emitted opset mode. When `None`, defaults to `Custom`
+    /// (the legacy runtime-input form).
+    pub forced_mode: Option<BlockOpsetMode>,
 }
 
 impl VignettingBlock {
@@ -52,6 +69,7 @@ impl VignettingBlock {
             instance: String::new(),
             output: "vignetting/output".to_string(),
             channels: 1,
+            forced_mode: None,
         }
     }
 
@@ -74,11 +92,22 @@ impl VignettingBlock {
 
     /// Tensor name of this instance's gain-map graph input.
     pub fn gain_map_tensor(&self) -> String {
+        format!("{}/gain_map", self.ns())
+    }
+
+    /// Per-instance tensor namespace shared by the gain map, the strength
+    /// scalar and the in-graph grid initializers.
+    fn ns(&self) -> String {
         if self.instance.is_empty() {
-            "vignetting/gain_map".to_string()
+            "vignetting".to_string()
         } else {
-            format!("vignetting_{}/gain_map", self.instance)
+            format!("vignetting_{}", self.instance)
         }
+    }
+
+    /// Tensor name of this instance's LSC strength graph input (in-graph form).
+    pub fn strength_tensor(&self) -> String {
+        format!("{}/strength", self.ns())
     }
 
     /// Tensor name for this instance's frame input.
@@ -125,8 +154,10 @@ impl VignettingBlock {
 
     /// Compute the vignetting gain map for a given output size.
     ///
-    /// Must stay value-identical to what the engine writes at runtime
-    /// (see `MnnEngine` vignetting extra-input handling).
+    /// Must stay value-identical to what the engine writes at runtime for the
+    /// legacy runtime-input form (see `MnnEngine` vignetting extra-input
+    /// handling). The in-graph Primitive form deviates by a few f32 ulps: it
+    /// divides `dx²/md² + dy²/md²` directly instead of `sqrt` → `powf`.
     pub fn gain_map(height: u32, width: u32, strength: f32, falloff: f32) -> Vec<f32> {
         let mut gain_map = Vec::with_capacity((height * width) as usize);
         let cx = 0.5 * width as f32;
@@ -167,6 +198,52 @@ impl VignettingBlock {
             all.extend_from_slice(&one);
         }
         all
+    }
+
+    /// Whether this instance emits the in-graph gain-map form: Primitive
+    /// opset and the default falloff. Any other falloff keeps the legacy
+    /// runtime-input form — a non-2.0 exponent needs `Sqrt`/`Pow` nodes the
+    /// in-graph sequence does not carry.
+    fn in_graph_mode(&self) -> bool {
+        self.opset_mode() == BlockOpsetMode::Primitive && self.falloff == 2.0
+    }
+
+    /// The in-graph gain-map subgraph (falloff 2.0 baked, so `r^falloff` is
+    /// `r²` — no `Sqrt`/`Pow`):
+    ///
+    /// ```text
+    /// r2   = Add(grid_x2, grid_y2)   # [1,1,1,W] + [1,1,H,1] → [1,1,H,W]
+    /// sr   = Mul(strength, r2)
+    /// t    = Sub(one, sr)            # 1 − strength·r²
+    /// c    = Max(t, clip_min)        # max(·, 0.1) — the host `.max(0.1)`
+    /// gain = Div(one, c)             # 1/· — bit-identical to host 1.0/x
+    /// out  = Mul(frame, gain)        # [1,C,H,W] × [1,1,H,W] broadcast
+    /// ```
+    fn in_graph_nodes(&self, input: &str) -> Vec<Vec<u8>> {
+        let ns = self.ns();
+        let (grid_x2, grid_y2) = (format!("{ns}/grid_x2"), format!("{ns}/grid_y2"));
+        let (one, clip_min) = (format!("{ns}/one"), format!("{ns}/clip_min"));
+        let (r2, sr, t, c, gain) = (
+            format!("{ns}/r2"),
+            format!("{ns}/sr"),
+            format!("{ns}/t"),
+            format!("{ns}/c"),
+            format!("{ns}/gain"),
+        );
+        let strength = self.strength_tensor();
+        vec![
+            Proto::node("Add", &[&grid_x2, &grid_y2], &[&r2], &[]),
+            Proto::node("Mul", &[&strength, &r2], &[&sr], &[]),
+            Proto::node("Sub", &[&one, &sr], &[&t], &[]),
+            Proto::node("Max", &[&t, &clip_min], &[&c], &[]),
+            Proto::node("Div", &[&one, &c], &[&gain], &[]),
+            Proto::node(
+                "Mul",
+                &[input, &gain],
+                &[self.frame_tensor().unwrap_or("vignetting/output")],
+                &[],
+            ),
+        ]
     }
 }
 
@@ -221,6 +298,14 @@ impl IspBlock for VignettingBlock {
 
     fn set_next(&mut self, _block: Box<dyn IspBlock>) {}
 
+    fn opset_mode(&self) -> BlockOpsetMode {
+        self.forced_mode.unwrap_or(BlockOpsetMode::Custom)
+    }
+
+    fn set_opset_mode(&mut self, mode: BlockOpsetMode) {
+        self.forced_mode = Some(mode);
+    }
+
     fn input_value_info(&self) -> Option<Vec<u8>> {
         Some(Proto::value_info(
             self.input_source()
@@ -251,17 +336,20 @@ impl IspBlock for VignettingBlock {
     }
 
     fn nodes(&self) -> Vec<Vec<u8>> {
-        // Vignetting correction: Apply gain map.
-        // The gain_map is a runtime extra input (not an initializer): a baked
-        // [1,1,H,W] constant would break MNN resizeSession whenever the
-        // pipeline input size differs from the baked dims (e.g. 32×32 or
-        // 4K into an FHD-baked model). The engine resizes + fills it.
         let input_owned = self.input_tensor();
         let input = if self.input_source.is_empty() {
             input_owned.as_str()
         } else {
             &self.input_source
         };
+        if self.in_graph_mode() {
+            return self.in_graph_nodes(input);
+        }
+        // Vignetting correction: Apply gain map.
+        // The gain_map is a runtime extra input (not an initializer): a baked
+        // [1,1,H,W] constant would break MNN resizeSession whenever the
+        // pipeline input size differs from the baked dims (e.g. 32×32 or
+        // 4K into an FHD-baked model). The engine resizes + fills it.
         let gain_tensor = self.gain_map_tensor();
 
         vec![Proto::node(
@@ -273,11 +361,39 @@ impl IspBlock for VignettingBlock {
     }
 
     fn initializers(&self) -> Vec<Vec<u8>> {
-        vec![]
+        if !self.in_graph_mode() {
+            return vec![];
+        }
+        let ns = self.ns();
+        // md² = (W/2)² + (H/2)² is the host map's max_dist squared; dividing
+        // by it directly is what replaces the host sqrt → powf round-trip.
+        let md2 = (self.width as f32 / 2.0).powi(2) + (self.height as f32 / 2.0).powi(2);
+        let cx = self.center_x * self.width as f32;
+        let cy = self.center_y * self.height as f32;
+        let grid_x2: Vec<f32> = (0..self.width)
+            .map(|x| (x as f32 - cx).powi(2) / md2)
+            .collect();
+        let grid_y2: Vec<f32> = (0..self.height)
+            .map(|y| (y as f32 - cy).powi(2) / md2)
+            .collect();
+        vec![
+            Proto::tensor_proto_float(
+                &format!("{ns}/grid_x2"),
+                &[1, 1, 1, self.width as i64],
+                &grid_x2,
+            ),
+            Proto::tensor_proto_float(
+                &format!("{ns}/grid_y2"),
+                &[1, 1, self.height as i64, 1],
+                &grid_y2,
+            ),
+            Proto::tensor_proto_float(&format!("{ns}/one"), &[1], &[1.0]),
+            Proto::tensor_proto_float(&format!("{ns}/clip_min"), &[1], &[0.1]),
+        ]
     }
 
     fn extra_inputs(&self) -> Vec<(String, i64, Vec<i64>)> {
-        vec![(
+        let gain_map = (
             self.gain_map_tensor(),
             1, // FLOAT
             vec![
@@ -286,7 +402,26 @@ impl IspBlock for VignettingBlock {
                 self.height as i64,
                 self.width as i64,
             ],
-        )]
+        );
+        if self.opset_mode() == BlockOpsetMode::Primitive {
+            // The strength scalar is the in-graph form's only per-frame
+            // runtime input. gain_map stays declared as a transitional dead
+            // declaration: no node reads it any more, but the committed
+            // generated-model metadata still lists it and `Inputs::from_blocks`
+            // requires the declaration to resolve.
+            let strength = (self.strength_tensor(), 1, vec![1]);
+            return vec![strength, gain_map];
+        }
+        vec![gain_map]
+    }
+
+    fn extra_input_defaults(&self) -> Vec<(String, Vec<u8>)> {
+        if self.opset_mode() == BlockOpsetMode::Primitive {
+            // Static fallback for the strength scalar; the engine rebinds it
+            // from the controller every frame.
+            return vec![(self.strength_tensor(), self.strength.to_ne_bytes().to_vec())];
+        }
+        vec![]
     }
 }
 
@@ -333,5 +468,265 @@ mod tests {
     fn block_extra_inputs() -> Vec<(String, i64, Vec<i64>)> {
         let block = VignettingBlock::new(100, 100, 0.5);
         block.extra_inputs()
+    }
+
+    // ── In-graph (Primitive) form ──
+
+    /// The in-graph math as a host function: per-axis `dx²/md²` summed, then
+    /// `1 / max(1 − s·r², 0.1)`. Center 0.5 — the baked default.
+    fn in_graph_gain(x: u32, y: u32, width: u32, height: u32, strength: f32) -> f32 {
+        let md2 = (width as f32 / 2.0).powi(2) + (height as f32 / 2.0).powi(2);
+        let dx = x as f32 - 0.5 * width as f32;
+        let dy = y as f32 - 0.5 * height as f32;
+        let r2 = (dx * dx) / md2 + (dy * dy) / md2;
+        let t = 1.0 - strength * r2;
+        1.0 / t.max(0.1)
+    }
+
+    #[test]
+    fn in_graph_formula_matches_host_gain_map() {
+        for (width, height) in [
+            (64u32, 64u32),
+            (100, 100),
+            (65, 33),
+            (1, 1),
+            (1, 64),
+            (2, 3),
+        ] {
+            for strength in [0.0f32, 0.25, 0.5] {
+                let host = VignettingBlock::gain_map(height, width, strength, 2.0);
+                for y in 0..height {
+                    for x in 0..width {
+                        let expected = host[(y * width + x) as usize];
+                        let actual = in_graph_gain(x, y, width, height, strength);
+                        let scale = expected.abs().max(1e-6);
+                        assert!(
+                            (actual - expected).abs() / scale < 1e-5,
+                            "({x},{y}) at {width}x{height}, s={strength}: in-graph {actual} vs host {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_graph_identity_at_zero_strength_is_bit_exact() {
+        for (width, height) in [(64u32, 64u32), (100, 100), (1, 1)] {
+            assert!(
+                VignettingBlock::gain_map(height, width, 0.0, 2.0)
+                    .iter()
+                    .all(|gain| *gain == 1.0),
+                "host map at strength 0 must be flat ones"
+            );
+            for y in 0..height {
+                for x in 0..width {
+                    assert_eq!(in_graph_gain(x, y, width, height, 0.0), 1.0);
+                }
+            }
+        }
+    }
+
+    // Minimal protobuf walkers for the emitted NodeProto/TensorProto bytes
+    // (MNN's NodeProto layout: op_type at field 4, inputs at 1, outputs at 2).
+    fn read_varint(buf: &[u8], i: &mut usize) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0;
+        loop {
+            let b = buf[*i];
+            *i += 1;
+            value |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    /// Minimal protobuf walker: `(field, wire, payload)` in wire order.
+    fn fields(bytes: &[u8]) -> Vec<(u64, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let key = read_varint(bytes, &mut i);
+            let (field, wire) = (key >> 3, key & 7);
+            match wire {
+                0 => {
+                    let start = i;
+                    read_varint(bytes, &mut i);
+                    out.push((field, wire, bytes[start..i].to_vec()));
+                }
+                2 => {
+                    let len = read_varint(bytes, &mut i) as usize;
+                    out.push((field, wire, bytes[i..i + len].to_vec()));
+                    i += len;
+                }
+                5 => {
+                    out.push((field, wire, bytes[i..i + 4].to_vec()));
+                    i += 4;
+                }
+                other => panic!("unexpected wire type {other}"),
+            }
+        }
+        out
+    }
+
+    struct TestNode {
+        op: String,
+        inputs: Vec<String>,
+        outputs: Vec<String>,
+    }
+
+    fn parse_node(bytes: &[u8]) -> TestNode {
+        let f = fields(bytes);
+        TestNode {
+            op: String::from_utf8(f.iter().find(|x| x.0 == 4).expect("op_type").2.clone())
+                .expect("utf8 op_type"),
+            inputs: f
+                .iter()
+                .filter(|x| x.0 == 1)
+                .map(|x| String::from_utf8(x.2.clone()).expect("utf8 input"))
+                .collect(),
+            outputs: f
+                .iter()
+                .filter(|x| x.0 == 2)
+                .map(|x| String::from_utf8(x.2.clone()).expect("utf8 output"))
+                .collect(),
+        }
+    }
+
+    struct TestTensor {
+        name: String,
+        dims: Vec<i64>,
+        raw: Vec<u8>,
+    }
+
+    fn parse_tensor(bytes: &[u8]) -> TestTensor {
+        let f = fields(bytes);
+        let mut dims = Vec::new();
+        for (field, wire, payload) in &f {
+            if *field == 1 && *wire == 0 {
+                let mut j = 0;
+                dims.push(read_varint(payload, &mut j) as i64);
+            }
+        }
+        TestTensor {
+            name: String::from_utf8(f.iter().find(|x| x.0 == 8).expect("name").2.clone())
+                .expect("utf8 name"),
+            dims,
+            raw: f
+                .iter()
+                .find(|x| x.0 == 9)
+                .map(|x| x.2.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn primitive_block() -> VignettingBlock {
+        let mut block = VignettingBlock::new(100, 100, 0.5)
+            .with_instance("lsc")
+            .with_channels(4);
+        block.set_opset_mode(BlockOpsetMode::Primitive);
+        block.set_input_source("unpack/frame");
+        block
+    }
+
+    #[test]
+    fn primitive_mode_emits_the_in_graph_subgraph() {
+        let block = primitive_block();
+        let nodes: Vec<TestNode> = block.nodes().iter().map(|n| parse_node(n)).collect();
+        let ops: Vec<&str> = nodes.iter().map(|n| n.op.as_str()).collect();
+        assert_eq!(ops, vec!["Add", "Mul", "Sub", "Max", "Div", "Mul"]);
+
+        assert_eq!(nodes[1].inputs[0], "vignetting_lsc/strength");
+        assert_eq!(nodes[5].inputs, vec!["unpack/frame", "vignetting_lsc/gain"]);
+        assert_eq!(nodes[5].outputs[0], block.output_tensor());
+
+        let inputs = block.extra_inputs();
+        assert_eq!(
+            inputs[0],
+            ("vignetting_lsc/strength".to_string(), 1, vec![1])
+        );
+        assert!(
+            inputs
+                .iter()
+                .any(|(name, _, _)| name == "vignetting_lsc/gain_map"),
+            "the transitional gain_map declaration must survive"
+        );
+
+        let defaults = block.extra_input_defaults();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].0, "vignetting_lsc/strength");
+        assert_eq!(defaults[0].1.len(), 4);
+
+        let initializers: Vec<TestTensor> = block
+            .initializers()
+            .iter()
+            .map(|b| parse_tensor(b))
+            .collect();
+        let names: Vec<&str> = initializers.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "vignetting_lsc/grid_x2",
+                "vignetting_lsc/grid_y2",
+                "vignetting_lsc/one",
+                "vignetting_lsc/clip_min",
+            ]
+        );
+        assert_eq!(initializers[0].dims, vec![1, 1, 1, 100]);
+        assert_eq!(initializers[1].dims, vec![1, 1, 100, 1]);
+        assert_eq!(initializers[2].dims, vec![1]);
+        assert_eq!(initializers[3].dims, vec![1]);
+        let floats = |tensor: &TestTensor| -> Vec<f32> {
+            tensor
+                .raw
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect()
+        };
+        assert_eq!(floats(&initializers[2]), vec![1.0]);
+        assert_eq!(floats(&initializers[3]), vec![0.1]);
+        // grid_x2[0] = (0 − 50)²/md2, grid_x2[99] = (99 − 50)²/md2.
+        let md2 = 50.0f32.powi(2) + 50.0f32.powi(2);
+        let grid_x2 = floats(&initializers[0]);
+        assert_eq!(grid_x2.len(), 100);
+        assert!((grid_x2[0] - (50.0f32 * 50.0) / md2).abs() < 1e-6);
+        assert!((grid_x2[99] - (49.0f32 * 49.0) / md2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn legacy_modes_keep_the_runtime_gain_map_form() {
+        for mode in [BlockOpsetMode::Custom, BlockOpsetMode::MnnIspMin] {
+            let mut block = VignettingBlock::new(100, 100, 0.5)
+                .with_instance("lsc")
+                .with_channels(4);
+            block.set_opset_mode(mode);
+            block.set_input_source("unpack/frame");
+            let nodes: Vec<TestNode> = block.nodes().iter().map(|n| parse_node(n)).collect();
+            assert_eq!(nodes.len(), 1, "{mode:?} must emit the legacy Mul");
+            assert_eq!(nodes[0].op, "Mul");
+            assert_eq!(
+                nodes[0].inputs,
+                vec!["unpack/frame", "vignetting_lsc/gain_map"]
+            );
+            assert!(block.initializers().is_empty(), "{mode:?} bakes nothing");
+            let inputs = block.extra_inputs();
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].0, "vignetting_lsc/gain_map");
+            assert!(block.extra_input_defaults().is_empty());
+        }
+    }
+
+    #[test]
+    fn primitive_mode_with_custom_falloff_falls_back_to_legacy() {
+        let mut block = VignettingBlock::new(100, 100, 0.5).with_falloff(2.5);
+        block.set_opset_mode(BlockOpsetMode::Primitive);
+        block.set_input_source("unpack/frame");
+        let nodes: Vec<TestNode> = block.nodes().iter().map(|n| parse_node(n)).collect();
+        assert_eq!(nodes.len(), 1, "falloff != 2.0 keeps the legacy Mul");
+        assert_eq!(nodes[0].op, "Mul");
+        assert_eq!(nodes[0].inputs[1], "vignetting/gain_map");
+        assert!(block.initializers().is_empty());
     }
 }
