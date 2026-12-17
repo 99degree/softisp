@@ -12,8 +12,8 @@
 //!     narrowing of the graph's `f32 [0,255]` display output to u8 bytes.
 //!
 //! What stays engine-specific and why: the `OutputFormat`-dispatching pack
-//! family (`pack_u8`, `pack_u8_into`, `packed_u8_len`, `pack_display_words`)
-//! remains in cam-burn. `OutputFormat` is declared in `cam-isp` and this
+//! family (`pack_u8_mapped`, `pack_u8_into`, `packed_u8_len`,
+//! `pack_display_words`) remains in cam-burn. `OutputFormat` is declared in `cam-isp` and this
 //! crate sits *below* cam-isp in the dependency graph
 //! (`cam-types ◄── cam-engine-common ◄── cam-isp`), so moving those functions
 //! here would invert that direction; `pack_display_words` needs Burn tensors

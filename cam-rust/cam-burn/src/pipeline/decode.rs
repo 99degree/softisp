@@ -10,14 +10,15 @@
 use super::*;
 use cam_engine_common::display::f32_to_f16;
 
-/// One decoded display frame: bytes, optional float data, width, height and
-/// the number of bytes written into a caller buffer (when one was supplied).
-pub(super) type DecodedDisplay = (Vec<u8>, Option<Vec<f32>>, usize, usize, Option<usize>);
+/// One decoded display frame: mapping-backed bytes, optional float data,
+/// width, height and the number of bytes written into a caller buffer (when
+/// one was supplied).
+pub(super) type DecodedDisplay = (FrameBytes, Option<Vec<f32>>, usize, usize, Option<usize>);
 
 /// Decoded display frame: host bytes (empty when written externally), optional
 /// float planes, width, height, and the bytes written into the caller's output
 /// buffer when one was supplied.
-type DecodedRgb = (Vec<u8>, Option<Vec<f32>>, usize, usize, Option<usize>);
+type DecodedRgb = (FrameBytes, Option<Vec<f32>>, usize, usize, Option<usize>);
 
 /// Replay `RotateBlock`'s permutation on a planar `[3,H,W]` buffer through the
 /// shared core in `cam-engine-common`, mapping its mmap failure into the
@@ -101,11 +102,20 @@ pub(super) fn decode_rgb(
                 for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(values.iter()) {
                     *chunk = word.to_le_bytes();
                 }
-                return Ok((Vec::new(), None, width, height, Some(needed)));
+                return Ok((FrameBytes::default(), None, width, height, Some(needed)));
             }
         }
-        let bytes = values.iter().flat_map(|word| word.to_le_bytes()).collect();
-        return Ok((bytes, None, width, height, None));
+        // Pack the words into one pre-sized mapping instead of a heap Vec:
+        // the pages return to the kernel when the frame drops.
+        let mut map = MmapVec::<u8>::zeroed(values.len() * 4)
+            .map_err(|error| IspError::Memory(format!("decode output mmap failed: {error}")))?;
+        map.as_mut_slice()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(values)
+            .for_each(|(chunk, word)| *chunk = word.to_le_bytes());
+        return Ok((FrameBytes::from_mmap(map), None, width, height, None));
     }
 
     // u8 handoff on the GPU: quantize (mul -> clamp -> floor -> cast) so the
@@ -164,16 +174,16 @@ pub(super) fn decode_rgb(
             )
         });
         let bytes = if written.is_some() {
-            Vec::new()
+            FrameBytes::default()
         } else {
-            pack_u8(
+            pack_u8_mapped(
                 format,
                 &values[..plane],
                 &values[plane..plane * 2],
                 &values[plane * 2..plane * 3],
                 width,
                 height,
-            )
+            )?
         };
         return Ok((bytes, None, width, height, written));
     }
@@ -203,16 +213,22 @@ pub(super) fn decode_rgb(
     let r = &values[..plane];
     let g = &values[plane..plane * 2];
     let b = &values[plane * 2..plane * 3];
-    let mut bytes = Vec::new();
+    let mut bytes = FrameBytes::default();
     let mut floats = None;
     let mut written = None;
 
+    // The float formats are diagnostic-only (not the preview path) and their
+    // byte buffers stay on the heap; `FrameBytes::from(vec)` keeps that
+    // transfer copy-free. `floats` remains `Vec<f32>` — consumers mutate the
+    // planes in place.
     match format {
         OutputFormat::FloatRgb => {
-            bytes.reserve(values.len() * 4);
+            let mut raw = Vec::new();
+            raw.reserve(values.len() * 4);
             for value in values {
-                bytes.extend_from_slice(&value.to_le_bytes());
+                raw.extend_from_slice(&value.to_le_bytes());
             }
+            bytes = FrameBytes::from(raw);
             floats = Some(values.to_vec());
         }
         OutputFormat::FloatBgra => {
@@ -221,18 +237,22 @@ pub(super) fn decode_rgb(
             planar.extend(g.iter().map(|value| value * 255.0));
             planar.extend(r.iter().map(|value| value * 255.0));
             planar.extend(std::iter::repeat_n(255.0, plane));
-            bytes.reserve(planar.len() * 4);
+            let mut raw = Vec::new();
+            raw.reserve(planar.len() * 4);
             for value in &planar {
-                bytes.extend_from_slice(&value.to_le_bytes());
+                raw.extend_from_slice(&value.to_le_bytes());
             }
+            bytes = FrameBytes::from(raw);
             floats = Some(planar);
         }
         OutputFormat::Float16Rgb => {
             let planar: Vec<f32> = values.iter().map(|value| value * 255.0).collect();
-            bytes.reserve(planar.len() * 2);
+            let mut raw = Vec::new();
+            raw.reserve(planar.len() * 2);
             for value in &planar {
-                bytes.extend_from_slice(&f32_to_f16(*value).to_le_bytes());
+                raw.extend_from_slice(&f32_to_f16(*value).to_le_bytes());
             }
+            bytes = FrameBytes::from(raw);
             floats = Some(planar);
         }
         OutputFormat::Float16Bgra => {
@@ -241,10 +261,12 @@ pub(super) fn decode_rgb(
             planar.extend(g.iter().map(|value| value * 255.0));
             planar.extend(r.iter().map(|value| value * 255.0));
             planar.extend(std::iter::repeat_n(255.0, plane));
-            bytes.reserve(planar.len() * 2);
+            let mut raw = Vec::new();
+            raw.reserve(planar.len() * 2);
             for value in &planar {
-                bytes.extend_from_slice(&f32_to_f16(*value).to_le_bytes());
+                raw.extend_from_slice(&f32_to_f16(*value).to_le_bytes());
             }
+            bytes = FrameBytes::from(raw);
             floats = Some(planar);
         }
         OutputFormat::PackedRgb => {
@@ -283,18 +305,18 @@ pub(super) fn decode_rgb(
             written = out
                 .and_then(|buffer| pack_u8_into(format, red, green, blue, width, height, buffer));
             bytes = if written.is_some() {
-                Vec::new()
+                FrameBytes::default()
             } else {
-                // The packed Vec stays on the heap: it is handed to
-                // IspFrame.data, the host-output contract.
-                pack_u8(format, red, green, blue, width, height)
+                // The packed bytes are mapping-backed: they ride straight
+                // into IspFrame.data and the pages return on drop.
+                pack_u8_mapped(format, red, green, blue, width, height)?
             };
         }
     }
     Ok((bytes, floats, width, height, written))
 }
 
-/// Bytes `pack_u8` writes for `format`; 0 for the float formats.
+/// Bytes `pack_u8_mapped` writes for `format`; 0 for the float formats.
 fn packed_u8_len(format: OutputFormat, width: usize, height: usize) -> usize {
     let plane = width * height;
     match format {
@@ -364,20 +386,19 @@ fn pack_u8_into(
     Some(offset)
 }
 
-/// Pack already-quantized u8 planes into the host output layout. Shared by
-/// the f32 decode path and the GPU-quantize fast path so both produce
-/// byte-identical output.
-fn pack_u8(
+/// Pack already-quantized u8 planes into the host output layout as a
+/// mapping-backed `FrameBytes`. Shared by the f32 decode path and the
+/// GPU-quantize fast path so both produce byte-identical output.
+fn pack_u8_mapped(
     format: OutputFormat,
     r: &[u8],
     g: &[u8],
     b: &[u8],
     width: usize,
     height: usize,
-) -> Vec<u8> {
-    let mut bytes = vec![0u8; packed_u8_len(format, width, height)];
-    match pack_u8_into(format, r, g, b, width, height, &mut bytes) {
-        Some(_) => bytes,
-        None => Vec::new(),
-    }
+) -> IspResult<FrameBytes> {
+    let mut map = MmapVec::<u8>::zeroed(packed_u8_len(format, width, height))
+        .map_err(|error| IspError::Memory(format!("decode output mmap failed: {error}")))?;
+    pack_u8_into(format, r, g, b, width, height, map.as_mut_slice());
+    Ok(FrameBytes::from_mmap(map))
 }

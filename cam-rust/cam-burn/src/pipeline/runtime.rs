@@ -64,7 +64,9 @@ pub(super) struct RuntimeContext {
 pub(crate) struct PipelineOutput {
     pub width: u32,
     pub height: u32,
-    pub data: Vec<u8>,
+    /// Mapping-backed frame bytes from the decode phase (empty when the
+    /// pixels live in the caller's buffer, `external`).
+    pub data: FrameBytes,
     pub float_data: Option<Vec<f32>>,
     pub external: Option<ExternalBuffer>,
 }

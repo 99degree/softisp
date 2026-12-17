@@ -27,6 +27,7 @@ use cam_isp::tensor_names::{
     ISP_WHITE_LEVEL_ALIASES, TONE_BRIGHTNESS_ALIASES, TONE_CONTRAST_ALIASES, TONE_EXPOSURE_ALIASES,
     TONE_INV_GAMMA_ALIASES,
 };
+use cam_types::frame_bytes::FrameBytes;
 use cam_types::mmap_buffer::{MmapVec, Pod};
 
 // burn-onnx emits one positional argument per ONNX input. The generated code is
@@ -371,7 +372,11 @@ mod tests {
             direct.external.map(|external| external.len),
             Some(host.data.len())
         );
-        assert_eq!(buffer, host.data, "buffer bytes must match the host path");
+        assert_eq!(
+            buffer.as_slice(),
+            host.data.as_ref(),
+            "buffer bytes must match the host path"
+        );
     }
 
     #[test]
@@ -524,7 +529,7 @@ mod tests {
         assert_eq!((width, height), (1, 1));
         assert!(floats.is_none());
         assert_eq!(written, None);
-        assert_eq!(bytes, vec![63, 127, 255, 255]);
+        assert_eq!(bytes.as_ref(), [63u8, 127, 255, 255].as_slice());
     }
 
     #[test]
@@ -546,7 +551,7 @@ mod tests {
                 expected.extend_from_slice(&plain[((1 - x) * 3 + y) * 4..][..4]);
             }
         }
-        assert_eq!(rotated, expected);
+        assert_eq!(rotated.as_ref(), expected.as_slice());
     }
 
     #[test]
@@ -593,7 +598,11 @@ mod tests {
                     assert_eq!((dw, dh), (width, height));
                     assert_eq!(direct_written, Some(bytes.len()));
                     assert!(direct.is_empty(), "{format:?}: host Vec must be empty");
-                    assert_eq!(out, bytes, "{format:?}: direct write differs");
+                    assert_eq!(
+                        out.as_slice(),
+                        bytes.as_ref(),
+                        "{format:?}: direct write differs"
+                    );
                 }
             }
         }

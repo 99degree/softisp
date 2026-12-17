@@ -58,14 +58,26 @@
   `FrameBytes::from(vec)` — staged PoolBuffer, Burn `PipelineOutput`,
   cam-tract push-build — owned-`Vec` boundaries use `into_vec()`; anw
   `Done.data` stays `Vec<u8>` until phase 6).
-- **Implemented on branch (verification pending):** `FrameBytes` phase 6 —
-  the anw boundary: `Done.data` and `LastFrame` carry `FrameBytes`; the three
-  worker output arms (direct_vulkan / MNN staged / generic engine) move
-  `IspFrame.data` across the channel with no `into_vec()` copy, the show_raw
-  debug arm wraps its `Vec` via `FrameBytes::from`, and the restart test
-  exercises the shallow `Clone`. Immediate follow-up: the held
-  `agent-bgra-mmap` branch rebases onto post-phase-6 master with a one-line
-  `FrameBytes::from` → `from_mmap` fix-up at the show_raw arm (worker.rs).
+- **Landed:** `FrameBytes` phase 6 (`9ead67ee`) — the anw boundary:
+  `Done.data` and `LastFrame` carry `FrameBytes`; the three worker output arms
+  (direct_vulkan / MNN staged / generic engine) move `IspFrame.data` across
+  the channel with no `into_vec()` copy, the show_raw debug arm wraps its
+  `Vec` via `FrameBytes::from`, and the restart test exercises the shallow
+  `Clone`. The `FrameBytes::as_slice` accessor (cam-types) landed with it.
+  Follow-up in flight: `agent-bgra-mmap` rebases onto post-phase-6 master
+  with a one-line `FrameBytes::from` → `from_mmap` fix-up at the show_raw arm.
+- **On branch `agent-phase34` (verification pending): FrameBytes phases 3–4 —
+  the zero-copy producers**: MNN staged `PoolBuffer` output becomes
+  mapping-backed `FrameBytes` (wide arm `MmapVec::from_slice`, narrow arm
+  `MmapVec::zeroed` + the new `cam_engine_common::display::f32_to_u8_into`;
+  one copy, pages return to the kernel on drop) and the host-output frame is
+  built via `IspFrame::new_external` — the discarded `IspFrame::new` zero-fill
+  (~5 MB @1080p, ~33 MB @4K per frame) is gone. Burn `decode.rs` (PackedRgb
+  fast path + `pack_u8_mapped` replacing `pack_u8`) and `PipelineOutput.data`
+  become mapping-backed `FrameBytes` handed to `IspFrame.data` without a
+  copy; the float diagnostic formats keep their heap byte buffers (phase-4
+  minimal option). Design: `.agent/briefs/ispframe-phases-3-4-design.md`;
+  audit rows 15-16 in `docs/performance/MMAP_BUFFER_AUDIT.md`.
 - **In progress:** P2h (engine-common crate): steps 0+1 + step 2 (display
   core) landed; step 3a (histogram counts→fractions unified into
   `cam-engine-common::stats`; Burn + MNN/cam-isp delegate, merged semantics
@@ -87,7 +99,8 @@
   (LITE precedent), and the shared 0/1 helper frame may collapse under the
   FUSED head's /65535 normalization plus the default tone brightness.
 - **Next:** drain the queue → full §3 gate → device build → soak per the
-  checklist → P2h steps 2+ → FrameBytes phases 3–6.
+  checklist → land FrameBytes phases 3–4 (`agent-phase34`) → phases 5–6
+  (cam-tract/cam-binder adapters, anw `LastFrame`/preview).
 
 ## Status (2026-12-17) — LSC in-graph gain-map design; MmapVec hardening
 

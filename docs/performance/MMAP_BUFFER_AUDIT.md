@@ -26,11 +26,16 @@ contract (`AHardwareBuffer`) and stay AHB.
 | 12 | `cam-isp/src/mnnengine/staged.rs:923-963` | staged output (CallerBuffer home) | 5.03 MB/frame | copy of the caller's host buffer into a fresh Vec every frame | `frame.data` stays empty; the frame references the caller buffer via `external_data`; diagnostics sample a borrowed `out_probe` view |
 | 13 | `cam-isp/src/mnnengine/staged.rs:143-147,217-228` (+ `mnnengine/mod.rs:977`) | MNN vignetting gain map tensor | 0 steady-state (rebuild on demand) | applied LSC strength frozen at the last resize — stale until the next geometry change | per-session quantized-strength bucket: steady 3A costs one scalar compare per frame; a real lens-shading change rebuilds + re-uploads the map |
 | 14 | `cam-isp/src/mnnengine/staged.rs:1201-1209` + `cam-isp/src/stats.rs:97` | 16-bin histogram readback | 64 B/frame | raw absolute per-bin counts fed to `update_histogram` (any pixel in the top luma bin latched `highlight_ratio` toward 1.0) | `normalize_histogram_counts()` scales the bins to fractions (sum ≈ 1.0; zero-sum stays zero) before the AE update |
+| 15 | `cam-isp/src/mnnengine/staged.rs:929-972` (PoolBuffer arms) + `:1088-1105` (frame build) | MNN staged PoolBuffer output | 5.03 MB/frame @1080p BGRA | pool bytes copied into a heap `Vec` (wide `to_vec`; narrow `f32_to_u8` Vec) + an `IspFrame::new` zero-fill (w·h·4) discarded at assignment | mapping-backed `FrameBytes` (wide `MmapVec::from_slice`, narrow `MmapVec::zeroed(valid_bytes/4)` + `f32_to_u8_into`); frame built via `new_external`, `data_out` assigned once — pages return to the kernel on drop |
+| 16 | `cam-burn/src/pipeline/decode.rs:108-118` (PackedRgb fast path) + `:392-404` (`pack_u8_mapped`) + `pipeline/runtime.rs:63-71` (`PipelineOutput.data`) | Burn decode output | ~5-8 MB/frame @1080p | heap `Vec` (`flat_map().collect()`; `pack_u8`) | mapping-backed `FrameBytes` (pre-sized `MmapVec::zeroed` + one write pass); `PipelineOutput.data` carries it into `IspFrame.data` with no copy (`cam-burn/src/engine.rs:877-885`) |
 
 Rows 9-14 landed 2026-12-17 (batch 2): in-graph LSC `98652548` + `940f46ce`
 + `211b2241` (with the `ac026aba` fold workaround), decode planes `eba1aa88`,
 repaint clone `e631a94a`, MNN CallerBuffer copy removal `7be4a4a8`, MNN LSC
 staleness fix `95d39ba0`, MNN histogram normalization `3a0f1fe4`.
+Rows 15-16 (FrameBytes phases 3-4, the zero-copy producers) are implemented
+on branch `agent-phase34` (on top of the phase-2 landing `aa5dbb12`),
+verification pending.
 
 `MmapVec<T>` is a typed anonymous `mmap` buffer: page-aligned, zero-filled on
 creation, length rounded up to a multiple of 4096 (the kernel rounds up
@@ -126,52 +131,61 @@ Residual host-map paths, unchanged by design:
 Ordered roughly by per-frame memory impact at 2592x1940 RAW16 / 1296x970
 PackedRgb display:
 
-- `IspFrame.data: Vec<u8>` (`cam-isp/src/pipeline/types/frame.rs:137`) forces
-  a final heap output Vec on the host path (AHB output path already writes
-  straight into the locked AHB). Production `PackedRgb` with no mapped output
-  buffer allocates 5.03 MB at `decode.rs:167` (`flat_map(...).collect()`);
-  `pack_u8` (`decode.rs:430-443`) and the MNN `PoolBuffer` arm
-  (`staged.rs:944-955`) add the other per-frame host Vecs. The migration to a
-  shared / mmap-backable frame-bytes type is underway — phase tracker:
+- `IspFrame.data` is `FrameBytes` (phase 2, `aa5dbb12`); the host-path output
+  bytes were the last heap holdouts — production `PackedRgb` with no mapped
+  output buffer allocated 5.03 MB (`flat_map(...).collect()`), `pack_u8` and
+  the MNN `PoolBuffer` arm added the other per-frame host Vecs, and
+  `IspFrame::new` zero-filled a frame buffer the staged path immediately
+  overwrote. The migration to a shared / mmap-backable frame-bytes type is
+  underway — phase tracker:
   1. **Phase 1 (type) — landed** (`ded9712d`): `FrameBytes` in
      `cam-rust/cam-types/src/frame_bytes.rs` — a `bytes::Bytes` over an
      `MmapVec<u8>` owner; `Clone` is a refcount bump (the repaint clone
      becomes free), no `DerefMut` (aliasing writes through a clone are compile
      errors), `into_vec()` escape hatch for binder boundaries.
-  2. **Phase 2 (workspace migration) — in progress**: `IspFrame.data:
-     FrameBytes` on branch `agent-frame-bytes-2` (`3425dded` + `0ab6a5e1`),
-     unlanded, verification queued per the §1.10 clean-first protocol.
-  3. **Phases 3-6 — pending**: staged.rs `PoolBuffer` arm → mapping-backed
-     bytes; cam-burn `pack_u8`/PackedRgb fast path → pre-sized `MmapVec`;
-     cam-tract/cam-binder adapters; anw `LastFrame`/preview. Full plan in
-     `.agent/briefs/ispframe-bytes-design.md` (graduates to `docs/isp/` with
-     the landing).
-- `decode_rgb` host f32->u8 arm (`decode.rs:318-352`): the three quantize
-  planes moved into one `MmapVec<u8>` (row 10, `eba1aa88`) — the 1.26 MB x 3
-  heap Vec churn is gone. Residual: `pack_u8` (`decode.rs:430-443`) still
-  returns a heap `Vec<u8>` (5.03 MB PackedRgb / 3.77 MB RGB); that Vec is the
-  IspFrame.data item above (migration phase 4 makes it mapping-backed). The
-  `quantize_on_gpu` branch (`decode.rs:177-239`) already borrows slices and
-  allocates no planes; on wgpu `quantize_on_gpu` is false
-  (`cam-burn/src/engine.rs:163-173`). `PackedRgb` is dead in both branches
-  after the `:143-169` fast path returns.
-- `decode_rgb` float formats (`decode.rs:270-309`) allocate
-  `IspFrame.float_data: Option<Vec<f32>>` (`frame.rs:145`; 15.1-20.1 MB) plus
-  packed byte Vecs (15.1-20.1 MB); not the preview format, but still per-frame
-  on that API. The FrameBytes migration plan keeps `float_data` as `Vec<f32>`
-  (non-production format, heavy in-place mutation) — a candidate for the same
-  newtype pattern later.
+  2. **Phase 2 (workspace migration) — landed** (`aa5dbb12`):
+     `IspFrame.data: FrameBytes`; producers keep the heap path via
+     `FrameBytes::from(vec)`; owned-`Vec` boundaries use `into_vec()`; anw
+     `Done.data` stays `Vec<u8>` until phase 6.
+  3. **Phases 3-4 (zero-copy producers) — implemented on branch
+     `agent-phase34`, verification pending**: staged.rs `PoolBuffer` arms →
+     mapping-backed bytes + `new_external` frame construction (row 15);
+     cam-burn PackedRgb fast path/`pack_u8_mapped` + `PipelineOutput.data` →
+     mapping-backed `FrameBytes` (row 16); `f32_to_u8_into` single-sources the
+     clamp-then-truncate math in `cam-engine-common`
+     (`display.rs:170`).
+  4. **Phases 5-6 — pending**: cam-tract/cam-binder adapters; anw
+     `LastFrame`/preview. Full plan in `.agent/briefs/ispframe-bytes-design.md`
+     and `.agent/briefs/ispframe-phases-3-4-design.md` (graduate to `docs/isp/`
+     with the landing).
+- `decode_rgb` host f32->u8 arm — resolved: the three quantize planes moved
+  into one `MmapVec<u8>` (row 10, `eba1aa88`), and the packed output is
+  mapping-backed too (row 16, branch `agent-phase34`: `pack_u8_mapped` at
+  `decode.rs:392-404` replaces the heap `pack_u8`; the PackedRgb fast path at
+  `decode.rs:108-118` writes into a pre-sized mapping). The `quantize_on_gpu`
+  branch already borrows slices and allocates no planes; on wgpu
+  `quantize_on_gpu` is false (`cam-burn/src/engine.rs:163-173`). `PackedRgb`
+  is dead in both u8 branches after the fast path returns.
+- `decode_rgb` float formats (`decode.rs:224-271`) allocate
+  `IspFrame.float_data: Option<Vec<f32>>` (`frame.rs:151`; 15.1-20.1 MB) plus
+  byte buffers (15.1-20.1 MB) that stay on the heap — phase 4 carries them as
+  heap-backed `FrameBytes::from(vec)` (diagnostic-only formats, minimal
+  option). Not the preview format, but still per-frame on that API. The
+  FrameBytes migration plan keeps `float_data` as `Vec<f32>` (non-production
+  format, heavy in-place mutation) — a candidate for the same newtype pattern
+  later.
 - `rotate_frame` allocates up to three anonymous mappings per frame (the
   initial `from_slice` plus up to two intermediates for Transpose/VFlip;
-  `decode.rs:48,56,77`). Now off-heap, but fusing rotation into the pack loop
-  would remove them.
-- MNN staged output: the `CallerBuffer` copy is gone (row 12, `7be4a4a8` —
-  `staged.rs:927-935` keeps `frame.data` empty and references the caller's
-  buffer through `external_data`). The `PoolBuffer` arm still copies pool
-  bytes into a heap Vec (`staged.rs:936-955`: narrow `f32_to_u8` + wide
-  `buf_bytes.to_vec()`, 5.03 MB/frame BGRA) because the buf_guard returns the
-  pool buffer for reuse — that Vec is the IspFrame.data item above (migration
-  phase 3 makes it mapping-backed).
+  `cam-engine-common/src/display.rs:61,69,90` via the `decode.rs:26-34`
+  wrapper). Now off-heap, but fusing rotation into the pack loop would remove
+  them.
+- MNN staged output — resolved: the `CallerBuffer` copy is gone (row 12,
+  `7be4a4a8` — `staged.rs:933-940` keeps `frame.data` empty and references
+  the caller's buffer through `external_data`), and the `PoolBuffer` arms now
+  produce mapping-backed `FrameBytes` (row 15, branch `agent-phase34`:
+  `staged.rs:941-971` — narrow `MmapVec::zeroed` + `f32_to_u8_into`, wide
+  `MmapVec::from_slice`; `staged.rs:1088-1105` builds the frame via
+  `new_external`, so the discarded `IspFrame::new` zero-fill is gone).
 - Debug `raw_to_grayscale_bgra` (`anw/src/app/mod.rs:127-169`) still
   allocates its full-resolution BGRA `Vec<u8>` (20.1 MB at 2592x1940; the
   `vec![0u8; samples * 4]` at `mod.rs:148`). Debug-only path, never the

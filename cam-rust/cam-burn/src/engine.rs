@@ -875,13 +875,13 @@ impl BurnEngine {
             [mean, min, max]
         });
         let mut frame = IspFrame::new_external(output.width, output.height, FrameFormat::Rgba8888);
-        // Heap path: `PipelineOutput.data` stays a `Vec` until the decode
-        // phase moves it onto a mapping; `From<Vec>` keeps that transfer
-        // copy-free.
+        // The decode phase hands back mapping-backed bytes; the external
+        // branch keeps `data` empty because the pixels live in the caller's
+        // buffer (`external_data`).
         frame.data = if output.external.is_some() {
             FrameBytes::default()
         } else {
-            FrameBytes::from(output.data)
+            output.data
         };
         frame.float_data = output.float_data;
         frame.external_data = output.external;

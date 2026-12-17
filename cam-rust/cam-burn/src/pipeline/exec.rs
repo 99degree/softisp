@@ -513,7 +513,7 @@ impl BurnPipeline {
             height: height as u32,
             rotate: self.rotate_mode.unwrap_or(0),
         });
-        Ok((Vec::new(), None, width, height, None))
+        Ok((FrameBytes::default(), None, width, height, None))
     }
 
     /// Stage the next input on the GPU and return the wgpu buffer to fill.
