@@ -654,6 +654,28 @@ impl BurnEngine {
         // decode [1,C,rows,cols] honestly — fold the 4 CFA planes to RGB per
         // zone via `planes_to_rgb(.., bayer_pattern)` — or fix the stats.rs
         // decoder, then re-add the feed (`init_zone_stats` above stays for it).
+        // Fill the triple-buffered rolling-stats slot from the parsed stats:
+        // features.rs reads the rectifier's histogram from `ready_stats()`,
+        // and without this write the slot stays at its default placeholder
+        // (the MNN path feeds it every stats frame). The histogram section
+        // carries luminance fractions per the parse_stats normalization
+        // contract; the features.rs estimators are sum-normalised, so counts
+        // would compose equally. Zone stats stay untouched — the Burn zone
+        // decode is a tracked follow-up — and `rotate_stats` below promotes
+        // the written slot to ready.
+        {
+            let slot = controller.write_stats();
+            if let Some(cm) = stats.channel_means {
+                slot.channel_means = cm;
+            }
+            if let Some(ts) = stats.tone_stats {
+                slot.tone_stats = ts;
+            }
+            if let Some(h) = stats.histogram {
+                slot.histogram = h;
+                slot.histogram_valid = true;
+            }
+        }
         controller.rotate_stats();
         Ok(())
     }
@@ -1548,5 +1570,213 @@ mod tests {
         // And both are the controller's tone, not the neutral 1.0/0.0/1.0.
         assert!((on_tone.gamma - 2.2).abs() < 1e-6);
         assert!((off_tone.gamma - 2.2).abs() < 1e-6);
+    }
+
+    /// A `PipelineStats` with the three sections `update_controller` writes
+    /// into the rolling-stats slot; calibration/zone stay `None`.
+    fn synthetic_stats(means: [f32; 3], tone: [f32; 6], histogram: [f32; 16]) -> PipelineStats {
+        PipelineStats {
+            channel_means: Some(means),
+            tone_stats: Some(tone),
+            histogram: Some(histogram),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn update_controller_fills_the_ready_stats_slot() {
+        let engine = BurnEngine::new(BurnBackend::Cpu);
+        let means = [0.25, 0.5, 0.75];
+        let tone = [0.42, 0.08, 0.91, 0.05, 0.02, 4096.0];
+        let mut histogram = [0.0f32; 16];
+        histogram[1] = 0.3;
+        histogram[14] = 0.7;
+        let stats = synthetic_stats(means, tone, histogram);
+        engine.update_controller(&stats).expect("stats update");
+
+        // The existing rotate promotes the written slot to ready.
+        let controller = engine.controller.lock().unwrap();
+        let ready = controller.ready_stats();
+        assert_eq!(ready.channel_means, means);
+        // All six tone values are copied; tone_stats[5] = total_px is what
+        // makes features.rs `tone_valid` true.
+        assert_eq!(ready.tone_stats, tone);
+        assert_eq!(ready.tone_stats[5], 4096.0);
+        assert_eq!(ready.histogram, histogram);
+        assert!(ready.histogram_valid);
+        // Zone stats stay untouched: the Burn zone decode is a tracked
+        // follow-up, so the slot must not claim zone validity.
+        assert!(!ready.zone_stats_valid);
+        assert!(ready.zone_stats.is_empty());
+    }
+
+    #[test]
+    fn slot_stats_make_rectifier_features_track_the_frame() {
+        // Dark frame: most energy in the lowest coarse bins; bright frame:
+        // most energy in the highest ones.
+        let mut dark = [0.0f32; 16];
+        dark[0] = 0.7;
+        dark[1] = 0.2;
+        dark[2] = 0.1;
+        let mut bright = [0.0f32; 16];
+        bright[13] = 0.5;
+        bright[14] = 0.3;
+        bright[15] = 0.2;
+        let engine = BurnEngine::new(BurnBackend::Cpu);
+        // Zero-filled buffer: an AHB frame exposes only a host placeholder,
+        // so the raw fallback could only produce the uniform histogram.
+        let buf = vec![0u8; 64 * 64 * 2];
+        let params = ProcessParams::new(64, 64, &buf);
+
+        let dark_stats = synthetic_stats([0.1, 0.1, 0.1], [0.1, 0.0, 0.3, 0.0, 0.0, 4096.0], dark);
+        engine.update_controller(&dark_stats).unwrap();
+        let dark_features =
+            RectifierFeatures::from_frame(&params, &engine.controller.lock().unwrap());
+        // The slot histogram drives the features: the dark mean lands far
+        // below the uniform placeholder's 0.5, and metadata[8] tracks the
+        // 256-bin mean.
+        assert!(dark_features.metadata[8] > 0.0 && dark_features.metadata[8] < 0.2);
+        assert!(dark_features.histogram[0] > 0.0);
+        assert_eq!(dark_features.histogram[255], 0.0);
+        let dark_sum: f32 = dark_features.histogram.iter().sum();
+        let dark_mean: f32 = dark_features
+            .histogram
+            .iter()
+            .enumerate()
+            .map(|(index, value)| index as f32 * value)
+            .sum::<f32>()
+            / dark_sum;
+        assert!((dark_features.metadata[8] - dark_mean / 255.0).abs() < 1e-4);
+        assert!((dark_sum - 10_000.0).abs() < 0.01);
+
+        let bright_stats =
+            synthetic_stats([0.6, 0.6, 0.6], [0.7, 0.3, 0.95, 0.0, 0.0, 4096.0], bright);
+        engine.update_controller(&bright_stats).unwrap();
+        let bright_features =
+            RectifierFeatures::from_frame(&params, &engine.controller.lock().unwrap());
+        // The next frame's slot write is visible: the bright mean lands far
+        // above the placeholder, mirroring the dark one.
+        assert!(bright_features.metadata[8] > 0.7);
+        assert_eq!(bright_features.histogram[0], 0.0);
+        assert!(bright_features.histogram[255] > 0.0);
+        assert!(bright_features.metadata[8] > dark_features.metadata[8]);
+        let bright_sum: f32 = bright_features.histogram.iter().sum();
+        let bright_mean: f32 = bright_features
+            .histogram
+            .iter()
+            .enumerate()
+            .map(|(index, value)| index as f32 * value)
+            .sum::<f32>()
+            / bright_sum;
+        assert!((bright_features.metadata[8] - bright_mean / 255.0).abs() < 1e-4);
+        assert!((bright_sum - 10_000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn zero_filled_ahb_placeholder_still_uses_the_stats_slot() {
+        let coarse = [
+            0.05, 0.0, 0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8,
+        ];
+        let engine = BurnEngine::new(BurnBackend::Cpu);
+        let stats = synthetic_stats([0.2, 0.4, 0.6], [0.3, 0.1, 0.6, 0.0, 0.0, 4096.0], coarse);
+        engine.update_controller(&stats).unwrap();
+
+        // The AHB frame exposes only a zero-filled host placeholder buffer.
+        let buf = vec![0u8; 32];
+        let params = ProcessParams::new(4, 4, &buf);
+        let features = RectifierFeatures::from_frame(&params, &engine.controller.lock().unwrap());
+
+        // The features match the slot expansion exactly: each coarse bin
+        // fills 16 fine bins at coarse/16, rescaled to the fixed sum. The
+        // raw fallback (a uniform fill on the zero buffer) would produce
+        // 10_000/256 in every bin instead.
+        let mut expected = [0.0f32; crate::features::HISTOGRAM_LEN];
+        let mut sum = 0.0f32;
+        for (index, value) in expected.iter_mut().enumerate() {
+            *value = coarse[index / 16] / 16.0;
+            sum += *value;
+        }
+        let scale = 10_000.0 / sum;
+        for value in expected.iter_mut() {
+            *value *= scale;
+        }
+        for (index, (got, want)) in features.histogram.iter().zip(&expected).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-3,
+                "bin {index}: {got} != {want} (raw fallback fired?)"
+            );
+        }
+        // The coarse shape survives the expansion.
+        assert!(features.histogram[0] > 0.0);
+        assert!(features.histogram[240] > features.histogram[0]);
+        assert!(features.metadata.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn empty_stats_frame_falls_back_per_frame_without_nan() {
+        let engine = BurnEngine::new(BurnBackend::Cpu);
+        // Every section present but zeroed: the histogram section exists,
+        // so the slot marks itself valid (the MNN contract), while the
+        // all-zero bins send the feature extractor to the per-frame raw
+        // fallback.
+        let stats = synthetic_stats([0.0; 3], [0.0; 6], [0.0; 16]);
+        engine.update_controller(&stats).unwrap();
+
+        let controller = engine.controller.lock().unwrap();
+        let ready = controller.ready_stats();
+        assert!(ready.histogram_valid);
+        assert_eq!(ready.histogram, [0.0; 16]);
+        assert_eq!(ready.channel_means, [0.0; 3]);
+
+        let buf = vec![0u8; 64 * 64 * 2];
+        let params = ProcessParams::new(64, 64, &buf);
+        let features = RectifierFeatures::from_frame(&params, &controller);
+        // Zero buffer -> uniform placeholder from the fallback, never NaN.
+        let expected_bin = 10_000.0 / crate::features::HISTOGRAM_LEN as f32;
+        assert!(features
+            .histogram
+            .iter()
+            .all(|value| (value - expected_bin).abs() < 1e-3));
+        assert!(features.metadata.iter().all(|value| value.is_finite()));
+        // No usable histogram and tone_stats[5] = 0: the training defaults.
+        assert!((features.metadata[8] - 0.5).abs() < 1e-6);
+        assert!((features.metadata[9] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stats_slot_holds_the_last_written_values_across_cadence_gaps() {
+        let mut engine = BurnEngine::new(BurnBackend::Cpu);
+        let bright = synthetic_stats(
+            [0.6, 0.6, 0.6],
+            [0.7, 0.3, 0.95, 0.0, 0.0, 4096.0],
+            [
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.3, 0.2, 0.1,
+            ],
+        );
+        engine.update_controller(&bright).unwrap();
+
+        // A stats-stride gap: the pipeline skips the readback, so
+        // `update_controller` is not called and the slot must keep the
+        // last written values.
+        let ready = engine.controller.lock().unwrap().ready_stats().clone();
+        assert_eq!(ready.channel_means, [0.6, 0.6, 0.6]);
+        assert!(ready.histogram_valid);
+
+        // `stats_enabled = false` makes the update a no-op: the slot still
+        // holds the bright frame, not the dark one below.
+        let dark = synthetic_stats(
+            [0.05, 0.05, 0.05],
+            [0.05, 0.0, 0.1, 0.0, 0.0, 4096.0],
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+        );
+        engine.set_stats_enabled(false);
+        engine.update_controller(&dark).unwrap();
+        let controller = engine.controller.lock().unwrap();
+        let ready = controller.ready_stats();
+        assert_eq!(ready.channel_means, [0.6, 0.6, 0.6]);
+        assert_eq!(ready.tone_stats[0], 0.7);
+        assert!(ready.histogram[12] > 0.0);
     }
 }
