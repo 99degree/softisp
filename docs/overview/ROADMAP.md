@@ -58,6 +58,14 @@
   `FrameBytes::from(vec)` — staged PoolBuffer, Burn `PipelineOutput`,
   cam-tract push-build — owned-`Vec` boundaries use `into_vec()`; anw
   `Done.data` stays `Vec<u8>` until phase 6).
+- **Implemented on branch (verification pending):** `FrameBytes` phase 6 —
+  the anw boundary: `Done.data` and `LastFrame` carry `FrameBytes`; the three
+  worker output arms (direct_vulkan / MNN staged / generic engine) move
+  `IspFrame.data` across the channel with no `into_vec()` copy, the show_raw
+  debug arm wraps its `Vec` via `FrameBytes::from`, and the restart test
+  exercises the shallow `Clone`. Immediate follow-up: the held
+  `agent-bgra-mmap` branch rebases onto post-phase-6 master with a one-line
+  `FrameBytes::from` → `from_mmap` fix-up at the show_raw arm (worker.rs).
 - **In progress:** P2h (engine-common crate): steps 0+1 + step 2 (display
   core) landed; step 3a (histogram counts→fractions unified into
   `cam-engine-common::stats`; Burn + MNN/cam-isp delegate, merged semantics

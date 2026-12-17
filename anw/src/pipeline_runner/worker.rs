@@ -591,7 +591,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 error: Some(
                     "camera AHB frame carries no host copy and this worker cannot bind it".into(),
                 ),
-                data: Vec::new(),
+                data: FrameBytes::default(),
                 presented: false,
                 ahb: None,
                 width: frame.width,
@@ -652,7 +652,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
             state.prepared = None;
             (
-                raw_to_grayscale_bgra(&frame),
+                FrameBytes::from(raw_to_grayscale_bgra(&frame)),
                 frame.width,
                 frame.height,
                 FrameKind::Bgra,
@@ -949,7 +949,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             t_mnn_inference_ns: out.inference_duration_ns,
                             t_mnn_output_ns: 0,
                             error: None,
-                            data: out.data.into_vec(),
+                            data: out.data,
                             presented: false,
                             ahb: state.ahb_slot.as_ref().map(|slot| slot.view()),
                             width: out.width,
@@ -981,7 +981,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             t_mnn_inference_ns: 0,
                             t_mnn_output_ns: 0,
                             error: Some(e.to_string()),
-                            data: Vec::new(),
+                            data: FrameBytes::default(),
                             presented: false,
                             ahb: None,
                             width: frame.width,
@@ -1044,7 +1044,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         t_mnn_inference_ns: inf_ns,
                         t_mnn_output_ns: out_ns,
                         error: None,
-                        data: out.data.into_vec(),
+                        data: out.data,
                         presented: false,
                         ahb: state
                             .ahb_slot
@@ -1075,7 +1075,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         slot.mark_free();
                     }
                     (
-                        Vec::new(),
+                        FrameBytes::default(),
                         frame.width,
                         frame.height,
                         FrameKind::Bgra,
@@ -1171,7 +1171,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                 burn_ahb_written |= gpu_ahb_written;
                             }
                             engine_inference_ns = out.inference_duration_ns;
-                            (out.data.into_vec(), out.width, out.height, kind, None)
+                            (out.data, out.width, out.height, kind, None)
                         }
                         Err(e) => {
                             // The run may have failed before consuming the
@@ -1182,7 +1182,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                 gpu.cancel_gpu_input();
                             }
                             (
-                                Vec::new(),
+                                FrameBytes::default(),
                                 frame.width,
                                 frame.height,
                                 FrameKind::Bgra,

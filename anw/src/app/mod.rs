@@ -36,6 +36,7 @@ use cam_isp::controller::IspController;
 use cam_isp::engine::{select_engine_by_name, IspEngine};
 use cam_isp::profile::PipelineProfile;
 use cam_isp::{release_native_window, set_native_window};
+use cam_types::frame_bytes::FrameBytes;
 use preview::*;
 
 /// Frames processed between two stat lines.
@@ -118,10 +119,13 @@ pub(crate) enum FrameKind {
 
 /// The last successfully processed frame, kept to repaint the surface.
 ///
+/// The payload is [`FrameBytes`]: storing it or cloning it for a repaint is a
+/// refcount bump, not a frame copy.
+///
 /// The optional view points into a worker-owned AHB. It is released after the
 /// present that stored it; a repaint skips it while the worker has marked the
 /// slot busy for the next inference.
-type LastFrame = (Vec<u8>, u32, u32, FrameKind, Option<AhbView>);
+type LastFrame = (FrameBytes, u32, u32, FrameKind, Option<AhbView>);
 
 /// Convert a raw u16 Bayer frame to grayscale BGRA for the debug preview.
 pub(crate) fn raw_to_grayscale_bgra(frame: &RawFrame) -> Vec<u8> {

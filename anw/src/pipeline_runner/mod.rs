@@ -30,6 +30,7 @@ use cam_isp::direct_vulkan::DirectVulkanEngine;
 use cam_isp::engine::{IspEngine, PrepareParams};
 #[cfg(feature = "mnn")]
 use cam_isp::mnnengine::{MnnEngine, PreparedFrame};
+use cam_types::frame_bytes::FrameBytes;
 
 /// Without the MNN feature the engine only exists in `libcam_mnn.so`, so the
 /// in-core prepared-frame bookkeeping stays but never holds anything.
@@ -83,7 +84,7 @@ pub(crate) struct Done {
     /// ISP failure. Reported without stalling the reorder queue: the sequence
     /// is consumed so later frames are not held behind a failed one.
     pub(crate) error: Option<String>,
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: FrameBytes,
     /// The worker already presented this frame (wgpu surface); the app must
     /// not present it again.
     pub(crate) presented: bool,
@@ -556,7 +557,7 @@ mod tests {
             t_mnn_inference_ns: 0,
             t_mnn_output_ns: 0,
             error: None,
-            data: produced.data.into_vec(),
+            data: produced.data.clone(),
             presented: false,
             ahb: None,
             width: produced.width,
@@ -611,7 +612,7 @@ mod tests {
             t_mnn_inference_ns: 0,
             t_mnn_output_ns: 0,
             error: None,
-            data: Vec::new(),
+            data: FrameBytes::default(),
             presented: false,
             ahb: None,
             width: 4,
