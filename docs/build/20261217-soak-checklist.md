@@ -1,10 +1,15 @@
 # Device soak checklist — 2026-12-17 batch
 
-What to assert after the next `./shim-debug.sh core` build + reload
-(`/sdcard/download/softisp-app.log` + logcat). Covers: memmap2 host
-buffers, in-graph LSC, the four color-cast fixes (S1–S4), the MNN
-histogram/LSC fixes, and the stats-slot feed. User-side install only
-(AGENTS §1.7); logs are read from the shared locations above.
+What to assert after the comprehensive device build + reload. The batch
+touches core **and all five engine libs**, so use the full
+`build-test-libs.sh` → `push-test-libs.sh` → `shim-debug.sh cycle`
+sequence — a `--core-only` build would soak a stale `libcam_tract.so`.
+Logs: `/sdcard/download/softisp-app.log` + logcat. Covers: the FrameBytes
+zero-copy program (phases 1–4, 6 + show_raw mmap), the param-folding
+migration incl. the tract opt-in, memmap2 host buffers, in-graph LSC, the
+four color-cast fixes (S1–S4), the MNN histogram/LSC fixes, and the
+stats-slot feed. User-side install only (AGENTS §1.7); logs are read from
+the shared locations above.
 
 ## 1. Startup / registration
 
@@ -56,13 +61,19 @@ histogram/LSC fixes, and the stats-slot feed. User-side install only
 - Corner brightness under LSC strength > 0.001: unchanged vs the host-map
   path within ~1e-6 (formula-equivalence unit test pins the math).
 
-## 4. Memory (memmap2 batch)
+## 4. Memory (memmap2 + FrameBytes zero-copy)
 
-- `build-resources` line: `VmRSS` vs the 217284 kB baseline (2026-12-17
-  04:37 run). Expect the per-frame 10–40 MB heap churn (RAW16 copies,
-  warp grid, staging planes, decode planes, AHB placeholder) to show as
-  flatter RSS growth over minutes of preview; scudo quarantine no longer
-  accumulates the freed chunks.
+- `build resources` line (`anw/src/app/mod.rs`, logs
+  `VmSize=… VmRSS=… fds=…`): **VmRSS plateau** — after ~frame 50 with
+  `show_raw` off, RSS must go flat (no monotonic climb = the mappings
+  return to the kernel rather than piling up in scudo quarantine);
+  **`fds=` constant** across ≥500 frames (no per-frame mapping-fd leak;
+  memmap2 closes the fd at map time). Compare `VmRSS` against the 217284 kB
+  reference (2026-12-17 04:37 run) — that baseline **predates the mmap
+  changes**, so treat it as a pre-batch reference point, not a pass/fail
+  threshold; expect flatter growth than it showed. The per-frame 10–40 MB
+  heap churn (RAW16 copies, warp grid, staging planes, decode planes, AHB
+  placeholder, and now the host-output `IspFrame::new` zero-fill) is gone.
 - AHB skip-CPU frames: no `raw_stats` zero-scan warning patterns; the
   placeholder mapping is gone entirely (`ahb_capacity_bytes` rides on the
   frame).
@@ -76,6 +87,25 @@ histogram/LSC fixes, and the stats-slot feed. User-side install only
   this is the intended fix; watch for black-frame regressions).
 - CallerBuffer output home: no 5 MB/frame host copy (frame uses
   `external_data`).
+
+## 5b. Tract engine leg (folding opt-in + I32-Planar FUSED)
+
+Switch engines for this leg: `echo tract > /sdcard/download/softisp-engine`
+(read at `engine_select.rs`; Burn is the default at priority 120), reload,
+then revert with `echo burn > …` when done.
+
+- Tract registers (`dynamic engine:` line) and processes frames with **no
+  `tract: unsupported frame input` error** — the LITE path and the FUSED
+  head's Packed-I32 even/odd-lane layout (`isp_unpack32_blc`) both feed
+  `frame_tensor` now.
+- No visual regression vs the Burn leg. The folding opt-in's device-visible
+  deltas (BLC normalized by the white level, 3A WB reaching the picture via
+  `DemosaicBlock/w`, tone scalars + the exposure alias) are pinned by the
+  hermetic `overrides()` unit tests and the unchanged LITE golden; they
+  surface on-device only when the caller supplies non-zero `blc_values` /
+  non-identity WB gains, which the current anw LITE wiring does not — so
+  treat this leg as a registration + no-regression + no-unsupported-input
+  check, not a BLC/WB proof.
 
 ## 6. General regression sweep
 
@@ -98,5 +128,7 @@ histogram/LSC fixes, and the stats-slot feed. User-side install only
 - `process_tone` still neural-driven when `validated_ccm` accepts
   (engine.rs:554 vs :575) — dormant with the committed model; a retrained
   model that passes validation reintroduces the split.
-- FrameBytes phases 2–6 (IspFrame.data migration) — phase 1 type landed
-  on branch `agent-frame-bytes`.
+- FrameBytes zero-copy program — phases 1–4, 6 + the show_raw mmap landed
+  on master this batch (`ded9712d` / `aa5dbb12` / `dc69e119` / `dde042d1` /
+  `129c22d8` / `9ead67ee` / `799cf40f`); the producer-side heap paths are
+  gone and the host-output `IspFrame::new` zero-fill is removed.
