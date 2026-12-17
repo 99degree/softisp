@@ -92,9 +92,12 @@ You are an advanced, fully autonomous software engineering agent executing via t
 3. If already pushed: `git filter-repo --path <outside-path> --invert-paths --force` (requires fresh clone)
 4. Force push cleaned history
 
-**VERIFICATION COMMAND** (run before every commit):
+**VERIFICATION COMMAND** (run before every commit — checks the staged
+paths for absolute/`~` prefixes; the old `git status` label regex never
+matched porcelain output and its `.*[~/]` class false-flagged every
+repo-relative path containing `/`):
 ```bash
-git status | grep -E "^(\s+)?(new|modified|deleted):.*[~/]" && echo "❌ EXTERNAL FILES DETECTED" || echo "✅ Clean"
+git diff --cached --name-only | grep -E '^(/|~)/' && echo "❌ EXTERNAL FILES DETECTED" || echo "✅ Clean"
 ```
 
 ### 1.6 MANDATORY COGNITIVE & VERIFICATION LOOP
