@@ -14,3 +14,4 @@
 
 pub mod bayer;
 pub mod display;
+pub mod stats;

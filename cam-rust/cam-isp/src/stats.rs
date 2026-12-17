@@ -71,44 +71,21 @@ pub(crate) fn compute_histogram(rgb: &[f32]) -> [f32; 256] {
 /// Scale absolute per-bin histogram counts to fractions of their sum.
 ///
 /// The stats graph's `CoarseHistogramBlock` emits absolute per-bin pixel
-/// counts (`ReduceSum` over the float bin masks), but
-/// `IspController::update_histogram` documents "normalized, sum = 1.0" —
-/// the same fraction domain `compute_histogram` already produces. Any raw
-/// count readback (e.g. the MNN engine's 16-bin histogram) must pass through
-/// here before it reaches the AE update, or a single pixel above the top luma
-/// bin latches `highlight_ratio` at 1.0.
-///
-/// A frame whose bins all read zero (empty stats grid, or non-finite luma)
-/// has no total: the zeroed bins stay zero — never NaN — which
-/// `update_histogram` reads as "no highlight/shadow evidence": both ratios
-/// decay toward neutral and the constrained gain holds. Skipping the update
-/// instead would conflate "measured but empty" with "not measured".
-///
-/// Tracked follow-up: this duplicates `normalize_histogram_bins` in
-/// `cam-burn/src/pipeline/stats.rs` (landed in `5a64a552`). P2h step 3 of
-/// `docs/architecture/ENGINE_COMMON_ANALYSIS.md` moves it to the shared
-/// `cam-engine-common` stats module; until then the two copies must stay in
-/// sync.
+/// counts, but `IspController::update_histogram` expects fractions summing
+/// to 1.0 — a raw count readback would latch `highlight_ratio` at 1.0 on a
+/// single counted pixel. This is a thin delegation to
+/// `cam_engine_common::stats::normalize_histogram_counts`, the single
+/// source of truth for the conversion (P2h step 3): the contract, the
+/// zero-sum semantics and the semantics tests all live in the crate now.
+/// The wrapper keeps the `mnn`-gated readback call site in
+/// `mnnengine/staged.rs` untouched.
 ///
 /// Public rather than `pub(crate)` like its neighbours: its only in-crate
 /// caller is the `mnn`-gated MNN engine readback, and a crate-private
 /// helper with no caller in a no-default-features build would trip the
 /// workspace's `-D warnings` dead_code gate.
 pub fn normalize_histogram_counts(bins: &mut [f32]) {
-    let mut total = 0.0f32;
-    for value in bins.iter_mut() {
-        // Bin masks are 0/1, so counts cannot be negative; clamp anyway so
-        // a corrupt readback cannot poison the total.
-        if !value.is_finite() || *value < 0.0 {
-            *value = 0.0;
-        }
-        total += *value;
-    }
-    if total > 0.0 {
-        for value in bins.iter_mut() {
-            *value /= total;
-        }
-    }
+    cam_engine_common::stats::normalize_histogram_counts(bins);
 }
 
 /// Compute 6x8 zone stats from RGB for multi-illuminant AWB.
@@ -190,93 +167,5 @@ mod tests {
         let zones = compute_zone_stats(&rgb, 4, 4, 2, 2);
         assert_eq!(zones.len(), 12);
         assert!(zones[0] > 0.0); // R channel of top-left zone
-    }
-
-    #[test]
-    fn test_normalize_histogram_counts() {
-        // Absolute per-bin counts become fractions summing to 1.0 — the
-        // domain update_histogram documents.
-        let mut bins = [0.0f32; 16];
-        bins[0] = 100.0;
-        bins[1] = 200.0;
-        bins[2] = 300.0;
-        bins[3] = 400.0;
-        normalize_histogram_counts(&mut bins);
-        let total: f32 = bins.iter().sum();
-        assert!((total - 1.0).abs() < 1e-6, "sum must be 1.0, got {total}");
-        assert!((bins[0] - 0.1).abs() < 1e-6);
-        assert!((bins[1] - 0.2).abs() < 1e-6);
-        assert!((bins[2] - 0.3).abs() < 1e-6);
-        assert!((bins[3] - 0.4).abs() < 1e-6);
-        assert!(bins[4..].iter().all(|value| *value == 0.0));
-    }
-
-    #[test]
-    fn test_normalize_histogram_counts_zero_sum_stays_zero() {
-        // An empty stats grid: no total to divide by. The bins must stay
-        // zero — never NaN — so the controller holds its constrained gain
-        // instead of latching on a divide-by-zero artifact.
-        let mut bins = [0.0f32; 16];
-        normalize_histogram_counts(&mut bins);
-        assert!(bins.iter().all(|value| *value == 0.0));
-        assert!(bins.iter().all(|value| value.is_finite()));
-    }
-
-    #[test]
-    fn test_normalize_histogram_counts_single_bin_is_unit_fraction() {
-        let mut bins = [0.0f32; 16];
-        bins[7] = 314_572.0; // one stats grid's worth of pixels
-        normalize_histogram_counts(&mut bins);
-        assert!((bins[7] - 1.0).abs() < 1e-6);
-        assert!(bins
-            .iter()
-            .enumerate()
-            .all(|(index, value)| index == 7 || *value == 0.0));
-    }
-
-    #[test]
-    fn test_normalize_histogram_counts_clamps_non_finite_and_negative() {
-        let mut bins = [0.0f32; 16];
-        bins[0] = f32::NAN;
-        bins[1] = -5.0;
-        bins[2] = 10.0;
-        normalize_histogram_counts(&mut bins);
-        assert_eq!(bins[0], 0.0);
-        assert_eq!(bins[1], 0.0);
-        assert!((bins[2] - 1.0).abs() < 1e-6);
-        assert!(bins.iter().all(|value| value.is_finite() && *value >= 0.0));
-
-        // All bins unusable: same as the zero-sum case.
-        let mut bins = [0.0f32; 16];
-        bins[0] = f32::INFINITY;
-        bins[1] = -1.0;
-        normalize_histogram_counts(&mut bins);
-        assert!(bins.iter().all(|value| *value == 0.0));
-    }
-
-    #[test]
-    fn test_normalize_histogram_counts_realistic_16_bins() {
-        // A plausible 540p stats-grid readback: dark-leaning scene, ~314k
-        // pixels, a few saturated pixels in the top bins. After normalization
-        // every bin is a fraction, the sum is 1.0, and the hl/sh ratios the
-        // AE consumes stay in the sane range instead of latching at count
-        // magnitudes.
-        let counts = [
-            12_000.0, 18_000.0, 25_000.0, 31_000.0, 38_000.0, 42_000.0, 40_000.0, 35_000.0,
-            28_000.0, 20_000.0, 13_000.0, 7_000.0, 3_000.0, 1_200.0, 400.0, 172.0,
-        ];
-        let mut bins = counts;
-        normalize_histogram_counts(&mut bins);
-        let total: f32 = bins.iter().sum();
-        assert!((total - 1.0).abs() < 1e-6, "sum must be 1.0, got {total}");
-        assert!(bins.iter().all(|value| value.is_finite() && *value >= 0.0));
-        let sum: f32 = counts.iter().sum();
-        for (bin, count) in bins.iter().zip(counts.iter()) {
-            assert!((bin - count / sum).abs() < 1e-6);
-        }
-        let hl = bins[14] + bins[15];
-        let sh = bins[0] + bins[1];
-        assert!(hl < 0.01, "highlight fraction must stay tiny, got {hl}");
-        assert!(sh > 0.05, "shadow fraction must stay visible, got {sh}");
     }
 }

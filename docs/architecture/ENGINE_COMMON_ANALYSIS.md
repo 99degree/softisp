@@ -139,8 +139,8 @@ controller-feed adapters, black-frame traps, rectifier features,
 | 5 | `folding.rs`: MNN + Burn delegate; tract opts into folding + BLC normalization + exposure | **largest step** — Burn `runtime_graph_matches_the_generated_models` (LITE/MED, 1e-3) must stay bit-close (move expressions verbatim); tract: add a fixed-input checksum golden BEFORE migrating (its LITE test only asserts non-black) |
 | 6 | zone honest decode → `stats.rs`; re-enable Burn zone feed behind the inverted guard test | blocked on the honest decoder (S2 follow-up design exists) |
 
-Step status (2026-12-17): step 2 implemented on stacked branch
-`agent-engine-display` (pending central verification). The moved expressions
+Step status (2026-12-17): step 2 LANDED (display core move, verified:
+cam-engine-common 15/15, cam-burn 60/62+1, clippy clean). The moved expressions
 are verbatim; the crate's `rotate_frame` surfaces `std::io::Error` (mmap
 failure is the only error path) and cam-burn's wrapper maps it back to
 `IspError::Memory` with the original message. `MnnEngine::f32_to_u8` keeps a
@@ -150,6 +150,21 @@ had, now pinned by a crate test. `detects_orientation_block_and_replays_it`
 split: detection stays in cam-burn (renamed
 `detects_orientation_block_and_reports_its_mode`), the permutation
 assertions moved to the crate.
+**Step 3 status (2026-12-17, split into 3a/3b):** **3a — histogram
+counts→fractions: done, verification pending (mega job 3: engine-common 11/11, cam-burn 56, cam-isp 963).** The shared
+`cam_engine_common::stats::normalize_histogram_counts` is now the single
+source of truth: Burn's `parse_histogram` and cam-isp's
+`normalize_histogram_counts` (the MNN staged readback path, `3a0f1fe4`)
+delegate to it, and the normalization semantics tests — merged from the
+two engine copies — live in cam-engine-common. The CPU engine's
+`compute_histogram` deliberately keeps its own normalization: it divides
+by the processed-pixel count (pixels with rounded luma above 255 are
+dropped by the `bin < 256` guard — negative luma saturates into bin 0 —
+so its fractions sum to ≤ 1.0), a different contract from fractions-of-the-bin-sum — unifying it
+would be a behavior change, not a move. **3b — channel-means decode (row
+7): deferred** — the `staged.rs` channel-means/zone decode unification is
+owned by a sibling branch right now; a shared decoder landing here would
+collide with it.
 
 Do NOT touch: AHB/GPU buffer contracts, `ExternalBuffer` semantics, MNN
 session pool / fp16 pool-capping, `model_source` memfd lifecycle,
