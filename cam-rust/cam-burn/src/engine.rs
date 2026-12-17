@@ -384,6 +384,41 @@ impl BurnEngine {
         }
     }
 
+    /// Self-verifying soak log: the rectifier feature metadata plus the
+    /// ready-stats slot state the features were derived from, every 30th
+    /// feature extraction, at INFO so a device soak proves the stats-slot
+    /// feed (S3) works without external tooling (same visibility as the
+    /// `burn context` line).
+    ///
+    /// `hist_sum` proves what the slot carried: the parse_stats
+    /// normalization contract writes luminance fractions summing to ~1.0,
+    /// while a raw pixel-count feed would sum to ~1e5. `source` mirrors
+    /// `features::histogram_from_stats_or_raw`'s slot guard — the coarse
+    /// slot is expanded only when valid and carrying a nonzero bin;
+    /// anything else means `from_frame` used the per-frame raw-buffer
+    /// fallback. Called under the caller's controller lock; adds no lock
+    /// and no allocation beyond the format args.
+    fn log_rectifier_metadata(features: &RectifierFeatures, controller: &IspController) {
+        static METADATA_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+        const METADATA_LOG_EVERY: u64 = 30;
+        let seq = METADATA_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+        if !seq.is_multiple_of(METADATA_LOG_EVERY) {
+            return;
+        }
+        let ready = controller.ready_stats();
+        let bright = features.metadata[8];
+        let contrast = features.metadata[9];
+        let noise = features.metadata[10];
+        let hist_sum: f32 = ready.histogram.iter().sum();
+        let from_slot = ready.histogram_valid && ready.histogram.iter().any(|&value| value > 0.0);
+        log::info!(
+            "rectifier metadata seq={seq} bright={bright:.4} contrast={contrast:.4} noise={noise:.4} \
+             | slot: valid={} hist_sum={hist_sum:.4} source={}",
+            ready.histogram_valid,
+            if from_slot { "slot" } else { "raw" },
+        );
+    }
+
     fn predict(&self, params: &ProcessParams<'_>) -> IspResult<RectifierOutput> {
         let mut controller = self
             .controller
@@ -435,6 +470,7 @@ impl BurnEngine {
                     features_started.elapsed().as_nanos() as u64,
                     Ordering::Relaxed,
                 );
+                Self::log_rectifier_metadata(&features, &controller);
                 if jobs.send(features).is_err() {
                     self.rectifier_busy.store(false, Ordering::Release);
                 }
@@ -458,6 +494,7 @@ impl BurnEngine {
                 features_started.elapsed().as_nanos() as u64,
                 Ordering::Relaxed,
             );
+            Self::log_rectifier_metadata(&features, &controller);
             let infer_started = Instant::now();
             let output = model.infer(&features).map_err(to_isp_error)?;
             self.predict_infer_ns

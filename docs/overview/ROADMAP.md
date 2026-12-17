@@ -24,7 +24,9 @@
   preview repaint clone removal (`e631a94a`), AGENTS multi-worktree rules.
 - **In the verification/landing queue (clean-first protocol, §1.10):**
   honest zone decode + feed re-addition, MNN histogram normalization,
-  cam-engine-common steps 0+1, anw lint cleanup, `FrameBytes` phase 1.
+  cam-engine-common steps 0+1, anw lint cleanup, `FrameBytes` phase 1,
+  Burn rectifier metadata + slot soak log (`agent-metadata-log`,
+  verification pending).
 - **In progress:** P2h (engine-common crate): steps 0+1 on branch, step 2
   (display core) stacked on top, tract checksum golden in flight. Analysis:
   `docs/architecture/ENGINE_COMMON_ANALYSIS.md`. Pending commit: anw
