@@ -173,6 +173,16 @@ branches under a running build:
   does **not** push, rebase onto master, or land — landing is the main agent's
   job (§1.10 Landing below). Keep two subagent slots active: top one up as
   each completes, with non-overlapping file sets.
+* **Behavior-change commits get a parallel logic review; pure refactors
+  don't.** A commit that changes semantics (the param-folding opt-in, the
+  mmap/decode rewrites) is reviewed by a read-only subagent **in parallel with
+  the central verification**: compilation and tests catch type errors and the
+  regressions they were written to expect, but not a silently wrong byte count,
+  a sink-detection input name that matches no block, or a golden/checksum
+  interaction. The review checks the diff against its design brief and the
+  reference implementations it must mirror, and predicts risky outcomes (e.g.
+  whether a pinned checksum will move) before the run. A pure move/refactor
+  with byte-identical intent lands on the scoped verification alone.
 * **Shared target directory.** Worktrees reuse the main checkout's `target/`
   via `CARGO_TARGET_DIR=<main-checkout>/target`. Cargo serializes builds with
   the directory lock — never start two heavy builds at once, and do not edit
@@ -317,6 +327,15 @@ cargo test --workspace --doc --all-features --no-fail-fast
 # In CI this is the `rust-test-mnn` job, which builds MNN from source first.
 cargo test -p cam-isp --lib --features "rectifier mnn" --no-fail-fast
 ```
+
+> **Coverage caveat:** the per-crate loops above (and `ci.yml`, which mirrors
+> them) do not enumerate every active crate. As of this batch the gaps are
+> `cam-tract`'s live unit tests (the checksum golden, the LSC-binding tests),
+> `cam-disp`'s and `onnx-ir-burn-ir`'s test files, and `cam-burn`'s membership
+> in the CI summary's `needs`. When you land a crate whose tests the gate
+> omits, run `cargo test -p <crate> --lib` explicitly in the branch
+> verification; closing a gate gap is a deliberate `ci:` change, never a side
+> effect of a feature branch.
 
 ### Release / cross-compile builds
 
