@@ -20,6 +20,17 @@ contract (`AHardwareBuffer`) and stay AHB.
 | 6 | `cam-burn/src/pipeline/decode.rs::rotate_frame` | rotated display planes | 5-15 MB | heap `to_vec` + transpose/flip `vec![]` | `MmapVec<T>` |
 | 7 | `cam-burn/src/pipeline/decode.rs::decode_rgb` (no-rotation branches) | readback copy | 5-15 MB at preview sizes (up to 24.9 MB at 1080p f32) | `values.to_vec()` | borrows the readback slice (no copy) |
 | 8 | `anw/src/pipeline_runner/worker.rs::with_synth_input` | synthetic RAW16 | 10.1 MB (debug path) | heap `Vec<u16>` | `MmapVec<u16>` |
+| 9 | `cam-isp/src/blocks/vignetting.rs` (Primitive form) + `cam-burn/src/pipeline/runtime.rs:272-285` | LSC/vignetting gain map | 20.1 MB → 4 B/frame | host-built `[1,4,gain_h,gain_w]` f32 map every frame: 1.26M×(sqrt+powf) build + 2 host copies + 20.1 MB upload | the graph computes the map in-graph from the 4-byte `lsc_strength` scalar over ~9 KB session initializers; the host build survives only on the generated-model path (`runtime.rs:287-310`) |
+| 10 | `cam-burn/src/pipeline/decode.rs:318-352` (host f32→u8 arm) | quantize planes | 3.77 MB/frame | three heap `Vec<u8>` planes (1.26 MB x 3) | one `MmapVec<u8>` (three plane slices); the packed output Vec stays on the heap (IspFrame.data item) |
+| 11 | `anw/src/app/preview.rs::repaint_last` (:709-738) | last host frame | 5.03 MB/repaint | `data.clone()` of the whole host frame on every idle repaint | present in place from the `self.last_frame` borrow — no clone |
+| 12 | `cam-isp/src/mnnengine/staged.rs:923-963` | staged output (CallerBuffer home) | 5.03 MB/frame | copy of the caller's host buffer into a fresh Vec every frame | `frame.data` stays empty; the frame references the caller buffer via `external_data`; diagnostics sample a borrowed `out_probe` view |
+| 13 | `cam-isp/src/mnnengine/staged.rs:143-147,217-228` (+ `mnnengine/mod.rs:977`) | MNN vignetting gain map tensor | 0 steady-state (rebuild on demand) | applied LSC strength frozen at the last resize — stale until the next geometry change | per-session quantized-strength bucket: steady 3A costs one scalar compare per frame; a real lens-shading change rebuilds + re-uploads the map |
+| 14 | `cam-isp/src/mnnengine/staged.rs:1201-1209` + `cam-isp/src/stats.rs:97` | 16-bin histogram readback | 64 B/frame | raw absolute per-bin counts fed to `update_histogram` (any pixel in the top luma bin latched `highlight_ratio` toward 1.0) | `normalize_histogram_counts()` scales the bins to fractions (sum ≈ 1.0; zero-sum stays zero) before the AE update |
+
+Rows 9-14 landed 2026-12-17 (batch 2): in-graph LSC `98652548` + `940f46ce`
++ `211b2241` (with the `ac026aba` fold workaround), decode planes `eba1aa88`,
+repaint clone `e631a94a`, MNN CallerBuffer copy removal `7be4a4a8`, MNN LSC
+staleness fix `95d39ba0`, MNN histogram normalization `3a0f1fe4`.
 
 `MmapVec<T>` is a typed anonymous `mmap` buffer: page-aligned, zero-filled on
 creation, length rounded up to a multiple of 4096 (the kernel rounds up
@@ -59,6 +70,39 @@ frame. The placeholder is gone:
   geometry — the placeholder's padded length could once index past the
   `w*h`-sized display buffer.
 
+### In-graph LSC gain map: the 20 MB per-frame map is gone on the default path (row 9, resolved)
+
+The runtime-graph path no longer builds, copies, or uploads the
+`[1,4,gain_h,gain_w]` f32 LSC/vignetting map (20.1 MB/frame at 2592x1940).
+`VignettingBlock` emits the map computation as ONNX nodes in
+`BlockOpsetMode::Primitive` (`cam-isp/src/blocks/vignetting.rs:208`, gate;
+`:338` nodes, `:363` initializers): a six-node `Add/Mul/Sub/Max/Div/Mul`
+subgraph over thin 1-D grid initializers (~9 KB at 2592x1940, uploaded once
+per session — `runtime_graph.rs:925-932`), driven by the per-frame 4-byte
+`lsc_strength` scalar (`runtime.rs:272-285`; the `<= 0.001 → 0.0` threshold
+keeps strength 0 a bit-exact identity frame). `apply_runtime_inputs` takes a
+`runtime_graph` flag (`exec.rs:194-200`): the host map build survives only
+for the generated models. Landed as `98652548` (isp emission) + `940f46ce`
+(burn binding/skip) + `211b2241` (lowering spike test), with `ac026aba` as
+the required workaround: onnx-ir 0.22's constant folder materialises a
+folded binary result with the broadcast output shape but the shorter
+operand's element count, which panics on the thin-grid `Add(grid_x2,
+grid_y2)` — the composed graph parses with `simplify(false)`
+(`runtime_graph.rs:905`). Design + cost table:
+`docs/isp/20261217-lsc-ingraph-gain-map-design.md`.
+
+Residual host-map paths, unchanged by design:
+
+- The generated-model path (`PipelineModel::Generated`, not the default)
+  still builds the host map per frame (`runtime.rs:287-310`); the in-graph
+  form cannot live in the committed resolution-agnostic generated models (the
+  baked grids cannot broadcast at other resolutions).
+- MNN keeps the legacy `Mul(frame, gain_map)` extra-input form; `95d39ba0`
+  fixed its staleness quirk (row 13): the map now rebuilds when the
+  controller's quantised strength bucket changes, not only on geometry
+  resize, so steady-state 3A pays one scalar compare per frame and a real
+  lens-shading change pays one rebuild + re-upload.
+
 ## AHB / GPU buffers — unchanged (kept AHB)
 
 - `anw/src/ahb_output.rs::AhbOutputSlot` — `AHardwareBuffer_allocate` + lock map.
@@ -82,54 +126,67 @@ frame. The placeholder is gone:
 Ordered roughly by per-frame memory impact at 2592x1940 RAW16 / 1296x970
 PackedRgb display:
 
-- **Per-frame LSC/vignetting gain map (largest remaining Burn churn):**
-  `cam-rust/cam-burn/src/pipeline/runtime.rs:277-289` rebuilds the
-  `[1,4,970,1296]` f32 map (20.1 MB) on every frame via `vec![1.0; ...]` or
-  `VignettingBlock::gain_map_channels(...)` (only HEAVY/FUSED declare the map;
-  LITE/MED never bind it). `spec.rs:132` then copies it into the per-frame
-  `Inputs` clone (`values.to_vec()`), and the forward path copies it again:
-  `runtime.rs:27` (`f32`/`TensorData` clone) for generated models or
-  `runtime_graph.rs:353` (`spec_data` clone, re-uploaded every frame by
-  `RuntimeSession::run`) on the default runtime-graph path. The persistent
-  `self.inputs.clone()` (`exec.rs:193`) is *not* an extra copy — the
-  canonical spec holds a 16 KB 32x32 zero default (`canonical_blocks` is built
-  at 64x64; the device chain only reaches the lowered IR shapes).
-  Target design (per direction): generate the map **inside the graph** from
-  lens-character metadata (per-frame scalar `lsc_strength`; falloff/center
-  baked as constants) over constant coordinate grids, so no 20 MB tensor is
-  built or uploaded per frame; an interim host-side cache keyed by
-  `(name, gain_h, gain_w, channels, quantized strength)` with a cached device
-  tensor (Burn `Tensor` clone is an Arc bump on wgpu) is the fallback.
-- `IspFrame.data: Vec<u8>` forces a final heap output Vec on the host path
-  (AHB output path already writes straight into the locked AHB). Production
-  `PackedRgb` with no mapped output buffer allocates 5.03 MB at
-  `decode.rs:167` (`flat_map(...).collect()`). A shared / mmap-backable frame
-  bytes type would remove the last per-frame heap buffer.
-- `decode_rgb` host f32->u8 arm (`decode.rs:318-326`) allocates three heap
-  `Vec<u8>` planes (`quantize` closure, 1.26 MB x 3) and `pack_u8`
-  (`decode.rs:421`) returns a heap `Vec<u8>` (5.03 MB PackedRgb / 3.77 MB RGB).
-  The `quantize_on_gpu` branch (`decode.rs:177-240`) already borrows slices and
-  allocates no planes; on wgpu `quantize_on_gpu` is false (`engine.rs:169-174`).
-  `PackedRgb` is dead in both branches after the `:143-169` fast path returns.
-- `decode_rgb` float formats (`decode.rs:273-310`) allocate
-  `IspFrame.float_data: Option<Vec<f32>>` (15.1-20.1 MB) plus packed byte Vecs
-  (15.1-20.1 MB); not the preview format, but still per-frame on that API.
+- `IspFrame.data: Vec<u8>` (`cam-isp/src/pipeline/types/frame.rs:137`) forces
+  a final heap output Vec on the host path (AHB output path already writes
+  straight into the locked AHB). Production `PackedRgb` with no mapped output
+  buffer allocates 5.03 MB at `decode.rs:167` (`flat_map(...).collect()`);
+  `pack_u8` (`decode.rs:430-443`) and the MNN `PoolBuffer` arm
+  (`staged.rs:944-955`) add the other per-frame host Vecs. The migration to a
+  shared / mmap-backable frame-bytes type is underway — phase tracker:
+  1. **Phase 1 (type) — landed** (`ded9712d`): `FrameBytes` in
+     `cam-rust/cam-types/src/frame_bytes.rs` — a `bytes::Bytes` over an
+     `MmapVec<u8>` owner; `Clone` is a refcount bump (the repaint clone
+     becomes free), no `DerefMut` (aliasing writes through a clone are compile
+     errors), `into_vec()` escape hatch for binder boundaries.
+  2. **Phase 2 (workspace migration) — in progress**: `IspFrame.data:
+     FrameBytes` on branch `agent-frame-bytes-2` (`3425dded` + `0ab6a5e1`),
+     unlanded, verification queued per the §1.10 clean-first protocol.
+  3. **Phases 3-6 — pending**: staged.rs `PoolBuffer` arm → mapping-backed
+     bytes; cam-burn `pack_u8`/PackedRgb fast path → pre-sized `MmapVec`;
+     cam-tract/cam-binder adapters; anw `LastFrame`/preview. Full plan in
+     `.agent/briefs/ispframe-bytes-design.md` (graduates to `docs/isp/` with
+     the landing).
+- `decode_rgb` host f32->u8 arm (`decode.rs:318-352`): the three quantize
+  planes moved into one `MmapVec<u8>` (row 10, `eba1aa88`) — the 1.26 MB x 3
+  heap Vec churn is gone. Residual: `pack_u8` (`decode.rs:430-443`) still
+  returns a heap `Vec<u8>` (5.03 MB PackedRgb / 3.77 MB RGB); that Vec is the
+  IspFrame.data item above (migration phase 4 makes it mapping-backed). The
+  `quantize_on_gpu` branch (`decode.rs:177-239`) already borrows slices and
+  allocates no planes; on wgpu `quantize_on_gpu` is false
+  (`cam-burn/src/engine.rs:163-173`). `PackedRgb` is dead in both branches
+  after the `:143-169` fast path returns.
+- `decode_rgb` float formats (`decode.rs:270-309`) allocate
+  `IspFrame.float_data: Option<Vec<f32>>` (`frame.rs:145`; 15.1-20.1 MB) plus
+  packed byte Vecs (15.1-20.1 MB); not the preview format, but still per-frame
+  on that API. The FrameBytes migration plan keeps `float_data` as `Vec<f32>`
+  (non-production format, heavy in-place mutation) — a candidate for the same
+  newtype pattern later.
 - `rotate_frame` allocates up to three anonymous mappings per frame (the
   initial `from_slice` plus up to two intermediates for Transpose/VFlip;
   `decode.rs:48,56,77`). Now off-heap, but fusing rotation into the pack loop
   would remove them.
-- Host presenter repaint (`anw/src/app/preview.rs:723`) clones the whole last
-  host frame (`fallback = data.clone()`, 5.03 MB) on every idle repaint; the
-  AHB display path returns before this at `preview.rs:710`, so it only bites
-  the wgpu-surface/host path. Borrow or move the last frame instead.
-- MNN staged output still copies host bytes when the output home is not AHB:
-  `cam-isp/src/mnnengine/staged.rs:915` (`raw.to_vec()`) and `:931`
-  (`buf_bytes.to_vec()`), 5.03 MB/frame BGRA.
-- Debug `raw_to_grayscale_bgra` (`anw/src/app/mod.rs:147`) allocates its
-  full-resolution BGRA `Vec<u8>` (20.1 MB at 2592x1940).
-- `spec_data` (`runtime_graph.rs:348-370`) clones every bound input per frame,
-  including the LSC map above; the 256-f32 tone-curve clone is
-  `isp_params.tone.clone()` in `exec.rs:680`, not `spec_data`.
-- Color: Burn preview output is not a real frame and saturates green/blue
-  after AE settles — tracked in `.agent/briefs/burn-color-investigation.md`
-  (neural WB/CCT prior and AE histogram latch are the open questions).
+- MNN staged output: the `CallerBuffer` copy is gone (row 12, `7be4a4a8` —
+  `staged.rs:927-935` keeps `frame.data` empty and references the caller's
+  buffer through `external_data`). The `PoolBuffer` arm still copies pool
+  bytes into a heap Vec (`staged.rs:936-955`: narrow `f32_to_u8` + wide
+  `buf_bytes.to_vec()`, 5.03 MB/frame BGRA) because the buf_guard returns the
+  pool buffer for reuse — that Vec is the IspFrame.data item above (migration
+  phase 3 makes it mapping-backed).
+- Debug `raw_to_grayscale_bgra` (`anw/src/app/mod.rs:127-169`) still
+  allocates its full-resolution BGRA `Vec<u8>` (20.1 MB at 2592x1940; the
+  `vec![0u8; samples * 4]` at `mod.rs:148`). Debug-only path, never the
+  production APK flow.
+- `spec_data` (`runtime_graph.rs:348-384`) still clones every bound input per
+  frame, but after the in-graph LSC landing (row 9) the largest bound input is
+  the 27-f32 edge kernel — the 20.1 MB map no longer flows through here and
+  the residual clones are small scalars. The 256-f32 tone-curve clone is
+  `isp_params.tone.clone()` in `exec.rs:686`, not `spec_data`.
+- Color: the Burn preview color-cast investigation
+  (`.agent/briefs/burn-color-investigation.md`) landed its S1-S4 fixes on
+  master — S1 histogram counts→fractions (`5a64a552`), S2 zone AWB guard
+  (`93a53ebe`), S3 rolling-stats slot fill (`552111ec`), S4 parametric tone
+  guard (`5df53ff8`) — plus follow-ups: honest zone decode + feed re-addition
+  (`33497f47`, `e8186454`), MNN histogram normalization (`3a0f1fe4`), and the
+  rectifier metadata/slot soak logging (`c0ea397e`). Remaining: the device
+  soak per `docs/build/20261217-soak-checklist.md`; the brief graduates to
+  `docs/` when the soak confirms.
