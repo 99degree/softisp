@@ -248,7 +248,34 @@ impl TractEngine {
     /// The block defaults are already in the graph inputs; these are the
     /// values that only the frame knows (sensor calibration, the controller's
     /// 3A state, tone settings).
-    fn overrides(&self, p: &ProcessParams) -> HashMap<String, Vec<u8>> {
+    ///
+    /// The fold math lives in `cam_engine_common::folding`, shared with the
+    /// MNN and Burn engines (`docs/architecture/ENGINE_COMMON_ANALYSIS.md`
+    /// §4 step 5); sink detection and the write plumbing stay here.
+    /// `available` is the set of input names the plan actually declares, and
+    /// the WB/CCM fold resolves per plan exactly as MNN's
+    /// `mnnengine/tensors/mod.rs` and Burn's `apply_runtime_inputs` resolve
+    /// it:
+    ///
+    /// - the plan has a WB-gains input → the gains bind there, fold nothing;
+    /// - the plan has the fused demosaic+CCM sink (`DEMOSAICCCMBLOCK/W`) →
+    ///   the gains (and the tone, when no separate tone stage is present)
+    ///   fold into the fused 3×4 matrix;
+    /// - the plan has the primitive demosaic sink (`DemosaicBlock/w`) but no
+    ///   WB-gains input → the per-plane gains fold into the demosaic columns;
+    /// - neither demosaic sink → the last-resort per-colour CCM column fold.
+    ///
+    /// `exposure_gain` is the controller's effective AE gain (floored by
+    /// `tone_scalar_set`). `isp_params` is deliberately NOT consumed for tone
+    /// sourcing here — the full 3A-precedence resolution is an explicit
+    /// follow-up.
+    fn overrides(
+        &self,
+        p: &ProcessParams,
+        available: &[&str],
+        exposure_gain: f32,
+    ) -> HashMap<String, Vec<u8>> {
+        use cam_engine_common::folding;
         use cam_isp::tensor_names as names;
 
         fn put(
@@ -264,53 +291,153 @@ impl TractEngine {
             values.iter().flat_map(|v| v.to_le_bytes()).collect()
         }
 
+        // Sink detection over the plan's declared input names. The alias
+        // lists are the MNN writer's (a legacy spelling still detects);
+        // Burn's `apply_runtime_inputs` uses the same checks on canonical
+        // names only. `tone_stage_present` MUST gate the tone fold: on a
+        // fused chain the `ToneBlock` is still there and reads its own
+        // contrast/brightness further down, so folding tone into the
+        // weights unconditionally would apply it twice.
+        let wb_gains_present = names::BAYER_WB_GAINS_ALIASES
+            .iter()
+            .any(|a| available.contains(a));
+        let fused_ccm_sink = names::DEMOSAIC_CCM_W_ALIASES
+            .iter()
+            .any(|a| available.contains(a));
+        let primitive_demosaic_sink = available.contains(&"DemosaicBlock/w");
+        let tone_stage_present = available.contains(&"ToneBlock/contrast");
+
         let mut values: HashMap<String, Vec<u8>> = HashMap::new();
         if self.normalizes_at_input {
             put(
                 &mut values,
                 names::ISP_WHITE_LEVEL_ALIASES,
-                &f32s(&[p.sensor_max]),
+                &f32s(&[p.sensor_max.max(1.0)]),
             );
         }
         if let Some(blc) = p.blc_values {
-            put(&mut values, names::BLC_VALS_ALIASES, &f32s(&blc));
+            // Drift fix (P2h step 5): the primitive graph divides the frame
+            // by the white level before subtracting BLC, so the sensor-count
+            // offsets must be normalized by the same white level — raw counts
+            // subtracted from a [0,1] frame clamp the picture to black
+            // (or, through a non-neutral CCM, to magenta). MNN keeps the raw
+            // form for its fused RAW heads: a kept divergence, documented in
+            // `folding::blc_normalized`, not silently unified.
+            put(
+                &mut values,
+                names::BLC_VALS_ALIASES,
+                &f32s(&folding::blc_normalized(&blc, p.sensor_max)),
+            );
         }
         put(
             &mut values,
             names::BAYER_PATTERN_ALIASES,
             &p.bayer_pattern.to_le_bytes(),
         );
+
+        // WB/CCM folding. The gains default to identity when the frame does
+        // not carry them (MNN's `unwrap_or([1.0; 4])`), and both alias sets
+        // are written unconditionally — `infer` only binds the names the plan
+        // actually declares, so the extras are dropped harmlessly.
+        let demo = folding::demo_table(p.bayer_pattern);
+        let wb_gains: [f32; 4] = p.bayer_gains.unwrap_or([1.0; 4]);
+        let ccm_base: [f32; 9] = p.ccm_matrix.unwrap_or([
+            1.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, //
+            0.0, 0.0, 1.0,
+        ]);
+        put(&mut values, names::BAYER_WB_GAINS_ALIASES, &f32s(&wb_gains));
+        if fused_ccm_sink {
+            let (fused, bias) = folding::fused_demosaic_ccm(
+                &ccm_base,
+                &demo,
+                &wb_gains,
+                p.tone_params.contrast,
+                p.tone_params.brightness,
+                !wb_gains_present,
+                tone_stage_present,
+            );
+            put(&mut values, names::DEMOSAIC_CCM_W_ALIASES, &f32s(&fused));
+            put(&mut values, names::DEMOSAIC_CCM_B_ALIASES, &f32s(&bias));
+        }
+        if primitive_demosaic_sink && !wb_gains_present {
+            // The WB gains have no block/input of their own: their per-plane
+            // scale belongs in the demosaic conv's columns — exact even
+            // though a colour's row can cover two same-colour CFA sites.
+            // This is the live fix for 3A WB on primitive chains (the gains
+            // input was folded away, so without the fold they never reach the
+            // picture). When a fused sink coexists it takes the same fold
+            // inside its own 3×4 matrix, so the plain demosaic stays the
+            // pattern table.
+            let demo_wb = folding::demosaic_wb_fold(&demo, &wb_gains, !fused_ccm_sink);
+            put(&mut values, ["DemosaicBlock/w"], &f32s(&demo_wb));
+            put(&mut values, ["DemosaicBlock/b"], &f32s(&[0.0f32; 3]));
+        }
         if let Some(ccm) = p.ccm_matrix {
-            put(&mut values, names::ccm_matrix_aliases("ccm"), &f32s(&ccm));
-        }
-        if let Some(gains) = p.bayer_gains {
-            put(&mut values, names::BAYER_WB_GAINS_ALIASES, &f32s(&gains));
-        }
-        let tone = &p.tone_params;
-        if tone.gamma > 0.0 {
+            // Last-resort fold: only when neither demosaic sink exists. Each
+            // output colour's rows from the demosaic table touch same-colour
+            // sites, so their weighted WB gain is the right per-colour scale
+            // for the CCM column (`total > 0.0` guard inside keeps an empty
+            // CFA row's column alone). Normally inert on Primitive chains.
+            let ccm_mat = folding::ccm_wb_fold(
+                &ccm,
+                &demo,
+                &wb_gains,
+                !wb_gains_present && !fused_ccm_sink && !primitive_demosaic_sink,
+            );
             put(
                 &mut values,
-                names::TONE_INV_GAMMA_ALIASES,
-                &f32s(&[1.0 / tone.gamma]),
+                names::ccm_matrix_aliases("ccm"),
+                &f32s(&ccm_mat),
             );
         }
+
+        // Tone scalars: inv_gamma/contrast/brightness are identical across
+        // the engines; the exposure alias (the floored AE gain reaching every
+        // alias) and the (0.0, 1.0) clip pair follow Burn's semantics —
+        // tract normalizes at the head, so the clip upper bound is always
+        // 1.0. MNN keeps its own exposure split and `input_scale` clip rule
+        // at its call site: kept divergences, documented in `folding.rs`.
+        let tone = &p.tone_params;
+        let scalars =
+            folding::tone_scalar_set(tone.gamma, tone.contrast, tone.brightness, exposure_gain);
+        put(
+            &mut values,
+            names::TONE_INV_GAMMA_ALIASES,
+            &f32s(&[scalars.inv_gamma]),
+        );
         put(
             &mut values,
             names::TONE_CONTRAST_ALIASES,
-            &f32s(&[tone.contrast]),
+            &f32s(&[scalars.contrast]),
         );
         put(
             &mut values,
             names::TONE_BRIGHTNESS_ALIASES,
-            &f32s(&[tone.brightness]),
+            &f32s(&[scalars.brightness]),
         );
-        // Saturation is a per-channel multiply; the same clamp the MNN and
-        // Burn engines use keeps a wild controller estimate from inverting
-        // the colours.
+        put(
+            &mut values,
+            names::TONE_EXPOSURE_ALIASES,
+            &f32s(&[scalars.exposure]),
+        );
+        put(
+            &mut values,
+            names::CLIP_ZERO_ALIASES,
+            &f32s(&[scalars.clip_zero]),
+        );
+        put(
+            &mut values,
+            names::CLIP_ONE_ALIASES,
+            &f32s(&[scalars.clip_one]),
+        );
+
+        // Saturation is a per-channel multiply; the shared clamp keeps a wild
+        // controller estimate from inverting the colours.
         put(
             &mut values,
             ["saturation/scale"],
-            &f32s(&[tone.saturation.clamp(0.0, 2.0); 3]),
+            &f32s(&folding::saturation_scale(tone.saturation)),
         );
 
         values
@@ -320,14 +447,15 @@ impl TractEngine {
     /// index of the display tensor.
     fn infer(&self, p: &ProcessParams) -> IspResult<(TVec<TValue>, usize)> {
         // Read the controller before taking the runtime lock: the LSC
-        // strength (and the legacy gain maps derived from it) are the only
-        // values sourced from it, and keeping the two locks apart leaves no
-        // lock-order question for process().
-        let lsc_strength = self
+        // strength (and the legacy gain maps derived from it) and the
+        // effective exposure gain are the only values sourced from it, and
+        // keeping the two locks apart leaves no lock-order question for
+        // process().
+        let (lsc_strength, exposure_gain) = self
             .controller()
             .lock()
-            .map(|c| c.get_lsc_strength())
-            .unwrap_or(0.0);
+            .map(|c| (c.get_lsc_strength(), c.get_effective_exposure_gain()))
+            .unwrap_or((0.0, 1.0));
 
         let mut guard = self
             .runtime
@@ -337,7 +465,16 @@ impl TractEngine {
             return Err(IspError::Config("tract engine not built".into()));
         };
 
-        let overrides = self.overrides(p);
+        // The plan's declared input names drive the sink detection inside
+        // `overrides` (which demosaic/CCM/tone tensors this chain actually
+        // has), so the WB/CCM fold resolves per plan exactly as the MNN and
+        // Burn engines resolve it.
+        let available: Vec<&str> = runtime
+            .inputs
+            .iter()
+            .map(|input| input.name.as_str())
+            .collect();
+        let overrides = self.overrides(p, &available, exposure_gain);
         let mut values: TVec<TValue> = TVec::new();
         for input in &mut runtime.inputs {
             let tensor = match &mut input.param {
@@ -1117,7 +1254,7 @@ mod tests {
         let mut params = ProcessParams::new(4, 4, &buf);
         for (requested, expected) in [(1.5f32, 1.5f32), (3.0, 2.0), (-1.0, 0.0)] {
             params.tone_params.saturation = requested;
-            let values = engine.overrides(&params);
+            let values = engine.overrides(&params, &[], 1.0);
             let bytes = values
                 .get("saturation/scale")
                 .expect("saturation scale is bound");
@@ -1128,6 +1265,281 @@ mod tests {
                 "saturation {requested}"
             );
         }
+    }
+
+    /// The BLC drift fix (P2h step 5): sensor-count offsets are normalized by
+    /// the white level before they are written — a raw 64 against sensor_max
+    /// 1023 would subtract 64 from a [0,1] frame and clamp the whole picture
+    /// to black (or magenta through a non-neutral CCM). The white level
+    /// floors at 1.0 and the normalization guard collapses to zeros when the
+    /// sensor_max is not positive.
+    #[test]
+    fn overrides_normalize_black_level_by_the_white_level() {
+        let engine = TractEngine::new();
+        let buf = [0u8; 16];
+        let mut params = ProcessParams::new(4, 4, &buf);
+        params.sensor_max = 1023.0;
+        params.blc_values = Some([64.0; 4]);
+        let values = engine.overrides(&params, &[], 1.0);
+        // 64/1023 ≈ 0.0625610 — the function computes value · (1/sensor_max);
+        // the direct quotient can differ by an ulp, hence the epsilon.
+        let bytes = values
+            .get("ISPBLKBLOCK/BLC_VALS")
+            .expect("canonical BLC alias is bound");
+        assert_eq!(bytes.len(), 4 * 4, "one f32 per Bayer channel");
+        for value in f32_values(bytes) {
+            assert!(
+                (value - 64.0 / 1023.0).abs() < 1e-7,
+                "BLC not normalized by the white level: {value}"
+            );
+        }
+        // Every legacy alias carries the same normalized bytes (the fused
+        // INT32 head reads its own namespace).
+        assert_eq!(
+            values.get("isp_unpack32_blc/blc_vals"),
+            values.get("ISPBLKBLOCK/BLC_VALS"),
+        );
+        // No BLC in the frame: nothing written, the block defaults stand.
+        params.blc_values = None;
+        let values = engine.overrides(&params, &[], 1.0);
+        assert!(values.get("ISPBLKBLOCK/BLC_VALS").is_none());
+
+        // White level floor + the normalization guard: a non-positive
+        // sensor_max must not divide anything — the white level is 1.0 and
+        // the BLC table collapses to zeros, never NaN/inf.
+        let mut params = ProcessParams::new(4, 4, &buf);
+        params.sensor_max = 0.0;
+        params.blc_values = Some([64.0; 4]);
+        let values = engine.overrides(&params, &[], 1.0);
+        assert_eq!(
+            f32_values(values.get("ISP_PIPELINE/WHITE").expect("white level")),
+            vec![1.0],
+            "the white level must floor at 1.0"
+        );
+        assert_eq!(
+            f32_values(values.get("ISPBLKBLOCK/BLC_VALS").expect("BLC values")),
+            vec![0.0; 4],
+            "sensor_max <= 0 must collapse the BLC table to zeros"
+        );
+    }
+
+    /// WB/CCM sink detection, primitive chain: the plan declares
+    /// `DemosaicBlock/w` but no WB-gains input, so the per-plane gains fold
+    /// into the demosaic conv's columns (the live fix — without it 3A WB
+    /// never reaches the picture when the gains input was folded away). When
+    /// the WB-gains input IS present the fold is skipped: the gains bind
+    /// there and the demosaic keeps its pattern-table default.
+    #[test]
+    fn overrides_fold_wb_gains_into_the_primitive_demosaic() {
+        let engine = TractEngine::new();
+        let buf = [0u8; 16];
+        let mut params = ProcessParams::new(4, 4, &buf);
+        params.bayer_pattern = 0; // RGGB
+        params.bayer_gains = Some([2.0, 1.5, 0.5, 1.0]);
+
+        let available = ["DemosaicBlock/w", "ToneBlock/contrast"];
+        let values = engine.overrides(&params, &available, 1.0);
+        // demo_table(0) rows: R [1,0,0,0], G [0,½,½,0], B [0,0,0,1]; folded
+        // per column: k=0 ·2.0, k=1 ·1.5 and ·0.5, k=2 ·1.0. All products
+        // exact in f32 (the table is 0/½/1, the gains are binary fractions).
+        assert_eq!(
+            f32_values(
+                values
+                    .get("DemosaicBlock/w")
+                    .expect("folded demosaic weights")
+            ),
+            [2.0, 0.0, 0.0, 0.0, 0.0, 0.75, 0.25, 0.0, 0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            f32_values(values.get("DemosaicBlock/b").expect("demosaic bias")),
+            [0.0f32; 3]
+        );
+        // The gains are also bound under both aliases unconditionally; the
+        // plan binds only the names it declares.
+        let gains = [2.0f32, 1.5, 0.5, 1.0];
+        assert_eq!(
+            f32_values(
+                values
+                    .get("BAYERWBBLOCK/BAYER_GAINS")
+                    .expect("canonical WB gains")
+            ),
+            gains
+        );
+        assert_eq!(
+            f32_values(values.get("BayerWbBlock/gains").expect("legacy WB gains")),
+            gains
+        );
+
+        // WB-gains input present: no fold, no demosaic write.
+        let available = ["BAYERWBBLOCK/BAYER_GAINS", "DemosaicBlock/w"];
+        let values = engine.overrides(&params, &available, 1.0);
+        assert!(
+            values.get("DemosaicBlock/w").is_none(),
+            "the demosaic weights must keep their default when WB has its own input"
+        );
+        assert_eq!(
+            f32_values(values.get("BAYERWBBLOCK/BAYER_GAINS").expect("WB gains")),
+            gains
+        );
+    }
+
+    /// Fused chain sink detection: the plan declares `DEMOSAICCCMBLOCK/W`, so
+    /// the engine writes the fused 3×4 weights and bias instead of the plain
+    /// demosaic/CCM tensors. Identity CCM + identity WB makes the fused
+    /// weights the demosaic table itself (exact in f32). With the tone stage
+    /// present the weights must NOT absorb contrast/brightness (the
+    /// double-application trap: the ToneBlock reads its own tensors further
+    /// down); without it the same products absorb them and the brightness
+    /// becomes the bias.
+    #[test]
+    fn overrides_write_the_fused_demosaic_ccm_weights() {
+        let engine = TractEngine::new();
+        let buf = [0u8; 16];
+        let mut params = ProcessParams::new(4, 4, &buf);
+        params.bayer_pattern = 0; // RGGB
+        params.tone_params.contrast = 1.3;
+        params.tone_params.brightness = 0.1;
+
+        // Tone stage present: raw products, zero bias.
+        let available = [
+            "DEMOSAICCCMBLOCK/W",
+            "DEMOSAICCCMBLOCK/B",
+            "ToneBlock/contrast",
+        ];
+        let values = engine.overrides(&params, &available, 1.0);
+        assert_eq!(
+            f32_values(values.get("DEMOSAICCCMBLOCK/W").expect("fused weights")),
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            f32_values(values.get("DEMOSAICCCMBLOCK/B").expect("fused bias")),
+            [0.0f32; 3]
+        );
+        // No primitive demosaic write on a fused chain.
+        assert!(values.get("DemosaicBlock/w").is_none());
+
+        // Tone stage absent: the same products absorb contrast (·1.3) and
+        // the brightness becomes the bias. ½·1.3 is an exact exponent-scaled
+        // product of the same literals the fold multiplies.
+        let available = ["DEMOSAICCCMBLOCK/W"];
+        let values = engine.overrides(&params, &available, 1.0);
+        assert_eq!(
+            f32_values(values.get("DEMOSAICCCMBLOCK/W").expect("fused weights")),
+            [1.3, 0.0, 0.0, 0.0, 0.0, 0.65, 0.65, 0.0, 0.0, 0.0, 0.0, 1.3]
+        );
+        assert_eq!(
+            f32_values(values.get("DEMOSAICCCMBLOCK/B").expect("fused bias")),
+            [0.1f32; 3]
+        );
+    }
+
+    /// The last-resort CCM fold fires only when NEITHER demosaic sink
+    /// exists: each CCM column is scaled by the WB gain weighted by the
+    /// demosaic mass of that CFA row. With a demosaic sink present the matrix
+    /// passes through untouched (the demosaic columns carry the fold instead).
+    #[test]
+    fn overrides_ccm_wb_fold_is_last_resort_only() {
+        let engine = TractEngine::new();
+        let buf = [0u8; 16];
+        let mut params = ProcessParams::new(4, 4, &buf);
+        params.bayer_pattern = 0; // RGGB
+        params.bayer_gains = Some([2.0, 1.5, 0.5, 1.0]);
+        let ccm = [1.1f32, -0.05, -0.05, -0.05, 1.1, -0.05, -0.05, -0.05, 1.1];
+        params.ccm_matrix = Some(ccm);
+
+        // No sinks at all: column scales are the per-CFA-row weighted WB
+        // gains — k=0 (R, mass 1 on j=0) → 2.0; k=1 (G, mass ½ on j=1,2) →
+        // (½·1.5 + ½·0.5)/1.0 = 1.0; k=2 (B, mass 1 on j=3) → 1.0. The ·2.0
+        // doublings are exact in f32 (power-of-two scaling).
+        let values = engine.overrides(&params, &[], 1.0);
+        assert_eq!(
+            f32_values(
+                values
+                    .get("CCMBLOCK/CCM_MATRIX")
+                    .expect("last-resort CCM matrix")
+            ),
+            [2.2, -0.05, -0.05, -0.1, 1.1, -0.05, -0.1, -0.05, 1.1]
+        );
+
+        // Primitive demosaic sink present: the fold is skipped, the matrix
+        // passes through as given.
+        let available = ["DemosaicBlock/w"];
+        let values = engine.overrides(&params, &available, 1.0);
+        assert_eq!(
+            f32_values(values.get("CCMBLOCK/CCM_MATRIX").expect("CCM matrix")),
+            ccm
+        );
+    }
+
+    /// Tone scalars via the shared `tone_scalar_set`: inv_gamma/contrast/
+    /// brightness pass through (inv_gamma falls back to 1.0 when gamma is not
+    /// positive), the exposure alias carries the controller gain floored at
+    /// 0.05, and the clip pair is the Burn (0.0, 1.0) — tract normalizes at
+    /// the head, so the upper bound is always 1.0. Every alias set carries
+    /// the same bytes.
+    #[test]
+    fn overrides_write_the_tone_scalars_with_the_exposure_floor() {
+        let engine = TractEngine::new();
+        let buf = [0u8; 16];
+        let mut params = ProcessParams::new(4, 4, &buf);
+        params.tone_params.gamma = 2.2;
+        params.tone_params.contrast = 1.3;
+        params.tone_params.brightness = 0.05;
+
+        // Exposure below the floor: the alias carries 0.05, not the raw gain.
+        let values = engine.overrides(&params, &[], 0.01);
+        assert_eq!(
+            f32_values(values.get("ISPTONEBLOCK/INV_GAMMA").expect("inv_gamma")),
+            vec![1.0 / 2.2],
+            "same operands, same division: bit-identical"
+        );
+        assert_eq!(
+            f32_values(values.get("ISPTONEBLOCK/CONTRAST").expect("contrast")),
+            vec![1.3]
+        );
+        assert_eq!(
+            f32_values(values.get("ISPTONEBLOCK/BRIGHTNESS").expect("brightness")),
+            vec![0.05]
+        );
+        assert_eq!(
+            f32_values(values.get("ISPTONEBLOCK/EXPOSURE").expect("exposure")),
+            vec![0.05],
+            "a gain below the 0.05 floor is clamped up"
+        );
+        assert_eq!(
+            f32_values(values.get("ISP_CLIP/ZERO").expect("clip zero")),
+            vec![0.0]
+        );
+        assert_eq!(
+            f32_values(values.get("ISP_CLIP/ONE").expect("clip one")),
+            vec![1.0],
+            "tract normalizes at the head: the clip upper bound is Burn's 1.0"
+        );
+        // Every alias carries the same bytes.
+        assert_eq!(
+            values.get("ToneBlock/inv_gamma"),
+            values.get("ISPTONEBLOCK/INV_GAMMA")
+        );
+        assert_eq!(
+            values.get("ToneBlock/exposure"),
+            values.get("ISPTONEBLOCK/EXPOSURE")
+        );
+        assert_eq!(values.get("BlcBlock/one"), values.get("ISP_CLIP/ONE"));
+
+        // Above the floor: unchanged.
+        let values = engine.overrides(&params, &[], 2.0);
+        assert_eq!(
+            f32_values(values.get("ISPTONEBLOCK/EXPOSURE").expect("exposure")),
+            vec![2.0]
+        );
+
+        // gamma not positive: the reciprocal is meaningless — 1.0 fallback.
+        params.tone_params.gamma = 0.0;
+        let values = engine.overrides(&params, &[], 1.0);
+        assert_eq!(
+            f32_values(values.get("ISPTONEBLOCK/INV_GAMMA").expect("inv_gamma")),
+            vec![1.0]
+        );
     }
 
     /// A gain map is the identity without correction and a radial boost once

@@ -11,6 +11,7 @@ license = "GPL-3.0-or-later"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+cam-engine-common = { path = "../cam-engine-common" }
 cam-isp = { path = "../cam-isp" }
 cam-types = { path = "../cam-types" }
 log = { workspace = true }

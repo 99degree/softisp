@@ -1498,6 +1498,7 @@ dependencies = [
 name = "cam-tract"
 version = "0.1.0"
 dependencies = [
+ "cam-engine-common",
  "cam-isp",
  "cam-types",
  "log",

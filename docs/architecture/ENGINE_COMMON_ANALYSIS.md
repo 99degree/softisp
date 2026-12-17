@@ -54,19 +54,19 @@ Per-engine shape (abridged):
   `(Packed, I32)` — the Packed arm covers both `raw_input_packed` and the
   FUSED head `isp_unpack32_blc`, whose Primitive form (forced before layout
   resolution) re-declares the boundary as the same `[1,2,H,W/2]` even/odd-lane
-  tensor (branch `agent-tract-packed`, verification pending); a third,
-  simpler param dialect — no WB/CCM
-  folding, BLC written RAW (no `/sensor_max`), ignores `isp_params` entirely;
-  no stats; raw/planar output dump, no rotate/OutputFormat. LSC param dialect
-  (fix on branch `agent-tract-lsc`, verification pending): the in-graph
-  form's `{ns}/strength` scalar is bound per frame from the controller with
-  the MNN/Burn 0.001 threshold (the block's build-time default is no longer
-  frozen into the plan input), and the dead transitional `{ns}/gain_map`
-  declaration gets a one-time static identity map instead of a per-frame host
-  rebuild; a legacy-form chain (no strength sibling in the namespace) keeps
-  the controller-bound map rebuild. The matcher is an allow-list of the
-  vignetting namespaces — `SharpenBlock`/`LdciBlock` declare their own
-  `/strength` scalars and must not pick up the LSC value.
+  tensor (landed); a third, simpler param dialect — WB/CCM/tone/BLC
+  folding now lands via P2h step 5 (d) on branch `agent-folding-5d`
+  (verification pending; `isp_params` still ignored for tone sourcing); no
+  stats; raw/planar output dump, no rotate/OutputFormat. LSC param dialect
+  (landed): the in-graph form's `{ns}/strength` scalar is bound per frame
+  from the controller with the MNN/Burn 0.001 threshold (the block's
+  build-time default is no longer frozen into the plan input), and the dead
+  transitional `{ns}/gain_map` declaration gets a one-time static identity
+  map instead of a per-frame host rebuild; a legacy-form chain (no strength
+  sibling in the namespace) keeps the controller-bound map rebuild. The
+  matcher is an allow-list of the vignetting namespaces —
+  `SharpenBlock`/`LdciBlock` declare their own `/strength` scalars and must
+  not pick up the LSC value.
 
 ## 2. Reuse matrix
 
@@ -179,28 +179,63 @@ would be a behavior change, not a move. **3b — channel-means decode (row
 7): deferred** — the `staged.rs` channel-means/zone decode unification is
 owned by a sibling branch right now; a shared decoder landing here would
 collide with it.
-**Step 5 status (2026-12-17, split into (a)-(d)):** **(a)-(c) implemented,
-verification pending** (branch `agent-folding`, base `acfb4a29`). (a) adds
-`cam_engine_common::folding` — the MNN `tensors/*` expressions moved
-verbatim, not re-derived (`demo_table`, `fused_demosaic_ccm`,
+**Step 5 status (2026-12-17, split into (a)-(d)):** **(a)-(c) landed;
+(d) implemented on branch `agent-folding-5d`, verification pending.**
+(a) added `cam_engine_common::folding` — the MNN `tensors/*` expressions
+moved verbatim, not re-derived (`demo_table`, `fused_demosaic_ccm`,
 `demosaic_wb_fold`, `ccm_wb_fold`, `blc_normalized`, `tone_scalar_set` →
 `ToneScalars`, `saturation_scale`) with hermetic tests pinning the agreed
 outputs; tone inputs are resolved scalars because the engines hold
 different `ToneParams` types and the crate may only depend on cam-types.
 The API pins Burn's semantics for the three kept divergences (BLC
 normalized, clip 1.0, exposure gain-to-all-aliases) and the doc comments
-say which engine keeps which variant. (b) delegates the MNN
+say which engine keeps which variant. (b) delegated the MNN
 `set_extra_inputs` writers (`tensors/{mod,ccm,bayer,tone,defaults,clip}.rs`;
 alias detection, raw BLC, the `input_scale` clip and the 1.0-canonical
 exposure split stay engine-side, commented; `staged.rs` untouched —
-sibling branch). (c) delegates Burn's `apply_runtime_inputs` (BLC via
+sibling branch). (c) delegated Burn's `apply_runtime_inputs` (BLC via
 `blc_normalized`; Inputs plumbing, RgbDownscale sizes, EeBlock, LSC and
 `RuntimeContext` unchanged; the now-dead `DEMO_*` constants leave
-`pipeline/mod.rs`). The pending gates are the Burn LITE/MED 1e-3 parity
+`pipeline/mod.rs`). The (a)-(c) gates were the Burn LITE/MED 1e-3 parity
 (`runtime_graph_matches_the_generated_models`),
 `channel_order_survives_the_fused_chain`, the normalized-BLC test, and
 cam-isp rectifier tests (the MNN fused-CCM probe depends on the verbatim
-move). (d) tract opt-in + golden re-fill waits for `agent-tract-lsc`.
+move). (d) — tract opt-in, unblocked now that `agent-tract-packed` and
+`agent-tract-lsc` landed — rewrites `cam-tract`'s `overrides()` to consume
+the folding fns: sink detection threads the plan's declared input names in
+from the runtime (`overrides(p, &available, exposure_gain)`), so
+`wb_folded`/`fused_ccm`/`primitive_demosaic`/`tone_stage` resolve per plan
+exactly as MNN/Burn do. The behavior changes (the drift fixes): BLC is
+normalized by the white level (raw counts subtracted from a [0,1] frame
+used to clamp the picture to black/magenta); the WB fold reaches
+`DemosaicBlock/w` on primitive chains (the live fix — 3A WB never reached
+the picture when the gains input was folded away); the fused
+`DEMOSAICCCMBLOCK/W` sink gets the fused 3×4 weights + bias with
+`tone_stage_present` gating the tone fold; `ccm_wb_fold` is last-resort
+only; tone goes through `tone_scalar_set` (NEW exposure alias from the
+controller's effective AE gain floored at 0.05, NEW clip pair (0.0, 1.0) —
+tract normalizes at the head, so Burn's semantics, not MNN's
+`input_scale` rule); the white level floors at 1.0; saturation routes
+through `saturation_scale`. Engine-side stays: the `normalizes_at_input`
+gate, `put`/`f32s` serialization, the i32 bayer_pattern bytes, the LSC
+gain-map binding, the `pin_inputs` fallback, and the spec/default plumbing
+in `build()`. `isp_params` is still not consumed for tone sourcing (the
+full 3A-precedence resolution is an explicit follow-up). Five new
+hermetic `overrides()` unit tests pin the BLC-normalized bytes (+ white
+level floor + zero guard), the `DemosaicBlock/w` fold with/without the
+WB-gains input, the fused weights ± tone stage, the last-resort CCM fold,
+and the tone scalars incl. the 0.05 exposure floor. Gate: cam-tract
+fmt/clippy/tests. **Golden deferral:** the design's golden interaction
+says the LITE checksum is UNCHANGED (BLC zeros identical, WB identity
+no-op, CCM last-resort skipped, tone folded away on the pin chain), but
+the golden cannot run in the subagent worktree — the re-fill procedure
+(baseline vs post run → mean/min/max bands → per-byte attribution before
+touching `GOLDEN_CHECKSUM`) is deferred to central verification. The one
+binding whose value changes on the golden chain is the new exposure alias
+(the controller's default effective gain is 1.5 — `exposure_gain` 1.0 ×
+`hist_constrained_gain` 1.5 — versus the block default 1.0); if
+`ToneBlock/exposure` survives tract's optimizer on the LITE pin chain the
+checksum moves and the attribution step applies.
 
 Do NOT touch: AHB/GPU buffer contracts, `ExternalBuffer` semantics, MNN
 session pool / fp16 pool-capping, `model_source` memfd lifecycle,

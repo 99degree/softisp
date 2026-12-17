@@ -1501,22 +1501,48 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
     (rebased onto master; verification + landing queued) — OutputFormat
     stays in cam-isp; the crate moves only tensor-free rotate/narrow
     helpers.
-  - Step 5 prerequisite (tract checksum golden): branch
-    `agent-tract-golden` (review pending; golden constant to fill from a
-    serialized run).
+  - Step 5 prerequisite (tract checksum golden): landed — `GOLDEN_CHECKSUM`
+    is pinned in the `cam-tract` engine tests (LITE fixed-input run,
+    CPU-forced); it now guards the step-5 fold opt-in.
   - Step 3's MNN histogram normalization landed independently first
     (`3a0f1fe4`) — the live drift fix.
   - Step 6 (zone honest decode) prerequisite landed: Burn honest decode +
     feed re-addition (`e8186454`), review LAND.
-  - Step 5 (param folding): branch `agent-folding` — (a) shared
-    `cam_engine_common::folding` (MNN `tensors/*` expressions moved
-    verbatim; Burn semantics pinned for BLC/clip/exposure, MNN's raw BLC /
-    `input_scale` clip / 1.0-canonical exposure kept at their call sites),
-    (b) MNN `tensors/*` delegation, (c) Burn `apply_runtime_inputs`
-    delegation — **implemented, verification pending** (gates: Burn LITE/MED
-    1e-3 parity + `channel_order_survives_the_fused_chain` + normalized-BLC;
-    cam-isp rectifier; the MNN fused-CCM probe depends on the verbatim
-    move). (d) tract opt-in + golden re-fill waits for `agent-tract-lsc`.
+  - Step 5 (param folding): (a) shared `cam_engine_common::folding` (MNN
+    `tensors/*` expressions moved verbatim; Burn semantics pinned for
+    BLC/clip/exposure, MNN's raw BLC / `input_scale` clip / 1.0-canonical
+    exposure kept at their call sites), (b) MNN `tensors/*` delegation,
+    (c) Burn `apply_runtime_inputs` delegation — **landed** (gates were:
+    Burn LITE/MED 1e-3 parity + `channel_order_survives_the_fused_chain` +
+    normalized-BLC; cam-isp rectifier; the MNN fused-CCM probe depends on
+    the verbatim move).
+  - Step 5 (d) tract opt-in: branch `agent-folding-5d` — **implemented,
+    verification pending**. `cam-tract`'s `overrides()` now consumes the
+    shared folding fns; sink detection threads the plan's declared input
+    names in from the runtime, so `wb_folded`/`fused_ccm`/
+    `primitive_demosaic`/`tone_stage` resolve per plan exactly as MNN/Burn
+    do. Behavior changes (the drift fixes): BLC normalized by the white
+    level (raw counts used to black out a [0,1] frame); the WB fold reaches
+    `DemosaicBlock/w` on primitive chains (3A WB never reached the picture
+    when the gains input was folded away); the fused `DEMOSAICCCMBLOCK/W`
+    sink gets the fused 3×4 weights + bias; `ccm_wb_fold` is last-resort
+    only; tone via `tone_scalar_set` (NEW exposure alias from the
+    controller's effective AE gain floored at 0.05, NEW clip pair
+    (0.0, 1.0) — Burn semantics, tract normalizes at the head); white
+    level floored at 1.0; saturation via `saturation_scale`. Engine-side
+    kept: the `normalizes_at_input` gate, `put`/`f32s`, the i32
+    bayer_pattern bytes, the LSC gain-map binding, the `pin_inputs`
+    fallback, `build()` spec/default plumbing; `isp_params` tone sourcing
+    stays an explicit follow-up. Gates: cam-tract fmt/clippy/tests + five
+    new hermetic `overrides()` unit tests (BLC-normalized bytes,
+    `DemosaicBlock/w` fold ± WB-gains input, fused weights ± tone stage,
+    last-resort CCM fold, tone scalars + 0.05 exposure floor). **Golden
+    re-fill deferred:** the design's golden interaction says the LITE
+    checksum is UNCHANGED (BLC zeros identical, WB identity no-op, CCM
+    last-resort skipped, tone folded away on the pin chain), but the
+    golden cannot run in the subagent worktree — the re-fill procedure
+    (baseline vs post run → mean/min/max bands → per-byte attribution
+    before touching `GOLDEN_CHECKSUM`) belongs to central verification.
 - Fixed per-engine today (motivation recap): stats-tap metadata lies
   (`00e3a641`/`a38540b7`), zone AWB guard (`93a53ebe`), histogram
   normalization (`5a64a552`), neural tone parametric guard (`5df53ff8`),
