@@ -121,6 +121,35 @@ then revert with `echo burn > …` when done.
   dead-arm removal) — verify portrait/landscape presentation.
 - Crash log / fd table unchanged.
 
+## Results (2026-12-18 first run, master `25579bd8`-era libs)
+
+Observed from `/sdcard/download/softisp-app.log` on the Burn/wgpu leg:
+
+- **§1 registration ✓** `burn_wgpu (120)`, `burn_cpu (120)`, `tract (110)`,
+  `mnn_vulkan_a (99)` all registered from their cdylibs (`rc 0`); selected
+  `burn_wgpu`, no test-only fallback.
+- **§2 S3 ✓** `rectifier metadata seq=30/60 … valid=true hist_sum=1.0000
+  source=slot`; `bright`/`contrast` move between windows (0.0805/0.0671 →
+  0.0946/0.0861), not pinned at the placeholder. `seq=0` is `source=raw`
+  before stats frames exist, as expected.
+- **§3 ✓** in-graph LSC: prep phase (`tuned`) 0.1–0.2 ms (no host gain-map
+  build); `forward` 148–164 ms. Corner-brightness equivalence is unit-pinned.
+- **§4 partial** VmRSS 166 → 189 MB across engine builds, `fds=` 179 → 181
+  (the 217284 kB baseline is pre-batch; the plateau needs a longer run).
+- **Throughput** ~578 ms/frame (decode 313–328 ms dominates, forward
+  ~150 ms), 170+ frames processed by two workers.
+- **Watch item:** occasional all-black worker window (`rgb mean [0,0,0]`,
+  ~2 of 8 recent windows); the black-output trap did not fire and the
+  presented frame is unaffected — track whether the ratio grows.
+- **Startup blocker found and fixed this run:** `libcam_vulkan.so` carried
+  `AHardwareBuffer_getNativeHandle` as undefined (no `libandroid.so`
+  DT_NEEDED), so the shim's dlopen FATAL'd the whole app at launch. Fixed in
+  `659d164c`; after it the app starts and runs.
+
+Still needs the operator: visual S4 (γ/contrast, rectifier-off parity),
+rotation, the tract leg (`echo tract > /sdcard/download/softisp-engine`), the
+MNN leg, and a multi-minute RSS/fd plateau.
+
 ## Follow-ups spawned by this batch
 
 - `log::debug!` dump of `features.metadata[8..11]` + slot histogram
