@@ -18,12 +18,13 @@ MNN_DIRS=(cam-rust/lib/arm64-v8a cam-rust/lib/aarch64-v8a)
 
 usage() {
     cat <<'EOF'
-Usage: ./build-test-libs.sh [--core-only|--loader-only]
+Usage: ./build-test-libs.sh [--core-only|--engines-only|--loader-only]
 
 Build the libraries used by softisp-test.apk without building the APK.
 
   (no flags)     Build MNN, strip/retune it, then build libsoftisp.so
-  --core-only    Rebuild only libsoftisp.so; keep the current MNN libs
+  --core-only    Rebuild libsoftisp.so + engines; keep the current MNN libs
+  --engines-only Rebuild only the runtime engine libraries (skip the core)
   --loader-only  Regenerate and rebuild vulkan.*.so loader wrappers only
 
 Environment:
@@ -34,13 +35,29 @@ EOF
 
 MNN_BUILD=1
 LOADER_ONLY=0
+ENGINES_ONLY=0
 case "${1:-}" in
     "") ;;
     --core-only|--no-mnn) MNN_BUILD=0 ;;
+    --engines-only) ENGINES_ONLY=1; MNN_BUILD=0 ;;
     --loader-only) LOADER_ONLY=1; MNN_BUILD=0 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown option '$1'" >&2; usage >&2; exit 2 ;;
 esac
+
+# Retry a cargo invocation on transient filesystem errors. ETXTBSY ("Text file
+# busy") happens on Android when another process briefly holds a freshly built
+# build-script binary open for writing; completed units stay cached, so a retry
+# resumes instead of restarting.
+retry() {
+    local attempt
+    for attempt in 1 2 3; do
+        "$@" && return 0
+        echo "  retry $attempt/3 after failure: $*" >&2
+        sleep 5
+    done
+    return 1
+}
 if [ "$#" -gt 1 ]; then
     echo "ERROR: too many arguments" >&2
     usage >&2
@@ -159,13 +176,19 @@ if [ "${DIRECT_VULKAN:-0}" = "1" ]; then
     fi
 fi
 
-cargo apk2 -- build -p softisp-anw "${EXTRA_FEATURES[@]}"
-# The engines are loaded at runtime, not linked into the core.
-cargo build -p cam-burn --features wgpu,burn-runtime-graph
-cargo build -p cam-tract
-cargo build -p cam-mnn
-cargo build -p cam-cpu
-cargo build -p cam-vulkan
+if [ "$ENGINES_ONLY" -eq 0 ]; then
+    retry cargo apk2 -- build -p softisp-anw "${EXTRA_FEATURES[@]}"
+else
+    echo "  skipping the core build (--engines-only)"
+fi
+# The engines are loaded at runtime, not linked into the core, so each is an
+# independent build. Order them tract first and Burn last: a later failure
+# never invalidates the engines already built.
+retry cargo build -p cam-tract
+retry cargo build -p cam-mnn
+retry cargo build -p cam-cpu
+retry cargo build -p cam-vulkan
+retry cargo build -p cam-burn --features wgpu,burn-runtime-graph
 sync
 
 # cam-isp's build script may have refreshed MNN libs from the MNN build tree
