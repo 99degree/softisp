@@ -65,11 +65,19 @@
   landed (`acfb4a29`); tract checksum golden landed (`354b44b5`); the
   folding migration (commits a-c) is on branch `agent-folding`. Analysis:
   `docs/architecture/ENGINE_COMMON_ANALYSIS.md`.
-- **Follow-up:** tract I32-Planar frame-layout support — `frame_tensor`
-  feeds Planar-f32/I16 + Packed-I32 only; the FUSED head `isp_unpack32_blc`
-  needs I32 planar, so `fused_profile_processes_a_frame` stays ignored and
-  the LSC coverage is build-time only. (Design complete; implementation
-  branch `agent-tract-packed`, stacked on `f3d0099a`.)
+- **Follow-up:** tract I32-Planar frame-layout support — **implemented** on
+  branch `agent-tract-packed` (verification pending). `FrameLayout::of` maps
+  the FUSED head `isp_unpack32_blc` to the Packed layout: tract forces
+  Primitive before layout resolution, and the Primitive head re-declares the
+  boundary as the same `[1,2,H,W/2]` even/odd-lane INT32 tensor
+  `raw_input_packed` uses (the 2x1 `cfa_w` kernel only combines rows), so
+  the existing `(Packed, I32)` `frame_tensor` arm feeds it unchanged.
+  `fused_profile_processes_a_frame` is no longer `#[ignore]`d, and
+  `fused_profile_lsc_strength_moves_the_display` adds the end-to-end
+  per-frame strength differ (LITE golden untouched). Verification risks
+  flagged in the commit: the pin_inputs fallback may fold the strength input
+  (LITE precedent), and the shared 0/1 helper frame may collapse under the
+  FUSED head's /65535 normalization plus the default tone brightness.
 - **Next:** drain the queue → full §3 gate → device build → soak per the
   checklist → P2h steps 2+ → FrameBytes phases 3–6.
 
@@ -143,8 +151,9 @@
   passes): the chain is lowered to primitive opsets, Reduce axes are inputs at
   opset 18+, and `cam-tract` binds runtime gain maps per frame from the
   controller's LSC strength (see `docs/isp/20261217-tract-fused-runtime-inputs.md`).
-  `fused_profile_processes_a_frame` is still `#[ignore]`d in
-  `cam-rust/cam-tract/src/engine.rs` - first-frame execution is unverified;
+  `fused_profile_processes_a_frame` is no longer `#[ignore]`d (branch
+  `agent-tract-packed`, verification pending): the head's Primitive boundary
+  is the Packed-I32 even/odd-lane form and `FrameLayout::of` feeds it.
   LITE plans and runs on `Backend::Wgpu` (asserted on the Adreno host).
   Leftover opset bug: `CalibrationBlock`'s final `Squeeze` still uses an `axes`
   attribute (an input since opset 13), so tract squeezes `[1,24,1,1]` to

@@ -50,7 +50,12 @@ Per-engine shape (abridged):
   neural rectifier (features/model/gatekeepers).
 - **TractEngine** (861 ln): forces Primitive; compose → tract plan
   (`with_ignore_value_info`), no compat normalization; host `p.buf` only
-  (no AHB/stride/`input_buffer`); a third, simpler param dialect — no WB/CCM
+  (no AHB/stride/`input_buffer`); frame input is `(Planar, F32/I16)` or
+  `(Packed, I32)` — the Packed arm covers both `raw_input_packed` and the
+  FUSED head `isp_unpack32_blc`, whose Primitive form (forced before layout
+  resolution) re-declares the boundary as the same `[1,2,H,W/2]` even/odd-lane
+  tensor (branch `agent-tract-packed`, verification pending); a third,
+  simpler param dialect — no WB/CCM
   folding, BLC written RAW (no `/sensor_max`), ignores `isp_params` entirely;
   no stats; raw/planar output dump, no rotate/OutputFormat. LSC param dialect
   (fix on branch `agent-tract-lsc`, verification pending): the in-graph

@@ -55,10 +55,21 @@ enum FrameLayout {
 impl FrameLayout {
     /// The layout the head block declares (see `blocks/raw_input.rs`).
     fn of(head: &dyn IspBlock) -> Self {
-        if head.id() == "raw_input_packed" {
-            Self::Packed
-        } else {
-            Self::Planar
+        match head.id() {
+            "raw_input_packed" => Self::Packed,
+            // The fused head declares a `[1, 1, H, W/2]` INT32 boundary, but
+            // `build` forces `BlockOpsetMode::Primitive` on every block before
+            // this runs, and the Primitive form re-declares the boundary as the
+            // same `[1, 2, H, W/2]` even/odd-lane tensor `raw_input_packed`
+            // uses: its primitive chain is Cast→Div→Conv→Sub with a 2x1 `cfa_w`
+            // `[4, 2, 2, 1]` kernel (normalize_blc_unpack32_cfa.rs,
+            // `emit_primitive_nodes`), which only combines rows, so column
+            // parity must already be split into the two channels
+            // (`input_value_info` declares channels = 2 in Primitive mode).
+            // The `(Packed, I32)` arm of `frame_tensor` builds exactly that
+            // tensor.
+            "isp_unpack32_blc" => Self::Packed,
+            _ => Self::Planar,
         }
     }
 }
@@ -1241,12 +1252,10 @@ mod tests {
         // FUSED plan must expose `vignetting_lsc/strength` as a
         // controller-bound param and the dead `vignetting_lsc/gain_map`
         // declaration as a static identity map (no per-frame rebuild flag).
-        // The per-frame controller read in `infer()` and an end-to-end output
-        // difference are blocked on tract's unsupported I32 Planar frame
-        // input (pre-existing gap — the FUSED head `isp_unpack32_blc` needs a
-        // layout `frame_tensor` does not feed; see the ignore on
-        // `fused_profile_processes_a_frame`); the threshold semantics are
-        // pinned by `lsc_strength_threshold_matches_mnn_and_burn`.
+        // The per-frame controller read in `infer()` and the end-to-end output
+        // difference are covered by `fused_profile_lsc_strength_moves_the_display`;
+        // the threshold semantics are pinned by
+        // `lsc_strength_threshold_matches_mnn_and_burn`.
         let (width, height) = (320u32, 240u32);
         let mut engine = TractEngine::new();
         engine.set_normalizes_at_input(true);
@@ -1354,10 +1363,108 @@ mod tests {
         );
     }
 
+    /// The `(Packed, I32)` arm of `frame_tensor` — the form the FUSED head's
+    /// Primitive chain consumes — had never run in a test; this is its first
+    /// runtime exercise. Plane 0 must be the low u16 (even columns), plane 1
+    /// the high u16 (odd columns), widened to i32 in `[1, 2, H, W/2]`
+    /// row-major: the exact tensor `raw_input_packed` and the Primitive
+    /// `isp_unpack32_blc` boundary declare.
     #[test]
-    #[ignore = "frame input I32 Planar is unsupported in frame_tensor (pre-existing gap: tract feeds Planar-f32/I16 and Packed-I32; the FUSED head isp_unpack32_blc needs I32 planar) — blocked until frame-layout support lands; the strength binding is covered at build time by lsc_strength_and_dead_gain_map_resolve_at_build"]
+    fn packed_frame_tensor_splits_u16_pairs_into_lanes() {
+        // 4x2 RAW16, values 0..7 row-major: rows are [0,1,2,3] and [4,5,6,7].
+        let buf: Vec<u8> = (0..8u16).flat_map(|v| v.to_le_bytes()).collect();
+        let params = ProcessParams::new(4, 2, &buf);
+        let tensor = frame_tensor(FrameLayout::Packed, DatumType::I32, &params).expect("tensor");
+        let tensor: &Tensor = &tensor;
+        assert_eq!(tensor.shape().to_vec(), vec![1, 2, 2, 2]);
+        let values = tensor.view().as_slice::<i32>().expect("i32 values");
+        // Plane 0: even columns, row-major.  Plane 1: odd columns, row-major.
+        assert_eq!(&values[..4], &[0, 2, 4, 6]);
+        assert_eq!(&values[4..], &[1, 3, 5, 7]);
+    }
+
+    /// Genuinely unknown layout/datum combinations must stay rejected — the
+    /// `(Packed, I32)` arm above is the only new acceptance, not a widening of
+    /// the error arm.
+    #[test]
+    fn frame_tensor_rejects_unknown_layout_datum_combos() {
+        let buf = [0u8; 16];
+        let params = ProcessParams::new(4, 2, &buf);
+        for (layout, datum) in [
+            (FrameLayout::Planar, DatumType::I32),
+            (FrameLayout::Packed, DatumType::F32),
+            (FrameLayout::Planar, DatumType::U8),
+        ] {
+            assert!(
+                frame_tensor(layout, datum, &params).is_err(),
+                "{datum:?} {layout:?} must stay unsupported"
+            );
+        }
+    }
+
+    #[test]
     fn fused_profile_processes_a_frame() {
         processes_a_frame(PipelineProfile::FUSED);
+    }
+
+    /// The fixed RAW16 frame for the LSC differ test: a diagonal ramp spanning
+    /// the full u16 range, so the post-head frame covers [0, 1] (the Primitive
+    /// head divides by its own `max_val` default of 65535.0 — the white-level
+    /// aliases do not reach it) and the radial LSC gain (corner ~1.33x at
+    /// strength 0.5) moves display bytes whether the tone stage stays bound or
+    /// is folded into the plan by the pin_inputs fallback.
+    fn lsc_diff_frame(width: usize, height: usize) -> Vec<u8> {
+        let span = (width + height - 2).max(1);
+        (0..width * height)
+            .flat_map(|i| {
+                let (x, y) = (i % width, i / width);
+                let v = (65535 * (x + y)) / span;
+                (v as u16).to_le_bytes()
+            })
+            .collect()
+    }
+
+    /// End-to-end LSC coverage: one fixed frame through the FUSED plan twice,
+    /// with the controller's `lsc_strength` set to 0.0 (the in-graph map is the
+    /// bit-exact identity) and then 0.5 (the radial map), and the display bytes
+    /// must differ. This is the runtime counterpart of the build-time binding
+    /// check in `lsc_strength_and_dead_gain_map_resolve_at_build`: it proves
+    /// the per-frame controller read in `infer()` reaches the plan. The CPU
+    /// plan is forced so a difference can only come from the strength binding,
+    /// not from GPU reduction nondeterminism.
+    #[test]
+    fn fused_profile_lsc_strength_moves_the_display() {
+        let _cpu = CpuPlanGuard::new();
+
+        let (width, height) = (320u32, 240u32);
+        let (head, blocks) = profile_blocks(PipelineProfile::FUSED, width, height);
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        engine.build(head, blocks, None, 21).expect("plan");
+
+        let buf = lsc_diff_frame(width as usize, height as usize);
+        let mut params = ProcessParams::new(width, height, &buf);
+        params.bayer_pattern = 2;
+        params.target_width = width / 2;
+        params.target_height = height / 2;
+        params.output_format = OutputFormat::PackedRgb;
+
+        engine.controller().lock().unwrap().lsc_strength = 0.0;
+        let identity = engine.process(&params).expect("identity frame");
+        assert!(!identity.data.is_empty(), "no display bytes");
+        assert!(
+            identity.data.iter().any(|&byte| byte != 0),
+            "the display frame is all black"
+        );
+
+        engine.controller().lock().unwrap().lsc_strength = 0.5;
+        let shaded = engine.process(&params).expect("shaded frame");
+        assert_ne!(
+            shaded.data, identity.data,
+            "LSC strength 0.5 produced the same display bytes as 0.0: the \
+             strength binding is frozen into the plan (the pin_inputs \
+             fallback may have folded the input — LITE precedent)"
+        );
     }
 
     /// Golden checksum of the fixed-input LITE run below, captured from the
