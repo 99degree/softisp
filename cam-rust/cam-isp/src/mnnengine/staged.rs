@@ -1202,6 +1202,9 @@ impl MnnEngine {
                 let mut hist = [0.0f32; 16];
                 let n = vals.len().min(16);
                 hist[..n].copy_from_slice(&vals[..n]);
+                // The graph emits absolute per-bin counts; update_histogram
+                // expects fractions summing to 1.0.
+                crate::stats::normalize_histogram_counts(&mut hist);
                 hist_vals = Some(hist);
             }
             if let Some(vals) = read_output_f32(interp, sess, "CalibrationBlock/frame", 24) {
