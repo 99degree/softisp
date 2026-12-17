@@ -2,6 +2,31 @@
 
 > Last updated: 2026-12-17. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-17) — LSC in-graph gain-map design; MmapVec hardening
+
+- Designed the replacement for the largest remaining per-frame host churn
+  (20.1 MB LSC/vignetting gain map rebuilt + copied + uploaded every frame on
+  the runtime-graph path): compute the map **inside the graph** from
+  lens-character metadata — per-frame 4-byte `lsc_strength` scalar, baked
+  falloff/center, thin 1-D grid initializers (~9 KB, uploaded once per
+  session), 6-node `Add/Mul/Sub/Max/Div/Mul` subgraph gated on
+  `BlockOpsetMode::Primitive`. All required ops already lower; landing is
+  runtime-graph-first with a transitional dual declaration (generated models
+  and MNN stay on the legacy host-map form). Full plan, cost table and the
+  host-cache fallback: `docs/isp/20261217-lsc-ingraph-gain-map-design.md`.
+- Hardened `MmapVec` after review: sealed `Pod` element bound (the safe API
+  was unsound for non-POD `Copy` types), `checked_next_multiple_of` overflow
+  guard, `ensure()` maps the replacement before dropping the old mapping,
+  Burn frame staging uses `TensorData::try_from_bytes` instead of the
+  panicking variant; added `packed_rgb_rotation_permutes_pixels` and
+  `test_write_warp_grid_matches_compute` coverage.
+- **Regression found (TODO, independent fix):** `7a5287a0` (SONAME-only scope)
+  deleted the 293-line `onnx-import` regeneration path from
+  `cam-rust/cam-burn/build.rs`; committed Burn models currently cannot be
+  regenerated and the ignored HEAVY/FUSED parity test stays blocked. Restore
+  from `7a5287a0^` (adopting the newer `#[cfg(any(test,
+  feature = "burn-runtime-graph"))]` OUTPUTS consts).
+
 ## Status (2026-12-17) — Frame-sized host buffers moved to memmap2
 
 - Added `cam_types::mmap_buffer::MmapVec<T>`, a typed anonymous `mmap` buffer
