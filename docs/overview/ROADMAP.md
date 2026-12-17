@@ -58,49 +58,52 @@
   `FrameBytes::from(vec)` — staged PoolBuffer, Burn `PipelineOutput`,
   cam-tract push-build — owned-`Vec` boundaries use `into_vec()`; anw
   `Done.data` stays `Vec<u8>` until phase 6).
-- **Landed:** `FrameBytes` phase 6 (`9ead67ee`) — the anw boundary:
-  `Done.data` and `LastFrame` carry `FrameBytes`; the three worker output arms
-  (direct_vulkan / MNN staged / generic engine) move `IspFrame.data` across
-  the channel with no `into_vec()` copy, the show_raw debug arm wraps its
-  `Vec` via `FrameBytes::from`, and the restart test exercises the shallow
-  `Clone`. The `FrameBytes::as_slice` accessor (cam-types) landed with it.
-  Follow-up in flight: `agent-bgra-mmap` rebases onto post-phase-6 master
-  with a one-line `FrameBytes::from` → `from_mmap` fix-up at the show_raw arm.
-- **On branch `agent-phase34` (verification pending): FrameBytes phases 3–4 —
-  the zero-copy producers**: MNN staged `PoolBuffer` output becomes
-  mapping-backed `FrameBytes` (wide arm `MmapVec::from_slice`, narrow arm
-  `MmapVec::zeroed` + the new `cam_engine_common::display::f32_to_u8_into`;
-  one copy, pages return to the kernel on drop) and the host-output frame is
-  built via `IspFrame::new_external` — the discarded `IspFrame::new` zero-fill
-  (~5 MB @1080p, ~33 MB @4K per frame) is gone. Burn `decode.rs` (PackedRgb
-  fast path + `pack_u8_mapped` replacing `pack_u8`) and `PipelineOutput.data`
-  become mapping-backed `FrameBytes` handed to `IspFrame.data` without a
-  copy; the float diagnostic formats keep their heap byte buffers (phase-4
-  minimal option). Design: `.agent/briefs/ispframe-phases-3-4-design.md`;
-  audit rows 15-16 in `docs/performance/MMAP_BUFFER_AUDIT.md`.
-- **In progress:** P2h (engine-common crate): steps 0+1 + step 2 (display
-  core) landed; step 3a (histogram counts→fractions unified into
-  `cam-engine-common::stats`; Burn + MNN/cam-isp delegate, merged semantics
-  tests, CPU `compute_histogram` left on its own pixel-count contract)
-  landed (`acfb4a29`); tract checksum golden landed (`354b44b5`); the
-  folding migration (commits a-c) is on branch `agent-folding`. Analysis:
-  `docs/architecture/ENGINE_COMMON_ANALYSIS.md`.
-- **Follow-up:** tract I32-Planar frame-layout support — **implemented** on
-  branch `agent-tract-packed` (verification pending). `FrameLayout::of` maps
-  the FUSED head `isp_unpack32_blc` to the Packed layout: tract forces
-  Primitive before layout resolution, and the Primitive head re-declares the
-  boundary as the same `[1,2,H,W/2]` even/odd-lane INT32 tensor
-  `raw_input_packed` uses (the 2x1 `cfa_w` kernel only combines rows), so
-  the existing `(Packed, I32)` `frame_tensor` arm feeds it unchanged.
-  `fused_profile_processes_a_frame` is no longer `#[ignore]`d, and
-  `fused_profile_lsc_strength_moves_the_display` adds the end-to-end
-  per-frame strength differ (LITE golden untouched). Verification risks
-  flagged in the commit: the pin_inputs fallback may fold the strength input
-  (LITE precedent), and the shared 0/1 helper frame may collapse under the
-  FUSED head's /65535 normalization plus the default tone brightness.
-- **Next:** drain the queue → full §3 gate → device build → soak per the
-  checklist → land FrameBytes phases 3–4 (`agent-phase34`) → phases 5–6
-  (cam-tract/cam-binder adapters, anw `LastFrame`/preview).
+- **Landed:** `FrameBytes` phase 6 (`9ead67ee`) + the `FrameBytes::as_slice`
+  accessor (`129c22d8`) — the anw boundary: `Done.data` and `LastFrame` carry
+  `FrameBytes`; the three worker output arms (direct_vulkan / MNN staged /
+  generic engine) move `IspFrame.data` across the channel with no `into_vec()`
+  copy, and the restart test exercises the shallow `Clone`. The show_raw debug
+  arm is mmap-backed via `agent-bgra-mmap` (`799cf40f`:
+  `raw_to_grayscale_bgra` returns `MmapVec<u8>`, the arm adopts it with
+  `FrameBytes::from_mmap`; mmap failure degrades to an empty `FrameBytes`).
+- **Landed:** `FrameBytes` phases 3–4 (`dc69e119` + `dde042d1`) — the
+  zero-copy producers: MNN staged `PoolBuffer` output becomes mapping-backed
+  `FrameBytes` (wide arm `MmapVec::from_slice`, narrow arm `MmapVec::zeroed` +
+  the new `cam_engine_common::display::f32_to_u8_into`; one copy, pages return
+  to the kernel on drop) and the host-output frame is built via
+  `IspFrame::new_external` — the discarded `IspFrame::new` zero-fill (~5 MB
+  @1080p, ~33 MB @4K per frame) is gone. Burn `decode.rs` (PackedRgb fast path
+  + `pack_u8_mapped` replacing `pack_u8`) and `PipelineOutput.data` become
+  mapping-backed `FrameBytes` handed to `IspFrame.data` without a copy; the
+  float diagnostic formats keep their heap byte buffers. Audit rows 15-16 in
+  `docs/performance/MMAP_BUFFER_AUDIT.md`.
+- **Landed:** P2h (engine-common crate): steps 0+1 + step 2 (display core);
+  step 3a (histogram counts→fractions unified into
+  `cam-engine-common::stats`) (`acfb4a29`); tract checksum golden
+  (`354b44b5`); the param-folding migration steps 5(a)–(c) (`07c03182`:
+  shared `cam-engine-common::folding`, MNN + Burn delegate) and 5(d)
+  (`af77643d`: tract opt-in with plan-aware sink detection — BLC normalized,
+  WB/CCM folds, tone scalars; the LITE golden checksum is unchanged).
+  Analysis: `docs/architecture/ENGINE_COMMON_ANALYSIS.md`.
+- **Landed:** tract I32-Planar frame-layout support (`28b07f05`).
+  `FrameLayout::of` maps the FUSED head `isp_unpack32_blc` to the Packed
+  layout: tract forces Primitive before layout resolution, and the Primitive
+  head re-declares the boundary as the same `[1,2,H,W/2]` even/odd-lane INT32
+  tensor `raw_input_packed` uses (the 2x1 `cfa_w` kernel only combines rows),
+  so the existing `(Packed, I32)` `frame_tensor` arm feeds it unchanged.
+  `fused_profile_processes_a_frame` is no longer `#[ignore]`d and
+  `fused_profile_lsc_strength_moves_the_display` adds the end-to-end per-frame
+  strength differ; both pass (the flagged pin_inputs-fold / helper-frame
+  collapse risks did not materialize — all 16 cam-tract tests green).
+- **Follow-ups (low severity, from the folding 5(d) review):** the
+  `golden_params` comment calling `bayer_pattern` "inert" is now stale (it is
+  live on primitive chains); and `tone_stage_present` keys only on
+  `ToneBlock/contrast`, sharing MNN's AutoContrast blind spot (no profile
+  enables auto-contrast today).
+- **Next:** the FrameBytes program (phases 1–4, 6 + show_raw mmap) and the
+  param-folding migration (5a–5d) are fully landed — run the full §3 CI gate
+  on the accumulated master, then the device build + soak per
+  `docs/build/20261217-soak-checklist.md`.
 
 ## Status (2026-12-17) — LSC in-graph gain-map design; MmapVec hardening
 
@@ -172,9 +175,9 @@
   passes): the chain is lowered to primitive opsets, Reduce axes are inputs at
   opset 18+, and `cam-tract` binds runtime gain maps per frame from the
   controller's LSC strength (see `docs/isp/20261217-tract-fused-runtime-inputs.md`).
-  `fused_profile_processes_a_frame` is no longer `#[ignore]`d (branch
-  `agent-tract-packed`, verification pending): the head's Primitive boundary
-  is the Packed-I32 even/odd-lane form and `FrameLayout::of` feeds it.
+  `fused_profile_processes_a_frame` is no longer `#[ignore]`d (landed
+  `28b07f05`): the head's Primitive boundary is the Packed-I32 even/odd-lane
+  form and `FrameLayout::of` feeds it.
   LITE plans and runs on `Backend::Wgpu` (asserted on the Adreno host).
   Leftover opset bug: `CalibrationBlock`'s final `Squeeze` still uses an `axes`
   attribute (an input since opset 13), so tract squeezes `[1,24,1,1]` to
@@ -1468,7 +1471,7 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   a user-side check (the assistant does not install or share the APK). Full
   plan: `docs/ipa/ANW_SPLIT_PLAN.md`.
 
-### P2h — Common engine logic crate (phase 1 done; step 5 in flight)
+### P2h — Common engine logic crate (phase 1 done; step 5 landed)
 
 - **User direction 2026-12-17:** analyse all cam engines and create a new
   workspace crate for common logic to enable reuse. §4 bans new crates
@@ -1516,8 +1519,8 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
     Burn LITE/MED 1e-3 parity + `channel_order_survives_the_fused_chain` +
     normalized-BLC; cam-isp rectifier; the MNN fused-CCM probe depends on
     the verbatim move).
-  - Step 5 (d) tract opt-in: branch `agent-folding-5d` — **implemented,
-    verification pending**. `cam-tract`'s `overrides()` now consumes the
+  - Step 5 (d) tract opt-in: **landed** (`af77643d`). `cam-tract`'s
+    `overrides()` consumes the
     shared folding fns; sink detection threads the plan's declared input
     names in from the runtime, so `wb_folded`/`fused_ccm`/
     `primitive_demosaic`/`tone_stage` resolve per plan exactly as MNN/Burn
@@ -1537,12 +1540,10 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
     new hermetic `overrides()` unit tests (BLC-normalized bytes,
     `DemosaicBlock/w` fold ± WB-gains input, fused weights ± tone stage,
     last-resort CCM fold, tone scalars + 0.05 exposure floor). **Golden
-    re-fill deferred:** the design's golden interaction says the LITE
-    checksum is UNCHANGED (BLC zeros identical, WB identity no-op, CCM
-    last-resort skipped, tone folded away on the pin chain), but the
-    golden cannot run in the subagent worktree — the re-fill procedure
-    (baseline vs post run → mean/min/max bands → per-byte attribution
-    before touching `GOLDEN_CHECKSUM`) belongs to central verification.
+    confirmed UNCHANGED:** central verification ran the LITE golden and the
+    checksum did not move (BLC zeros identical, WB identity no-op, CCM
+    last-resort skipped, tone folded away on the pin chain — the new exposure
+    alias lands on a tensor the chain folds away), so no re-fill was needed.
 - Fixed per-engine today (motivation recap): stats-tap metadata lies
   (`00e3a641`/`a38540b7`), zone AWB guard (`93a53ebe`), histogram
   normalization (`5a64a552`), neural tone parametric guard (`5df53ff8`),
