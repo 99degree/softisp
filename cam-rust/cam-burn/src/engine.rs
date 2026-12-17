@@ -637,32 +637,29 @@ impl BurnEngine {
         if let Some(histogram) = stats.histogram.as_ref() {
             controller.update_histogram(histogram);
         }
-        // Zone stats are deliberately not fed to the controller. The graph's
-        // zone tensor is channel-major [1, C=4, rows, cols]: the stats tap
-        // carries the 4-plane CFA quad (CoarseHistogramBlock declares
-        // [1,4,H,W], ToneStatsBlock's luma weights are [1,4,1,1]) and the zone
-        // block is a bare AveragePool over that same tap, which preserves
-        // channels — but `PipelineStats.zone_stats` decodes it as per-zone
-        // interleaved [R,G,B], consuming only zones*3 of the C*rows*cols
-        // values. On GBRG those triples are slices of the TL-green / TR-blue /
-        // BL-red plane means, not per-zone RGB, and `update_zone_stats` would
-        // EMA-overwrite `awb_gains[0]`/`[2]` (zone-weighted AWB,
-        // control/zone.rs) right after `update_channel_stats` set them
-        // correctly from the `planes_to_rgb`-decoded channel means: converged
-        // AWB would chase scene garbage. The MNN staged path already avoids
-        // this by parking `zone_rgb` in a rolling slot instead. Follow-up:
-        // decode [1,C,rows,cols] honestly — fold the 4 CFA planes to RGB per
-        // zone via `planes_to_rgb(.., bayer_pattern)` — or fix the stats.rs
-        // decoder, then re-add the feed (`init_zone_stats` above stays for it).
+        // History: this feed was pulled (93a53ebe) because the zone tensor is
+        // channel-major [1, C, rows, cols] while `PipelineStats.zone_stats`
+        // decoded it as interleaved [R, G, B] — plane-mean slices posed as
+        // per-zone RGB, which the zone-weighted AWB overwrite inside
+        // `update_zone_stats` then chased as scene truth. The decode is honest
+        // now (`pipeline/stats.rs::decode_zone_stats` folds the CFA planes to
+        // RGB per zone) and the AWB overwrite was stripped from
+        // `update_zone_stats` (80c54edd), so the feed is bookkeeping-only:
+        // zone_rgb/zone_lum/zone_cct and the CCT clusters; `awb_gains` stay
+        // owned by the channel-means AWB above.
+        if let Some(zone_stats) = stats.zone_stats.as_ref() {
+            controller.update_zone_stats(zone_stats);
+        }
         // Fill the triple-buffered rolling-stats slot from the parsed stats:
         // features.rs reads the rectifier's histogram from `ready_stats()`,
         // and without this write the slot stays at its default placeholder
         // (the MNN path feeds it every stats frame). The histogram section
         // carries luminance fractions per the parse_stats normalization
         // contract; the features.rs estimators are sum-normalised, so counts
-        // would compose equally. Zone stats stay untouched — the Burn zone
-        // decode is a tracked follow-up — and `rotate_stats` below promotes
-        // the written slot to ready.
+        // would compose equally. Zone stats are not written into the slot —
+        // features.rs does not read them, and the controller's zone
+        // bookkeeping is fed above — and `rotate_stats` below promotes the
+        // written slot to ready.
         {
             let slot = controller.write_stats();
             if let Some(cm) = stats.channel_means {
@@ -1271,15 +1268,18 @@ mod tests {
         assert!(second_aux.zone_stats.is_some());
     }
 
-    /// AWB must come from the channel-means path alone: the misdecoded zone
-    /// tensor (channel-major [1,4,rows,cols] read as interleaved RGB) must
-    /// never overwrite `awb_gains` through `update_controller`.
+    /// The zone feed is back (honest decode in `pipeline/stats.rs` plus the
+    /// AWB-overwrite strip in 80c54edd), so `update_controller` must populate
+    /// the zone bookkeeping — but `awb_gains` must still come from the
+    /// channel-means path alone.
     #[test]
     fn zone_stats_never_overwrite_channel_awb_gains() {
         let engine = BurnEngine::new(BurnBackend::Cpu);
         let means = [0.45f32, 0.5, 0.55];
-        // 48 zones of deliberately red-dominant "RGB": if the zone feed were
-        // wired back in, these would drag the gains away from the reference.
+        // 48 zones of deliberately red-dominant honest per-zone RGB — the
+        // exact layout `decode_zone_stats` emits. The pre-80c54edd
+        // zone-weighted AWB would drag the gains toward these; the feed must
+        // not.
         let mut zone_stats = Vec::with_capacity(6 * 8 * 3);
         for _ in 0..48 {
             zone_stats.extend_from_slice(&[0.9, 0.1, 0.5]);
@@ -1299,14 +1299,18 @@ mod tests {
             (want[0] - 1.0).abs() > 1e-3 || (want[2] - 1.0).abs() > 1e-3,
             "vacuous: the channel path did not move the AWB gains"
         );
-        let got = engine
-            .controller
-            .lock()
-            .expect("controller")
-            .get_awb_gains();
+        let controller = engine.controller.lock().expect("controller");
+        let got = controller.get_awb_gains();
         for (g, w) in got.iter().zip(want.iter()) {
             assert!((g - w).abs() < 1e-6, "gain {g} != channel-only {w}");
         }
+        // The feed is not a no-op: `update_controller` opened the enabled
+        // gate with `init_zone_stats(6, 8)` and the honest triples landed in
+        // the zone bookkeeping.
+        assert!(controller.zone_cct_initialized);
+        assert_eq!(controller.zone_rgb.len(), 6);
+        assert_eq!(controller.zone_rgb[0].len(), 8);
+        assert_eq!(controller.zone_rgb[0][0], [0.9, 0.1, 0.5]);
     }
 
     #[cfg(feature = "vulkan")]
@@ -1604,8 +1608,8 @@ mod tests {
         assert_eq!(ready.tone_stats[5], 4096.0);
         assert_eq!(ready.histogram, histogram);
         assert!(ready.histogram_valid);
-        // Zone stats stay untouched: the Burn zone decode is a tracked
-        // follow-up, so the slot must not claim zone validity.
+        // Zone stats stay out of the slot: features.rs does not read them,
+        // so the slot must not claim zone validity.
         assert!(!ready.zone_stats_valid);
         assert!(ready.zone_stats.is_empty());
     }
