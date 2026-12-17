@@ -47,6 +47,7 @@
   (`7be4a4a8`), MNN LSC staleness fix (`95d39ba0`), onnx-import restore
   (`76a64316`), tract lint fix (`696ea8a7`), yaw clamp test (`a3ff32d9`),
   preview repaint clone removal (`e631a94a`), AGENTS multi-worktree rules.
+<<<<<<< HEAD
 - **Landed (verification queue drained):** honest zone decode + feed
   re-addition (`e8186454`), MNN histogram normalization (`3a0f1fe4`),
   cam-engine-common steps 0+1 (`2b2c2b67`), anw lint cleanup (`dbdc038d`),
@@ -65,8 +66,22 @@
   feeds Planar-f32/I16 + Packed-I32 only; the FUSED head `isp_unpack32_blc`
   needs I32 planar, so `fused_profile_processes_a_frame` stays ignored and
   the LSC coverage is build-time only.
+=======
+- **In the verification/landing queue (clean-first protocol, §1.10):**
+  honest zone decode + feed re-addition, MNN histogram normalization,
+  cam-engine-common steps 0+1, anw lint cleanup, `FrameBytes` phase 1,
+  `FrameBytes` phase 2 (branch `agent-frame-bytes-2`, verification pending:
+  `IspFrame.data` becomes `cam_types::frame_bytes::FrameBytes`; producers
+  keep the heap path via `FrameBytes::from(vec)` — staged PoolBuffer, Burn
+  `PipelineOutput`, cam-tract push-build — and owned-`Vec` boundaries use
+  `into_vec()`; anw `Done.data` stays `Vec<u8>` until phase 6).
+- **In progress:** P2h (engine-common crate): steps 0+1 on branch, step 2
+  (display core) stacked on top, tract checksum golden in flight. Analysis:
+  `docs/architecture/ENGINE_COMMON_ANALYSIS.md`. Pending commit: anw
+  `engine_loader` cfg-gating fix (doc-gate blocker, verified).
+>>>>>>> 3425dded (refactor(isp): IspFrame.data becomes FrameBytes (phase 2))
 - **Next:** drain the queue → full §3 gate → device build → soak per the
-  checklist → P2h steps 2+ → FrameBytes phases 2–6.
+  checklist → P2h steps 2+ → FrameBytes phases 3–6.
 
 ## Status (2026-12-17) — LSC in-graph gain-map design; MmapVec hardening
 

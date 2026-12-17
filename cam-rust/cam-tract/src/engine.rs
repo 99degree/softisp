@@ -17,6 +17,7 @@ use cam_isp::controller::IspController;
 use cam_isp::engine::{IspEngine, ProcessParams};
 use cam_isp::error::{IspError, IspResult};
 use cam_isp::pipeline::{BlockOpsetMode, GraphComposer, IspBlock, IspFrame};
+use cam_types::frame_bytes::FrameBytes;
 use cam_types::FrameFormat;
 use tract_core::internal::SimplePlan;
 use tract_onnx::prelude::*;
@@ -895,7 +896,9 @@ fn frame_from_output(value: &TValue) -> IspResult<IspFrame> {
     }
 
     let mut frame = IspFrame::new(width as u32, height as u32, FrameFormat::Rgba8888);
-    frame.data = data;
+    // Push-built bytes stay on the heap path (`From<Vec>`); tract has no
+    // mapping-backed output producer yet.
+    frame.data = FrameBytes::from(data);
     Ok(frame)
 }
 

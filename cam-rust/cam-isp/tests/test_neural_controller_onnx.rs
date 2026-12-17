@@ -10,7 +10,7 @@ fn create_test_frame() -> IspFrame {
     IspFrame {
         width: 1920,
         height: 1080,
-        data: vec![128; 1920 * 1080 * 2],
+        data: cam_types::frame_bytes::FrameBytes::from(vec![128; 1920 * 1080 * 2]),
         format: FrameFormat::RawSensor,
         float_data: None,
         aux: None,

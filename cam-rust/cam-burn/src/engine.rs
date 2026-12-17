@@ -10,6 +10,7 @@ use cam_isp::controller::IspController;
 use cam_isp::engine::{register_engine, EngineFactory, IspEngine, ProcessParams};
 use cam_isp::error::{IspError, IspResult};
 use cam_isp::pipeline::{BlockOpsetMode, FramePhaseTimings, IspAuxOutput, IspBlock, IspFrame};
+use cam_types::frame_bytes::FrameBytes;
 use cam_types::FrameFormat;
 
 use crate::error::BurnEngineError;
@@ -874,10 +875,13 @@ impl BurnEngine {
             [mean, min, max]
         });
         let mut frame = IspFrame::new_external(output.width, output.height, FrameFormat::Rgba8888);
+        // Heap path: `PipelineOutput.data` stays a `Vec` until the decode
+        // phase moves it onto a mapping; `From<Vec>` keeps that transfer
+        // copy-free.
         frame.data = if output.external.is_some() {
-            Vec::new()
+            FrameBytes::default()
         } else {
-            output.data
+            FrameBytes::from(output.data)
         };
         frame.float_data = output.float_data;
         frame.external_data = output.external;

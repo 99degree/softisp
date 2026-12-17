@@ -949,7 +949,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             t_mnn_inference_ns: out.inference_duration_ns,
                             t_mnn_output_ns: 0,
                             error: None,
-                            data: out.data,
+                            data: out.data.into_vec(),
                             presented: false,
                             ahb: state.ahb_slot.as_ref().map(|slot| slot.view()),
                             width: out.width,
@@ -1044,7 +1044,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         t_mnn_inference_ns: inf_ns,
                         t_mnn_output_ns: out_ns,
                         error: None,
-                        data: out.data,
+                        data: out.data.into_vec(),
                         presented: false,
                         ahb: state
                             .ahb_slot
@@ -1171,7 +1171,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                 burn_ahb_written |= gpu_ahb_written;
                             }
                             engine_inference_ns = out.inference_duration_ns;
-                            (out.data, out.width, out.height, kind, None)
+                            (out.data.into_vec(), out.width, out.height, kind, None)
                         }
                         Err(e) => {
                             // The run may have failed before consuming the

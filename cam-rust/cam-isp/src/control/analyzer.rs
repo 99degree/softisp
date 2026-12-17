@@ -331,7 +331,7 @@ mod tests {
             params: IspParams::default(),
             width: 100,
             height: 100,
-            data: vec![],
+            data: cam_types::frame_bytes::FrameBytes::default(),
             format: cam_types::FrameFormat::Rgb888,
             float_data: None,
             aux: None,

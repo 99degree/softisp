@@ -135,7 +135,7 @@ fn render_with(mut blocks: Vec<Box<dyn IspBlock>>) -> Option<Frame> {
     let f = engine.process(&params).ok()?;
     let wall = t0.elapsed().as_secs_f64() * 1000.0;
     Some(Frame {
-        data: f.data,
+        data: f.data.into_vec(),
         infer_ms: if f.inference_duration_ns > 0 {
             f.inference_duration_ns as f64 / 1e6
         } else {

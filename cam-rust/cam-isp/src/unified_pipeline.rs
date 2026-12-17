@@ -320,7 +320,7 @@ impl UnifiedPipeline {
         let isp_params = {
             let frame = IspFrame {
                 params: crate::isp_params::IspParams::default(),
-                data: raw_data.to_vec(),
+                data: cam_types::frame_bytes::FrameBytes::from(raw_data.to_vec()),
                 width,
                 height,
                 format: cam_types::FrameFormat::RawSensor,
@@ -383,7 +383,7 @@ impl UnifiedPipeline {
         // 0. Controller analysis: analyze frame and update parameters
         let mut frame_for_analysis = crate::pipeline::types::IspFrame {
             params: crate::isp_params::IspParams::default(),
-            data: raw_data.to_vec(),
+            data: cam_types::frame_bytes::FrameBytes::from(raw_data.to_vec()),
             width,
             height,
             format: cam_types::FrameFormat::RawSensor,
@@ -490,7 +490,7 @@ impl UnifiedPipeline {
                             );
                             IspFrame {
                                 params: post_output.params.clone(),
-                                data: out_buf,
+                                data: cam_types::frame_bytes::FrameBytes::from(out_buf),
                                 width: post_output.width,
                                 height: post_output.height,
                                 format: post_output.format,
@@ -658,7 +658,7 @@ impl UnifiedPipeline {
                     self.controller
                         .analyze_and_update(&crate::pipeline::types::IspFrame {
                             params: crate::isp_params::IspParams::default(),
-                            data: tile_raw.clone(),
+                            data: cam_types::frame_bytes::FrameBytes::from(tile_raw.clone()),
                             width: tile_in_w,
                             height: tile_in_h,
                             format: cam_types::FrameFormat::RawSensor,
@@ -727,7 +727,7 @@ impl UnifiedPipeline {
             width: self.width,
             height: self.height,
             format: cam_types::FrameFormat::NchwFloat,
-            data: vec![],
+            data: cam_types::frame_bytes::FrameBytes::default(),
             aux: None,
             timestamp_ns: 0,
             prep_duration_ns: 0,

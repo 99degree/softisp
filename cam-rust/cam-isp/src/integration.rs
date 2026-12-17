@@ -221,7 +221,7 @@ impl CameraIspService {
             .unwrap_or(0);
 
         let frame = self.engine.process(&params).map_err(|e| e.to_string())?;
-        Ok(frame.data)
+        Ok(frame.data.into_vec())
     }
 
     /// Process raw frame with zero-copy buffers

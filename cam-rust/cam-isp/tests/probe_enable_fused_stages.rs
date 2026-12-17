@@ -91,7 +91,7 @@ fn render(stages: FuseStages) -> Result<Frame, String> {
         .map_err(|e| format!("second: {e}"))?;
     Ok(Frame {
         infer_ms: f.inference_duration_ns as f64 / 1e6,
-        data: f.data,
+        data: f.data.into_vec(),
     })
 }
 

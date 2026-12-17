@@ -11,7 +11,7 @@ use cam_isp::{
     neural_controller::NeuralController,
     pipeline::IspFrame,
 };
-use cam_types::{AhbBinding, ToneParams};
+use cam_types::{frame_bytes::FrameBytes, AhbBinding, ToneParams};
 use std::path::Path;
 
 /// Main IPA context managing the full pipeline
@@ -183,7 +183,10 @@ impl IpaContext {
             params: IspParams::default(),
             width: self.image_width,
             height: self.image_height,
-            data: vec![128; (self.image_width * self.image_height * 2) as usize],
+            data: FrameBytes::from(vec![
+                128;
+                (self.image_width * self.image_height * 2) as usize
+            ]),
             format: cam_types::FrameFormat::RawSensor,
             float_data: None,
             aux: None,

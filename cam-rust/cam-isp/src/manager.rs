@@ -255,7 +255,7 @@ impl PipelineManager {
         let channel_means = [ctrl.avg_r, ctrl.avg_g, ctrl.avg_b];
 
         Ok(PipelineResult {
-            data: frame.data,
+            data: frame.data.into_vec(),
             width: frame.width,
             height: frame.height,
             latency_ms: latency.as_secs_f64() * 1000.0,

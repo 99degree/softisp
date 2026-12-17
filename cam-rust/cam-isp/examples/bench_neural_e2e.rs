@@ -220,7 +220,7 @@ fn main() {
 fn dummy_frame(w: u32, h: u32, raw: &[u8]) -> cam_isp::pipeline::IspFrame {
     cam_isp::pipeline::IspFrame {
         params: cam_isp::isp_params::IspParams::default(),
-        data: raw.to_vec(),
+        data: cam_types::frame_bytes::FrameBytes::from(raw.to_vec()),
         width: w,
         height: h,
         format: cam_types::FrameFormat::RawSensor,

@@ -3,6 +3,7 @@
 
 pub mod proto;
 
+use cam_types::frame_bytes::FrameBytes;
 use cam_types::FrameFormat;
 use log::info;
 #[cfg(feature = "ort")]
@@ -262,7 +263,7 @@ impl IspEngine for OnnxEngine {
                             eprintln!("OnnxEngine: inference done, {} bytes", output_data.len());
                             let mut frame =
                                 IspFrame::new(target_width, height, FrameFormat::Rgba8888);
-                            frame.data = output_data;
+                            frame.data = FrameBytes::from(output_data);
                             return Ok(frame);
                         }
                         Err(e) => {

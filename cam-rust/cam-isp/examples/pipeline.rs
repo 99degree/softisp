@@ -250,7 +250,7 @@ fn main() {
         let img = match image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
             frame.width,
             frame.height,
-            frame.data.clone(),
+            frame.data.into_vec(),
         ) {
             Some(img) => img,
             None => {

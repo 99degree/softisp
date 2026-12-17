@@ -527,7 +527,7 @@ mod tests {
             params: IspParams::default(),
             width: 64,
             height: 48,
-            data: vec![128; 64 * 48 * 2],
+            data: cam_types::frame_bytes::FrameBytes::from(vec![128; 64 * 48 * 2]),
             format: cam_types::FrameFormat::RawSensor,
             float_data: None,
             aux: None,

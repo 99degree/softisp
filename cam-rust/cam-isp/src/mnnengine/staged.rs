@@ -2,6 +2,7 @@
 //! out of `mnnengine/mod.rs`.
 
 use super::*;
+use cam_types::frame_bytes::FrameBytes;
 
 impl MnnEngine {
     #[cfg(feature = "mnn")]
@@ -947,10 +948,11 @@ impl MnnEngine {
                 let buf_bytes =
                     unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, valid_bytes) };
                 // The pool buffer is engine scratch the buf_guard returns for
-                // reuse, so the frame must own its bytes: this Vec is the
-                // IspFrame host-output contract (`data: Vec<u8>`). A shared /
-                // mmap-backable frame buffer is the IspFrame.data item of
-                // MMAP_BUFFER_AUDIT.md, not this call site.
+                // reuse, so the frame must own its bytes: the Vec is handed
+                // to `FrameBytes::from` at assignment — the heap path stays
+                // for now. Moving the allocation into the mapping itself is
+                // the IspFrame.data item of MMAP_BUFFER_AUDIT.md, a later
+                // phase, not this call site.
                 buf_bytes.to_vec()
             }
         };
@@ -1081,10 +1083,10 @@ impl MnnEngine {
                     len: out_elems * graph_elem,
                 });
             } else {
-                frame.data = data_out;
+                frame.data = FrameBytes::from(data_out);
             }
         } else {
-            frame.data = data_out;
+            frame.data = FrameBytes::from(data_out);
         }
         frame.params = p.isp_params.clone().unwrap_or_default();
         frame.aux = Some(IspAuxOutput {
@@ -1337,7 +1339,7 @@ impl MnnEngine {
         #[cfg(not(feature = "mnn"))]
         {
             let mut frame = IspFrame::new(p.target_width, p.height, FrameFormat::Rgba8888);
-            frame.data.fill(128);
+            frame.data = FrameBytes::from(vec![128u8; (p.target_width * p.height * 4) as usize]);
             Ok(frame)
         }
     }

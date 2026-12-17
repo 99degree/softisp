@@ -604,7 +604,7 @@ impl HdrWorker {
                     data[di..di + 4].copy_from_slice(&out.frame.data[si..si + 4]);
                 }
             }
-            out.frame.data = data;
+            out.frame.data = cam_types::frame_bytes::FrameBytes::from(data);
         } else if let Some(ref fd) = f.frame.float_data {
             // Planar NCHW f32: 3 planes of `w*h`.
             let plane = (w * h) as usize;
@@ -860,7 +860,7 @@ mod tests {
         }
         HdrFrame {
             frame: crate::pipeline::types::IspFrame {
-                data,
+                data: cam_types::frame_bytes::FrameBytes::from(data),
                 width: 64,
                 height: 64,
                 format: cam_types::FrameFormat::NchwFloat,
@@ -1034,7 +1034,7 @@ mod tests {
         }
         let reference = HdrFrame {
             frame: crate::pipeline::types::IspFrame {
-                data,
+                data: cam_types::frame_bytes::FrameBytes::from(data),
                 width: w,
                 height: h,
                 format: cam_types::FrameFormat::NchwFloat,

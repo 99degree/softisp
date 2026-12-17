@@ -135,7 +135,7 @@ fn main() {
         // Create ISP output frame
         let data = generate_test_frame(args.width, args.height, frame_num_u32);
         let mut frame = IspFrame::new(args.width, args.height, FrameFormat::Rgba8888);
-        frame.data = data;
+        frame.data = cam_types::frame_bytes::FrameBytes::from(data);
         frame.timestamp_ns = 1_000_000_000 + (frame_num as u64 * 33_333_333);
 
         // Process through post-processing pipeline

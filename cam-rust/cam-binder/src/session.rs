@@ -433,7 +433,7 @@ impl CameraDeviceSession {
 
         // Process through ISP
         let output = engine.process(&params)?;
-        Ok(output.data)
+        Ok(output.data.into_vec())
     }
 
     /// Set a V4L2 device path for real frame capture.

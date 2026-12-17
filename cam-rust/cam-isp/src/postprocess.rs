@@ -44,6 +44,7 @@
 //! Each stage is optional and can be enabled/disabled via `PostProcessConfig`.
 //! The pipeline runs on CPU (for now) using bilinear interpolation for warps.
 
+use cam_types::frame_bytes::FrameBytes;
 use cam_types::FrameFormat;
 use log::debug;
 
@@ -267,7 +268,7 @@ impl PostProcessPipeline {
             // No post-processing — return float data directly
             let frame = IspFrame {
                 params: params.unwrap_or_default(),
-                data: vec![],
+                data: FrameBytes::default(),
                 width,
                 height,
                 format: FrameFormat::Rgba8888,
@@ -351,7 +352,7 @@ impl PostProcessPipeline {
 
         let frame = IspFrame {
             params: params.unwrap_or_default(),
-            data: u8_rgba,
+            data: FrameBytes::from(u8_rgba),
             width: w,
             height: h,
             format: FrameFormat::Rgba8888,
@@ -502,7 +503,7 @@ impl PostProcessPipeline {
         );
 
         let mut result = IspFrame::new(width, height, self.config.output_format);
-        result.data = data;
+        result.data = FrameBytes::from(data);
         result.aux = frame.aux.clone();
         result.timestamp_ns = frame.timestamp_ns;
         result.prep_duration_ns = frame.prep_duration_ns;

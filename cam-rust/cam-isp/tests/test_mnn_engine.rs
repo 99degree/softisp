@@ -251,7 +251,7 @@ fn test_mnn_engine_frame_difference() {
             ..cam_isp::engine::ProcessParams::new(48, 64, &buf0)
         })
         .expect("frame 0");
-    outputs.push(f0.data);
+    outputs.push(f0.data.into_vec());
 
     // Frame 1: all 0xFF
     let buf1 = vec![0xFFu8; 48 * 64 * 2];
@@ -282,7 +282,7 @@ fn test_mnn_engine_frame_difference() {
             ..cam_isp::engine::ProcessParams::new(48, 64, &buf1)
         })
         .expect("frame 1");
-    outputs.push(f1.data);
+    outputs.push(f1.data.into_vec());
 
     // Frame 2: ramp pattern
     let mut buf2 = vec![0u8; 48 * 64 * 2];
@@ -318,7 +318,7 @@ fn test_mnn_engine_frame_difference() {
             ..cam_isp::engine::ProcessParams::new(48, 64, &buf2)
         })
         .expect("frame 2");
-    outputs.push(f2.data);
+    outputs.push(f2.data.into_vec());
 
     // Verify all 3 outputs are different from each other
     let unique: HashSet<Vec<u8>> = outputs.into_iter().collect();

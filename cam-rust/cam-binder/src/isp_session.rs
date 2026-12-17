@@ -159,7 +159,7 @@ impl IspCameraSession {
                             frame.height,
                             frame.data.len()
                         );
-                        frame.data
+                        frame.data.into_vec()
                     }
                     Err(e) => {
                         error!("ISP processing failed: {}, using raw", e);

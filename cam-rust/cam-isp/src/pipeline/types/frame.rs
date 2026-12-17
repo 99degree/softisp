@@ -2,6 +2,7 @@
 //! timing. Split out of `types/mod.rs`; re-exported from the parent module.
 
 use super::*;
+use cam_types::frame_bytes::FrameBytes;
 
 /// Fine-grained engine phase durations (nanoseconds) for one frame.
 ///
@@ -121,7 +122,7 @@ pub struct IspAuxOutput {
 ///
 /// ```text
 /// IspFrame {
-///     data: [u8]           // Pixel data (format depends on OutputFormat)
+///     data: FrameBytes     // Pixel data (format depends on OutputFormat)
 ///     width: u32           // Width in pixels
 ///     height: u32          // Height in pixels
 ///     format: FrameFormat  // Pixel format
@@ -133,8 +134,13 @@ pub struct IspAuxOutput {
 /// ```
 #[derive(Debug, Clone)]
 pub struct IspFrame {
-    /// Processed pixel data
-    pub data: Vec<u8>,
+    /// Processed pixel data.
+    ///
+    /// Shared, mapping- or heap-backed bytes ([`FrameBytes`]): reads go
+    /// through `Deref<Target = [u8]>`, owned moves to `Vec<u8>`
+    /// boundaries use `into_vec()`, and producers that build a `Vec`
+    /// wrap it with `FrameBytes::from`.
+    pub data: FrameBytes,
     /// Width in pixels
     pub width: u32,
     /// Height in pixels
@@ -214,7 +220,13 @@ impl Default for IspAuxOutput {
 
 impl IspFrame {
     pub fn new(width: u32, height: u32, format: FrameFormat) -> Self {
-        let data = vec![0u8; (width * height * 4) as usize];
+        // A refused anonymous mapping at frame size is an OOM in all but
+        // name (the kernel would not give the process the pages the old
+        // `vec![0u8; ..]` asked for either), so panic here rather than
+        // thread a `Result` through every engine. A fallible `try_new`
+        // is the follow-up if any caller ever needs graceful degradation.
+        let data = FrameBytes::zeroed((width * height * 4) as usize)
+            .expect("IspFrame::new: frame mapping failed (treated as OOM)");
         Self {
             data,
             width,
@@ -238,7 +250,7 @@ impl IspFrame {
     /// allocation per frame. The caller sets `external_data` afterwards.
     pub fn new_external(width: u32, height: u32, format: FrameFormat) -> Self {
         Self {
-            data: Vec::new(),
+            data: FrameBytes::default(),
             width,
             height,
             format,

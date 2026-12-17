@@ -370,6 +370,7 @@ mod tests {
     use cam_isp::engine::{IspEngine, ProcessParams};
     use cam_isp::error::{IspError, IspResult};
     use cam_isp::pipeline::{IspBlock, IspFrame};
+    use cam_types::frame_bytes::FrameBytes;
     use cam_types::FrameFormat;
     use std::any::Any;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -525,7 +526,8 @@ mod tests {
         assert_eq!(drops.load(AtomicOrdering::SeqCst), 2);
 
         let mut frame = IspFrame::new(4, 4, FrameFormat::Rgba8888);
-        frame.data.fill(0x7f);
+        frame.data =
+            FrameBytes::filled((4 * 4 * 4) as usize, 0x7f).expect("test frame mapping failed");
         let params = ProcessParams::new(4, 4, &[0u8; 32]);
         let probe = TrackedEngine {
             drops: Arc::clone(&drops),
@@ -554,7 +556,7 @@ mod tests {
             t_mnn_inference_ns: 0,
             t_mnn_output_ns: 0,
             error: None,
-            data: produced.data.clone(),
+            data: produced.data.into_vec(),
             presented: false,
             ahb: None,
             width: produced.width,

@@ -451,7 +451,7 @@ impl IspEngine for CpuEngine {
             width: out_width,
             height,
             format: cam_types::FrameFormat::Rgba8888,
-            data: out_bytes,
+            data: cam_types::frame_bytes::FrameBytes::from(out_bytes),
             float_data: None,
             aux,
             timestamp_ns: p.timestamp_ns,
