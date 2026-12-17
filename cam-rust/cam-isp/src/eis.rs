@@ -227,6 +227,16 @@ impl EisEngine {
     /// Grid format: `[H][W][2]` where `[h,w,0]` = normalized X (column)
     /// and `[h,w,1]` = normalized Y (row), both in `[-1, 1]`.
     pub fn compute_warp_grid(w: u32, h: u32, comp: &[f32; 3]) -> Vec<f32> {
+        let mut grid = vec![0.0f32; (w * h * 2) as usize];
+        Self::write_warp_grid(w, h, comp, &mut grid);
+        grid
+    }
+
+    /// Write the sampling grid into a caller-owned `[H, W, 2]` slice.
+    ///
+    /// The slice must hold exactly `w * h * 2` elements; this avoids a fresh
+    /// per-frame allocation when the caller keeps a reusable grid buffer.
+    pub fn write_warp_grid(w: u32, h: u32, comp: &[f32; 3], grid: &mut [f32]) {
         let dx = comp[0];
         let dy = comp[1];
         let roll_rad = comp[2] * PI as f32 / 180.0;
@@ -234,8 +244,9 @@ impl EisEngine {
         let sin_r = roll_rad.sin();
         let cx = w as f32 / 2.0;
         let cy = h as f32 / 2.0;
+        assert_eq!(grid.len(), (w as usize) * (h as usize) * 2);
 
-        let mut grid = Vec::with_capacity((w * h * 2) as usize);
+        let mut index = 0;
         for y in 0..h {
             for x in 0..w {
                 let xc = x as f32 - cx;
@@ -245,11 +256,11 @@ impl EisEngine {
                 let sx = cos_r * xc - sin_r * yc + cx + dx;
                 let sy = sin_r * xc + cos_r * yc + cy + dy;
                 // Normalize to [-1, 1] for GridSample
-                grid.push(2.0 * sx / w as f32 - 1.0);
-                grid.push(2.0 * sy / h as f32 - 1.0);
+                grid[index] = 2.0 * sx / w as f32 - 1.0;
+                grid[index + 1] = 2.0 * sy / h as f32 - 1.0;
+                index += 2;
             }
         }
-        grid
     }
 }
 

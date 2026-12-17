@@ -27,6 +27,7 @@ use cam_isp::tensor_names::{
     ISP_WHITE_LEVEL_ALIASES, TONE_BRIGHTNESS_ALIASES, TONE_CONTRAST_ALIASES, TONE_EXPOSURE_ALIASES,
     TONE_INV_GAMMA_ALIASES,
 };
+use cam_types::mmap_buffer::MmapVec;
 
 // burn-onnx emits one positional argument per ONNX input. The generated code is
 // machine-written, so its arity is outside the project's normal style rules.
@@ -466,7 +467,7 @@ mod tests {
 
         // 2x3 image, one plane repeated: rot90 swaps the dimensions.
         let values: Vec<f32> = (0..18).map(|value| value as f32).collect();
-        let (rotated, height, width) = rotate_frame(&values, 2, 3, 1);
+        let (rotated, height, width) = rotate_frame(&values, 2, 3, 1).unwrap();
         assert_eq!((height, width), (3, 2));
         // Transpose of [[0,1,2],[3,4,5]] is [[0,3],[1,4],[2,5]];
         // HFlip then gives [[3,0],[4,1],[5,2]].

@@ -130,15 +130,16 @@ fn with_synth_input(mut frame: RawFrame, config: &PipelineConfig) -> RawFrame {
     let span = (config.sensor_max - black).max(1.0);
     let scale = span / 16383.0;
     let bytes = cam_isp::synth_bayer::bayer_maze(frame.width, frame.height);
-    frame.data = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let value = u16::from_le_bytes(*pair) as f32;
-            (black + value * scale).clamp(0.0, config.sensor_max) as u16
-        })
-        .collect();
+    let samples = frame.width as usize * frame.height as usize;
+    let Ok(mut data) = cam_types::mmap_buffer::MmapVec::<u16>::zeroed(samples) else {
+        log::warn!("synthetic input mmap failed; keeping camera frame");
+        return frame;
+    };
+    for (index, pair) in bytes.as_chunks::<2>().0.iter().enumerate().take(samples) {
+        let value = u16::from_le_bytes(*pair) as f32;
+        data[index] = (black + value * scale).clamp(0.0, config.sensor_max) as u16;
+    }
+    frame.data = data;
     frame.ahb = None;
     frame
 }

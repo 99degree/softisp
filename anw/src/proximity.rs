@@ -15,6 +15,7 @@
 //! math are plain Rust and unit-tested on the host.
 
 use cam_isp::eis::{EisEngine, GyroSample};
+use cam_types::mmap_buffer::MmapVec;
 
 /// Proximity distance (sensor units, usually cm) at or below which the device
 /// is considered covered.
@@ -101,7 +102,7 @@ pub struct WarpStabilizer {
     eis: EisEngine,
     proximity: ProximityStabilizer,
     imu: ImuFusion,
-    grid: Vec<f32>,
+    grid: MmapVec<f32>,
     dims: (u32, u32),
 }
 
@@ -119,7 +120,7 @@ impl WarpStabilizer {
             eis,
             proximity: ProximityStabilizer::new(),
             imu: ImuFusion::new(),
-            grid: Vec::new(),
+            grid: MmapVec::empty(),
             dims: (0, 0),
         }
     }
@@ -171,18 +172,22 @@ impl WarpStabilizer {
         }
         let comp = self.eis.update(frame_ts_ns, focal_px, width, height)?;
         let gain = self.proximity.gain();
-        let mut grid = EisEngine::compute_warp_grid(width, height, &comp);
-        if self.dims != (width, height) || gain < 1.0 {
-            scale_toward_identity(&mut grid, width, height, gain);
+        let len = (width as usize) * (height as usize) * 2;
+        if let Err(error) = self.grid.ensure(len) {
+            log::warn!("warp grid mmap failed: {error}");
+            return None;
         }
-        self.grid = grid;
+        EisEngine::write_warp_grid(width, height, &comp, self.grid.as_mut_slice());
+        if self.dims != (width, height) || gain < 1.0 {
+            scale_toward_identity(self.grid.as_mut_slice(), width, height, gain);
+        }
         self.dims = (width, height);
-        Some(&self.grid)
+        Some(self.grid.as_slice())
     }
 
     /// The most recently computed grid (empty before the first `update`).
     pub fn grid(&self) -> &[f32] {
-        &self.grid
+        self.grid.as_slice()
     }
 }
 

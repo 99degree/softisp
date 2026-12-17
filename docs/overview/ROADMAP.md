@@ -2,6 +2,20 @@
 
 > Last updated: 2026-12-17. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-17) — Frame-sized host buffers moved to memmap2
+
+- Added `cam_types::mmap_buffer::MmapVec<T>`, a typed anonymous `mmap` buffer
+  (page-aligned, zero-filled, reusable mapping, zero-copy `into_bytes()`), and
+  moved the large host buffers on the preview/Burn path onto it:
+  camera RAW16 copy (`RawFrame.data`), AHB skip-CPU placeholder, synthetic
+  input, `WarpStabilizer` grid via `EisEngine::write_warp_grid`, Burn frame
+  staging (`frame_tensor`), rotate scratch, and `exec::warm_up`.
+- AHB/GPU allocations (`AHardwareBuffer` input/output slots, wgpu buffers,
+  surface) stay AHB/GPU-owned; only host copies moved off the native heap.
+- Audit and remaining host-heap allocations (decode output Vec, `IspFrame.data`,
+  AHB placeholder stats scan) are tracked in
+  `docs/performance/MMAP_BUFFER_AUDIT.md`.
+
 ## Status (2026-12-17) — ONNX IR lowering crate + runtime Burn graph
 
 - New `cam-rust/onnx-ir-burn-ir` crate: lowers an `onnx_ir::OnnxGraph` into a

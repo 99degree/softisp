@@ -18,7 +18,7 @@ log = { workspace = true }
 thiserror = { workspace = true }
 burn = { version = "0.22.1", default-features = false, features = ["std", "ndarray"] }
 burn-store = "0.22.1"
-bytes = "1"
+bytes = { workspace = true }
 burn-wgpu = { version = "0.22.1", optional = true, default-features = false, features = ["vulkan"] }
 burn-dispatch = { version = "0.22.1", optional = true, default-features = false }
 cubecl = { version = "0.11.4", optional = true, default-features = false }

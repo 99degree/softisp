@@ -37,13 +37,15 @@ fn rotate_steps(mode: i32) -> &'static [RotateStep] {
 /// `HFlip` reverses each row, `VFlip` reverses the row order. Keeping the
 /// decomposition identical to the ONNX block is what makes the Burn output
 /// match the MNN path pixel for pixel.
-pub(super) fn rotate_frame<T: Copy + Default>(
+pub(super) fn rotate_frame<T: Copy>(
     values: &[T],
     height: usize,
     width: usize,
     mode: i32,
-) -> (Vec<T>, usize, usize) {
-    let mut current = values.to_vec();
+) -> IspResult<(MmapVec<T>, usize, usize)> {
+    let mmap_err =
+        |error: std::io::Error| IspError::Memory(format!("frame rotation mmap failed: {error}"));
+    let mut current = MmapVec::from_slice(values).map_err(mmap_err)?;
     let mut height = height;
     let mut width = width;
     for step in rotate_steps(mode) {
@@ -51,10 +53,10 @@ pub(super) fn rotate_frame<T: Copy + Default>(
             RotateStep::Transpose => {
                 let plane = height * width;
                 let planes = current.len() / plane;
-                let mut transposed = vec![T::default(); current.len()];
+                let mut transposed = MmapVec::zeroed(current.len()).map_err(mmap_err)?;
                 for p in 0..planes {
-                    let source = &current[p * plane..(p + 1) * plane];
-                    let target = &mut transposed[p * plane..(p + 1) * plane];
+                    let source = &current.as_slice()[p * plane..(p + 1) * plane];
+                    let target = &mut transposed.as_mut_slice()[p * plane..(p + 1) * plane];
                     for y in 0..height {
                         for x in 0..width {
                             target[x * height + y] = source[y * width + x];
@@ -65,18 +67,20 @@ pub(super) fn rotate_frame<T: Copy + Default>(
                 current = transposed;
             }
             RotateStep::HFlip => {
-                for row in current.chunks_exact_mut(width) {
+                for row in current.as_mut_slice().chunks_exact_mut(width) {
                     row.reverse();
                 }
             }
             RotateStep::VFlip => {
                 let plane = height * width;
                 let planes = current.len() / plane;
-                let mut flipped = vec![T::default(); current.len()];
+                let mut flipped = MmapVec::zeroed(current.len()).map_err(mmap_err)?;
                 for p in 0..planes {
                     for y in 0..height {
-                        let source = &current[p * plane + y * width..p * plane + (y + 1) * width];
-                        let target = &mut flipped[p * plane + (height - 1 - y) * width
+                        let source =
+                            &current.as_slice()[p * plane + y * width..p * plane + (y + 1) * width];
+                        let target = &mut flipped.as_mut_slice()[p * plane
+                            + (height - 1 - y) * width
                             ..p * plane + (height - y) * width];
                         target.copy_from_slice(source);
                     }
@@ -85,7 +89,7 @@ pub(super) fn rotate_frame<T: Copy + Default>(
             }
         }
     }
-    (current, height, width)
+    Ok((current, height, width))
 }
 
 /// Pack the 3-plane float display tensor into one BGRA word per pixel on the
@@ -141,10 +145,16 @@ pub(super) fn decode_rgb(
         let values = words.as_slice::<i32>().map_err(|error| {
             IspError::Unsupported(format!("Burn packed display output is not i32: {error}"))
         })?;
-        let (values, height, width) = match rotate_mode {
-            Some(mode) if mode != 0 => rotate_frame(values, height, width, mode),
-            _ => (values.to_vec(), height, width),
+        let rotated = match rotate_mode {
+            Some(mode) if mode != 0 => Some(rotate_frame(values, height, width, mode)?),
+            _ => None,
         };
+        let (height, width) = rotated
+            .as_ref()
+            .map_or((height, width), |(_, h, w)| (*h, *w));
+        let values: &[i32] = rotated
+            .as_ref()
+            .map_or(values, |(data, ..)| data.as_slice());
         if let Some(out) = out {
             let needed = values.len() * 4;
             if out.len() >= needed {
@@ -192,10 +202,16 @@ pub(super) fn decode_rgb(
                 plane * 3
             )));
         }
-        let (values, height, width) = match rotate_mode {
-            Some(mode) if mode != 0 => rotate_frame(values, height, width, mode),
-            _ => (values[..plane * 3].to_vec(), height, width),
+        let rotated = match rotate_mode {
+            Some(mode) if mode != 0 => Some(rotate_frame(values, height, width, mode)?),
+            _ => None,
         };
+        let (height, width) = rotated
+            .as_ref()
+            .map_or((height, width), |(_, h, w)| (*h, *w));
+        let values: &[u8] = rotated
+            .as_ref()
+            .map_or(&values[..plane * 3], |(data, ..)| data.as_slice());
         let plane = height * width;
         let written = out.and_then(|buffer| {
             pack_u8_into(
@@ -234,10 +250,16 @@ pub(super) fn decode_rgb(
             plane * 3
         )));
     }
-    let (values, height, width) = match rotate_mode {
-        Some(mode) if mode != 0 => rotate_frame(values, height, width, mode),
-        _ => (values[..plane * 3].to_vec(), height, width),
+    let rotated = match rotate_mode {
+        Some(mode) if mode != 0 => Some(rotate_frame(values, height, width, mode)?),
+        _ => None,
     };
+    let (height, width) = rotated
+        .as_ref()
+        .map_or((height, width), |(_, h, w)| (*h, *w));
+    let values: &[f32] = rotated
+        .as_ref()
+        .map_or(&values[..plane * 3], |(data, ..)| data.as_slice());
     let plane = height * width;
     let r = &values[..plane];
     let g = &values[plane..plane * 2];
@@ -249,10 +271,10 @@ pub(super) fn decode_rgb(
     match format {
         OutputFormat::FloatRgb => {
             bytes.reserve(values.len() * 4);
-            for value in &values {
+            for value in values {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
-            floats = Some(values.clone());
+            floats = Some(values.to_vec());
         }
         OutputFormat::FloatBgra => {
             let mut planar = Vec::with_capacity(plane * 4);

@@ -14,6 +14,7 @@
 //! ```
 
 pub mod dynamic;
+pub mod mmap_buffer;
 
 /// Frame pixel format.
 ///

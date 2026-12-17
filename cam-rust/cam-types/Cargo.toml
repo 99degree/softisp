@@ -7,3 +7,5 @@ edition = "2021"
 serde = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+bytes = { workspace = true }
+memmap2 = { workspace = true }

@@ -152,8 +152,10 @@ impl BurnPipeline {
     /// op, dtype and shape, not by pixel values, so a zero frame compiles the
     /// same kernels a real one would.
     pub(crate) fn warm_up(&self, width: u32, height: u32) -> IspResult<()> {
-        let raw = vec![0u8; width as usize * height as usize * 2];
-        let params = ProcessParams::new(width, height, &raw);
+        let raw = MmapVec::<u8>::zeroed(width as usize * height as usize * 2).map_err(|error| {
+            IspError::Memory(format!("Burn warm-up frame mmap failed: {error}"))
+        })?;
+        let params = ProcessParams::new(width, height, raw.as_slice());
         let controller = Mutex::new(IspController::new());
         let _ = self.run(&params, &IspParams::identity(), &controller)?;
         let _ = self.take_pending_stats()?;
@@ -733,24 +735,32 @@ impl BurnPipeline {
         };
 
         let half_width = width / 2;
-        let mut even = Vec::with_capacity(height * half_width);
-        let mut odd = Vec::with_capacity(height * half_width);
-        for y in 0..height {
-            let row = &bytes[y * row_bytes..y * row_bytes + width * 2];
-            for (x, pixel) in row.as_chunks::<2>().0.iter().enumerate() {
-                let value = i32::from(u16::from_le_bytes(*pixel));
-                if x % 2 == 0 {
-                    even.push(value);
-                } else {
-                    odd.push(value);
+        let plane = height * half_width;
+        let mut planes = MmapVec::<i32>::zeroed(plane * 2).map_err(|error| {
+            IspError::Memory(format!("Burn frame staging mmap failed: {error}"))
+        })?;
+        {
+            let (even, odd) = planes.as_mut_slice().split_at_mut(plane);
+            for y in 0..height {
+                let row = &bytes[y * row_bytes..y * row_bytes + width * 2];
+                for (x, pixel) in row.as_chunks::<2>().0.iter().enumerate() {
+                    let value = i32::from(u16::from_le_bytes(*pixel));
+                    let index = y * half_width + x / 2;
+                    if x % 2 == 0 {
+                        even[index] = value;
+                    } else {
+                        odd[index] = value;
+                    }
                 }
             }
         }
-        even.extend(odd);
-        Ok(Tensor::from_data(
-            TensorData::new(even, [1, 2, height, half_width]),
-            &self.device,
-        ))
+        let shared = burn::tensor::Bytes::from_shared(
+            planes.into_bytes(),
+            burn::tensor::AllocationProperty::Other,
+        );
+        let data =
+            TensorData::from_bytes(shared, [1, 2, height, half_width], burn::tensor::DType::I32);
+        Ok(Tensor::from_data(data, &self.device))
     }
 
     fn decode(

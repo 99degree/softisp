@@ -12,6 +12,7 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+use cam_types::mmap_buffer::MmapVec;
 use ndk_sys as sys;
 
 mod callbacks;
@@ -666,7 +667,8 @@ impl CameraSession {
                     } else {
                         0
                     },
-                    data: vec![0u16; padded.max(tight)],
+                    data: MmapVec::<u16>::zeroed(padded.max(tight))
+                        .map_err(|error| format!("AHB frame placeholder mmap failed: {error}"))?,
                     width: width as u32,
                     height: height as u32,
                     ahb: Some(AhbRef(candidate)),
@@ -776,7 +778,8 @@ impl CameraSession {
 
         let w = width as usize;
         let h = height as usize;
-        let mut out = vec![0u16; w * h];
+        let mut out = MmapVec::<u16>::zeroed(w * h)
+            .map_err(|error| format!("frame buffer mmap failed: {error}"))?;
 
         if self.raw {
             if pixel_stride != 2 {

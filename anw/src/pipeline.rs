@@ -98,11 +98,12 @@ impl PipelineConfig {
 mod tests {
     use super::*;
     use crate::camera::RawFrame;
+    use cam_types::mmap_buffer::MmapVec;
 
     #[test]
     fn frame_data_bytes_are_little_endian() {
         let frame = RawFrame {
-            data: vec![0x0102, 0xFF00],
+            data: MmapVec::from_slice(&[0x0102, 0xFF00]).unwrap(),
             width: 2,
             height: 1,
             timestamp_ns: 0,
@@ -114,7 +115,7 @@ mod tests {
     #[test]
     fn frame_data_bytes_of_empty_frame_are_empty() {
         let frame = RawFrame {
-            data: Vec::new(),
+            data: MmapVec::empty(),
             width: 0,
             height: 0,
             timestamp_ns: 0,

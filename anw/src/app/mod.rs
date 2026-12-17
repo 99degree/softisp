@@ -147,7 +147,7 @@ pub(crate) fn raw_to_grayscale_bgra(frame: &RawFrame) -> Vec<u8> {
     let mut bgra = vec![0u8; w * h * 4];
     let mut min_val = u16::MAX;
     let mut max_val = u16::MIN;
-    for &sample in &frame.data {
+    for &sample in frame.data.iter() {
         min_val = min_val.min(sample);
         max_val = max_val.max(sample);
     }

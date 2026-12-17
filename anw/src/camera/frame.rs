@@ -3,6 +3,7 @@
 //! Split out of `camera.rs`.
 
 use super::*;
+use cam_types::mmap_buffer::MmapVec;
 
 /// Closes an `AImage` exactly once when dropped.
 pub(super) struct ImageGuard(pub(super) *mut sys::AImage);
@@ -18,7 +19,7 @@ impl Drop for ImageGuard {
 pub struct RawFrame {
     /// At least `width * height` little-endian `u16` samples; AHB zero-copy
     /// frames include row padding and expose only a zero-filled placeholder.
-    pub data: Vec<u16>,
+    pub data: MmapVec<u16>,
     /// Frame width in pixels.
     pub width: u32,
     /// Frame height in pixels.
