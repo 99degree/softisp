@@ -177,8 +177,7 @@ pub(super) fn decode_rgb(
     if quantize_on_gpu
         && matches!(
             format,
-            OutputFormat::PackedRgb
-                | OutputFormat::Bgra
+            OutputFormat::Bgra
                 | OutputFormat::Rgba
                 | OutputFormat::Argb
                 | OutputFormat::Abgr
@@ -308,29 +307,47 @@ pub(super) fn decode_rgb(
             }
             floats = Some(planar);
         }
-        OutputFormat::PackedRgb
-        | OutputFormat::Bgra
+        OutputFormat::PackedRgb => {
+            unreachable!("PackedRgb is packed on the GPU and returns via the fast path above")
+        }
+        OutputFormat::Bgra
         | OutputFormat::Rgba
         | OutputFormat::Argb
         | OutputFormat::Abgr
         | OutputFormat::Rgb
         | OutputFormat::Bgr => {
-            let quantize = |plane_values: &[f32]| -> Vec<u8> {
-                plane_values
-                    .iter()
-                    .map(|value| (value * 255.0).clamp(0.0, 255.0) as u8)
-                    .collect()
-            };
-            let red = quantize(r);
-            let green = quantize(g);
-            let blue = quantize(b);
-            written = out.and_then(|buffer| {
-                pack_u8_into(format, &red, &green, &blue, width, height, buffer)
-            });
+            // Quantize into one anonymous mapping (three plane slices) instead
+            // of three heap Vecs: the planes are read once by pack and dropped,
+            // so the pages return to the kernel instead of churning scudo.
+            let mut planes = MmapVec::zeroed(plane * 3)
+                .map_err(|error| IspError::Memory(format!("decode plane mmap failed: {error}")))?;
+            {
+                let slice = planes.as_mut_slice();
+                let (red, rest) = slice.split_at_mut(plane);
+                let (green, blue) = rest.split_at_mut(plane);
+                let quantize = |target: &mut [u8], source: &[f32]| {
+                    for (byte, value) in target.iter_mut().zip(source) {
+                        *byte = (*value * 255.0).clamp(0.0, 255.0) as u8;
+                    }
+                };
+                quantize(red, r);
+                quantize(green, g);
+                quantize(blue, b);
+            }
+            let planes: &[u8] = planes.as_slice();
+            let (red, green, blue) = (
+                &planes[..plane],
+                &planes[plane..plane * 2],
+                &planes[plane * 2..plane * 3],
+            );
+            written = out
+                .and_then(|buffer| pack_u8_into(format, red, green, blue, width, height, buffer));
             bytes = if written.is_some() {
                 Vec::new()
             } else {
-                pack_u8(format, &red, &green, &blue, width, height)
+                // The packed Vec stays on the heap: it is handed to
+                // IspFrame.data, the host-output contract.
+                pack_u8(format, red, green, blue, width, height)
             };
         }
     }
