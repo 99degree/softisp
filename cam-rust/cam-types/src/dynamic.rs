@@ -152,6 +152,17 @@ impl log::Log for HostLogger {
 /// Returns 0 on success, negative on a bad host table.
 pub type RegisterEngines = unsafe extern "C" fn(host: *const EngineHost) -> i32;
 
+/// Whether the host table's ABI revision matches the plugin's.
+///
+/// Every plugin carries a revision it was built with (the rectifier through
+/// `cam_types::rectifier::RECTIFIER_ABI_REVISION`) and must fail closed when
+/// the host's table comes from another revision. The comparison is trivial,
+/// but keeping it here gives all plugins one convention and one place to
+/// extend if the handshake ever grows beyond equality.
+pub fn abi_revision_matches(found: u32, expected: u32) -> bool {
+    found == expected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +193,11 @@ mod tests {
             let raw: *mut dyn DynThing = std::mem::transmute([half.data, half.vtable]);
             assert_eq!(Box::from_raw(raw).name(), "thing");
         }
+    }
+
+    #[test]
+    fn abi_revision_must_match_exactly() {
+        assert!(abi_revision_matches(1, 1));
+        assert!(!abi_revision_matches(1, 2));
     }
 }

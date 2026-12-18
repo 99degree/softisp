@@ -5,6 +5,12 @@
 //! weights and the default-model probing, and is loaded as
 //! `libcam_rectifier.so` beside the ISP engines. Rebuilding or replacing this
 //! library never relinks the core.
+//!
+//! Host plumbing is shared with the engine plugins through
+//! [`cam_types::dynamic`]: the [`LogRecord`](cam_types::dynamic::LogRecord)
+//! callback type, [`install_host_logger`](cam_types::dynamic::install_host_logger)
+//! and the [`abi_revision_matches`](cam_types::dynamic::abi_revision_matches)
+//! check. Only the rectifier host table and factory types are its own.
 
 use cam_types::rectifier::{
     rectifier_box, RectifierBox, RectifierFactory, RectifierHost, RectifierInference,
@@ -325,7 +331,7 @@ pub unsafe extern "C" fn softisp_rectifier_register(host: *const RectifierHost) 
         };
         // Function pointers can arrive as null from C; `as *const () as usize`
         // is the null test for them (`is_null` needs a raw pointer).
-        if host.abi_revision != RECTIFIER_ABI_REVISION {
+        if !cam_types::dynamic::abi_revision_matches(host.abi_revision, RECTIFIER_ABI_REVISION) {
             let log = host.log as *const () as usize;
             if log != 0 {
                 let Ok(message) = CString::new(format!(
