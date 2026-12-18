@@ -1013,7 +1013,8 @@ impl RuntimeSession {
 mod tests {
     use super::*;
     use crate::pipeline::{
-        apply_runtime_inputs, canonical_blocks, canonical_blocks_at, BurnPipeline,
+        apply_runtime_inputs, canonical_blocks, canonical_blocks_at, canonical_blocks_with,
+        BurnPipeline,
     };
     use cam_isp::controller::IspController;
     use cam_isp::engine::{OutputFormat, ProcessParams};
@@ -1083,11 +1084,119 @@ mod tests {
     #[cfg(feature = "wgpu")]
     #[test]
     fn runtime_graph_matches_the_generated_models_on_wgpu() {
-        let (device, _setup) = Device::wgpu_options()
-            .graphics_api(burn_dispatch::devices::WgpuBackend::Vulkan)
-            .init_with_setup()
-            .expect("wgpu vulkan device");
-        run_parity(PipelineKind::Fused, 128, 96, device);
+        run_parity(PipelineKind::Fused, 128, 96, wgpu_device());
+    }
+
+    /// The device chain adds the orientation block and a statistics
+    /// downscale that the canonical 64x64 chain does not have; the runtime
+    /// graph must still produce a non-blank display frame at a realistic size.
+    #[test]
+    fn runtime_graph_with_the_app_chain_is_not_blank() {
+        app_chain_frame_is_not_blank(ndarray(), 640, 480, Some(320));
+    }
+
+    /// Same app chain on the Vulkan-pinned wgpu backend the device runs.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn runtime_graph_with_the_app_chain_is_not_blank_on_wgpu() {
+        app_chain_frame_is_not_blank(wgpu_device(), 640, 480, Some(320));
+    }
+
+    /// The device geometry: 1600x1200 RAW, the profile's own statistics
+    /// downscale, and the orientation block.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn runtime_graph_at_the_device_geometry_is_not_blank_on_wgpu() {
+        app_chain_frame_is_not_blank(wgpu_device(), 1600, 1200, None);
+    }
+
+    /// One wgpu device per test process: registering the same device twice
+    /// fails with "Service already initialized".
+    #[cfg(feature = "wgpu")]
+    fn wgpu_device() -> Device {
+        static DEVICE: std::sync::OnceLock<Device> = std::sync::OnceLock::new();
+        static SETUP: std::sync::OnceLock<burn_wgpu::WgpuSetup> = std::sync::OnceLock::new();
+        DEVICE
+            .get_or_init(|| {
+                let (device, setup) = Device::wgpu_options()
+                    .graphics_api(burn_dispatch::devices::WgpuBackend::Vulkan)
+                    .init_with_setup()
+                    .expect("wgpu vulkan device");
+                let _ = SETUP.set(setup);
+                device
+            })
+            .clone()
+    }
+
+    fn app_chain_frame_is_not_blank(
+        device: Device,
+        width: u32,
+        height: u32,
+        stats_downscale_max: Option<u32>,
+    ) {
+        let kind = PipelineKind::Fused;
+
+        let mut blocks = canonical_blocks_with(kind, width, height, 1, stats_downscale_max);
+        let head = blocks.remove(0);
+        let pipeline = BurnPipeline::new(head.as_ref(), &blocks, device.clone(), 21, false, false)
+            .expect("pipeline");
+
+        let raw = raw_frame_at(width, height);
+        let mut params = ProcessParams::new(width, height, &raw);
+        params.sensor_max = 4095.0;
+        params.output_format = OutputFormat::FloatRgb;
+        let controller = Mutex::new(IspController::new());
+        let context = pipeline
+            .context(&params, &IspParams::identity(), &controller)
+            .expect("context");
+        let mut inputs = pipeline.inputs.clone();
+        apply_runtime_inputs(&mut inputs, &context, false);
+
+        let mut composed = canonical_blocks_with(kind, width, height, 1, stats_downscale_max);
+        let composed_head = composed.remove(0);
+        let mut all: Vec<Box<dyn cam_isp::pipeline::IspBlock>> = vec![composed_head];
+        all.extend(composed);
+        let refs: Vec<&dyn cam_isp::pipeline::IspBlock> =
+            all.iter().map(|block| block.as_ref()).collect();
+        let program =
+            RuntimeSession::from_blocks(kind, &refs, 21, device.clone()).expect("runtime session");
+        let frame = pipeline.frame_tensor(&params).expect("frame");
+        let (tensors, rgb) = program.run(frame, &inputs).expect("runtime run");
+        let data: Vec<f32> = rgb
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("f32 data");
+        let mean = data.iter().sum::<f32>() / data.len() as f32;
+        let channel: Vec<f32> = tensors
+            .channel
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("channel data");
+        let histogram: Vec<f32> = tensors
+            .histogram
+            .expect("histogram output")
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("histogram data");
+        eprintln!(
+            "app chain runtime: {} elements, mean {mean}, channel {channel:?}, histogram {histogram:?}",
+            data.len()
+        );
+        assert!(
+            data.iter().any(|value| *value > 0.0),
+            "app chain runtime produced a blank frame"
+        );
+        assert!(
+            channel.iter().any(|value| *value > 0.0),
+            "app chain runtime produced blank channel means"
+        );
+        assert!(
+            histogram.iter().any(|value| *value > 0.0),
+            "app chain runtime produced a blank histogram"
+        );
     }
 
     fn run_parity(kind: PipelineKind, width: u32, height: u32, device: Device) {

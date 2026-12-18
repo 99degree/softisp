@@ -70,7 +70,24 @@ pub(super) fn canonical_blocks_at(
     width: u32,
     height: u32,
 ) -> Vec<Box<dyn IspBlock>> {
-    let profile = kind.profile();
+    canonical_blocks_with(kind, width, height, 0, None)
+}
+
+/// Test hook: the app adds the orientation block and may shrink the
+/// statistics, neither of which exist in the canonical 64x64 chain the
+/// committed models were generated from.
+pub(super) fn canonical_blocks_with(
+    kind: PipelineKind,
+    width: u32,
+    height: u32,
+    rotate_mode: i32,
+    stats_downscale_max: Option<u32>,
+) -> Vec<Box<dyn IspBlock>> {
+    let mut profile = kind.profile();
+    profile.rotate_mode = rotate_mode;
+    if let Some(max) = stats_downscale_max {
+        profile.stats_downscale_max = max;
+    }
     let mut blocks = profile.build_blocks(width, height, 0);
     blocks.extend(profile.build_aux_blocks(height as i64, width as i64));
     for block in &mut blocks {

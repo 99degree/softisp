@@ -252,7 +252,14 @@
   generated model showed a real preview. Parity is bit-exact on ndarray at
   64x64 and 192x128, so the difference is size/backend/app-chain specific
   (rotate + stats downscale are app-added and absent from the canonical
-  test chain); a Vulkan-pinned wgpu parity test is the current repro attempt.
+  test chain). New regression tests in `cam-burn` cover it: FUSED parity on
+  wgpu (128x96), the app chain (rotate mode 1 + stats downscale) at 640x480 on
+  ndarray and wgpu, and the full 1600x1200 device geometry on wgpu. All pass
+  with non-blank display, channel means and histogram, so geometry, backend and
+  the orientation/statistics blocks are ruled out; the remaining difference is
+  the real frame/params or the two concurrent engines. The trap reads the
+  previous frame's stats (one-frame lag), so a zero stats branch (channel +
+  histogram) would also explain the report while the display stays fine.
   **TODO (later improvements):** (1) generalize dynamic-shape tolerance beyond
   the reduce keepdims=false reshape (other ops/lowerings still require a
   static output shape where onnx-ir may elide it; add the same
