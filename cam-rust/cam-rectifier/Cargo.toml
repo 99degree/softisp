@@ -11,6 +11,7 @@ license = "GPL-3.0-or-later"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+cam-isp = { path = "../cam-isp" }
 cam-types = { path = "../cam-types" }
 isp-rectifier = { path = "../../isp-rectifier" }
 log = { workspace = true }

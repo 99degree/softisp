@@ -264,6 +264,37 @@ fn test_with_default_model() {
     }
 }
 
+/// The rectifier registers as an `IspEngine` and `process` returns the
+/// predicted coefficients on a frame with no pixels and no aux output.
+#[test]
+fn test_rectifier_engine_fills_params() {
+    common::register_rectifier_engine();
+
+    let engine = cam_isp::engine::select_engine_by_name("rectifier")
+        .expect("the rectifier engine should be registered");
+    assert_eq!(engine.backend_name(), "rectifier");
+    let caps = engine.capabilities();
+    assert!(!caps.processes_frames, "the rectifier emits no pixels");
+    assert!(caps.extracts_stats);
+    assert!(caps.applies_coefficients);
+
+    // The automatic image-engine selection must skip it even though it
+    // registers at a high priority.
+    let image_names =
+        cam_isp::engine::engine_names_with(cam_isp::engine::EngineCapabilities::image());
+    assert!(!image_names.contains(&"rectifier"));
+
+    let data = vec![128u8; 64 * 48 * 2];
+    let params = cam_isp::engine::ProcessParams::new(64, 48, &data);
+    let frame = engine.process(&params).expect("rectifier inference");
+    assert!(frame.data.is_empty());
+    assert!(frame.aux.is_none());
+    assert!(frame.params.wb.r > 0.0);
+    assert!(frame.params.wb.g > 0.0);
+    assert!(frame.params.wb.b > 0.0);
+    assert_eq!(frame.timestamp_ns, params.timestamp_ns);
+}
+
 /// Test both mock and real ONNX model produce params through `ControllerApi`.
 #[test]
 fn test_mock_and_real_model_through_controller_api() {

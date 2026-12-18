@@ -11,7 +11,18 @@
 //! callback type, [`install_host_logger`](cam_types::dynamic::install_host_logger)
 //! and the [`abi_revision_matches`](cam_types::dynamic::abi_revision_matches)
 //! check. Only the rectifier host table and factory types are its own.
+//!
+//! Two registration entry points coexist during the unification
+//! (`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md` phase 2):
+//! [`softisp_rectifier_register`] publishes the neural controller as an
+//! `IspEngine` in the engine registry, while
+//! [`softisp_rectifier_register_legacy`] keeps the old
+//! `RectifierInference` factories alive until phase 3 moves the controller
+//! onto the engine registry.
 
+pub mod engine;
+
+use cam_types::dynamic::{abi_revision_matches, EngineFactory, EngineHost, ENGINE_ABI_REVISION};
 use cam_types::rectifier::{
     rectifier_box, RectifierBox, RectifierFactory, RectifierHost, RectifierInference,
     RectifierMetadata, RectifierParams, RECTIFIER_ABI_REVISION, RECTIFIER_FACTORY,
@@ -34,6 +45,15 @@ pub const RECTIFIER_PRIORITY: i32 = 100;
 /// preferring the instance with the default model; the core asks for this one
 /// by name when it loads its own model.
 pub const RECTIFIER_UNLOADED_PRIORITY: i32 = 90;
+
+/// Engine-registry name of the rectifier with its default model.
+///
+/// The `_unloaded` name also contains this one, so the priority ordering must
+/// keep the default-model entry first for a substring lookup.
+pub const RECTIFIER_ENGINE: &str = "rectifier";
+
+/// Engine-registry name of the rectifier with no model loaded.
+pub const RECTIFIER_UNLOADED_ENGINE: &str = "rectifier_unloaded";
 
 /// Default pre-trained model candidates, in priority order (fastest first).
 /// All variants share the same interface: hist[256] + meta[52] →
@@ -120,10 +140,15 @@ impl RectifierPlugin {
         log::warn!("rectifier plugin: no pre-trained ONNX model found");
         Self { inference: None }
     }
+
+    /// Takes the loaded model out of the plugin.
+    pub(crate) fn into_inference(self) -> Option<OptimizedInference> {
+        self.inference
+    }
 }
 
 /// Loads a model from a filesystem path.
-fn load_path(path: &str) -> Option<OptimizedInference> {
+pub(crate) fn load_path(path: &str) -> Option<OptimizedInference> {
     match OptimizedInference::new(Path::new(path), true) {
         Ok(inference) => Some(inference),
         Err(error) => {
@@ -138,7 +163,7 @@ fn load_path(path: &str) -> Option<OptimizedInference> {
 /// tract's API takes a path, so the bytes are bridged through a unique
 /// temporary file that is removed immediately after the plan is built. No
 /// model file survives the call.
-fn load_bytes(bytes: &[u8]) -> Option<OptimizedInference> {
+pub(crate) fn load_bytes(bytes: &[u8]) -> Option<OptimizedInference> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
@@ -216,7 +241,7 @@ impl RectifierInference for RectifierPlugin {
 }
 
 /// Converts the plain-data ABI metadata to the model crate's type.
-fn frame_metadata(metadata: &RectifierMetadata) -> FrameMetadata {
+pub(crate) fn frame_metadata(metadata: &RectifierMetadata) -> FrameMetadata {
     FrameMetadata {
         histogram: metadata.histogram.to_vec(),
         cct: metadata.cct,
@@ -242,7 +267,7 @@ fn frame_metadata(metadata: &RectifierMetadata) -> FrameMetadata {
 }
 
 /// Packs the model output into the ABI struct (row-major CCM, fixed tone LUT).
-fn abi_params(params: &ISPOptimizedParams) -> RectifierParams {
+pub(crate) fn abi_params(params: &ISPOptimizedParams) -> RectifierParams {
     let mut out = RectifierParams {
         wb_gains: [params.wb_r_gain, params.wb_g_gain, params.wb_b_gain],
         ccm: [
@@ -307,7 +332,7 @@ unsafe extern "C" fn create_unloaded() -> RectifierBox {
     })
 }
 
-/// Publishes one factory under `name`.
+/// Publishes one legacy factory under `name`.
 fn register_one(host: &RectifierHost, name: &str, priority: i32, factory: RectifierFactory) {
     let Ok(name) = CString::new(name) else {
         return;
@@ -317,33 +342,53 @@ fn register_one(host: &RectifierHost, name: &str, priority: i32, factory: Rectif
     unsafe { (host.register)(name.as_ptr(), priority, factory) };
 }
 
-/// Registers this library's rectifier with the host registry.
+/// Publishes one engine factory under `name`.
+fn register_engine_one(host: &EngineHost, name: &str, priority: i32, factory: EngineFactory) {
+    let Ok(name) = CString::new(name) else {
+        return;
+    };
+    // SAFETY: the host table is live for the process lifetime, and the
+    // factory stays mapped because the host never unloads this library.
+    unsafe { (host.register)(name.as_ptr(), priority, factory) };
+}
+
+/// Reports a host/plugin revision mismatch through the host logger.
+fn log_abi_mismatch(log: cam_types::dynamic::LogRecord, family: &str, found: u32, expected: u32) {
+    // Function pointers can arrive as null from C; `as *const () as usize` is
+    // the null test for them (`is_null` needs a raw pointer).
+    if (log as *const () as usize) == 0 {
+        return;
+    }
+    let Ok(message) = CString::new(format!(
+        "{family} ABI revision mismatch: host {found}, plugin {expected}"
+    )) else {
+        return;
+    };
+    // SAFETY: the host table is live for the process lifetime and `log` is
+    // non-null; the C string lives for the call.
+    unsafe { log(2, c"cam_rectifier".as_ptr(), message.as_ptr()) };
+}
+
+/// Registers the neural controller as an `IspEngine` plugin.
+///
+/// Publishes two factories: `"rectifier"` (priority 100) with the default
+/// pre-trained model and `"rectifier_unloaded"` (priority 90) for callers
+/// that load their own model. The legacy `RectifierInference` factories stay
+/// available through [`softisp_rectifier_register_legacy`] until the
+/// controller moves onto the engine registry.
 ///
 /// # Safety
 ///
-/// `host` must point at a valid [`RectifierHost`] whose callbacks stay live
-/// for the process lifetime (the host keeps the loaded library resident).
+/// `host` must point at a valid [`EngineHost`] whose callbacks stay live for
+/// the process lifetime (the host keeps the loaded library resident).
 #[no_mangle]
-pub unsafe extern "C" fn softisp_rectifier_register(host: *const RectifierHost) -> i32 {
+pub unsafe extern "C" fn softisp_rectifier_register(host: *const EngineHost) -> i32 {
     let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(host) = (unsafe { host.as_ref() }) else {
             return -1;
         };
-        // Function pointers can arrive as null from C; `as *const () as usize`
-        // is the null test for them (`is_null` needs a raw pointer).
-        if !cam_types::dynamic::abi_revision_matches(host.abi_revision, RECTIFIER_ABI_REVISION) {
-            let log = host.log as *const () as usize;
-            if log != 0 {
-                let Ok(message) = CString::new(format!(
-                    "rectifier ABI revision mismatch: host {}, plugin {}",
-                    host.abi_revision, RECTIFIER_ABI_REVISION
-                )) else {
-                    return -1;
-                };
-                // SAFETY: the host table is live for the process lifetime and
-                // `log` is non-null; the C strings live for the call.
-                unsafe { (host.log)(2, c"cam_rectifier".as_ptr(), message.as_ptr()) };
-            }
+        if !abi_revision_matches(host.abi_revision, ENGINE_ABI_REVISION) {
+            log_abi_mismatch(host.log, "engine", host.abi_revision, ENGINE_ABI_REVISION);
             return -1;
         }
         let log = host.log as *const () as usize;
@@ -353,6 +398,55 @@ pub unsafe extern "C" fn softisp_rectifier_register(host: *const RectifierHost) 
         if log != 0 {
             // This shared object has its own `log` facade: route its records
             // to the host logger, or every log call here is dropped.
+            cam_types::dynamic::install_host_logger(host.log);
+        }
+        register_engine_one(
+            host,
+            RECTIFIER_ENGINE,
+            RECTIFIER_PRIORITY,
+            engine::create_default_engine,
+        );
+        register_engine_one(
+            host,
+            RECTIFIER_UNLOADED_ENGINE,
+            RECTIFIER_UNLOADED_PRIORITY,
+            engine::create_unloaded_engine,
+        );
+        0
+    }));
+    registered.unwrap_or(-1)
+}
+
+/// Registers this library's legacy `RectifierInference` factories.
+///
+/// Kept during the engine unification transition: the neural controller
+/// still resolves its model through `cam_isp::rectifier_plugin` until it is
+/// moved onto the engine registry.
+///
+/// # Safety
+///
+/// `host` must point at a valid [`RectifierHost`] whose callbacks stay live
+/// for the process lifetime (the host keeps the loaded library resident).
+#[no_mangle]
+pub unsafe extern "C" fn softisp_rectifier_register_legacy(host: *const RectifierHost) -> i32 {
+    let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(host) = (unsafe { host.as_ref() }) else {
+            return -1;
+        };
+        if !abi_revision_matches(host.abi_revision, RECTIFIER_ABI_REVISION) {
+            log_abi_mismatch(
+                host.log,
+                "rectifier",
+                host.abi_revision,
+                RECTIFIER_ABI_REVISION,
+            );
+            return -1;
+        }
+        let log = host.log as *const () as usize;
+        if (host.register as *const () as usize) == 0 {
+            return -1;
+        }
+        if log != 0 {
             cam_types::dynamic::install_host_logger(host.log);
         }
         register_one(host, RECTIFIER_FACTORY, RECTIFIER_PRIORITY, create_default);
@@ -421,5 +515,39 @@ mod tests {
         assert_eq!(frame.cct, 5500.0);
         assert_eq!(frame.brightness, 0.6);
         assert_eq!(frame.timestamp, 42);
+    }
+
+    #[test]
+    fn engine_registration_publishes_both_factories() {
+        use std::sync::Mutex;
+
+        static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn record(name: *const c_char, _priority: i32, _factory: EngineFactory) {
+            if name.is_null() {
+                return;
+            }
+            let name = unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned();
+            NAMES.lock().unwrap().push(name);
+        }
+        unsafe extern "C" fn discard(_level: i32, _target: *const c_char, _message: *const c_char) {
+        }
+
+        let host = EngineHost {
+            abi_revision: ENGINE_ABI_REVISION,
+            register: record,
+            log: discard,
+        };
+        let rc = unsafe { softisp_rectifier_register(&host) };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            *NAMES.lock().unwrap(),
+            [
+                RECTIFIER_ENGINE.to_string(),
+                RECTIFIER_UNLOADED_ENGINE.to_string()
+            ]
+        );
     }
 }

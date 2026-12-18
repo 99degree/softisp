@@ -44,15 +44,20 @@ const ENGINE_LIBRARIES: &[(&str, &str)] = &[
     ("libcam_mnn.so", "softisp_mnn_register"),
     ("libcam_cpu.so", "softisp_cpu_register"),
     ("libcam_vulkan.so", "softisp_vulkan_register"),
+    // The neural controller is an engine too: it registers in the same
+    // registry so the controller facade can resolve it by name.
+    ("libcam_rectifier.so", "softisp_rectifier_register"),
 ];
 
-/// The neural controller plugin and its registration entry point.
+/// The neural controller's legacy registration entry point.
 ///
 /// Loaded after the engines so a controller created once the pipeline starts
 /// finds it. Missing is a warning: the controller falls back to the rule-based
-/// analyzer.
+/// analyzer. Kept until the neural controller moves onto the engine registry
+/// (`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md` phase 3).
 #[cfg(feature = "burn-dynamic")]
-const RECTIFIER_LIBRARY: (&str, &str) = ("libcam_rectifier.so", "softisp_rectifier_register");
+const RECTIFIER_LIBRARY: (&str, &str) =
+    ("libcam_rectifier.so", "softisp_rectifier_register_legacy");
 
 /// A loaded engine library.
 ///
@@ -183,7 +188,8 @@ fn load(name: &str, entry: &str) -> Result<*mut c_void, String> {
     Ok(handle)
 }
 
-/// Open the rectifier library and let it register its controller factory.
+/// Open the rectifier library and let it register its legacy controller
+/// factories.
 #[cfg(feature = "burn-dynamic")]
 fn load_rectifier() -> Result<*mut c_void, String> {
     let (name, entry) = RECTIFIER_LIBRARY;
@@ -257,11 +263,14 @@ fn requested_engine(requested: &str, name: &str) -> bool {
 /// that fails to build falls through to the next. Test-only engines are not
 /// candidates unless they are the explicit request.
 pub(crate) fn candidate_names(requested: &str) -> Vec<String> {
-    let mut names: Vec<String> = cam_isp::engine::engine_names()
-        .into_iter()
-        .map(str::to_string)
-        .filter(|name| !is_test_only_engine(name) || requested_engine(requested, name))
-        .collect();
+    // Only image engines can drive the pipeline: the rectifier registers with
+    // a high priority but predicts coefficients and produces no pixels.
+    let mut names: Vec<String> =
+        cam_isp::engine::engine_names_with(cam_isp::engine::EngineCapabilities::image())
+            .into_iter()
+            .map(str::to_string)
+            .filter(|name| !is_test_only_engine(name) || requested_engine(requested, name))
+            .collect();
     if requested != "auto" {
         let lower = requested.to_lowercase();
         if let Some(pos) = names
