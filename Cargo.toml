@@ -20,6 +20,7 @@ members = [
     "cam-rust/cam-mnn",
     "cam-rust/cam-cpu",
     "cam-rust/cam-vulkan",
+    "cam-rust/cam-rectifier",
     "cam-rust/cam-native-android",
     "libcamera-ipa",
     "anw",

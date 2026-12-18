@@ -1,0 +1,16 @@
+[package]
+name = "cam-rectifier"
+version = "0.1.0"
+edition = "2021"
+description = "Neural ISP controller (rectifier) plugin for softisp"
+license = "GPL-3.0-or-later"
+
+# `rlib` for the cam-isp integration tests, `cdylib` so the same crate is
+# loaded as `libcam_rectifier.so` by the app (see `src/lib.rs`).
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+cam-types = { path = "../cam-types" }
+isp-rectifier = { path = "../../isp-rectifier" }
+log = { workspace = true }
