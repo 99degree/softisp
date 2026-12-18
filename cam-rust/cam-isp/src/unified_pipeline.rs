@@ -484,7 +484,7 @@ impl UnifiedPipeline {
         };
 
         // Feed this frame's measured statistics back to the controller.
-        self.last_aux = post_output.aux.clone();
+        remember_frame_aux(&mut self.last_aux, &post_output);
 
         // GPU format conversion: float→target format via ONNX
         #[cfg(feature = "mnn")]
@@ -584,7 +584,7 @@ impl UnifiedPipeline {
         };
 
         // Feed this frame's measured statistics back to the controller.
-        self.last_aux = post_output.aux.clone();
+        remember_frame_aux(&mut self.last_aux, &post_output);
 
         Ok(post_output)
     }
@@ -707,9 +707,7 @@ impl UnifiedPipeline {
                 // tiled write policy (see `last_aux`): a tile without
                 // stats leaves the previous tile's aux in place, unlike
                 // the main path which overwrites every frame.
-                if tile_output.aux.is_some() {
-                    self.last_aux = tile_output.aux.clone();
-                }
+                remember_tile_aux(&mut self.last_aux, &tile_output);
 
                 // Apply GPU warp per-tile if enabled
                 #[cfg(feature = "mnn")]
@@ -1041,6 +1039,24 @@ impl std::fmt::Display for PipelineInfo {
     }
 }
 
+/// `last_aux` write policy — main paths (`process_with_warp`, mnn and
+/// non-mnn): the post-processed frame's aux replaces the retained value
+/// every frame, so a frame whose engine skipped stats (`aux: None` or
+/// `stats_measured == false`) clears the loop instead of feeding the
+/// controller a stale measurement.
+fn remember_frame_aux(slot: &mut Option<IspAuxOutput>, frame: &IspFrame) {
+    *slot = frame.aux.clone();
+}
+
+/// `last_aux` write policy — tiled path: store the tile's engine aux only
+/// when the tile reports one, so a tile without stats leaves the previous
+/// tile's value for the next controller call (per-tile lag).
+fn remember_tile_aux(slot: &mut Option<IspAuxOutput>, tile: &IspFrame) {
+    if tile.aux.is_some() {
+        *slot = tile.aux.clone();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1078,6 +1094,47 @@ mod tests {
             .with_rgba_output();
         assert!(cfg.gpu_warp_enabled);
         assert!(matches!(cfg.output_format, EngineOutputFormat::Rgba));
+    }
+
+    fn frame_with_aux(cct: f32) -> IspFrame {
+        let mut frame = IspFrame::new(2, 2, cam_types::FrameFormat::RawSensor);
+        let mut aux = IspAuxOutput::default();
+        aux.cct = Some(cct);
+        frame.aux = Some(aux);
+        frame
+    }
+
+    #[test]
+    fn last_aux_main_path_overwrites_every_frame() {
+        // Main-path write policy: the retained aux is replaced every
+        // frame — a frame whose engine skipped stats clears it instead
+        // of freezing the stale value.
+        let mut slot: Option<IspAuxOutput> = None;
+        let measured = frame_with_aux(3_200.0);
+        remember_frame_aux(&mut slot, &measured);
+        assert_eq!(slot.as_ref().unwrap().cct, Some(3_200.0));
+
+        let skipped = IspFrame::new(2, 2, cam_types::FrameFormat::RawSensor);
+        remember_frame_aux(&mut slot, &skipped);
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn last_aux_tiled_path_keeps_the_previous_value_without_stats() {
+        // Tiled-path write policy: a tile without stats leaves the
+        // previous tile's aux in place for the next controller call.
+        let mut slot: Option<IspAuxOutput> = None;
+        let first = frame_with_aux(3_200.0);
+        remember_tile_aux(&mut slot, &first);
+        assert_eq!(slot.as_ref().unwrap().cct, Some(3_200.0));
+
+        let skipped = IspFrame::new(2, 2, cam_types::FrameFormat::RawSensor);
+        remember_tile_aux(&mut slot, &skipped);
+        assert_eq!(slot.as_ref().unwrap().cct, Some(3_200.0));
+
+        let next = frame_with_aux(4_500.0);
+        remember_tile_aux(&mut slot, &next);
+        assert_eq!(slot.as_ref().unwrap().cct, Some(4_500.0));
     }
 
     #[test]
