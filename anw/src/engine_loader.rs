@@ -23,7 +23,9 @@ use std::sync::OnceLock;
 #[cfg(feature = "burn-dynamic")]
 use cam_isp::engine::{register_engine, EngineFactory as HostFactory, IspEngine};
 #[cfg(feature = "burn-dynamic")]
-use cam_types::dynamic::{EngineBox, EngineFactory, EngineHost, RegisterEngines};
+use cam_types::dynamic::{
+    trait_object_from_box, EngineBox, EngineFactory, EngineHost, RegisterEngines,
+};
 #[cfg(feature = "burn-dynamic")]
 use cam_types::rectifier::RegisterRectifiers;
 
@@ -116,10 +118,7 @@ unsafe extern "C" fn host_register(name: *const c_char, priority: i32, factory: 
             // SAFETY: the two halves came from `Box::into_raw` on the other
             // side of the same compiler and sources, so they reassemble into
             // the same trait object.
-            let raw: *mut dyn IspEngine = unsafe {
-                std::mem::transmute::<[*mut c_void; 2], *mut dyn IspEngine>([data, vtable])
-            };
-            unsafe { Box::from_raw(raw) }
+            unsafe { trait_object_from_box::<dyn IspEngine>(data, vtable) }
         }),
     });
 }

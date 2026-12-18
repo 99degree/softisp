@@ -83,13 +83,11 @@ fn instantiate(
     // SAFETY: the two halves came from `Box::into_raw` on the other side of
     // the same compiler and sources, so they reassemble into the same trait
     // object.
-    let raw: *mut dyn RectifierInference = unsafe {
-        std::mem::transmute::<[*mut std::ffi::c_void; 2], *mut dyn RectifierInference>([
-            data, vtable,
-        ])
+    let rectifier = unsafe {
+        cam_types::dynamic::trait_object_from_box::<dyn RectifierInference>(data, vtable)
     };
     log::debug!("rectifier plugin: created {name}");
-    Some(unsafe { Box::from_raw(raw) })
+    Some(rectifier)
 }
 
 /// Host callback: the plugin publishes its factory here.

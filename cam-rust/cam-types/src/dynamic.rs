@@ -55,6 +55,35 @@ pub unsafe fn trait_object_box<T: ?Sized>(object: Box<T>) -> (*mut c_void, *mut 
     (data, vtable)
 }
 
+/// Rebuilds a boxed trait object from the raw parts [`trait_object_box`] split.
+///
+/// The inverse of the split, used by every host that receives a plugin's
+/// `(data, vtable)` pair: the trait object cannot be named in the plugin's
+/// shared object, so the host reassembles the `Box<T>` from its two words
+/// instead. The cast is [`std::mem::transmute_copy`] for the same reason as in
+/// [`trait_object_box`]: `transmute` cannot prove that `*mut T` is two words
+/// wide for a generic `T: ?Sized` (E0512, "dependently-sized types").
+///
+/// # Safety
+///
+/// `T` must be the unsized trait object the halves were split from (e.g.
+/// `dyn IspEngine` or `dyn RectifierInference`) - the turbofish at every call
+/// site is mandatory. `data` and `vtable` must come from `Box::into_raw` of a
+/// `Box<T>` (normally via [`trait_object_box`]) in a library built by the same
+/// compiler from the same sources: the returned `Box` will drop the value and
+/// call through the vtable, so arbitrary or mismatched pointers are undefined
+/// behaviour.
+pub unsafe fn trait_object_from_box<T: ?Sized>(data: *mut c_void, vtable: *mut c_void) -> Box<T> {
+    debug_assert_eq!(
+        std::mem::size_of::<*mut T>(),
+        std::mem::size_of::<[*mut c_void; 2]>(),
+        "trait_object_from_box needs an unsized trait object (turbofish, e.g. `dyn IspEngine`)"
+    );
+    let raw: *mut T =
+        unsafe { std::mem::transmute_copy::<[*mut c_void; 2], *mut T>(&[data, vtable]) };
+    unsafe { Box::from_raw(raw) }
+}
+
 /// Splits a boxed engine into the raw parts the host rebuilds it from.
 ///
 /// The engine lives in the shared object, so the host rebuilds the trait
@@ -199,5 +228,14 @@ mod tests {
     fn abi_revision_must_match_exactly() {
         assert!(abi_revision_matches(1, 1));
         assert!(!abi_revision_matches(1, 2));
+    }
+
+    /// The rebuild helper is the exact inverse of the split.
+    #[test]
+    fn trait_object_round_trips_through_from_box() {
+        let (data, vtable) = unsafe { trait_object_box::<dyn DynThing>(Box::new(Thing)) };
+        // SAFETY: the halves came from the split above.
+        let object = unsafe { trait_object_from_box::<dyn DynThing>(data, vtable) };
+        assert_eq!(object.name(), "thing");
     }
 }
