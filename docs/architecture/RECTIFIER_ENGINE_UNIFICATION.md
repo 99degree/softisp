@@ -2,8 +2,8 @@
 
 Date: 2026-12-18. Status: phase 0 (design) and phase 1 (stats feedback +
 common `FrameMetadata`) landed on master; phase 2 is implemented on
-`agent-rectifier-engine-unify` and awaits central verification; phases 3-5
-pending. Phase 1 record:
+`agent-rectifier-engine-unify` and awaits central verification; phase 3 is
+designed (§11) and not implemented; phases 4-5 pending. Phase 1 record:
 [`FRAME_METADATA_UNIFICATION.md`](FRAME_METADATA_UNIFICATION.md); phase 2
 record: §10 below. Builds on `docs/architecture/RECTIFIER_PLUGIN_DESIGN.md` /
 `RECTIFIER_PLUGIN_LOADING.md`.
@@ -368,3 +368,375 @@ with `IspFrame::metadata_from_pixels` (the phase-1 fallback) rather than from
 - `engine_names_with` instantiates each factory to ask for its capabilities
   (the ABI carries no capability metadata); this happens at pipeline setup,
   not per frame.
+
+## 11. Phase 3 design (2026-12-18)
+
+Design only: no phase-3 code in this commit. Phase 3 makes
+`NeuralController` / `Controller::neural()` an adapter over the engine
+registry (`select_engine_by_name("rectifier")`) so the controller and the
+rectifier are one implementation, not two plugin families.
+
+### 11.1 The blocker
+
+`IspEngine::process(&self, params: &ProcessParams)` (`engine.rs:496`) has no
+channel for the statistics phase 1 put on `IspFrame::aux`. `ProcessParams`
+(`engine.rs:156`) carries pixels, geometry, the prior `isp_params` and a
+timestamp, but no `IspAuxOutput` / `FrameMetadata`. An adapter that calls
+`process` can only re-derive metadata from pixels, silently discarding the
+measured histogram / wb / cct the analysis frame carries (exactly what the
+standalone `RectifierEngine` does today, §10.3). The adapter also has to own
+model-loading state and decide which 3A controller the engine instance sees
+(§4, §6).
+
+### 11.2 Options
+
+| Option | Sketch | Verdict |
+|---|---|---|
+| (a) `IspEngine` default method carrying the metadata | `fn process_with_metadata(&self, params: &ProcessParams, metadata: &FrameMetadata) -> IspResult<IspFrame>` with a default that calls `process` | **recommended** |
+| (b) metadata in the shared `Arc<Mutex<IspController>>` | adapter writes `controller.frame_metadata = Some(...)`; engine reads it inside `process` | rejected |
+| (c) new `ProcessParams` field | `pub metadata: Option<&'a FrameMetadata>` | rejected (C1) |
+| (d) separate `ControllerEngine` trait | `trait ControllerEngine { fn predict(&self, metadata: &FrameMetadata) -> IspResult<IspParams>; }` | rejected for v1 |
+
+All four options carry the same one-frame-lagged metadata (§11.5); they differ
+only in how it reaches the engine and what else they disturb. On the no-stats
+path, (a) and (d) receive the always-present `FrameMetadata` (derived from
+pixels or defaults, §11.6), (b) receives whatever was last stored in the
+controller (possibly stale), and (c) receives `None`.
+
+**(a) Defaulted method on `IspEngine`.**
+
+```rust
+// cam-isp/src/engine.rs, beside process()
+fn process_with_metadata(
+    &self,
+    params: &ProcessParams,
+    _metadata: &cam_types::frame_metadata::FrameMetadata,
+) -> crate::error::IspResult<IspFrame> {
+    self.process(params)
+}
+```
+
+The rectifier overrides it; every image engine keeps `process` unchanged.
+The parameter is a Rust reference, like `&ProcessParams` already is; no new
+`repr(C)` type and no ownership crosses.
+
+**(b) Metadata in `IspController`.**
+
+```rust
+// cam-isp/src/control/isp.rs
+pub struct IspController {
+    // ...
+    /// Latest analysis metadata, written by the controller adapter.
+    pub frame_metadata: Option<cam_types::frame_metadata::FrameMetadata>,
+}
+
+// adapter, before process()
+self.engine.controller().lock().unwrap().frame_metadata = Some(frame.metadata());
+
+// rectifier engine, inside process()
+let metadata = self.controller.lock().unwrap().frame_metadata.clone();
+```
+
+Rejected: it is a hidden side channel, not a per-call input. It adds the
+possibility of stale metadata from an earlier frame, lock-ordering between the
+adapter, the image engine and the rectifier (which already locks its own
+state), and tests that pass only when the write happens first. Changing
+`IspController`'s layout is itself an ABI break for the engines that cross
+`&Mutex<IspController>` (so it does not even save the `ENGINE_ABI_REVISION`
+bump), and `UnifiedPipeline` does not share one controller between the image
+engine and the controller today (`unified_pipeline.rs:276-300` passes none;
+`cam-ipa/src/engine_manager.rs:36-37` shares only inside IPA). A per-frame
+input belongs in the call, not in ambient state.
+
+**(c) `ProcessParams` field.**
+
+```rust
+pub struct ProcessParams<'a> {
+    // ...
+    pub metadata: Option<&'a FrameMetadata>,
+}
+```
+
+Rejected: constraint C1 of
+[`FRAME_METADATA_UNIFICATION.md`](FRAME_METADATA_UNIFICATION.md) §2 (a
+`stats` field was tried and fully reverted; 44 exhaustive struct literals
+break, and this field costs exactly the same). It also ties the caller's
+`FrameMetadata` lifetime to `ProcessParams`, which the engine call does not
+need.
+
+**(d) Separate `ControllerEngine` trait.**
+
+```rust
+pub trait ControllerEngine: Send + Sync {
+    fn predict(&self, metadata: &FrameMetadata) -> IspResult<IspParams>;
+    fn load_model(&mut self, path: &str) -> bool;
+}
+```
+
+Rejected for v1: phase 2 already registers the rectifier as an `IspEngine`, so
+the host registry holds `Box<dyn IspEngine>`. Turning that into
+`&dyn ControllerEngine` across a `.so` boundary needs either unstable trait
+upcasting, a downcast (impossible across the boundary, `engine.rs:466-469`), or
+a second registry - which reintroduces the second plugin family the
+unification exists to delete. The metadata-carrier question would simply move
+to the new trait. Revisit only if coefficient-only plugins ever outnumber
+image engines or need a different lifecycle.
+
+### 11.3 Recommendation
+
+Adopt **(a)** and keep `ProcessParams` as the call's second argument:
+
+```rust
+// cam-isp/src/engine.rs
+fn process_with_metadata(
+    &self,
+    params: &ProcessParams,
+    _metadata: &cam_types::frame_metadata::FrameMetadata,
+) -> crate::error::IspResult<IspFrame> {
+    self.process(params)
+}
+```
+
+Rationale:
+
+- One trait, one ABI, one registry: the rectifier stays the `IspEngine`
+  phase 2 registered.
+- The carrier is explicit and per call, so there is no stale state and no
+  lock ordering to reason about.
+- A default method keeps every image engine source-compatible: it is an
+  addition to the vtable, not a change to `process`.
+- `FrameMetadata` (`cam-types/src/frame_metadata.rs:65`) is the phase-1
+  common format, already shared by both sides of the boundary; the adapter
+  converts once with `IspFrame::metadata()` and the plugin never sees
+  `IspAuxOutput`.
+- Pixels remain available in `params.buf` for the phase-5 "measure it
+  yourself" fallback, and the timestamp in `params.timestamp_ns` is the one
+  the returned frame must echo.
+
+Why not `Option<&FrameMetadata>`: `IspFrame::metadata()` always yields a value
+(aux, else pixels, else defaults), and `FrameMetadata::is_measured()`
+distinguishes the empty case. An `Option` in the ABI signature would be harder
+to change later than an additive field in `FrameMetadata`.
+
+Why not `&IspFrame` as the carrier: it would re-expose the engine-specific
+`IspAuxOutput` to the plugin and duplicate the input stage, while adding
+`FrameBytes` / `ExternalBuffer` to the argument surface. The narrow
+`&FrameMetadata` + `&ProcessParams` pair is the same data with one canonical
+conversion point.
+
+### 11.4 What crosses the ABI, and stale `.so` files
+
+- The vtable gains one slot, so bump `ENGINE_ABI_REVISION` 2 -> 3
+  (`cam-types/src/dynamic.rs:153`) and record why in its doc comment.
+- Crossing: `&ProcessParams` (unchanged), `&FrameMetadata` (new Rust
+  reference; the type lives in `cam-types`, which both sides link) and
+  `IspResult<IspFrame>` (unchanged). No `repr(C)` struct, no ownership, no
+  function pointer. `FrameMetadata` is not `repr(C)` - exactly like
+  `ProcessParams` / `IspParams`, which already cross - so the contract stays
+  "same compiler, same workspace, same toolchain" (`DYNAMIC_ENGINE_ABI.md`
+  rules 1 and 4).
+- Stale `.so`: a library built at revision 2 carries `ENGINE_ABI_REVISION = 2`
+  and refuses the host table at 3 in `softisp_rectifier_register`
+  (`cam-rectifier/src/lib.rs:390-393`) before reading any callback, returning
+  -1. Nothing registers, `select_engine_by_name("rectifier")` returns `None`,
+  and the adapter falls back to the rule-based controller with a warning.
+  Fail-closed, never a call through a mismatched vtable.
+- The legacy `RectifierHost` entry point (`RECTIFIER_ABI_REVISION = 1`,
+  `rectifier.rs:27`) is unchanged in phase 3; once the controller stops using
+  `rectifier_plugin`, it is dead code that phase 4 deletes with the whole
+  rectifier ABI.
+
+### 11.5 How `UnifiedPipeline` feeds it (one-frame lag)
+
+No pipeline change is needed for the carrier. The analysis frames already
+carry the previous frame's stats - `aux: self.last_aux.clone()` at
+`unified_pipeline.rs:330-344` (`process`), `:393-407` (`process_with_warp`) and
+`:675-688` (`process_tiled`) - and `last_aux` is stored after each engine call
+at `:480`, `:580` and `:700-702`. The adapter receives that frame, calls
+`frame.metadata()` (what `NeuralController::extract_metadata` does today,
+`neural.rs:214-216`) and hands the result to the engine:
+
+```rust
+// cam-isp/src/control/neural.rs
+fn analyze_neural(&self, frame: &IspFrame) -> Option<IspParams> {
+    let engine = self.engine.as_ref()?;
+    if !engine.is_loaded() {
+        return None;
+    }
+    let metadata = frame.metadata();
+    let mut params = ProcessParams::new(frame.width, frame.height, frame.data.as_slice());
+    params.timestamp_ns = frame.timestamp_ns;
+    engine
+        .process_with_metadata(&params, &metadata)
+        .ok()
+        .map(|output| output.params)
+}
+```
+
+So frame N's measured statistics drive frame N+1's coefficients (the
+standard 3A loop, open question 7), the plugin's EMA smooths the step, and the
+very first frame (`last_aux == None`) derives metadata from pixels exactly as
+today.
+
+### 11.6 The no-stats path
+
+`IspFrame::metadata()` never fails (`frame.rs:283-330`): it prefers `aux` when
+`stats_measured`, otherwise parses a luma histogram from the pixels, otherwise
+returns the neutral defaults. Therefore:
+
+- First frame / `aux: None`: pixel-derived metadata; the model sees the same
+  input as today's `extract_metadata` (behavior preservation, C4).
+- `aux` present but `stats_measured == false`: aux is ignored and pixels are
+  used (`frame.rs:286`).
+- Empty pixels and no aux: unmeasured defaults; v1 still runs the model on
+  them (today's behavior). A phase-5 engine may instead check
+  `metadata.is_measured()` and skip.
+- No engine / no model / inference error: the adapter falls back to
+  `FrameAnalyzer`, as `analyze_inner` does today (`neural.rs:188-205`).
+
+### 11.7 Adapter mapping
+
+| API today | Phase 3 behavior |
+|---|---|
+| `NeuralController::new()` | no engine; rule-based fallback only (unchanged) |
+| `with_default_model()` | `select_engine_by_name("rectifier")`; warn + fallback when absent |
+| `with_model(path)` | reuse the engine if present, else `"rectifier_unloaded"`; `IspEngine::load_model(path)` |
+| `load_from_bytes(bytes)` | same, with `load_model_bytes` |
+| `with_mock_model()` | `load_from_bytes(generate_rectifier_model())` |
+| `has_model()` | `engine.is_loaded()` |
+| `analyze_and_update()` | merge engine params onto the rule-based remainder; no second EMA |
+| `Controller::neural()` | `NeuralController::with_default_model()` |
+| `ControllerApi::load_model()` | forward to the engine (resolving `"rectifier_unloaded"` if none) |
+
+Details:
+
+- **Name matching.** `"rectifier"` is a substring of `"rectifier_unloaded"`;
+  priority order keeps the default-model entry first. Asking for
+  `"rectifier_unloaded"` skips the default entry because its name does not
+  contain the longer string (open question 6).
+- **Model state** stays in the engine instance (`RectifierState { inference,
+  last }`, `cam-rectifier/src/engine.rs:47-51`); the adapter only holds the
+  box and forwards loading. No second copy of the model.
+- **3A controller.** The adapter's engine instance owns its own
+  `Arc<Mutex<IspController>>`. `NeuralController::share_controller(&Arc<...>)`
+  forwards to `IspEngine::share_controller` for a caller that already owns a
+  shared controller (`cam-ipa/src/engine_manager.rs:36-37` does for its image
+  engine). `UnifiedPipeline` does not share one today, and phase 3 does not
+  change that because the rectifier does not read controller state yet; wiring
+  it is a phase-5 item.
+- **Merge.** The engine owns the model fields; everything else stays the
+  rule-based analyzer's:
+
+  ```rust
+  fn merge_neural(base: &mut IspParams, neural: &IspParams) {
+      base.wb = neural.wb.clone();
+      base.ccm = neural.ccm.clone();
+      base.tone = neural.tone.clone();
+      base.zoom = neural.zoom;
+  }
+  ```
+
+  This is exactly the field set `params_from_optimized` applies today
+  (`neural.rs:239-257`) - `ToneParams` has only the six fields the engine
+  sets, and `CcmParams` / `WbParams` only `matrix` / `r,g,b`. Keep the list in
+  one helper and pin it with a test rather than duplicating it at both ends.
+- **Smoothing.** `RectifierEngine` already applies the 0.3 EMA
+  (`cam-rectifier/src/engine.rs:32,62-70`). The adapter drops its own EMA
+  (`neural.rs:170-181`), so the model fields are smoothed once, in the plugin,
+  and `last_params` only records the returned set for
+  `ControllerApi::last_params`. The rule-based remainder keeps
+  `FrameAnalyzer`'s internal smoothing (`analyzer.rs:18,31`). This is a
+  deliberate behavior change (one pole instead of two on the neural fields);
+  the existing tests assert positivity / approximate equality and still hold,
+  but any exact-value assertion must be re-baselined.
+
+### 11.8 Code changes
+
+| File | Change |
+|---|---|
+| `cam-rust/cam-isp/src/engine.rs` | add the default `process_with_metadata` after `process` (`:496`); unit test that the default delegates to `process` (extend `CapabilityProbe`) |
+| `cam-rust/cam-types/src/dynamic.rs` | `ENGINE_ABI_REVISION` 2 -> 3 (`:153`) + doc line |
+| `cam-rust/cam-rectifier/src/engine.rs` | import `cam_types::frame_metadata::FrameMetadata` (alias it against `isp_rectifier::FrameMetadata`); override `process_with_metadata`; extract `fn predict(&self, timestamp_ns: u64, metadata: &FrameMetadata) -> IspResult<IspFrame>`; `process` derives pixel metadata and calls `predict` |
+| `cam-rust/cam-isp/src/control/neural.rs` | `rectifier: Option<Box<dyn RectifierInference>>` -> `engine: Option<Box<dyn IspEngine>>`; constructors per §11.7; `with_engine` for tests; `share_controller`; `analyze_neural`; `merge_neural`; `has_model`; `ControllerApi::load_model`; drop the adapter EMA (keep `smooth_params` public for the plugin) |
+| `cam-rust/cam-isp/src/controller_api.rs` | `Controller::neural()` -> `NeuralController::with_default_model()` (`:50-52`); `load_model` forwards (`:84-100`) |
+| `cam-rust/cam-isp/src/unified_pipeline.rs` | no carrier change; controller construction keeps calling `NeuralController::with_default_model()` (`:268`) |
+| `cam-rust/cam-rectifier/src/lib.rs` | no change; the legacy entry point stays until phase 4 |
+
+### 11.9 Deferred
+
+- **Phase 4**: delete `cam_types::rectifier`, `rectifier_plugin.rs`,
+  `load_rectifier`, the legacy entry point and `RECTIFIER_ABI_REVISION`;
+  prune the legacy tests.
+- **Phase 5**: engine-side measurement when metadata is unmeasured;
+  `IspAuxOutput` gains `exposure_time` / `iso_gain` / normalized AF/VCM so
+  `FrameMetadata` can carry them; share one `IspController` between the image
+  engine and the rectifier and let the rectifier read 3A state; reconsider
+  `Option<&FrameMetadata>` if provenance is needed; 4K cost measurement;
+  possibly move the merge into the plugin if the adapter stays too thick.
+- **Not now**: a `repr(C)` metadata struct, or the `ControllerEngine` trait
+  unless a second coefficient-only plugin appears.
+
+### 11.10 Test plan
+
+The main agent runs (subagents do not build):
+
+```bash
+cargo fmt --all -- --check
+cargo clippy -p cam-types --lib -- -D warnings
+cargo clippy -p cam-isp --lib --features rectifier -- -D warnings
+cargo clippy -p cam-rectifier --lib -- -D warnings
+cargo test -p cam-types --lib
+cargo test -p cam-isp --lib --features rectifier          # 970 baseline + new
+cargo test -p cam-rectifier --lib
+cargo test -p cam-isp --features rectifier --test test_rectifier_integration
+cargo test -p cam-isp --features rectifier --test test_neural_controller_onnx
+cargo test --workspace --doc --no-default-features
+cargo check -p cam-isp --all-targets --features rectifier
+# feature matrix: --all-features, --no-default-features
+# aarch64 NDK build of libcam_rectifier.so and one engine
+```
+
+New tests:
+
+1. `engine.rs`: the default `process_with_metadata` delegates to `process`
+   (a probe records which method ran).
+2. `cam-rectifier`: `process_with_metadata` with an **empty** `params.buf`
+   and a measured metadata histogram returns `Ok` - proving the engine used
+   the metadata, not the pixels.
+3. `cam-rectifier`: a host table at `ENGINE_ABI_REVISION - 1` registers
+   nothing and returns -1 (extends `engine_registration_publishes_both_factories`).
+4. `neural.rs`: with an injected mock engine, an analysis frame whose `aux`
+   carries `wb_gains` / `cct` produces metadata with those measured values
+   (not pixel-derived defaults) - the phase-1 feedback survives the adapter.
+5. `neural.rs`: `aux: None` and `stats_measured == false` both fall back to
+   the pixel histogram; empty data yields the neutral defaults.
+6. `neural.rs`: merge ownership - neural fields come from the engine, the
+   remainder from `FrameAnalyzer`.
+7. Integration tests switch `common::register_rectifier()` to
+   `common::register_rectifier_engine()`; `with_mock_model` now loads the mock
+   ONNX bytes into the real `"rectifier_unloaded"` engine, so the tract plan
+   is still exercised.
+8. Device: `shim-debug.sh cycle` shows one rectifier registration line from
+   the engine loader and a first frame where stats reach the model.
+
+Acceptance: exit 0, zero warnings, no deleted or weakened test, the phase-1
+stats test passes, and the stale-revision test proves fail-closed behavior.
+
+### 11.11 Assumptions for the central verification
+
+- Adding a default method to `IspEngine` changes the trait-object vtable, so
+  `ENGINE_ABI_REVISION` must be bumped (checked against
+  `DYNAMIC_ENGINE_ABI.md` §Risks: "never add methods ... without rebuilding
+  every engine library").
+- `FrameMetadata` is `Send + Sync` (Vec/Option of scalars), so a `&FrameMetadata`
+  argument adds no bound to `IspEngine: Send + Sync`.
+- `frame.data.as_slice()` exists (`cam-types/src/frame_bytes.rs:77`) and the
+  `ProcessParams` built from the analysis frame outlives the engine call.
+- `select_engine_by_name` substring matching and priority order are as read
+  at `engine.rs:769-790`.
+- In the cam-isp lib test binary no library registers `"rectifier"`, so
+  `Controller::neural()` stays model-less there; integration test binaries
+  register it explicitly through `tests/common`.
+- `RectifierEngine::process` stays alive for the phase-2 integration test and
+  the plain-`process` caller.
+- Line numbers were read at `d3f45f7f` and may shift after rebase.
