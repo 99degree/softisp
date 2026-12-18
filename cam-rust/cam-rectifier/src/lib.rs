@@ -329,11 +329,12 @@ pub unsafe extern "C" fn softisp_rectifier_register(host: *const RectifierHost) 
         let register = host.register as *const () as usize;
         if host.abi_revision != RECTIFIER_ABI_REVISION {
             if log != 0 {
-                let message = CString::new(format!(
+                let Ok(message) = CString::new(format!(
                     "rectifier ABI revision mismatch: host {}, plugin {}",
                     host.abi_revision, RECTIFIER_ABI_REVISION
-                ))
-                .unwrap_or_default();
+                )) else {
+                    return -1;
+                };
                 // SAFETY: the host table is live for the process lifetime and
                 // `log` is non-null; the C strings live for the call.
                 unsafe { (host.log)(2, c"cam_rectifier".as_ptr(), message.as_ptr()) };
