@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Instant;
 
 use burn::prelude::Device;
-use cam_isp::bayer_planes::gains_by_plane;
+use cam_engine_common::bayer::gains_by_plane;
 use cam_isp::controller::IspController;
 use cam_isp::engine::{register_engine, EngineFactory, IspEngine, ProcessParams};
 use cam_isp::error::{IspError, IspResult};

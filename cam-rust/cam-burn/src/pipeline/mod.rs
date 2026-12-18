@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use burn::prelude::{Device, Int, Tensor};
 use burn::tensor::{IntDType, TensorData};
-use cam_isp::bayer_planes::{gains_by_plane, planes_to_rgb};
+use cam_engine_common::bayer::{gains_by_plane, planes_to_rgb};
 use cam_isp::blocks::{DisplayBlock, VignettingBlock};
 use cam_isp::controller::IspController;
 use cam_isp::engine::{OutputFormat, ProcessParams};
@@ -249,7 +249,7 @@ mod tests {
         // channels. The device sensor is GBRG, so testing only RGGB would miss
         // exactly the phase that runs on hardware.
         for pattern in 0..4 {
-            let channels = cam_isp::bayer_planes::plane_channels(pattern);
+            let channels = cam_engine_common::bayer::plane_channels(pattern);
             let value = |channel: usize| -> u16 {
                 match channel {
                     0 => 1000, // R
