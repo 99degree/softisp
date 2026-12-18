@@ -2,6 +2,26 @@
 
 > Last updated: 2026-12-18. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-18) — tract display corruption: diagnostic + on-device CPU-plan A/B switch
+
+- The startup `RgbDownscaleBlock/frame` Resize type-analysis warning is
+  benign: LITE's identity downscale pins `sizes` and runs as passthrough;
+  the corruption lives elsewhere. Screenshot forensics: channel R smooth,
+  G/B per-pixel uniform-random bytes — a stale/unwritten-device-memory
+  signature — and every session ends `tract: plan ready on Wgpu`; the wgpu
+  plan has never been output-verified on device (the checksum golden forces
+  the CPU plan).
+- Landed (`989bd2a3`): the first three frames' display bytes are scanned
+  per channel (mean/std/neighbour-delta); WARN on the iid-noise signature,
+  INFO when smooth, so the app log names the corruption and the backend
+  that produced it. Unit test pins the detector (ramps vs LCG noise).
+  Verified: cam-tract 25 tests, clippy clean.
+- Landed (`e1b2c27f`): `/sdcard/download/softisp-tract-cpu` forces the pure
+  CPU plan on device (env vars never reach an `am start`-launched app, so
+  the marker follows the cam-burn pattern), enabling the Wgpu-vs-CPU A/B
+  that attributes the kernel bug. Analysis record:
+  [`docs/isp/20261218-tract-display-corruption.md`](../isp/20261218-tract-display-corruption.md).
+
 ## Status (2026-12-18) — camera RAW stall: clean stop, stall diagnostics, non-blocking acquire
 
 - The shim `stop` control intent now asks the core to cancel before exiting
