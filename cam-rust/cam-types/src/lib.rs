@@ -16,6 +16,7 @@
 pub mod dynamic;
 pub mod frame_bytes;
 pub mod mmap_buffer;
+pub mod rectifier;
 
 /// Frame pixel format.
 ///
