@@ -1208,6 +1208,35 @@ fn spawn_control_watcher(
                     "shim",
                     &format!("control intent '{command}'; finishing activity"),
                 );
+                // Ask the core to join its workers and release the camera
+                // before the process exits: an abrupt exit while the HAL still
+                // owns the RAW stream leaves the camera stuck until a reboot.
+                let handle = core_handle.load(Ordering::Relaxed);
+                if handle != 0 {
+                    unsafe { dlerror() };
+                    let symbol = unsafe {
+                        dlsym(
+                            handle as *mut c_void,
+                            c"softisp_anw_cancel_pipeline".as_ptr(),
+                        )
+                    };
+                    if symbol.is_null() {
+                        log.line(
+                            "WARN",
+                            "shim",
+                            &format!("softisp_anw_cancel_pipeline not found: {}", dlerror_text()),
+                        );
+                    } else {
+                        let cancel: unsafe extern "C" fn() =
+                            unsafe { std::mem::transmute::<*mut c_void, _>(symbol) };
+                        unsafe { cancel() };
+                        log.line(
+                            "INFO",
+                            "shim",
+                            "stop intent: pipeline cancellation requested",
+                        );
+                    }
+                }
                 remove_legacy_staged_libs(legacy_dir.as_deref(), &log);
                 let Some(activity) = activity.as_ref() else {
                     std::process::exit(0);
@@ -1226,7 +1255,9 @@ fn spawn_control_watcher(
                 } else {
                     log.line("INFO", "shim", "Activity.finish() requested");
                 }
-                thread::sleep(Duration::from_secs(2));
+                // Give the activity loop time to join the workers and close
+                // the camera session before the process goes away.
+                thread::sleep(Duration::from_secs(5));
                 log.line("WARN", "shim", "forced exit after stop intent");
                 std::process::exit(0);
             }

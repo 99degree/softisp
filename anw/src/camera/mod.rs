@@ -69,6 +69,11 @@ impl CaptureSize {
 /// still bounding the backlog to ~60 MB of RAW16 buffers.
 const MAX_IMAGES: i32 = 6;
 
+/// Start of the current run of empty `acquireLatestImage` calls and the last
+/// stall length already logged, so a stuck producer is reported periodically
+/// instead of every loop tick.
+static EMPTY_ACQUIRE: std::sync::Mutex<Option<(Instant, u64)>> = std::sync::Mutex::new(None);
+
 /// Bayer phase, matching the ISP's `bayer_pattern` encoding.
 pub const RGGB: i32 = 0;
 pub const GRBG: i32 = 1;
@@ -612,12 +617,27 @@ impl CameraSession {
                 unsafe { sys::AImage_delete(image) };
             }
             if status == sys::media_status_t::AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE {
+                // An empty queue is normal between frames, but a producer
+                // that never refills it is the difference between "the HAL is
+                // stuck" and "the ISP is slow". Log the stall periodically so
+                // the log says which one it is.
+                if let Ok(mut guard) = EMPTY_ACQUIRE.lock() {
+                    let (start, last) = guard.get_or_insert((Instant::now(), 0));
+                    let seconds = start.elapsed().as_secs();
+                    if seconds >= *last + 5 {
+                        *last = seconds;
+                        log::warn!("no camera frame for {seconds}s (AImageReader queue empty)");
+                    }
+                }
                 return Ok(None);
             }
             return Err(format!("AImageReader_acquireLatestImage -> {}", status.0));
         }
         if image.is_null() {
             return Ok(None);
+        }
+        if let Ok(mut guard) = EMPTY_ACQUIRE.lock() {
+            *guard = None;
         }
         // Every path below drops the guard, which closes the image exactly once.
         let guard = ImageGuard(image);
