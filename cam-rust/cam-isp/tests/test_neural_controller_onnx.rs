@@ -1,5 +1,7 @@
 //! Integration test: Neural Controller with ONNX model
 
+mod common;
+
 use cam_isp::controller_api::ControllerApi;
 use cam_isp::isp_params::IspParams;
 use cam_isp::neural_controller::NeuralController;
@@ -25,6 +27,7 @@ fn create_test_frame() -> IspFrame {
 
 #[test]
 fn test_mock_model_controller() {
+    common::register_rectifier();
     // Test neural controller with generated mock model
     let mut ctrl = NeuralController::with_mock_model();
 
@@ -47,6 +50,7 @@ fn test_mock_model_controller() {
 
 #[test]
 fn test_params_flow_to_frame() {
+    common::register_rectifier();
     // Test that params flow from controller to frame
     let mut ctrl = NeuralController::with_mock_model();
 
@@ -70,6 +74,7 @@ fn test_params_flow_to_frame() {
 
 #[test]
 fn test_per_frame_variation() {
+    common::register_rectifier();
     // Test that different frames can produce different params
     let mut ctrl = NeuralController::with_mock_model();
 

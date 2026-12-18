@@ -16,13 +16,15 @@ thiserror = { workspace = true }
 rand = "0.8"
 libc = "0.2"
 tempfile = "3.8"
-isp-rectifier = { path = "../../isp-rectifier", optional = true }
 
 [build-dependencies]
 cc = "1"
 
 [dev-dependencies]
 cam-disp = { path = "../cam-disp" }
+# The rectifier plugin (rlib) so the integration tests can register the real
+# ONNX runtime instead of only the in-crate mock.
+cam-rectifier = { path = "../cam-rectifier" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 half = "2.4"
 clap = { version = "4", features = ["derive"] }
@@ -81,7 +83,10 @@ direct_vulkan = ["dep:cam-native-android"]
 mnn_buffer = []
 ort = ["dep:ort"]
 mnn = ["mnn_buffer"]
-rectifier = ["isp-rectifier"]
+# Enable the neural controller code path. The model itself is a runtime
+# plugin (libcam_rectifier.so); without it loaded the controller falls back to
+# the rule-based analyzer.
+rectifier = []
 cabi = []
 
 [dependencies.ort]

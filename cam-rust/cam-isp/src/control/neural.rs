@@ -1,13 +1,15 @@
 //! Neural Controller — ISP parameter prediction via distilled model.
 //!
-//! Wraps `isp_rectifier::OptimizedInference` with automatic fallback
-//! to the rule-based `FrameAnalyzer` when the model is unavailable or fails.
+//! Wraps the rectifier plugin (`cam_types::rectifier::RectifierInference`)
+//! with automatic fallback to the rule-based `FrameAnalyzer` when the plugin or
+//! model is unavailable, or inference fails.
 //!
-//! Multiple pre-trained ONNX model variants are supported. The default
-//! production model is `fusedispcontroller_light_int8.onnx` (INT8, fastest),
-//! with FP32 and FP16 variants as fallbacks. For testing/CI, `with_mock_model()`
-//! generates a self-contained ONNX that matches the real interface
-//! (hist[256] + meta[52] → wb/ccm/tone/zoom).
+//! The model itself (ONNX runtime, weights, default-model probing) lives in
+//! `libcam_rectifier.so`; this crate only measures the frame and applies the
+//! returned parameters. Multiple pre-trained model variants are supported by
+//! the plugin. For testing/CI, `with_mock_model()` generates a self-contained
+//! ONNX that matches the real interface (hist[256] + meta[52] →
+//! wb/ccm/tone/zoom).
 
 #[cfg(feature = "rectifier")]
 use crate::error::IspResult;
@@ -15,13 +17,17 @@ use crate::isp_controller::FrameAnalyzer;
 use crate::isp_params::*;
 use crate::pipeline::IspFrame;
 #[cfg(feature = "rectifier")]
+use cam_types::rectifier::{
+    RectifierInference, RectifierMetadata, RectifierParams, HISTOGRAM_BINS,
+};
+#[cfg(feature = "rectifier")]
 use log::{info, warn};
 
 /// Neural controller with fallback to rule-based controller.
 pub struct NeuralController {
-    /// Primary: distilled neural network controller
+    /// Primary: distilled neural network controller (from the loaded plugin)
     #[cfg(feature = "rectifier")]
-    rectifier: Option<isp_rectifier::OptimizedInference>,
+    rectifier: Option<Box<dyn RectifierInference>>,
 
     /// Fallback: rule-based controller
     fallback: FrameAnalyzer,
@@ -74,40 +80,47 @@ impl NeuralController {
     }
 
     /// Load model from bytes (for testing or in-memory models).
+    ///
+    /// The bytes are handed to the plugin, which owns the ONNX runtime and any
+    /// temporary-file bridge the runtime needs.
     #[cfg(feature = "rectifier")]
     pub fn load_from_bytes(model_bytes: &[u8]) -> Result<Self, String> {
-        // Write to temp file and load
-        let temp_dir = std::env::temp_dir();
-        let temp_path = temp_dir.join("mock_rectifier.onnx");
-        std::fs::write(&temp_path, model_bytes)
-            .map_err(|e| format!("Failed to write temp model: {}", e))?;
-
-        let rectifier = isp_rectifier::OptimizedInference::new(&temp_path, true)
-            .map_err(|e| format!("Failed to load model: {}", e))?;
-
-        // Cleanup temp file
-        let _ = std::fs::remove_file(&temp_path);
-
-        Ok(Self {
-            rectifier: Some(rectifier),
-            fallback: FrameAnalyzer::new(),
-            last_params: None,
-        })
+        let mut rectifier = crate::rectifier_plugin::create()
+            .ok_or_else(|| "rectifier plugin not loaded".to_string())?;
+        // SAFETY: `model_bytes` is a live slice for the duration of the call.
+        if unsafe { rectifier.load_model_bytes(model_bytes.as_ptr(), model_bytes.len()) } {
+            Ok(Self {
+                rectifier: Some(rectifier),
+                fallback: FrameAnalyzer::new(),
+                last_params: None,
+            })
+        } else {
+            Err("Failed to load model bytes".to_string())
+        }
     }
 
     /// Create controller with ONNX model path.
     #[cfg(feature = "rectifier")]
     pub fn with_model(model_path: &str) -> Self {
-        let rectifier = match isp_rectifier::OptimizedInference::new(model_path, true) {
-            Ok(r) => {
-                info!("NeuralController: loaded model from {}", model_path);
-                Some(r)
+        let rectifier = match (
+            std::ffi::CString::new(model_path).ok(),
+            crate::rectifier_plugin::create(),
+        ) {
+            (Some(path), Some(mut rectifier)) => {
+                // SAFETY: `path` is a valid NUL-terminated C string.
+                if unsafe { rectifier.load_model(path.as_ptr()) } {
+                    info!("NeuralController: loaded model from {}", model_path);
+                    Some(rectifier)
+                } else {
+                    warn!(
+                        "NeuralController: failed to load model from {}, using fallback",
+                        model_path
+                    );
+                    None
+                }
             }
-            Err(e) => {
-                warn!(
-                    "NeuralController: failed to load model: {}, using fallback",
-                    e
-                );
+            _ => {
+                warn!("NeuralController: rectifier plugin not loaded, using fallback");
                 None
             }
         };
@@ -119,99 +132,37 @@ impl NeuralController {
         }
     }
 
-    /// Default pre-trained model candidates, in priority order (fastest first).
-    /// All variants share the same interface: hist[256] + meta[52] → wb/ccm/tone/zoom.
-    #[cfg(feature = "rectifier")]
-    const DEFAULT_MODEL_CANDIDATES: &[&str] = &[
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../isp-rectifier/models/fusedispcontroller_light_int8.onnx"
-        ),
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../isp-rectifier/models/fusedispcontroller_light.onnx"
-        ),
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../isp-rectifier/models/fusedispcontroller_light_fp16.onnx"
-        ),
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../isp-rectifier/fusedispcontroller_light_int8.onnx"
-        ),
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../isp-rectifier/fusedispcontroller_light.onnx"
-        ),
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../isp-rectifier/fusedispcontroller_light_fp16.onnx"
-        ),
-    ];
-
-    /// Embedded INT8 model bytes (compiled into the APK at build time).
-    /// This is the fallback used on Android where the `isp-rectifier/models/`
-    /// directory is not present on the device filesystem.
-    #[cfg(feature = "rectifier")]
-    const EMBEDDED_MODEL_INT8: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../isp-rectifier/models/fusedispcontroller_light_int8.onnx"
-    ));
-
-    /// Embedded FP32 model bytes (compiled into the APK at build time).
-    #[cfg(feature = "rectifier")]
-    const EMBEDDED_MODEL_FP32: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../isp-rectifier/models/fusedispcontroller_light.onnx"
-    ));
-
-    /// Create controller with the default pre-trained ONNX model.
+    /// Create controller with the plugin's default pre-trained ONNX model.
     ///
-    /// Tries each candidate path in order; the first one that loads successfully
-    /// is used. If none exist on disk (e.g. on Android where the
-    /// `isp-rectifier/models/` directory is not part of the APK), falls back to
-    /// the embedded model bytes compiled into the binary. If that also fails,
-    /// falls back to the rule-based controller.
+    /// The plugin owns the model candidates and the embedded fallback bytes; if
+    /// no plugin is loaded, or it has no model, the rule-based controller is
+    /// used.
     #[cfg(feature = "rectifier")]
     pub fn with_default_model() -> Self {
-        // 1. Try filesystem paths (dev/CI runs from repo root)
-        for &path in Self::DEFAULT_MODEL_CANDIDATES {
-            if std::path::Path::new(path).exists() {
-                let ctrl = Self::with_model(path);
-                if ctrl.has_model() {
-                    return ctrl;
-                }
+        match crate::rectifier_plugin::create() {
+            Some(rectifier) if rectifier.has_model() => Self {
+                rectifier: Some(rectifier),
+                fallback: FrameAnalyzer::new(),
+                last_params: None,
+            },
+            Some(_) => {
+                warn!("NeuralController: rectifier plugin has no model, using fallback");
+                Self::new()
+            }
+            None => {
+                warn!("NeuralController: rectifier plugin not loaded, using fallback");
+                Self::new()
             }
         }
-
-        // 2. Try embedded model bytes (APK / installed builds)
-        for embedded in [Self::EMBEDDED_MODEL_INT8, Self::EMBEDDED_MODEL_FP32] {
-            if !embedded.is_empty() {
-                match Self::load_from_bytes(embedded) {
-                    Ok(ctrl) => {
-                        info!(
-                            "NeuralController: loaded embedded model ({} bytes)",
-                            embedded.len()
-                        );
-                        return ctrl;
-                    }
-                    Err(e) => {
-                        warn!("NeuralController: failed to load embedded model: {}", e);
-                    }
-                }
-            }
-        }
-
-        // None of the models exist/load; fall back to rule-based.
-        warn!("NeuralController: no pre-trained ONNX model found, using fallback");
-        Self::new()
     }
 
     /// Check if neural model is available.
     pub fn has_model(&self) -> bool {
         #[cfg(feature = "rectifier")]
         {
-            self.rectifier.is_some()
+            self.rectifier
+                .as_ref()
+                .is_some_and(|rectifier| rectifier.has_model())
         }
         #[cfg(not(feature = "rectifier"))]
         {
@@ -240,19 +191,22 @@ impl NeuralController {
 
         if let Some(ref mut rectifier) = self.rectifier {
             match metadata {
-                Ok(meta) => match rectifier.optimize(&meta) {
-                    Ok(optimized) => {
-                        info!("NeuralController: neural model succeeded");
-                        self.params_from_optimized(frame, &optimized)
+                Ok(meta) => {
+                    let mut optimized = RectifierParams::default();
+                    match rectifier.optimize(&meta, &mut optimized) {
+                        0 => {
+                            info!("NeuralController: neural model succeeded");
+                            self.params_from_optimized(frame, &optimized)
+                        }
+                        status => {
+                            warn!(
+                                "NeuralController: model inference failed ({}), using fallback",
+                                status
+                            );
+                            self.fallback.analyze_and_update(frame).clone()
+                        }
                     }
-                    Err(e) => {
-                        warn!(
-                            "NeuralController: model inference failed: {}, using fallback",
-                            e
-                        );
-                        self.fallback.analyze_and_update(frame).clone()
-                    }
-                },
+                }
                 Err(e) => {
                     warn!(
                         "NeuralController: metadata extraction failed: {}, using fallback",
@@ -272,7 +226,7 @@ impl NeuralController {
     }
 
     #[cfg(feature = "rectifier")]
-    fn extract_metadata(&self, frame: &IspFrame) -> IspResult<isp_rectifier::FrameMetadata> {
+    fn extract_metadata(&self, frame: &IspFrame) -> IspResult<RectifierMetadata> {
         let histogram = self.compute_histogram(frame)?;
 
         // Compute basic statistics from histogram
@@ -338,23 +292,22 @@ impl NeuralController {
             0.1
         };
 
-        Ok(isp_rectifier::FrameMetadata {
-            histogram,
+        let mut bins = [0u32; HISTOGRAM_BINS];
+        for (bin, count) in bins.iter_mut().zip(histogram.iter()) {
+            *bin = *count;
+        }
+
+        Ok(RectifierMetadata {
+            histogram: bins,
             cct,
             wb_gains: [1.0, 1.0, 1.0],
-            ae: isp_rectifier::AutoExposure {
-                exposure_time: 0.033,
-                iso_gain: 1.0,
-                target_brightness: 0.5,
-            },
-            af: isp_rectifier::AutoFocus {
-                position: 0.5,
-                sharpness: 0.5,
-            },
-            awb: isp_rectifier::AutoWhiteBalance {
-                gains: [1.0, 1.0, 1.0],
-                confidence: 0.5,
-            },
+            exposure_time: 0.033,
+            iso_gain: 1.0,
+            target_brightness: 0.5,
+            af_position: 0.5,
+            af_sharpness: 0.5,
+            awb_gains: [1.0, 1.0, 1.0],
+            awb_confidence: 0.5,
             brightness,
             contrast,
             noise_level,
@@ -395,7 +348,7 @@ impl NeuralController {
     fn params_from_optimized(
         &mut self,
         frame: &IspFrame,
-        optimized: &isp_rectifier::ISPOptimizedParams,
+        optimized: &RectifierParams,
     ) -> IspParams {
         // Neural model predicts WB gains, CCM matrix, tone curve LUT, and zoom.
         // Ask the rule-based controller to compute the remaining fields
@@ -412,27 +365,12 @@ impl NeuralController {
         // Neural model outputs override the rule-based defaults:
         // the WB passes the shared gatekeeper (reference G=1, register
         // range, CCT-capped B) just like the ONNX override path.
-        let guarded_wb = crate::controller::guard_awb_gains(
-            &[
-                optimized.wb_r_gain,
-                optimized.wb_g_gain,
-                optimized.wb_b_gain,
-            ],
-            5500,
-        );
+        let guarded_wb = crate::controller::guard_awb_gains(&optimized.wb_gains, 5500);
         params.wb.r = guarded_wb[0];
         params.wb.g = guarded_wb[1];
         params.wb.b = guarded_wb[2];
 
-        params.ccm.matrix = {
-            let mut m = [0.0f32; 9];
-            for i in 0..3 {
-                for j in 0..3 {
-                    m[i * 3 + j] = optimized.ccm[i][j];
-                }
-            }
-            m
-        };
+        params.ccm.matrix = optimized.ccm;
         // Last gatekeeper: the neural CCM passes sanitize_ccm (the same
         // goalkeeper the rule-based path uses) before these params are
         // summarized and fed to the engine.
@@ -443,7 +381,7 @@ impl NeuralController {
         params.tone.gamma = 1.0;
         params.tone.black_crush = 0.0;
         params.tone.white_clip = 1.0;
-        params.tone.curve_lut = optimized.tone_curve_lut.clone();
+        params.tone.curve_lut = optimized.tone_curve_lut.to_vec();
 
         params.zoom = optimized.zoom_factor;
 
@@ -551,6 +489,7 @@ mod tests {
 
     #[test]
     fn test_neural_controller_mock_model() {
+        crate::rectifier_plugin::test_support::register_mock();
         // Test that mock model can be generated
         let model_bytes = crate::rectifier_model::generate_rectifier_model();
         assert!(!model_bytes.is_empty());
@@ -570,6 +509,7 @@ mod tests {
 
     #[test]
     fn test_mock_model_load_from_bytes() {
+        crate::rectifier_plugin::test_support::register_mock();
         let model_bytes = crate::rectifier_model::generate_rectifier_model();
 
         let result = NeuralController::load_from_bytes(&model_bytes);
