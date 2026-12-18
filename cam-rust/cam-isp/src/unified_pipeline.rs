@@ -194,6 +194,13 @@ pub struct UnifiedPipeline {
     /// previous frame's readback (one frame of lag, as the engines document:
     /// frame N reports frame N-1's measurements). This closes the loop
     /// image engine (metadata → stats) → neural engine (stats → metadata).
+    ///
+    /// Write policy: the main paths overwrite this with the post-processed
+    /// frame's aux every frame (a frame whose engine skipped stats clears
+    /// it to `None`/`stats_measured == false` rather than freezing the
+    /// stale value); the tiled path stores the latest per-tile engine aux
+    /// only when a tile reports one, so a tile without stats keeps the
+    /// previous tile's value.
     last_aux: Option<IspAuxOutput>,
 }
 
@@ -696,7 +703,10 @@ impl UnifiedPipeline {
                 let mut tile_output = self.engine.process(&params)?;
 
                 // Keep the latest measured statistics for the next
-                // controller call (one frame of lag, as documented).
+                // controller call (one frame of lag, as documented). The
+                // tiled write policy (see `last_aux`): a tile without
+                // stats leaves the previous tile's aux in place, unlike
+                // the main path which overwrites every frame.
                 if tile_output.aux.is_some() {
                     self.last_aux = tile_output.aux.clone();
                 }
