@@ -37,7 +37,7 @@ pub fn register_factory(name: &'static str, priority: i32, factory: RectifierFac
         factory,
     });
     // Highest priority first; stable for equal priorities (registration order).
-    entries.sort_by(|a, b| b.priority.cmp(&a.priority));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.priority));
 }
 
 /// Whether a plugin registered a factory.
@@ -155,8 +155,17 @@ pub(crate) mod test_support {
             true
         }
 
-        unsafe fn load_model(&mut self, _path: *const c_char) -> bool {
-            true
+        unsafe fn load_model(&mut self, path: *const c_char) -> bool {
+            if path.is_null() {
+                return false;
+            }
+            let Ok(path) = (unsafe { CStr::from_ptr(path) }).to_str() else {
+                return false;
+            };
+            // A real plugin fails on a missing model; the mock must too, or
+            // `test_controller_load_model` (nonexistent path) becomes
+            // order-dependent on this mock being registered.
+            std::path::Path::new(path).exists()
         }
 
         unsafe fn load_model_bytes(&mut self, _bytes: *const u8, _len: usize) -> bool {
