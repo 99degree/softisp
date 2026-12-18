@@ -52,10 +52,10 @@ pub fn normalize_histogram_counts(bins: &mut [f32]) {
 /// Sum-preserving: each fine bin receives `coarse[i * n / 256] * n / 256`,
 /// so the 16-bin stats-grid readback expands exactly like the formula Burn
 /// used inline (`coarse[index / 16] / 16.0` — both are the exact f32
-/// `x / 16.0`), a 256-bin input passes through unchanged, and an empty
-/// input yields 256 zero bins ("not measured", which
-/// [`normalize_histogram_counts`] then leaves untouched). Non-finite or
-/// negative coarse values contribute zero, mirroring the clamping in
+/// `x / 16.0`), a 256-bin input passes through bin-for-bin (finite bins
+/// unchanged), and an empty input yields 256 zero bins ("not measured",
+/// which [`normalize_histogram_counts`] then leaves untouched). Non-finite
+/// or negative coarse values contribute zero, mirroring the clamping in
 /// [`normalize_histogram_counts`].
 ///
 /// This is the other half of the histogram contract shared by every
@@ -66,7 +66,9 @@ pub fn expand_histogram_to_256(bins: &[f32]) -> Vec<f32> {
     const FINE_BINS: usize = 256;
     let coarse_len = bins.len();
     if coarse_len == FINE_BINS {
-        return bins.to_vec();
+        // Passthrough, but the corrupt-value contract still applies:
+        // non-finite/negative bins contribute zero.
+        return bins.iter().map(|&value| finite_bin(value)).collect();
     }
     if coarse_len == 0 {
         return vec![0.0; FINE_BINS];
@@ -75,13 +77,20 @@ pub fn expand_histogram_to_256(bins: &[f32]) -> Vec<f32> {
     let mut fine = vec![0.0f32; FINE_BINS];
     for (index, value) in fine.iter_mut().enumerate() {
         let coarse = bins[index * coarse_len / FINE_BINS];
-        *value = if coarse.is_finite() && coarse > 0.0 {
-            coarse * scale
-        } else {
-            0.0
-        };
+        *value = finite_bin(coarse) * scale;
     }
     fine
+}
+
+/// A histogram bin contributes its value only when finite and positive;
+/// non-finite or negative values contribute zero (the contract of
+/// [`expand_histogram_to_256`], mirrored by [`normalize_histogram_counts`]).
+fn finite_bin(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -175,6 +184,24 @@ mod tests {
         let mut bins = vec![0.0f32; 256];
         bins[42] = 0.5;
         assert_eq!(expand_histogram_to_256(&bins), bins);
+    }
+
+    #[test]
+    fn expand_passthrough_sanitizes_corrupt_256_bins() {
+        // The 256-bin branch honors the same contract as the coarse
+        // path: non-finite/negative bins contribute zero, finite bins
+        // pass through unchanged.
+        let mut bins = vec![0.0f32; 256];
+        bins[0] = f32::NAN;
+        bins[1] = -4.0;
+        bins[2] = f32::INFINITY;
+        bins[100] = 0.25;
+        let fine = expand_histogram_to_256(&bins);
+        assert_eq!(fine[0], 0.0);
+        assert_eq!(fine[1], 0.0);
+        assert_eq!(fine[2], 0.0);
+        assert_eq!(fine[100], 0.25);
+        assert!(fine.iter().all(|&value| value.is_finite() && value >= 0.0));
     }
 
     #[test]
