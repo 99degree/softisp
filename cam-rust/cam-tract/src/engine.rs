@@ -202,6 +202,15 @@ struct Input {
     param: Option<Param>,
 }
 
+/// One stats tensor the plan exposes, and its output index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatsKind {
+    ChannelMeans,
+    Zone,
+    Tone,
+    Histogram,
+}
+
 /// Everything `process()` needs, set up by `build()`.
 struct Runtime {
     plan: Plan,
@@ -210,6 +219,8 @@ struct Runtime {
     frame_datum: DatumType,
     /// Index of the display tensor in the plan's outputs.
     output: usize,
+    /// The stats tensors the plan exposes, by kind.
+    stats: Vec<(StatsKind, usize)>,
     /// Whether the plan runs on the wgpu device or the CPU.
     // Diagnostic state: the backend-selection tests read it; production
     // logs the local value at plan time.
@@ -225,6 +236,9 @@ pub struct TractEngine {
     shared: Option<Arc<Mutex<IspController>>>,
     runtime: Mutex<Option<Runtime>>,
     normalizes_at_input: bool,
+    /// Whether this instance feeds the controller from its stats outputs.
+    /// The second engine of a ping-pong pair runs with this off.
+    stats_enabled: bool,
 }
 
 impl Default for TractEngine {
@@ -240,6 +254,7 @@ impl TractEngine {
             shared: None,
             runtime: Mutex::new(None),
             normalizes_at_input: true,
+            stats_enabled: true,
         }
     }
 
@@ -335,17 +350,39 @@ impl TractEngine {
             &p.bayer_pattern.to_le_bytes(),
         );
 
+        // The controller's 3A state fills whatever the caller did not set.
+        // It is updated from this engine's stats outputs (`feed_stats`), so
+        // AWB, CCM and tone converge on the tract leg like on Burn/MNN. The
+        // frame count gates tone: before the first stats frame the controller
+        // holds constructor defaults, and the caller's tone is the better one.
+        let (ctrl_awb, ctrl_ccm, ctrl_tone, ctrl_frames) = self
+            .controller()
+            .lock()
+            .map(|c| {
+                (
+                    c.get_awb_gains(),
+                    c.get_ccm(),
+                    c.get_tone_params(),
+                    c.frame_count,
+                )
+            })
+            .unwrap_or((
+                [1.0; 3],
+                [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                Default::default(),
+                0,
+            ));
+
         // WB/CCM folding. The gains default to identity when the frame does
         // not carry them (MNN's `unwrap_or([1.0; 4])`), and both alias sets
         // are written unconditionally — `infer` only binds the names the plan
         // actually declares, so the extras are dropped harmlessly.
         let demo = folding::demo_table(p.bayer_pattern);
-        let wb_gains: [f32; 4] = p.bayer_gains.unwrap_or([1.0; 4]);
-        let ccm_base: [f32; 9] = p.ccm_matrix.unwrap_or([
-            1.0, 0.0, 0.0, //
-            0.0, 1.0, 0.0, //
-            0.0, 0.0, 1.0,
-        ]);
+        let awb = p.awb_gains.unwrap_or(ctrl_awb);
+        let wb_gains: [f32; 4] = p
+            .bayer_gains
+            .unwrap_or_else(|| cam_isp::bayer_planes::gains_by_plane(&awb, p.bayer_pattern));
+        let ccm_base: [f32; 9] = p.ccm_matrix.unwrap_or(ctrl_ccm);
         put(&mut values, names::BAYER_WB_GAINS_ALIASES, &f32s(&wb_gains));
         if fused_ccm_sink {
             let (fused, bias) = folding::fused_demosaic_ccm(
@@ -398,7 +435,11 @@ impl TractEngine {
         // tract normalizes at the head, so the clip upper bound is always
         // 1.0. MNN keeps its own exposure split and `input_scale` clip rule
         // at its call site: kept divergences, documented in `folding.rs`.
-        let tone = &p.tone_params;
+        let tone = if ctrl_frames > 0 {
+            &ctrl_tone
+        } else {
+            &p.tone_params
+        };
         let scalars =
             folding::tone_scalar_set(tone.gamma, tone.contrast, tone.brightness, exposure_gain);
         put(
@@ -507,6 +548,103 @@ impl TractEngine {
             .map_err(|e| IspError::Onnx(format!("tract run: {e:?}")))?;
         Ok((outputs, runtime.output))
     }
+
+    /// Decode the plan's stats outputs into
+    /// [`cam_isp::control::stats_feed::StatsFeed`] and apply them to the
+    /// shared controller.
+    fn feed_stats(&self, outputs: &[TValue], bayer_pattern: i32) {
+        use cam_isp::control::stats_feed::StatsFeed;
+
+        let stats = {
+            let Ok(runtime) = self.runtime.lock() else {
+                return;
+            };
+            match runtime.as_ref() {
+                Some(runtime) if !runtime.stats.is_empty() => runtime.stats.clone(),
+                _ => return,
+            }
+        };
+
+        let mut channel_means = None;
+        let mut zone_dims = None;
+        let mut zone_stats: Option<Vec<f32>> = None;
+        let mut tone_stats = None;
+        let mut histogram: Option<Vec<f32>> = None;
+        for (kind, ix) in stats {
+            let Some(value) = outputs.get(ix) else {
+                continue;
+            };
+            let tensor: &Tensor = value;
+            let Ok(values) = tensor.view().as_slice::<f32>() else {
+                continue;
+            };
+            match kind {
+                StatsKind::ChannelMeans => match values {
+                    [r, gr, gb, b, ..] => {
+                        channel_means = Some(cam_isp::bayer_planes::planes_to_rgb(
+                            &[*r, *gr, *gb, *b],
+                            bayer_pattern,
+                        ));
+                    }
+                    [r, g, b] => channel_means = Some([*r, *g, *b]),
+                    _ => {}
+                },
+                StatsKind::Zone => {
+                    let shape = tensor.shape();
+                    if shape.len() != 4 || !(3..=4).contains(&shape[1]) {
+                        continue;
+                    }
+                    let (channels, rows, cols) = (shape[1], shape[2], shape[3]);
+                    let zones = rows * cols;
+                    if values.len() < channels * zones {
+                        continue;
+                    }
+                    let mut rgb = Vec::with_capacity(zones * 3);
+                    for zone in 0..zones {
+                        if channels == 4 {
+                            let planes = [
+                                values[zone],
+                                values[zone + zones],
+                                values[zone + 2 * zones],
+                                values[zone + 3 * zones],
+                            ];
+                            rgb.extend_from_slice(&cam_isp::bayer_planes::planes_to_rgb(
+                                &planes,
+                                bayer_pattern,
+                            ));
+                        } else {
+                            rgb.push(values[zone]);
+                            rgb.push(values[zone + zones]);
+                            rgb.push(values[zone + 2 * zones]);
+                        }
+                    }
+                    zone_dims = Some((rows, cols));
+                    zone_stats = Some(rgb);
+                }
+                StatsKind::Tone => {
+                    if values.len() >= 3 {
+                        tone_stats = Some([values[0], values[1], values[2]]);
+                    }
+                }
+                StatsKind::Histogram => {
+                    let mut bins = values.to_vec();
+                    cam_isp::stats::normalize_histogram_counts(&mut bins);
+                    histogram = Some(bins);
+                }
+            }
+        }
+
+        let feed = StatsFeed {
+            zone_dims,
+            channel_means,
+            tone_stats,
+            histogram: histogram.as_deref(),
+            zone_stats: zone_stats.as_deref(),
+        };
+        if let Ok(mut controller) = self.controller().lock() {
+            controller.feed_stats(&feed);
+        }
+    }
 }
 
 impl IspEngine for TractEngine {
@@ -540,6 +678,10 @@ impl IspEngine for TractEngine {
 
     fn set_normalizes_at_input(&mut self, normalize: bool) {
         self.normalizes_at_input = normalize;
+    }
+
+    fn set_stats_enabled(&mut self, enabled: bool) {
+        self.stats_enabled = enabled;
     }
 
     fn build(
@@ -760,22 +902,33 @@ impl IspEngine for TractEngine {
 
         // Every block registers its output, so the plan's output order is
         // not the chain order: find the display tensor by its ONNX label.
+        let labelled_output = |name: &str| {
+            plan.model().outputs.iter().position(|outlet| {
+                plan.model()
+                    .outlet_labels
+                    .get(outlet)
+                    .is_some_and(|label| label == name)
+            })
+        };
         let output = display_name
             .as_ref()
-            .and_then(|name| {
-                plan.model().outputs.iter().position(|outlet| {
-                    plan.model()
-                        .outlet_labels
-                        .get(outlet)
-                        .is_some_and(|label| label == name)
-                })
-            })
+            .and_then(|name| labelled_output(name))
             .unwrap_or(0);
+        let stats: Vec<(StatsKind, usize)> = [
+            ("ChannelMeansBlock/frame", StatsKind::ChannelMeans),
+            ("ZoneStatsBlock/frame", StatsKind::Zone),
+            ("ToneStatsBlock/frame", StatsKind::Tone),
+            ("CoarseHistogramBlock/frame", StatsKind::Histogram),
+        ]
+        .into_iter()
+        .filter_map(|(name, kind)| labelled_output(name).map(|ix| (kind, ix)))
+        .collect();
         log::info!(
-            "tract: plan ready on {backend:?} ({} inputs, {} outputs, display '{}' at {output})",
+            "tract: plan ready on {backend:?} ({} inputs, {} outputs, display '{}' at {output}, {} stats)",
             inputs.len(),
             plan.model().outputs.len(),
             display_name.as_deref().unwrap_or("?"),
+            stats.len(),
         );
         let mut runtime = self
             .runtime
@@ -787,6 +940,7 @@ impl IspEngine for TractEngine {
             layout,
             frame_datum,
             output,
+            stats,
             backend,
         });
         Ok(())
@@ -796,6 +950,13 @@ impl IspEngine for TractEngine {
         let start = std::time::Instant::now();
         let (outputs, display) = self.infer(p)?;
         let elapsed_ns = start.elapsed().as_nanos() as u64;
+
+        // Feed the 3A controller from this frame's stats outputs. The result
+        // is applied to the next frame's parameter bindings (the same
+        // one-frame pipelining Burn uses), never to this one.
+        if self.stats_enabled {
+            self.feed_stats(&outputs, p.bayer_pattern);
+        }
 
         let output = outputs
             .get(display)
@@ -1296,6 +1457,48 @@ mod tests {
             "the RAW16 frame saturated to white (mean {mean:.1} max {max})"
         );
         assert!(mean > 1.0, "the frame collapsed to black (mean {mean:.1})");
+    }
+
+    /// The stats branch feeds the shared controller: after one frame the 3A
+    /// state has consumed this engine's stats outputs. The tract leg used to
+    /// run blind, so AWB/CCM/tone never left their defaults.
+    #[test]
+    fn stats_outputs_update_the_controller() {
+        let _cpu = CpuPlanGuard::new();
+        let (width, height) = (320u32, 240u32);
+        let (head, blocks) = profile_blocks(PipelineProfile::LITE, width, height);
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        engine.build(head, blocks, None, 21).expect("plan");
+        assert!(
+            !engine
+                .runtime
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .stats
+                .is_empty(),
+            "the LITE plan exposes no stats outputs"
+        );
+        let buf: Vec<u8> = (0..width as usize * height as usize)
+            .map(|i| {
+                let (x, y) = (i % width as usize, i / width as usize);
+                (100 + (x * 7 + y * 3) % 300) as u16
+            })
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut params = ProcessParams::new(width, height, &buf);
+        params.sensor_max = 1023.0;
+        params.bayer_pattern = 2;
+        params.output_format = OutputFormat::PackedRgb;
+        engine.process(&params).expect("process");
+        let controller = engine.controller().lock().unwrap();
+        assert!(
+            controller.frame_count > 0,
+            "stats never reached the controller"
+        );
+        assert!(controller.zone_stats_enabled, "zone stats were not decoded");
     }
 
     fn f32_values(bytes: &[u8]) -> Vec<f32> {
@@ -1914,6 +2117,9 @@ mod tests {
         let (head, blocks) = profile_blocks(PipelineProfile::FUSED, width, height);
         let mut engine = TractEngine::new();
         engine.set_normalizes_at_input(true);
+        // Keep the two frames' parameter bindings identical so the byte
+        // difference is attributable to the LSC strength alone.
+        engine.set_stats_enabled(false);
         engine.build(head, blocks, None, 21).expect("plan");
 
         let buf = lsc_diff_frame(width as usize, height as usize);
@@ -2067,6 +2273,10 @@ mod tests {
         let (head, blocks) = profile_blocks(PipelineProfile::LITE, width, height);
         let mut engine = TractEngine::new();
         engine.set_normalizes_at_input(true);
+        // The golden anchors the plan's math, not the 3A loop: with stats
+        // feedback on, the second frame legitimately differs from the first
+        // because the controller has moved.
+        engine.set_stats_enabled(false);
         engine.build(head, blocks, None, 21).expect("plan");
         let backend = engine.runtime.lock().unwrap().as_ref().map(|r| r.backend);
         assert_eq!(

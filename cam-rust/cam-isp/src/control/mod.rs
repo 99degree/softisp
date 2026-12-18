@@ -10,5 +10,6 @@ pub mod isp;
 pub mod neural;
 pub mod scene;
 pub mod smoothing;
+pub mod stats_feed;
 pub mod tone;
 pub mod zone;
