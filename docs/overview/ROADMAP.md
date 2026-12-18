@@ -1829,6 +1829,13 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   the engines; `cam-isp` drops its `isp-rectifier` dependency and drives the
   controller through the plugin ABI with a rule-based fallback.
 - **Design / verification**: `docs/architecture/RECTIFIER_PLUGIN_DESIGN.md`.
+- **Unification into the engine plugin API (design, 2026-12-18)**: the
+  rectifier becomes one more `IspEngine` plugin - one ABI, one registry, one
+  loader - so `ControllerApi` picks it with
+  `select_engine_by_name("rectifier")` like any burn/tract engine. Phase 0
+  (design) is done; phases 1-5 (stats on `ProcessParams`, engine registration,
+  controller adapter, rectifier-ABI removal, frame-capable input) are
+  pending. Design: [`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md`](../architecture/RECTIFIER_ENGINE_UNIFICATION.md).
 
 ### P4 — Multi-Frontend IPA Plugin Architecture ✅ (implemented 2026-11-25)
 
