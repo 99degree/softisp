@@ -26,6 +26,7 @@
 #include "raw16_bgra_image_spv.inc"
 #include "raw16_bgra_spv.inc"
 #include "raw16_bgra_strided_spv.inc"
+#include "stats_spv.inc"
 
 struct NativeHandleLite {
     int version;
@@ -60,6 +61,24 @@ struct DvIspParams {
 };
 
 static_assert(sizeof(DvIspParams) == 128, "DvIspParams must stay at 128 bytes");
+
+// Statistics readback shared with cam-isp/src/direct_vulkan_sys.rs. The shader
+// writes per-workgroup plane sums; this is the folded result the host reads.
+struct DvStats {
+    uint32_t histogram[16];
+    uint32_t plane_sum[4];
+    uint32_t pixels;
+};
+
+static_assert(sizeof(DvStats) == 84, "DvStats layout must match the Rust DvStats");
+
+// Statistics buffer layout written by stats.comp: 16 histogram bins, one sum
+// per CFA plane for each of DV_STATS_SLOTS workgroup slots, then the sample
+// count.
+constexpr uint32_t DV_STATS_HIST_BINS = 16u;
+constexpr uint32_t DV_STATS_SLOTS = 4096u;
+constexpr uint32_t DV_STATS_WORDS = DV_STATS_HIST_BINS + 4u * DV_STATS_SLOTS + 1u;
+constexpr VkDeviceSize DV_STATS_BYTES = DV_STATS_WORDS * sizeof(uint32_t);
 
 // `flags` bits, mirrored by DirectVulkanFlags in direct_vulkan_sys.rs.
 constexpr uint32_t DV_FLAG_ISP = 1u;      // run the fused ISP instead of the grey preview
@@ -194,9 +213,21 @@ struct Context {
     VkPipelineLayout image_pipeline_layout = VK_NULL_HANDLE;
     VkPipeline image_pipeline = VK_NULL_HANDLE;
 
+    // Statistics pass: reads the same camera input buffer and accumulates into
+    // a host-visible buffer that is folded after the fence wait.
+    VkDescriptorPool stats_descriptor_pool = VK_NULL_HANDLE;
+    VkDescriptorSet stats_descriptor_set = VK_NULL_HANDLE;
+    VkDescriptorSetLayout stats_descriptor_layout = VK_NULL_HANDLE;
+    VkPipelineLayout stats_pipeline_layout = VK_NULL_HANDLE;
+    VkPipeline stats_pipeline = VK_NULL_HANDLE;
+    VkBuffer stats_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory stats_memory = VK_NULL_HANDLE;
+    void* stats_map = nullptr;
+
     VkBuffer bound_input = VK_NULL_HANDLE;
     VkBuffer bound_output = VK_NULL_HANDLE;
     VkBuffer bound_image_input = VK_NULL_HANDLE;
+    VkBuffer bound_stats_input = VK_NULL_HANDLE;
     VkImage bound_image = VK_NULL_HANDLE;
     std::vector<AhbCacheEntry> ahb_cache;
     std::vector<FdCacheEntry> fd_cache;
@@ -658,8 +689,77 @@ Image* get_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height) {
     return &ctx->image_cache.back().image;
 }
 
+// Record the statistics dispatch after the ISP dispatch. The host-side clear is
+// safe because every submit waits on its fence before returning.
+void record_stats_dispatch(Context* ctx, const Buffer& input, const DvIspParams& p) {
+    if (ctx->stats_map == nullptr || ctx->stats_pipeline == VK_NULL_HANDLE) {
+        return;
+    }
+    memset(ctx->stats_map, 0, (size_t)DV_STATS_BYTES);
+
+    VkDescriptorBufferInfo in_info{};
+    in_info.buffer = input.buffer;
+    in_info.range = input.logical_size;
+    VkDescriptorBufferInfo stats_info{};
+    stats_info.buffer = ctx->stats_buffer;
+    stats_info.range = DV_STATS_BYTES;
+
+    VkWriteDescriptorSet writes[2]{};
+    uint32_t write_count = 0;
+    if (ctx->bound_stats_input != input.buffer) {
+        writes[write_count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[write_count].dstSet = ctx->stats_descriptor_set;
+        writes[write_count].dstBinding = 0;
+        writes[write_count].descriptorCount = 1;
+        writes[write_count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[write_count].pBufferInfo = &in_info;
+        ++write_count;
+        ctx->bound_stats_input = input.buffer;
+    }
+    writes[write_count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[write_count].dstSet = ctx->stats_descriptor_set;
+    writes[write_count].dstBinding = 1;
+    writes[write_count].descriptorCount = 1;
+    writes[write_count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[write_count].pBufferInfo = &stats_info;
+    ++write_count;
+    vkUpdateDescriptorSets(ctx->device, write_count, writes, 0, nullptr);
+
+    vkCmdBindPipeline(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->stats_pipeline);
+    vkCmdPushConstants(ctx->command_buffer, ctx->stats_pipeline_layout,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
+    vkCmdBindDescriptorSets(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            ctx->stats_pipeline_layout, 0, 1, &ctx->stats_descriptor_set, 0,
+                            nullptr);
+    uint32_t work_items = p.in_width * p.in_height;
+    vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
+}
+
+// Fold the shader's per-workgroup plane sums and copy the result to the caller.
+void read_stats(Context* ctx, DvStats* out) {
+    if (out == nullptr || ctx->stats_map == nullptr) {
+        return;
+    }
+    const uint32_t* words = static_cast<const uint32_t*>(ctx->stats_map);
+    DvStats result{};
+    for (uint32_t i = 0; i < DV_STATS_HIST_BINS; ++i) {
+        result.histogram[i] = words[i];
+    }
+    uint64_t sums[4] = {0, 0, 0, 0};
+    for (uint32_t slot = 0; slot < DV_STATS_SLOTS; ++slot) {
+        for (uint32_t plane = 0; plane < 4; ++plane) {
+            sums[plane] += words[DV_STATS_HIST_BINS + slot * 4u + plane];
+        }
+    }
+    for (uint32_t plane = 0; plane < 4; ++plane) {
+        result.plane_sum[plane] = (uint32_t)std::min<uint64_t>(sums[plane], UINT32_MAX);
+    }
+    result.pixels = words[DV_STATS_HIST_BINS + 4u * DV_STATS_SLOTS];
+    *out = result;
+}
+
 bool submit_image(Context* ctx, const Buffer& input, const Image& output,
-                  const DvIspParams& p) {
+                  const DvIspParams& p, DvStats* stats_out) {
     VkWriteDescriptorSet writes[2]{};
     VkDescriptorBufferInfo in_info{};
     VkDescriptorImageInfo out_info{};
@@ -711,6 +811,9 @@ bool submit_image(Context* ctx, const Buffer& input, const Image& output,
                               ? p.out_width * p.out_height
                               : (p.in_width * p.in_height + 1u) / 2u;
     vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
+    if (stats_out != nullptr) {
+        record_stats_dispatch(ctx, input, p);
+    }
     DV_CHECK(vkEndCommandBuffer(ctx->command_buffer), "vkEndCommandBuffer(image)");
 
     VkSubmitInfo submit_info{};
@@ -720,11 +823,12 @@ bool submit_image(Context* ctx, const Buffer& input, const Image& output,
     DV_CHECK(vkQueueSubmit(ctx->queue, 1, &submit_info, ctx->fence), "vkQueueSubmit(image)");
     DV_CHECK(vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX),
              "vkWaitForFences(image)");
+    read_stats(ctx, stats_out);
     return true;
 }
 
 bool submit_strided_image(Context* ctx, const Buffer& input, const Image& output,
-                          const DvIspParams& p) {
+                          const DvIspParams& p, DvStats* stats_out) {
     VkWriteDescriptorSet writes[2]{};
     VkDescriptorBufferInfo in_info{};
     VkDescriptorImageInfo out_info{};
@@ -777,6 +881,9 @@ bool submit_strided_image(Context* ctx, const Buffer& input, const Image& output
                               ? p.out_width * p.out_height
                               : p.in_width * p.in_height;
     vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
+    if (stats_out != nullptr) {
+        record_stats_dispatch(ctx, input, p);
+    }
     DV_CHECK(vkEndCommandBuffer(ctx->command_buffer), "vkEndCommandBuffer(strided image)");
 
     VkSubmitInfo submit_info{};
@@ -787,10 +894,12 @@ bool submit_strided_image(Context* ctx, const Buffer& input, const Image& output
              "vkQueueSubmit(strided image)");
     DV_CHECK(vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX),
              "vkWaitForFences(strided image)");
+    read_stats(ctx, stats_out);
     return true;
 }
 
-bool submit(Context* ctx, const Buffer& input, const Buffer& output, const DvIspParams& p) {
+bool submit(Context* ctx, const Buffer& input, const Buffer& output, const DvIspParams& p,
+            DvStats* stats_out) {
     VkWriteDescriptorSet writes[2]{};
     uint32_t write_count = 0;
     VkDescriptorBufferInfo in_info{};
@@ -841,6 +950,9 @@ bool submit(Context* ctx, const Buffer& input, const Buffer& output, const DvIsp
                               ? p.out_width * p.out_height
                               : (p.in_width * p.in_height + 1u) / 2u;
     vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
+    if (stats_out != nullptr) {
+        record_stats_dispatch(ctx, input, p);
+    }
     DV_CHECK(vkEndCommandBuffer(ctx->command_buffer), "vkEndCommandBuffer");
 
     VkSubmitInfo submit_info{};
@@ -850,6 +962,7 @@ bool submit(Context* ctx, const Buffer& input, const Buffer& output, const DvIsp
     DV_CHECK(vkQueueSubmit(ctx->queue, 1, &submit_info, ctx->fence), "vkQueueSubmit");
     DV_CHECK(vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX),
              "vkWaitForFences");
+    read_stats(ctx, stats_out);
     return true;
 }
 
@@ -1070,6 +1183,130 @@ bool create_strided_image_pipeline(Context* ctx) {
     return true;
 }
 
+bool create_stats_pipeline(Context* ctx) {
+    VkShaderModuleCreateInfo shader_info{};
+    shader_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    shader_info.codeSize = STATS_SPV_LEN;
+    shader_info.pCode = reinterpret_cast<const uint32_t*>(STATS_SPV);
+    VkShaderModule shader = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(ctx->device, &shader_info, nullptr, &shader) != VK_SUCCESS) {
+        return fail("vkCreateShaderModule(stats) failed");
+    }
+
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo layout_info{};
+    layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layout_info.bindingCount = 2;
+    layout_info.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(ctx->device, &layout_info, nullptr,
+                                    &ctx->stats_descriptor_layout) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreateDescriptorSetLayout(stats) failed");
+    }
+
+    VkDescriptorPoolSize pool_size{};
+    pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    pool_size.descriptorCount = 2;
+    VkDescriptorPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.maxSets = 1;
+    pool_info.poolSizeCount = 1;
+    pool_info.pPoolSizes = &pool_size;
+    if (vkCreateDescriptorPool(ctx->device, &pool_info, nullptr,
+                               &ctx->stats_descriptor_pool) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreateDescriptorPool(stats) failed");
+    }
+    VkDescriptorSetAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    alloc_info.descriptorPool = ctx->stats_descriptor_pool;
+    alloc_info.descriptorSetCount = 1;
+    alloc_info.pSetLayouts = &ctx->stats_descriptor_layout;
+    if (vkAllocateDescriptorSets(ctx->device, &alloc_info, &ctx->stats_descriptor_set) !=
+        VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkAllocateDescriptorSets(stats) failed");
+    }
+
+    VkPushConstantRange range{};
+    range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    range.offset = 0;
+    range.size = sizeof(DvIspParams);
+    VkPipelineLayoutCreateInfo pipeline_layout_info{};
+    pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipeline_layout_info.setLayoutCount = 1;
+    pipeline_layout_info.pSetLayouts = &ctx->stats_descriptor_layout;
+    pipeline_layout_info.pushConstantRangeCount = 1;
+    pipeline_layout_info.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(ctx->device, &pipeline_layout_info, nullptr,
+                               &ctx->stats_pipeline_layout) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreatePipelineLayout(stats) failed");
+    }
+
+    VkPipelineShaderStageCreateInfo stage{};
+    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    stage.module = shader;
+    stage.pName = "main";
+    VkComputePipelineCreateInfo pipeline_info{};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pipeline_info.stage = stage;
+    pipeline_info.layout = ctx->stats_pipeline_layout;
+    if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+                                 &ctx->stats_pipeline) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreateComputePipelines(stats) failed");
+    }
+    vkDestroyShaderModule(ctx->device, shader, nullptr);
+    return true;
+}
+
+bool create_stats_buffer(Context* ctx) {
+    VkBufferCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size = DV_STATS_BYTES;
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    DV_CHECK(vkCreateBuffer(ctx->device, &info, nullptr, &ctx->stats_buffer),
+             "vkCreateBuffer(stats)");
+
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(ctx->device, ctx->stats_buffer, &req);
+    VkPhysicalDeviceMemoryProperties mem_props{};
+    vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mem_props);
+    const VkMemoryPropertyFlags want =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t chosen = UINT32_MAX;
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+        if ((req.memoryTypeBits & (1u << i)) != 0 &&
+            (mem_props.memoryTypes[i].propertyFlags & want) == want) {
+            chosen = i;
+            break;
+        }
+    }
+    if (chosen == UINT32_MAX) {
+        return fail("no host-visible coherent memory type for statistics");
+    }
+    VkMemoryAllocateInfo alloc{};
+    alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = chosen;
+    DV_CHECK(vkAllocateMemory(ctx->device, &alloc, nullptr, &ctx->stats_memory),
+             "vkAllocateMemory(stats)");
+    DV_CHECK(vkBindBufferMemory(ctx->device, ctx->stats_buffer, ctx->stats_memory, 0),
+             "vkBindBufferMemory(stats)");
+    DV_CHECK(vkMapMemory(ctx->device, ctx->stats_memory, 0, DV_STATS_BYTES, 0, &ctx->stats_map),
+             "vkMapMemory(stats)");
+    return true;
+}
+
 // ── Guarded AHB import probe ─────────────────────────────────────────────
 // `vkGetAndroidHardwareBufferPropertiesANDROID` segfaults inside some
 // drivers (Mesa/freedreno: `vk_common_GetAndroidHardwareBufferPropertiesANDROID`
@@ -1261,6 +1498,28 @@ void dv_context_destroy(void* handle) {
         if (ctx->descriptor_layout != VK_NULL_HANDLE) {
             vkDestroyDescriptorSetLayout(ctx->device, ctx->descriptor_layout, nullptr);
         }
+        if (ctx->stats_map != nullptr) {
+            vkUnmapMemory(ctx->device, ctx->stats_memory);
+            ctx->stats_map = nullptr;
+        }
+        if (ctx->stats_pipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(ctx->device, ctx->stats_pipeline, nullptr);
+        }
+        if (ctx->stats_pipeline_layout != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(ctx->device, ctx->stats_pipeline_layout, nullptr);
+        }
+        if (ctx->stats_descriptor_pool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(ctx->device, ctx->stats_descriptor_pool, nullptr);
+        }
+        if (ctx->stats_descriptor_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(ctx->device, ctx->stats_descriptor_layout, nullptr);
+        }
+        if (ctx->stats_buffer != VK_NULL_HANDLE) {
+            vkDestroyBuffer(ctx->device, ctx->stats_buffer, nullptr);
+        }
+        if (ctx->stats_memory != VK_NULL_HANDLE) {
+            vkFreeMemory(ctx->device, ctx->stats_memory, nullptr);
+        }
         if (ctx->command_pool != VK_NULL_HANDLE) {
             vkDestroyCommandPool(ctx->device, ctx->command_pool, nullptr);
         }
@@ -1421,7 +1680,8 @@ void* dv_context_create(void) {
         vkGetDeviceProcAddr(ctx->device, "vkBindImageMemory2KHR"));
 
     if (!create_pipeline(ctx) || !create_image_pipeline(ctx) ||
-        !create_strided_image_pipeline(ctx)) {
+        !create_strided_image_pipeline(ctx) || !create_stats_pipeline(ctx) ||
+        !create_stats_buffer(ctx)) {
         dv_context_destroy(ctx);
         return nullptr;
     }
@@ -1485,7 +1745,7 @@ int dv_run_ahb(void* handle, void* input_ahb, size_t input_len, void* output_ahb
         return -1;
     }
     DvIspParams p = preview_params(width, height, mode, width * 2u);
-    if (!submit(ctx, *input, *output, p)) {
+    if (!submit(ctx, *input, *output, p, nullptr)) {
         return -1;
     }
     return 0;
@@ -1494,7 +1754,7 @@ int dv_run_ahb(void* handle, void* input_ahb, size_t input_len, void* output_ahb
 // ISP variant of dv_run_ahb: `params` carries the fused-profile stage
 // parameters and the output geometry.
 int dv_run_ahb_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
-                   size_t output_len, const DvIspParams* params) {
+                   size_t output_len, const DvIspParams* params, DvStats* stats) {
     g_last_error.clear();
     auto* ctx = static_cast<Context*>(handle);
     if (!ctx || !ctx->device) {
@@ -1529,7 +1789,7 @@ int dv_run_ahb_isp(void* handle, void* input_ahb, size_t input_len, void* output
     DvIspParams p = *params;
     p.flags |= DV_FLAG_ISP;
     p.input_stride_bytes = stride_bytes;
-    if (!submit(ctx, *input, *output, p)) {
+    if (!submit(ctx, *input, *output, p, stats)) {
         return -1;
     }
     return 0;
@@ -1564,7 +1824,7 @@ int dv_run_ahb_fd(void* handle, void* input_ahb, size_t input_len, void* output_
         return -1;
     }
     DvIspParams p = preview_params(width, height, mode, width * 2u);
-    if (!submit(ctx, *input, *output, p)) {
+    if (!submit(ctx, *input, *output, p, nullptr)) {
         return -1;
     }
     return 0;
@@ -1572,7 +1832,7 @@ int dv_run_ahb_fd(void* handle, void* input_ahb, size_t input_len, void* output_
 
 // ISP variant of dv_run_ahb_fd.
 int dv_run_ahb_fd_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
-                      size_t output_len, const DvIspParams* params) {
+                      size_t output_len, const DvIspParams* params, DvStats* stats) {
     g_last_error.clear();
     auto* ctx = static_cast<Context*>(handle);
     if (!ctx || !ctx->device) {
@@ -1610,7 +1870,7 @@ int dv_run_ahb_fd_isp(void* handle, void* input_ahb, size_t input_len, void* out
     DvIspParams p = *params;
     p.flags |= DV_FLAG_ISP;
     p.input_stride_bytes = stride_bytes;
-    if (!submit(ctx, *input, *output, p)) {
+    if (!submit(ctx, *input, *output, p, stats)) {
         return -1;
     }
     return 0;
@@ -1640,7 +1900,7 @@ int dv_run_ahb_image(void* handle, void* input_ahb, size_t input_len, void* outp
         return -1;
     }
     DvIspParams p = preview_params(width, height, mode, width * 2u);
-    if (!submit_image(ctx, *input, *output, p)) {
+    if (!submit_image(ctx, *input, *output, p, nullptr)) {
         return -1;
     }
     return 0;
@@ -1649,7 +1909,7 @@ int dv_run_ahb_image(void* handle, void* input_ahb, size_t input_len, void* outp
 // ISP variant of dv_run_ahb_image: the output image is created at the
 // parameter block's output geometry.
 int dv_run_ahb_image_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
-                         const DvIspParams* params) {
+                         const DvIspParams* params, DvStats* stats) {
     g_last_error.clear();
     auto* ctx = static_cast<Context*>(handle);
     if (!ctx || !ctx->device) {
@@ -1681,7 +1941,7 @@ int dv_run_ahb_image_isp(void* handle, void* input_ahb, size_t input_len, void* 
     DvIspParams p = *params;
     p.flags |= DV_FLAG_ISP;
     p.input_stride_bytes = stride_bytes;
-    if (!submit_image(ctx, *input, *output, p)) {
+    if (!submit_image(ctx, *input, *output, p, stats)) {
         return -1;
     }
     return 0;
@@ -1809,7 +2069,7 @@ int dv_run_ahb_fd_image(void* handle, void* input_ahb, size_t input_len, void* o
     if (mode != 0u) {
         p.flags = DV_FLAG_INVERT;
     }
-    if (!submit_strided_image(ctx, *input, *output, p)) {
+    if (!submit_strided_image(ctx, *input, *output, p, nullptr)) {
         return -1;
     }
     return 0;
@@ -1819,7 +2079,7 @@ int dv_run_ahb_fd_image(void* handle, void* input_ahb, size_t input_len, void* o
 // stride, the output image is created at the parameter block's output
 // geometry, and the shader runs the fused ISP.
 int dv_run_ahb_fd_image_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
-                            const DvIspParams* params) {
+                            const DvIspParams* params, DvStats* stats) {
     g_last_error.clear();
     auto* ctx = static_cast<Context*>(handle);
     if (!ctx || !ctx->device) {
@@ -1864,7 +2124,7 @@ int dv_run_ahb_fd_image_isp(void* handle, void* input_ahb, size_t input_len, voi
     DvIspParams p = *params;
     p.flags |= DV_FLAG_ISP;
     p.input_stride_bytes = desc.stride * 2u;
-    if (!submit_strided_image(ctx, *input, *output, p)) {
+    if (!submit_strided_image(ctx, *input, *output, p, stats)) {
         return -1;
     }
     return 0;

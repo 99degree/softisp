@@ -1,0 +1,80 @@
+#version 450
+
+// RAW16 CFA statistics: coarse luma histogram + per-plane sums.
+//
+// One invocation consumes one RAW sample, applies the head's black level and
+// normalisation (the `aux_hook_src` tap: before lens shading and white
+// balance, so the channel means still carry the illuminant for AWB), and
+// accumulates into a host-readable statistics buffer:
+//
+//   data[0..16)                16-bin luma histogram (global atomics)
+//   data[16..16+4*SLOTS)        per-workgroup, per-CFA-plane sums
+//   data[16+4*SLOTS]           number of samples measured
+//
+// The plane sums are folded (and scaled) on the host. Each workgroup owns one
+// slot modulo SLOTS, so a slot's sum stays far below the 32-bit limit while the
+// integer total is exact and order-independent.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf {
+    uint words[];
+} in_buf;
+
+layout(std430, set = 0, binding = 1) buffer StatsBuf {
+    uint data[];
+} stats;
+
+// 128 bytes: the minimum maxPushConstantsSize every Vulkan device supports.
+// Mirrored by DvIspParams in cam-isp/src/direct_vulkan_sys.rs.
+layout(push_constant) uniform Params {
+    uvec4 size;      // in width, in height, out width, out height
+    uvec4 config;    // flags, bayer pattern, input stride bytes, reserved
+    float sensor_max;
+    float blc[4];
+    float wb[4];
+    float ccm[9];
+    float gamma;
+    float contrast;
+    float brightness;
+    float saturation;
+    float lsc_strength;
+    float exposure;
+} params;
+
+const uint HIST_BINS = 16u;
+const uint SLOTS = 4096u;
+const uint SUM_BASE = HIST_BINS;
+const uint PIXELS_INDEX = SUM_BASE + 4u * SLOTS;
+const float SUM_SCALE = 4095.0;
+
+uint sample_at(uint x, uint y) {
+    uint stride = params.config.z != 0u ? params.config.z : params.size.x * 2u;
+    uint byte_offset = y * stride + x * 2u;
+    uint word = in_buf.words[byte_offset >> 2u];
+    return (word >> ((byte_offset & 3u) * 8u)) & 0xffffu;
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    uint total = params.size.x * params.size.y;
+    if (index >= total) {
+        return;
+    }
+    uint x = index % params.size.x;
+    uint y = index / params.size.x;
+    // CFA site order is the SpaceToDepth quad: TL, TR, BL, BR.
+    uint site = (y & 1u) * 2u + (x & 1u);
+
+    // The aux tap sits at the head output: black level removed and normalised,
+    // before lens shading and white balance.
+    float v = float(sample_at(x, y));
+    float n = clamp((v - params.blc[site]) / max(params.sensor_max, 1.0), 0.0, 1.0);
+
+    uint bin = min(uint(n * float(HIST_BINS)), HIST_BINS - 1u);
+    atomicAdd(stats.data[bin], 1u);
+
+    uint slot = gl_WorkGroupID.x % SLOTS;
+    atomicAdd(stats.data[SUM_BASE + slot * 4u + site], uint(n * SUM_SCALE + 0.5));
+    atomicAdd(stats.data[PIXELS_INDEX], 1u);
+}

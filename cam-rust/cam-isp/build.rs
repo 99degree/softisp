@@ -349,6 +349,8 @@ fn link_direct_vulkan() {
     println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided.comp");
     println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided.spv");
     println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided_spv.inc");
+    println!("cargo:rerun-if-changed=direct_vulkan/stats.comp");
+    println!("cargo:rerun-if-changed=direct_vulkan/stats_spv.inc");
 
     let mut build = cc::Build::new();
     build

@@ -84,6 +84,7 @@ extern "C" {
         output_ahb: *mut c_void,
         output_len: usize,
         params: *const DvIspParams,
+        stats: *mut DvStats,
     ) -> c_int;
     fn dv_run_ahb_fd_isp(
         ctx: *mut c_void,
@@ -92,6 +93,7 @@ extern "C" {
         output_ahb: *mut c_void,
         output_len: usize,
         params: *const DvIspParams,
+        stats: *mut DvStats,
     ) -> c_int;
     fn dv_run_ahb_image_isp(
         ctx: *mut c_void,
@@ -99,6 +101,7 @@ extern "C" {
         input_len: usize,
         output_ahb: *mut c_void,
         params: *const DvIspParams,
+        stats: *mut DvStats,
     ) -> c_int;
     fn dv_run_ahb_fd_image_isp(
         ctx: *mut c_void,
@@ -106,6 +109,7 @@ extern "C" {
         input_len: usize,
         output_ahb: *mut c_void,
         params: *const DvIspParams,
+        stats: *mut DvStats,
     ) -> c_int;
 }
 
@@ -188,6 +192,79 @@ impl DvIspParams {
     }
 }
 
+/// Host-readback statistics from the direct Vulkan statistics pass.
+///
+/// Mirrors the C++ `DvStats` in `direct_vulkan/direct_vulkan.cpp`.
+/// `plane_sum` holds 12-bit fixed-point sums per CFA plane (TL, TR, BL, BR),
+/// so a plane mean is `plane_sum[p] / (plane_samples(p) * SUM_SCALE)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DvStats {
+    pub histogram: [u32; 16],
+    pub plane_sum: [u32; 4],
+    pub pixels: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DvStats>() == 84);
+
+impl DvStats {
+    pub const HISTOGRAM_BINS: usize = 16;
+    /// Fixed-point scale the shader stores plane sums with.
+    pub const SUM_SCALE: f32 = 4095.0;
+
+    /// Number of CFA samples per plane for a `width`×`height` Bayer frame.
+    pub fn plane_samples(width: u32, height: u32) -> [u64; 4] {
+        let even_rows = (height as u64 + 1) / 2;
+        let odd_rows = height as u64 / 2;
+        let even_cols = (width as u64 + 1) / 2;
+        let odd_cols = width as u64 / 2;
+        [
+            even_rows * even_cols,
+            even_rows * odd_cols,
+            odd_rows * even_cols,
+            odd_rows * odd_cols,
+        ]
+    }
+
+    /// The 16-bin luma histogram as fractions of the measured samples.
+    pub fn histogram_fractions(&self) -> [f32; Self::HISTOGRAM_BINS] {
+        let mut out = [0.0f32; Self::HISTOGRAM_BINS];
+        let total: u32 = self.histogram.iter().sum();
+        if total == 0 {
+            return out;
+        }
+        let inv = 1.0 / total as f32;
+        for (fraction, &count) in out.iter_mut().zip(self.histogram.iter()) {
+            *fraction = count as f32 * inv;
+        }
+        out
+    }
+
+    /// Per-CFA-plane means in `[0, 1]`, in TL, TR, BL, BR order.
+    pub fn plane_means(&self, width: u32, height: u32) -> [f32; 4] {
+        let samples = Self::plane_samples(width, height);
+        let mut out = [0.0f32; 4];
+        for (plane, &n) in samples.iter().enumerate() {
+            if n > 0 {
+                out[plane] = self.plane_sum[plane] as f32 / (n as f32 * Self::SUM_SCALE);
+            }
+        }
+        out
+    }
+
+    /// Fold the plane means into `[R, G, B]` for the sensor's Bayer pattern.
+    pub fn channel_means(&self, bayer_pattern: u32, width: u32, height: u32) -> [f32; 3] {
+        crate::bayer_planes::planes_to_rgb(&self.plane_means(width, height), bayer_pattern as i32)
+    }
+
+    /// Grey-world white-balance gains `[R, G, B]` that equalise the channels.
+    pub fn wb_gains(&self, bayer_pattern: u32, width: u32, height: u32) -> [f32; 3] {
+        let means = self.channel_means(bayer_pattern, width, height);
+        let g = means[1].max(1e-4);
+        [g / means[0].max(1e-4), 1.0, g / means[2].max(1e-4)]
+    }
+}
+
 fn last_error() -> String {
     unsafe {
         let ptr = dv_last_error();
@@ -196,6 +273,11 @@ fn last_error() -> String {
         }
         CStr::from_ptr(ptr).to_string_lossy().into_owned()
     }
+}
+
+/// Null for a skipped statistics pass, otherwise the caller's readback slot.
+fn stats_ptr(stats: Option<&mut DvStats>) -> *mut DvStats {
+    stats.map_or(ptr::null_mut(), |stats| stats as *mut DvStats)
 }
 
 fn probe_ahb_fd(
@@ -460,6 +542,9 @@ impl DirectVulkanContext {
     }
 
     /// Dispatch the fused ISP from an AHB into an AHB.
+    ///
+    /// `stats` requests the statistics pass; its readback is folded into the
+    /// provided struct after the dispatch completes.
     pub fn run_ahb_isp(
         &self,
         input: *mut c_void,
@@ -467,11 +552,22 @@ impl DirectVulkanContext {
         output: *mut c_void,
         output_len: usize,
         params: &DvIspParams,
+        stats: Option<&mut DvStats>,
     ) -> Result<(), String> {
         if input.is_null() || output.is_null() {
             return Err("null AHardwareBuffer in direct Vulkan ISP run".to_string());
         }
-        let rc = unsafe { dv_run_ahb_isp(self.ctx, input, input_len, output, output_len, params) };
+        let rc = unsafe {
+            dv_run_ahb_isp(
+                self.ctx,
+                input,
+                input_len,
+                output,
+                output_len,
+                params,
+                stats_ptr(stats),
+            )
+        };
         if rc == 0 {
             Ok(())
         } else {
@@ -487,12 +583,22 @@ impl DirectVulkanContext {
         output: *mut c_void,
         output_len: usize,
         params: &DvIspParams,
+        stats: Option<&mut DvStats>,
     ) -> Result<(), String> {
         if input.is_null() || output.is_null() {
             return Err("null AHardwareBuffer in direct Vulkan fd ISP run".to_string());
         }
-        let rc =
-            unsafe { dv_run_ahb_fd_isp(self.ctx, input, input_len, output, output_len, params) };
+        let rc = unsafe {
+            dv_run_ahb_fd_isp(
+                self.ctx,
+                input,
+                input_len,
+                output,
+                output_len,
+                params,
+                stats_ptr(stats),
+            )
+        };
         if rc == 0 {
             Ok(())
         } else {
@@ -507,11 +613,14 @@ impl DirectVulkanContext {
         input_len: usize,
         output: *mut c_void,
         params: &DvIspParams,
+        stats: Option<&mut DvStats>,
     ) -> Result<(), String> {
         if input.is_null() || output.is_null() {
             return Err("null AHardwareBuffer in direct Vulkan image ISP run".to_string());
         }
-        let rc = unsafe { dv_run_ahb_image_isp(self.ctx, input, input_len, output, params) };
+        let rc = unsafe {
+            dv_run_ahb_image_isp(self.ctx, input, input_len, output, params, stats_ptr(stats))
+        };
         if rc == 0 {
             Ok(())
         } else {
@@ -527,11 +636,14 @@ impl DirectVulkanContext {
         input_len: usize,
         output: *mut c_void,
         params: &DvIspParams,
+        stats: Option<&mut DvStats>,
     ) -> Result<(), String> {
         if input.is_null() || output.is_null() {
             return Err("null AHardwareBuffer in direct Vulkan fd image ISP run".to_string());
         }
-        let rc = unsafe { dv_run_ahb_fd_image_isp(self.ctx, input, input_len, output, params) };
+        let rc = unsafe {
+            dv_run_ahb_fd_image_isp(self.ctx, input, input_len, output, params, stats_ptr(stats))
+        };
         if rc == 0 {
             Ok(())
         } else {
@@ -582,5 +694,91 @@ mod tests {
         assert_eq!(p.flags, DV_FLAG_AVERAGE);
         assert_eq!(p.input_stride_bytes, 1280);
         assert_eq!(DvIspParams::preview(640, 480, 0).flags, 0);
+    }
+
+    #[test]
+    fn stats_layout_matches_the_cpp_struct() {
+        // histogram[16] + plane_sum[4] + pixels, all u32.
+        assert_eq!(std::mem::size_of::<DvStats>(), 16 * 4 + 4 * 4 + 4);
+    }
+
+    #[test]
+    fn plane_samples_split_the_bayer_quad() {
+        assert_eq!(DvStats::plane_samples(4, 4), [4, 4, 4, 4]);
+        // 3x5: even rows 2, odd rows 1, even cols 3, odd cols 2.
+        assert_eq!(DvStats::plane_samples(5, 3), [6, 4, 3, 2]);
+        assert_eq!(DvStats::plane_samples(5, 3).iter().sum::<u64>(), 15);
+    }
+
+    #[test]
+    fn histogram_fractions_normalise_counts() {
+        let mut stats = DvStats::default();
+        stats.histogram[0] = 1;
+        stats.histogram[3] = 3;
+        let fractions = stats.histogram_fractions();
+        assert!((fractions[0] - 0.25).abs() < 1e-6);
+        assert!((fractions[3] - 0.75).abs() < 1e-6);
+        assert_eq!(fractions.iter().sum::<f32>(), 1.0);
+        // An unmeasured histogram stays all-zero rather than dividing by zero.
+        assert_eq!(DvStats::default().histogram_fractions(), [0.0; 16]);
+    }
+
+    #[test]
+    fn plane_means_undo_the_fixed_point_scale() {
+        let (w, h) = (4u32, 4u32);
+        let samples = DvStats::plane_samples(w, h);
+        let mut stats = DvStats::default();
+        for (sum, &n) in stats.plane_sum.iter_mut().zip(samples.iter()) {
+            *sum = (n as f32 * DvStats::SUM_SCALE * 0.25) as u32;
+        }
+        for mean in stats.plane_means(w, h) {
+            assert!((mean - 0.25).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn channel_means_fold_planes_by_pattern() {
+        let (w, h) = (4u32, 4u32);
+        let samples = DvStats::plane_samples(w, h);
+        let mut stats = DvStats::default();
+        // RGGB planes: TL=R=0.5, TR=G=0.25, BL=G=0.75, BR=B=0.1.
+        let values = [0.5, 0.25, 0.75, 0.1];
+        for ((sum, &n), &value) in stats
+            .plane_sum
+            .iter_mut()
+            .zip(samples.iter())
+            .zip(values.iter())
+        {
+            *sum = (n as f32 * DvStats::SUM_SCALE * value) as u32;
+        }
+        let rgb = stats.channel_means(0, w, h);
+        assert!((rgb[0] - 0.5).abs() < 1e-3);
+        assert!((rgb[1] - 0.5).abs() < 1e-3, "two greens average");
+        assert!((rgb[2] - 0.1).abs() < 1e-3);
+        // The same planes under BGGR swap red and blue.
+        let bggr = stats.channel_means(3, w, h);
+        assert!((bggr[0] - 0.1).abs() < 1e-3);
+        assert!((bggr[2] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn wb_gains_equalise_toward_green() {
+        let (w, h) = (4u32, 4u32);
+        let samples = DvStats::plane_samples(w, h);
+        let mut stats = DvStats::default();
+        // RGGB with red half of green and blue twice green.
+        let values = [0.1, 0.2, 0.2, 0.4];
+        for ((sum, &n), &value) in stats
+            .plane_sum
+            .iter_mut()
+            .zip(samples.iter())
+            .zip(values.iter())
+        {
+            *sum = (n as f32 * DvStats::SUM_SCALE * value) as u32;
+        }
+        let gains = stats.wb_gains(0, w, h);
+        assert!((gains[0] - 2.0).abs() < 1e-2);
+        assert_eq!(gains[1], 1.0);
+        assert!((gains[2] - 0.5).abs() < 1e-2);
     }
 }

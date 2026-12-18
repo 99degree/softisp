@@ -37,6 +37,8 @@ pub struct DirectVulkanStages {
     pub display: bool,
     /// Resampling to the output geometry.
     pub downscale: bool,
+    /// Coarse luma histogram and CFA channel means.
+    pub stats: bool,
 }
 
 impl DirectVulkanStages {
@@ -51,6 +53,7 @@ impl DirectVulkanStages {
         saturation: true,
         display: true,
         downscale: true,
+        stats: true,
     };
 }
 
@@ -122,6 +125,13 @@ impl DirectVulkanPlan {
             stages.lsc = true;
         } else if kind.is_a(BlockKind::Downscale) || kind.is_a(BlockKind::Resize) {
             stages.downscale = true;
+        } else if kind.is_a(BlockKind::StatsDownscale)
+            || kind.is_a(BlockKind::Histogram)
+            || kind.is_a(BlockKind::ChannelMeans)
+        {
+            // The shared pre-pool is folded into the full-resolution stats
+            // pass; the histogram and channel means are its two outputs.
+            stages.stats = true;
         } else if kind.is_a(BlockKind::Identity) {
             // Statistics taps and elided stage slots: nothing to run.
         } else {
@@ -237,6 +247,17 @@ mod tests {
         assert!(plan.stages.display);
         // FUSED runs `isp.ee`, which the fused shader does not implement yet.
         assert!(plan.unsupported.contains(&"Ee".to_string()));
+        // The statistics pass covers the histogram and channel means; the
+        // remaining aux blocks have no direct-Vulkan form yet and are
+        // reported rather than silently dropped.
+        assert!(plan.stages.stats);
+        for missing in ["ZoneStats", "ToneStats", "Calibration"] {
+            assert!(
+                plan.unsupported.contains(&missing.to_string()),
+                "{missing}: {:?}",
+                plan.unsupported
+            );
+        }
     }
 
     #[test]
@@ -246,7 +267,12 @@ mod tests {
         assert!(plan.stages.demosaic);
         assert!(plan.stages.display);
         assert!(!plan.stages.lsc);
-        assert!(plan.unsupported.is_empty(), "{:?}", plan.unsupported);
+        // LITE measures channel means but not the histogram; zone stats stay
+        // unsupported.
+        assert!(plan.stages.stats);
+        assert!(plan.unsupported.contains(&"ZoneStats".to_string()));
+        assert!(!plan.unsupported.contains(&"Histogram".to_string()));
+        assert!(!plan.unsupported.contains(&"ChannelMeans".to_string()));
     }
 
     #[test]

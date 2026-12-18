@@ -13,10 +13,10 @@ use log::info;
 
 use crate::controller::IspController;
 use crate::direct_vulkan_plan::DirectVulkanPlan;
-use crate::direct_vulkan_sys::DirectVulkanContext;
+use crate::direct_vulkan_sys::{DirectVulkanContext, DvStats};
 use crate::engine::{EngineFactory, IspEngine, ProcessParams};
 use crate::error::{IspError, IspResult};
-use crate::pipeline::types::IspFrame;
+use crate::pipeline::types::{IspAuxOutput, IspFrame};
 use crate::pipeline::IspBlock;
 
 /// Runtime capability profile of the direct Vulkan context.
@@ -229,20 +229,48 @@ impl IspEngine for DirectVulkanEngine {
         // path that works where the AHB property query segfaults), otherwise
         // the AHB import the guarded probe approved. Output side: the slot's
         // own format decides image vs raw-byte import.
+        let want_stats = self.plan.stages.stats;
+        let mut stats = DvStats::default();
         if ahb_in && ctx.output_is_image(output.ptr) {
             if dma {
-                ctx.run_ahb_fd_image_isp(input.ptr, input.len, output.ptr, &params)
-                    .map_err(IspError::Pipeline)?;
+                ctx.run_ahb_fd_image_isp(
+                    input.ptr,
+                    input.len,
+                    output.ptr,
+                    &params,
+                    want_stats.then_some(&mut stats),
+                )
+                .map_err(IspError::Pipeline)?;
             } else {
-                ctx.run_ahb_image_isp(input.ptr, input.len, output.ptr, &params)
-                    .map_err(IspError::Pipeline)?;
+                ctx.run_ahb_image_isp(
+                    input.ptr,
+                    input.len,
+                    output.ptr,
+                    &params,
+                    want_stats.then_some(&mut stats),
+                )
+                .map_err(IspError::Pipeline)?;
             }
         } else if dma {
-            ctx.run_fd_isp(input.ptr, input.len, output.ptr, output.len, &params)
-                .map_err(IspError::Pipeline)?;
+            ctx.run_fd_isp(
+                input.ptr,
+                input.len,
+                output.ptr,
+                output.len,
+                &params,
+                want_stats.then_some(&mut stats),
+            )
+            .map_err(IspError::Pipeline)?;
         } else if ahb_in {
-            ctx.run_ahb_isp(input.ptr, input.len, output.ptr, output.len, &params)
-                .map_err(IspError::Pipeline)?;
+            ctx.run_ahb_isp(
+                input.ptr,
+                input.len,
+                output.ptr,
+                output.len,
+                &params,
+                want_stats.then_some(&mut stats),
+            )
+            .map_err(IspError::Pipeline)?;
         } else {
             return Err(IspError::Pipeline(format!(
                 "no usable direct Vulkan AHB import path (dma_buf=0, ahb_import=0): {}",
@@ -255,8 +283,69 @@ impl IspEngine for DirectVulkanEngine {
             p.target_height.max(1),
             FrameFormat::Rgba8888,
         );
+        if want_stats {
+            let aux = aux_from_stats(
+                &stats,
+                params.bayer_pattern,
+                params.in_width,
+                params.in_height,
+            );
+            // Close the 3A loop: the controller that supplies next frame's
+            // parameters consumes this frame's measurement. `try_lock` keeps a
+            // busy controller from stalling the frame.
+            if aux.stats_measured {
+                if let Ok(mut controller) = self.controller.try_lock() {
+                    if let Some(means) = aux.channel_means {
+                        controller.update_channel_stats(&means);
+                    }
+                    if let Some(histogram) = aux.histogram.as_deref() {
+                        controller.update_histogram(histogram);
+                    }
+                }
+            }
+            frame.aux = Some(aux);
+        }
         frame.inference_duration_ns = t0.elapsed().as_nanos() as u64;
         frame.timestamp_ns = p.timestamp_ns;
         Ok(frame)
+    }
+}
+
+/// Turn one statistics readback into the engine's aux contract.
+///
+/// The histogram is 16 coarse luma bins (fractions), the channel means are the
+/// folded CFA plane means and the WB gains are the grey-world estimate that
+/// equalises them. `stats_measured` is only true when the pass actually
+/// recorded samples.
+fn aux_from_stats(stats: &DvStats, bayer_pattern: u32, width: u32, height: u32) -> IspAuxOutput {
+    IspAuxOutput {
+        channel_means: Some(stats.channel_means(bayer_pattern, width, height)),
+        wb_gains: Some(stats.wb_gains(bayer_pattern, width, height)),
+        histogram: Some(stats.histogram_fractions().to_vec()),
+        stats_measured: stats.pixels > 0,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aux_is_measured_only_when_samples_were_recorded() {
+        let empty = aux_from_stats(&DvStats::default(), 0, 4, 4);
+        assert!(!empty.stats_measured);
+
+        let mut stats = DvStats::default();
+        stats.pixels = 16;
+        stats.histogram[0] = 16;
+        stats.plane_sum = [8190; 4];
+        let aux = aux_from_stats(&stats, 0, 4, 4);
+        assert!(aux.stats_measured);
+        let histogram = aux.histogram.expect("histogram");
+        assert_eq!(histogram.len(), 16);
+        assert!((histogram[0] - 1.0).abs() < 1e-6);
+        assert_eq!(aux.channel_means, Some([0.5, 0.5, 0.5]));
+        assert_eq!(aux.wb_gains, Some([1.0, 1.0, 1.0]));
     }
 }
