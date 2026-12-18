@@ -2,23 +2,18 @@
 
 > Last updated: 2026-12-18. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
-## TODO (2026-12-18) — frame-metadata review follow-ups
+## Status (2026-12-18) — frame-metadata review follow-ups ✅
 
-- From the independent review of the phase-1 unification
-  (`.agent/briefs/frame-metadata-review.md`; no behavioral regressions, two
-  latent gaps):
-  (a) sanitize `aux.cct` / `aux.wb_gains` in `IspFrame::metadata()` (or in the
-  rectifier projection) so a corrupt readback cannot inject NaN/Inf into the
-  model input;
-  (b) make `expand_histogram_to_256`'s 256-bin passthrough honor its
-  documented clamping contract;
-  (c) document the main-vs-tiled `last_aux` write policy (main stores
-  post-processed aux every frame, tiled stores per-tile aux only when
-  present);
-  (d) add the missing tests: aux NaN/Inf through the projection, old-vs-new
-  `extract_metadata` equivalence, noise-level pinning, hybrid aux
-  (measured histogram + missing cct), `last_aux` behavior, 256-bin
-  passthrough.
+- Landed (`6b95d6d9`): sanitized the aux-sourced `cct` / `wb_gains` in
+  `IspFrame::metadata()` so a corrupt readback cannot inject NaN/Inf into the
+  model input; made `expand_histogram_to_256`'s 256-bin passthrough honor its
+  documented clamping contract; documented the main-vs-tiled `last_aux` write
+  policy; and added the missing tests (aux NaN/Inf through the projection,
+  pre-unification `extract_metadata` equivalence, noise-level pinning, hybrid
+  aux, `last_aux`, 256-bin passthrough). Verified: cam-types 28,
+  cam-engine-common 57, cam-burn 61, cam-isp 976 (`--features rectifier`),
+  clippy clean on the touched crates. Review note:
+  `.agent/briefs/frame-metadata-review.md`.
 
 ## TODO (2026-12-18) — stamp libraries with the build's git changeset
 
