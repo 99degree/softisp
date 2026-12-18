@@ -209,7 +209,7 @@ ENGINE=vulkan cargo run --release -p cam-isp --example bench_e2e_pipeline --feat
 default = []
 mnn = ["mnn_buffer"]      # MNN Vulkan GPU backend
 ort = ["dep:ort"]         # ONNX Runtime (optional)
-rectifier = ["isp-rectifier"]  # Neural ISP controller (optional)
+rectifier = []            # Neural ISP controller path (libcam_rectifier.so plugin)
 ```
 
 ---

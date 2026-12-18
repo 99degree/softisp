@@ -27,8 +27,11 @@ The default run is the light functional tier:
   default. Run them explicitly (`-- --ignored`) when measuring.
 - **Device / GPU** - marked `#[ignore]`, require real hardware (Vulkan, MNN).
 
-`isp-rectifier`'s Rust ONNX tests are compiled only with
-`--features onnx-runtime`; their benchmark cases stay ignored even then.
+`cam-isp`'s `rectifier` feature enables only the neural-controller path: the
+ONNX runtime and the model live in the `libcam_rectifier.so` plugin
+(`cam-rectifier`, which wraps `isp-rectifier`). `isp-rectifier`'s own Rust ONNX
+tests are compiled with its `onnx-runtime` feature; their benchmark cases stay
+ignored even then.
 
 ## Quick Test (default)
 Runs only fast unit tests (no CPU pipeline execution):

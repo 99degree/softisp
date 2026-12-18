@@ -94,8 +94,8 @@ pub const TONE_CURVE_POINTS: usize = 7;
 
 pub trait RectifierInference: Send {
     fn has_model(&self) -> bool;
-    fn load_model(&mut self, path: *const c_char) -> bool;
-    fn load_model_bytes(&mut self, bytes: *const u8, len: usize) -> bool;
+    unsafe fn load_model(&mut self, path: *const c_char) -> bool;
+    unsafe fn load_model_bytes(&mut self, bytes: *const u8, len: usize) -> bool;
     /// 0 and `out` filled on success, negative on failure.
     fn optimize(&mut self, metadata: &RectifierMetadata, out: &mut RectifierParams) -> i32;
 }
@@ -173,8 +173,8 @@ built from the same workspace and toolchain. A future ABI revision field
   (`rlib`) and call `softisp_rectifier_register` with a host table built from
   the cam-isp registry callbacks. This runs the real tract plan on the real
   and mock ONNX models, hermetically (tract is pure Rust).
-- `cam-rectifier` has its own unit tests (feature-vector packing, params
-  conversion, embedded model present).
+- `cam-rectifier` has its own unit tests (params conversion, embedded model
+  present); feature-vector packing is tested in `isp-rectifier`.
 
 ## 7. Packaging and deploy (NDK/Android)
 
@@ -220,7 +220,7 @@ back; this is the same constraint the engine registry has.
 - `cargo test -p cam-rectifier --lib`.
 - `cargo test -p cam-isp --features rectifier --test test_rectifier_integration`
   (dev-dependency plugin).
-- Feature matrix: `--all-features`, `--no-default-features --features burn`.
+- Feature matrix: `--all-features`, `cargo check -p cam-isp --no-default-features`.
 - Full aarch64 NDK build for `libcam_rectifier.so`.
 
 ## 10. Assumptions and risks
