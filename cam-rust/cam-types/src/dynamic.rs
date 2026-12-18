@@ -23,11 +23,10 @@ pub struct EngineBox {
 
 /// Splits a boxed trait object into its `(data, vtable)` raw parts.
 ///
-/// Every plugin (ISP engines and the rectifier) crosses the boundary as a
-/// trait object it cannot name on the other side, so both the engine and the
-/// rectifier boxes delegate here and only differ in their repr-C wrapper.
-/// A trait object is a (data, vtable) pair; both halves must travel
-/// verbatim, and the host reassembles them with `Box::from_raw`.
+/// Every plugin crosses the boundary as a trait object it cannot name on the
+/// other side, so a plugin family's box delegates here and only differs in
+/// its repr-C wrapper. A trait object is a (data, vtable) pair; both halves
+/// must travel verbatim, and the host reassembles them with `Box::from_raw`.
 ///
 /// The split is spelled with [`std::mem::transmute_copy`] rather than
 /// [`std::mem::transmute`] because `transmute` cannot prove that `*mut T` is
@@ -38,12 +37,11 @@ pub struct EngineBox {
 ///
 /// # Safety
 ///
-/// `T` must be an unsized trait object (e.g. `dyn IspEngine` or
-/// `dyn RectifierInference`) - the turbofish at every call site is
-/// mandatory: passing a `Box` of a sized type leaves the vtable half
-/// uninitialized (garbage the host would call through). The halves are only
-/// valid when reassembled by a host built by the same compiler from the same
-/// sources.
+/// `T` must be an unsized trait object (e.g. `dyn IspEngine`) - the turbofish
+/// at every call site is mandatory: passing a `Box` of a sized type leaves the
+/// vtable half uninitialized (garbage the host would call through). The halves
+/// are only valid when reassembled by a host built by the same compiler from
+/// the same sources.
 pub unsafe fn trait_object_box<T: ?Sized>(object: Box<T>) -> (*mut c_void, *mut c_void) {
     debug_assert_eq!(
         std::mem::size_of::<*mut T>(),
@@ -67,12 +65,11 @@ pub unsafe fn trait_object_box<T: ?Sized>(object: Box<T>) -> (*mut c_void, *mut 
 /// # Safety
 ///
 /// `T` must be the unsized trait object the halves were split from (e.g.
-/// `dyn IspEngine` or `dyn RectifierInference`) - the turbofish at every call
-/// site is mandatory. `data` and `vtable` must come from `Box::into_raw` of a
-/// `Box<T>` (normally via [`trait_object_box`]) in a library built by the same
-/// compiler from the same sources: the returned `Box` will drop the value and
-/// call through the vtable, so arbitrary or mismatched pointers are undefined
-/// behaviour.
+/// `dyn IspEngine`) - the turbofish at every call site is mandatory. `data`
+/// and `vtable` must come from `Box::into_raw` of a `Box<T>` (normally via
+/// [`trait_object_box`]) in a library built by the same compiler from the same
+/// sources: the returned `Box` will drop the value and call through the
+/// vtable, so arbitrary or mismatched pointers are undefined behaviour.
 pub unsafe fn trait_object_from_box<T: ?Sized>(data: *mut c_void, vtable: *mut c_void) -> Box<T> {
     debug_assert_eq!(
         std::mem::size_of::<*mut T>(),
@@ -125,10 +122,8 @@ pub type RegisterEngine = RegisterPlugin<EngineBox>;
 
 /// The host services a loaded plugin library may call.
 ///
-/// `Register` is the plugin family's registration callback, so the engine and
-/// rectifier host tables share one layout - `abi_revision`, `register`, `log` -
-/// and differ only in that callback's type. The revision is first: a plugin
-/// checks it before touching any callback.
+/// `Register` is the plugin family's registration callback. The revision is
+/// first: a plugin checks it before touching any callback.
 #[repr(C)]
 pub struct PluginHost<Register> {
     /// Must equal the plugin family's ABI revision; checked first.
@@ -219,11 +214,11 @@ pub type RegisterEngines = RegisterPlugins<EngineHost>;
 
 /// Whether the host table's ABI revision matches the plugin's.
 ///
-/// Every plugin carries a revision it was built with (the rectifier through
-/// `cam_types::rectifier::RECTIFIER_ABI_REVISION`) and must fail closed when
-/// the host's table comes from another revision. The comparison is trivial,
-/// but keeping it here gives all plugins one convention and one place to
-/// extend if the handshake ever grows beyond equality.
+/// Every plugin carries a revision it was built with (`ENGINE_ABI_REVISION`
+/// for engine plugins) and must fail closed when the host's table comes from
+/// another revision. The comparison is trivial, but keeping it here gives all
+/// plugins one convention and one place to extend if the handshake ever grows
+/// beyond equality.
 pub fn abi_revision_matches(found: u32, expected: u32) -> bool {
     found == expected
 }

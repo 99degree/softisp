@@ -3,9 +3,7 @@
 //! [`FrameMetadata`] is the single extensible description of "what was
 //! measured about this frame" that all engines and controllers share:
 //! engines fill it (directly, or through `IspFrame::metadata()` in
-//! `cam-isp`), controllers read it, and the rectifier's ABI input
-//! ([`RectifierMetadata`]) is a projection of it — see
-//! `impl From<&FrameMetadata> for RectifierMetadata`.
+//! `cam-isp`) and controllers read it.
 //!
 //! Design rules:
 //!
@@ -21,9 +19,8 @@
 //!   quantities only. The `hist[1,256] + meta[52]` model packing is owned by
 //!   each rectifier implementation (the plugin and Burn each keep theirs).
 
-use crate::rectifier::RectifierMetadata;
-
-pub use crate::rectifier::HISTOGRAM_BINS;
+/// Number of luminance histogram bins.
+pub const HISTOGRAM_BINS: usize = 256;
 
 /// Neutral default for [`FrameMetadata::cct`] when nothing measured it.
 pub const DEFAULT_CCT: f32 = 5_500.0;
@@ -46,21 +43,11 @@ pub const DEFAULT_CONTRAST: f32 = 0.5;
 /// Neutral default noise level (training midpoint of `[0, 0.3]`).
 pub const DEFAULT_NOISE_LEVEL: f32 = 0.1;
 
-/// Nominal bin total the ABI projection scales fractions to when producing
-/// the rectifier's integer histogram counts.
-///
-/// Any positive total works — the plugin renormalizes the counts it receives
-/// (`isp-rectifier/src/types.rs::to_feature_vector`) — but 10 000 matches
-/// the training normalization and keeps 0.0001 fraction resolution.
-const ABI_HISTOGRAM_TOTAL: f32 = 10_000.0;
-
 /// Common frame metadata: what was measured about one frame.
 ///
 /// Filled by engines from their `IspAuxOutput` statistics (or by
 /// `IspFrame::metadata()` in `cam-isp`, which falls back to parsing the
-/// pixel buffer), derived fields completed with [`Self::derive_missing`],
-/// and projected to the rectifier ABI with
-/// `RectifierMetadata::from(&metadata)`.
+/// pixel buffer), then completed with [`Self::derive_missing`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameMetadata {
     /// Capture timestamp, nanoseconds.
@@ -220,49 +207,8 @@ impl FrameMetadata {
     }
 }
 
-impl From<&FrameMetadata> for RectifierMetadata {
-    /// Project the common format onto the fixed `repr(C)` rectifier ABI.
-    ///
-    /// Absent fields become the neutral defaults the neural controller
-    /// historically hardcoded, so a frame with no statistics produces the
-    /// same ABI input as before the unification. The histogram is scaled to
-    /// a nominal [`ABI_HISTOGRAM_TOTAL`] integer counts; the plugin
-    /// renormalizes whatever it receives.
-    fn from(metadata: &FrameMetadata) -> Self {
-        let mut histogram = [0u32; HISTOGRAM_BINS];
-        let total = histogram_total(&metadata.histogram);
-        if total > 0.0 {
-            for (bin, value) in histogram.iter_mut().zip(metadata.histogram.iter()) {
-                *bin = (sanitize(*value) / total * ABI_HISTOGRAM_TOTAL).round() as u32;
-            }
-        }
-
-        Self {
-            histogram,
-            cct: metadata.cct.unwrap_or(DEFAULT_CCT),
-            wb_gains: metadata.wb_gains.unwrap_or(DEFAULT_WB_GAINS),
-            exposure_time: metadata.exposure_time.unwrap_or(DEFAULT_EXPOSURE_TIME),
-            iso_gain: metadata.iso_gain.unwrap_or(DEFAULT_ISO_GAIN),
-            target_brightness: metadata
-                .target_brightness
-                .unwrap_or(DEFAULT_TARGET_BRIGHTNESS),
-            af_position: metadata.af_position.unwrap_or(DEFAULT_AF_POSITION),
-            af_sharpness: metadata.af_sharpness.unwrap_or(DEFAULT_AF_POSITION),
-            awb_gains: metadata
-                .awb_gains
-                .or(metadata.wb_gains)
-                .unwrap_or(DEFAULT_WB_GAINS),
-            awb_confidence: metadata.awb_confidence.unwrap_or(DEFAULT_AWB_CONFIDENCE),
-            brightness: metadata.brightness.unwrap_or(DEFAULT_BRIGHTNESS),
-            contrast: metadata.contrast.unwrap_or(DEFAULT_CONTRAST),
-            noise_level: metadata.noise_level.unwrap_or(DEFAULT_NOISE_LEVEL),
-            timestamp: metadata.timestamp_ns,
-        }
-    }
-}
-
-/// Sum of the finite, non-negative bins — the weight every derivation and
-/// the projection normalize against. Zero means "not measured".
+/// Sum of the finite, non-negative bins — the weight the derivations
+/// normalize against. Zero means "not measured".
 fn histogram_total(histogram: &[f32]) -> f32 {
     histogram.iter().map(|&value| sanitize(value)).sum()
 }
@@ -384,66 +330,5 @@ mod tests {
         assert!(meta.contrast.unwrap().is_finite());
         assert!(meta.noise_level.unwrap().is_finite());
         assert!(meta.cct.unwrap().is_finite());
-    }
-
-    #[test]
-    fn projection_keeps_the_historical_hardcoded_defaults() {
-        // No stats, no derivations: the ABI input must match what
-        // NeuralController::extract_metadata hardcoded before unification.
-        let projected = RectifierMetadata::from(&FrameMetadata::default());
-
-        assert_eq!(projected.cct, DEFAULT_CCT);
-        assert_eq!(projected.wb_gains, [1.0, 1.0, 1.0]);
-        assert_eq!(projected.exposure_time, DEFAULT_EXPOSURE_TIME);
-        assert_eq!(projected.iso_gain, DEFAULT_ISO_GAIN);
-        assert_eq!(projected.target_brightness, DEFAULT_TARGET_BRIGHTNESS);
-        assert_eq!(projected.af_position, DEFAULT_AF_POSITION);
-        assert_eq!(projected.af_sharpness, DEFAULT_AF_POSITION);
-        assert_eq!(projected.awb_gains, [1.0, 1.0, 1.0]);
-        assert_eq!(projected.awb_confidence, DEFAULT_AWB_CONFIDENCE);
-        assert_eq!(projected.brightness, DEFAULT_BRIGHTNESS);
-        assert_eq!(projected.contrast, DEFAULT_CONTRAST);
-        assert_eq!(projected.noise_level, DEFAULT_NOISE_LEVEL);
-        assert_eq!(projected.timestamp, 0);
-        assert!(projected.histogram.iter().all(|&count| count == 0));
-    }
-
-    #[test]
-    fn projection_scales_histogram_and_projects_measured_fields() {
-        let mut meta = FrameMetadata::from_histogram(vec![0.0; HISTOGRAM_BINS]);
-        meta.histogram[0] = 0.25;
-        meta.histogram[255] = 0.75;
-        meta.timestamp_ns = 1_234;
-        meta.cct = Some(6_500.0);
-        meta.wb_gains = Some([2.0, 1.0, 0.5]);
-        meta.exposure_time = Some(0.008);
-        meta.derive_missing();
-
-        let projected = RectifierMetadata::from(&meta);
-
-        assert_eq!(projected.timestamp, 1_234);
-        assert_eq!(projected.cct, 6_500.0);
-        assert_eq!(projected.wb_gains, [2.0, 1.0, 0.5]);
-        // No explicit awb_gains: the measured wb gains stand in.
-        assert_eq!(projected.awb_gains, [2.0, 1.0, 0.5]);
-        assert_eq!(projected.exposure_time, 0.008);
-
-        let total: u32 = projected.histogram.iter().sum();
-        assert_eq!(projected.histogram[0], 2_500);
-        assert_eq!(projected.histogram[255], 7_500);
-        assert!((total as f32 - ABI_HISTOGRAM_TOTAL).abs() <= 1.0);
-    }
-
-    #[test]
-    fn projection_skips_derivation_when_histogram_is_absent() {
-        // Projection alone must not invent derived values: it applies the
-        // defaults (derive_missing is the caller's step).
-        let mut meta = FrameMetadata::default();
-        meta.brightness = Some(0.7);
-        let projected = RectifierMetadata::from(&meta);
-
-        assert_eq!(projected.brightness, 0.7);
-        assert_eq!(projected.contrast, DEFAULT_CONTRAST);
-        assert_eq!(projected.cct, DEFAULT_CCT);
     }
 }

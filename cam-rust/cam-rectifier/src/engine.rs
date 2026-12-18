@@ -23,8 +23,9 @@ use cam_isp::neural_controller::NeuralController;
 use cam_isp::pipeline::{IspBlock, IspFrame};
 use cam_types::dynamic::{engine_box, EngineBox};
 use cam_types::frame_metadata::FrameMetadata;
-use cam_types::rectifier::RectifierMetadata;
 use isp_rectifier::{ISPOptimizedParams, OptimizedInference};
+
+use crate::types::RectifierMetadata;
 
 use crate::{abi_params, frame_metadata, load_bytes, load_default_model, load_path};
 

@@ -13,9 +13,9 @@
 //! (`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md`).
 
 pub mod engine;
+pub(crate) mod types;
 
 use cam_types::dynamic::{abi_revision_matches, EngineFactory, EngineHost, ENGINE_ABI_REVISION};
-use cam_types::rectifier::{RectifierMetadata, RectifierParams};
 use isp_rectifier::{
     AutoExposure, AutoFocus, AutoWhiteBalance, FrameMetadata, ISPOptimizedParams,
     OptimizedInference,
@@ -25,6 +25,8 @@ use std::ffi::CString;
 use std::ffi::{c_char, CStr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::types::{RectifierMetadata, RectifierParams};
 
 /// Priority of the rectifier factory in the host registry.
 pub const RECTIFIER_PRIORITY: i32 = 100;
