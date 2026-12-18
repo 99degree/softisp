@@ -12,7 +12,7 @@ the app.
   `RegisterPlugins` aliases with their `EngineFactory` / `RegisterEngine` /
   `RegisterEngines` engine names, `ENGINE_ABI_REVISION`). Plain repr-C data
   only. `trait_object_box` / `trait_object_from_box` are the one split/rebuild
-  pair both the engine and rectifier plugins use.
+  pair the engine plugins use.
 - The engine host table starts with `abi_revision` (currently 1,
   `ENGINE_ABI_REVISION`): every engine registration entry point checks it and
   returns -1 on a mismatch before reading any callback. This changed the
@@ -43,26 +43,26 @@ the app.
   (`cam-vulkan/src/ffi.rs`), registering `direct_vulkan_a` / `direct_vulkan_b`.
 - `anw/src/engine_loader.rs` `dlopen`s the list
   (`libcam_burn.so`, `libcam_tract.so`, `libcam_mnn.so`, `libcam_cpu.so`,
-  `libcam_vulkan.so`) by name - the shim stages them (memfd) and preloads them
-  like the core itself - and rebuilds each registered factory's trait object
-  from its raw parts with `cam_types::dynamic::trait_object_from_box`. A
-  same-named registration replaces the linked factory, so a loaded library is
-  authoritative.
+  `libcam_vulkan.so`, `libcam_rectifier.so`) by name - the shim stages them
+  (memfd) and preloads them like the core itself - and rebuilds each
+  registered factory's trait object from its raw parts with
+  `cam_types::dynamic::trait_object_from_box`. A same-named registration
+  replaces the linked factory, so a loaded library is authoritative.
 - Selection is at runtime: `SOFTISP_ENGINE` (env) or
   `setprop debug.softisp.engine <name>` picks `burn`, `tract`, `mnn`, `cpu` or
   `auto` (default: highest priority). If the preferred engine cannot build the
   pipeline, `Preview` falls through the remaining engines in priority order.
-- The neural controller (rectifier) follows the same pattern:
-  `cam-types::rectifier` is the ABI (plain-data `RectifierMetadata` /
-  `RectifierParams`, the `RectifierInference` trait and a `RectifierHost`
-  registration table), `cam-rectifier` builds `rlib` + `cdylib`
-  (`libcam_rectifier.so`) and exports `softisp_rectifier_register` (the engine
-  ABI, phase 2 of the engine unification) plus
-  `softisp_rectifier_register_legacy` (the old `RectifierHost` table), and
-  `anw/src/engine_loader.rs` loads it beside the engines. `cam-isp` no longer
-  links `isp-rectifier`; its `rectifier` feature only gates the
-  neural-controller path, which falls back to the rule-based analyzer when the
-  plugin is absent. Design: `docs/architecture/RECTIFIER_PLUGIN_DESIGN.md`.
+- The neural controller (rectifier) is one more engine plugin:
+  `cam-rectifier` builds `rlib` + `cdylib` (`libcam_rectifier.so`) and exports
+  `softisp_rectifier_register` (the engine ABI), registering `"rectifier"`
+  (priority 100) and `"rectifier_unloaded"` (90) in the same registry;
+  `anw/src/engine_loader.rs` loads it through its `ENGINE_LIBRARIES` row like
+  every other engine. Its model I/O types are plugin-private
+  (`cam-rectifier/src/types.rs`); there is no separate rectifier ABI or host
+  table. `cam-isp` no longer links `isp-rectifier`; its `rectifier` feature
+  only gates the neural-controller path, which falls back to the rule-based
+  analyzer when the plugin is absent. Design:
+  `docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md`.
 - Per-frame/engine geometry no longer downcasts: `IspEngine` has object-safe
   configuration hooks and `as_gpu()` -> `GpuEngine` with repr-C
   `GpuHandles`/`GpuBuffer`/`GpuDisplay` (`cam-isp/src/engine.rs`).
@@ -85,13 +85,12 @@ the app.
 
 ### 1. Harden the ABI (`cam-types::dynamic`)
 - Landed: `ENGINE_ABI_REVISION` is the first field of the host table; every
-  engine library checks it and returns -1 on mismatch. The engine and
-  rectifier tables share the `PluginHost` layout, so there is one version
-  convention (`abi_revision_matches`) instead of two handshakes.
+  engine library checks it and returns -1 on mismatch. There is one version
+  convention (`abi_revision_matches`) for every plugin.
 - Open: an engine descriptor (name, priority, backend kind) so the host does
   not hardcode names.
 - Open: panic guards in the host callback and in the engine library entry
-  points (the rectifier entry point is already guarded).
+  points (the rectifier entry point is guarded).
 
 ### 2. Tract engine
 - `cam-tract` composes the primitive ONNX graph, loads it as an optimized

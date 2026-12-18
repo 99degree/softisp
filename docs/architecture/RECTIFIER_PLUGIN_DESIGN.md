@@ -3,6 +3,15 @@
 Date: 2026-12-18. Status: design + first implementation on branch
 `agent-rectifier-plugin` (base `84658c97`).
 
+> **Phase-4 update (2026-12-18).** The engine unification is complete: the
+> rectifier is one more `IspEngine` plugin. `cam_types::rectifier`,
+> `cam_isp::rectifier_plugin` and `softisp_rectifier_register_legacy` are
+> deleted; the model I/O types are plugin-private in
+> `cam-rectifier/src/types.rs`; `softisp_rectifier_register` is the only entry
+> point. The ABI sections below (§2, §3) are kept as the historical design and
+> marked superseded where they no longer describe the code. The current design
+> is [`RECTIFIER_ENGINE_UNIFICATION.md`](RECTIFIER_ENGINE_UNIFICATION.md) §12.
+
 The neural ISP controller (the "rectifier") moves out of the engine crates into
 a standalone shared library loaded at runtime, following the same dynamic
 loading pattern as the ISP engines (`docs/architecture/DYNAMIC_ENGINE_ABI.md`).
@@ -38,18 +47,24 @@ isp-rectifier (workspace rlib)          cam-isp [feature "rectifier"]
 
 ## 2. Target split
 
+> **Superseded by phase 4.** The split below was the first step. The rectifier
+> now registers through the engine ABI (`EngineHost`, `EngineBox`,
+> `IspEngine`), and the model I/O types (`RectifierMetadata`,
+> `RectifierParams`, the `From<&FrameMetadata>` projection) are private to
+> `cam-rectifier` (`cam-rectifier/src/types.rs`), not a `cam-types` ABI.
+
 ```
 cam-types                         cam-rectifier (cdylib+rlib)
-  rectifier.rs  ── ABI types ──►      libcam_rectifier.so
-    RectifierMetadata (repr C)         implements RectifierInference
-    RectifierParams   (repr C)         wraps isp-rectifier::OptimizedInference
-    RectifierInference (trait)         embeds the default ONNX model
-    RectifierBox / Factory             exports softisp_rectifier_register
-    RectifierHost / RegisterRectifiers
+  dynamic.rs ── engine ABI ──►       libcam_rectifier.so
+    EngineBox / EngineFactory          implements IspEngine (RectifierEngine)
+    EngineHost / RegisterEngines       types.rs: RectifierMetadata / Params
+    ENGINE_ABI_REVISION                wraps isp-rectifier::OptimizedInference
+                                       embeds the default ONNX model
+                                       exports softisp_rectifier_register
         ▲
         │
-cam-isp  ── rectifier_plugin.rs (registry, host callbacks)
-   control/neural.rs uses Box<dyn RectifierInference>
+cam-isp  ── engine.rs (the one registry)
+   control/neural.rs selects "rectifier" by name
    no isp-rectifier dependency, no model bytes
 
 isp-rectifier (workspace rlib) ── only cam-rectifier depends on it now
@@ -59,17 +74,26 @@ anw ── engine_loader dlopen()s libcam_rectifier.so beside the engines
 Dependency direction after the split:
 
 - `cam-types` ← `cam-isp` (already),
-- `cam-types` + `isp-rectifier` ← `cam-rectifier`,
+- `cam-types` + `cam-isp` + `isp-rectifier` ← `cam-rectifier`,
 - `cam-rectifier` is **not** linked by `cam-isp`; the app loads its `.so`.
 
-The trait lives in `cam-types` (beside the ABI), not in `cam-isp` as
-`IspEngine` does. The rectifier ABI is plain data only, so the plugin needs
-none of cam-isp's code; keeping the trait in cam-types means `libcam_rectifier.so`
-does not contain a second copy of cam-isp and its statics.
+The rectifier implements `IspEngine` from `cam-isp`, exactly like the image
+engines: there is one plugin trait and one host table, so the plugin needs no
+bespoke ABI module.
 
 ## 3. ABI
 
-All crossing types are `repr(C)` plain data (`cam-types/src/rectifier.rs`):
+> **Superseded by phase 4.** Everything in this section that describes a
+> rectifier-specific ABI (`RectifierInference`, `RectifierBox`,
+> `RectifierHost`, `RegisterRectifiers`, `RECTIFIER_ABI_REVISION`) is gone.
+> `RectifierMetadata` / `RectifierParams` / `TONE_CURVE_POINTS` survive as
+> plugin-private types in `cam-rectifier/src/types.rs` (no `repr(C)`, no host
+> layout contract); `HISTOGRAM_BINS` stays in `cam-types::frame_metadata`.
+> The engine ABI in `cam-types::dynamic` is the only plugin ABI, and
+> `ENGINE_ABI_REVISION` (3) is the one handshake.
+
+The historical design had all crossing types as `repr(C)` plain data in
+`cam-types/src/rectifier.rs`:
 
 ```rust
 pub const HISTOGRAM_BINS: usize = 256;
@@ -107,11 +131,11 @@ pub trait RectifierInference: Send {
   rule in `DYNAMIC_ENGINE_ABI.md` §Rules.
 - `optimize` uses an out-parameter and an integer status instead of
   `Result<Option<_>>`.
-- `RectifierBox { data, vtable }` and `rectifier_box()` mirror
-  `EngineBox`/`engine_box()`: the plugin creates a `Box<dyn RectifierInference>`,
-  the host reassembles it. This is sound only for same-compiler/same-source
+- `RectifierBox { data, vtable }` and `rectifier_box()` mirrored
+  `EngineBox`/`engine_box()`: the plugin created a `Box<dyn RectifierInference>`,
+  the host reassembled it. This was sound only for same-compiler/same-source
   builds, exactly like the engine ABI.
-- Registration mirrors the engines:
+- Registration mirrored the engines:
 
 ```rust
 pub type RectifierFactory = cam_types::dynamic::PluginFactory<RectifierBox>;
@@ -120,68 +144,64 @@ pub type RectifierHost = cam_types::dynamic::PluginHost<RegisterRectifier>;
 pub type RegisterRectifiers = cam_types::dynamic::RegisterPlugins<RectifierHost>;
 ```
 
-The plugin exports two entry points during the engine unification
+The plugin exported two entry points during the engine unification
 ([`RECTIFIER_ENGINE_UNIFICATION.md`](RECTIFIER_ENGINE_UNIFICATION.md)):
-`softisp_rectifier_register(EngineHost)` registers the `IspEngine` factories
+`softisp_rectifier_register(EngineHost)` registered the `IspEngine` factories
 `rectifier` (priority 100) and `rectifier_unloaded` (90), and
-`softisp_rectifier_register_legacy(RectifierHost)` keeps the old
+`softisp_rectifier_register_legacy(RectifierHost)` kept the old
 `isp_rectifier` / `isp_rectifier_unloaded` controller factories until the
-neural controller moves onto the engine registry. Both install `host.log`
+neural controller moved onto the engine registry. Both installed `host.log`
 over their own `log` facade (`install_host_logger`), like every engine
-library.
+library. **Phase 4 leaves only `softisp_rectifier_register`.**
 
-The host registry lives in `cam-isp/src/rectifier_plugin.rs`
+The host registry lived in `cam-isp/src/rectifier_plugin.rs`
 (`register_factory`, `create`, `is_available`, `host_table`); `create()`
-picks the highest-priority factory and rebuilds the trait object from the
-returned `RectifierBox`.
+picked the highest-priority factory and rebuilt the trait object from the
+returned `RectifierBox`. **Deleted in phase 4**; `cam_isp::engine` is the
+registry.
 
 ### Version handshake
 
-`RectifierHost.abi_revision` carries
+`RectifierHost.abi_revision` carried
 `cam_types::rectifier::RECTIFIER_ABI_REVISION` and `EngineHost.abi_revision`
-carries `cam_types::dynamic::ENGINE_ABI_REVISION`. Each entry point checks its
-own revision before the callbacks and returns -1 without registering on a
-mismatch, logging through `host.log` when it is non-null. Both also refuse a
+carries `cam_types::dynamic::ENGINE_ABI_REVISION`. Each entry point checked its
+own revision before the callbacks and returned -1 without registering on a
+mismatch, logging through `host.log` when it was non-null. It also refused a
 null `register`. As with the engines, the deploy must still ship artifacts
 built from the same workspace and toolchain: the revision catches a stale
 table, not a mismatched trait-object vtable.
 
-The engine host table now carries the same field (`ENGINE_ABI_REVISION` in
-`cam_types::dynamic`), so the engine table layout changed too: every engine
-`.so` must be rebuilt together with the core, and a stale engine library fails
-closed with -1 at registration.
+Only the engine table survives (`ENGINE_ABI_REVISION`, currently 3). A stale
+engine library fails closed with -1 at registration.
 
 ### Shared ABI reuse
 
-The rectifier plugin reuses the engine ABI's plumbing from
+The rectifier plugin reused the engine ABI's plumbing from
 `cam_types::dynamic` instead of carrying a parallel copy:
 
-- **Shared** (`cam-types/src/dynamic.rs`): `LogRecord` (re-exported as
-  `cam_types::rectifier::LogRecord`), `install_host_logger` (the plugin's
-  `log` facade is routed to the host logger at registration), the
-  `trait_object_box` / `trait_object_from_box` pair (the one split/rebuild
-  implementation; `engine_box` and `rectifier_box` are thin wrappers), the
-  generic plugin aliases (`PluginFactory`, `RegisterPlugin`, `RegisterPlugins`),
-  the host table (`PluginHost<Register>` - `EngineHost` and `RectifierHost`
-  are instantiations) and the ABI-revision convention
-  (`abi_revision_matches`; `ENGINE_ABI_REVISION` lives here,
-  `RECTIFIER_ABI_REVISION` in `rectifier.rs`).
-- **Rectifier-specific** (`cam-types/src/rectifier.rs`): the crossing data
-  (`RectifierMetadata`, `RectifierParams`), the `RectifierInference` trait,
-  the repr-C trait-object wrapper (`RectifierBox`), the rectifier names for
-  the generic aliases (`RectifierFactory`, `RegisterRectifier`,
-  `RegisterRectifiers`), its host-table name (`RectifierHost`) and the
-  revision constant (`RECTIFIER_ABI_REVISION`).
+- **Shared** (`cam-types/src/dynamic.rs`): `LogRecord`, `install_host_logger`
+  (the plugin's `log` facade is routed to the host logger at registration),
+  the `trait_object_box` / `trait_object_from_box` pair (the one split/rebuild
+  implementation), the generic plugin aliases (`PluginFactory`,
+  `RegisterPlugin`, `RegisterPlugins`), the host table (`PluginHost<Register>`
+  - `EngineHost` is the one instantiation) and the ABI-revision convention
+  (`abi_revision_matches`, `ENGINE_ABI_REVISION`).
+- **Rectifier-specific** (`cam-types/src/rectifier.rs`, deleted in phase 4):
+  the crossing data (`RectifierMetadata`, `RectifierParams`), the
+  `RectifierInference` trait, the repr-C trait-object wrapper
+  (`RectifierBox`), the rectifier names for the generic aliases
+  (`RectifierFactory`, `RegisterRectifier`, `RegisterRectifiers`), its
+  host-table name (`RectifierHost`) and the revision constant
+  (`RECTIFIER_ABI_REVISION`).
 
-Unifying the host tables added `abi_revision` to the engine table, so that is
+Unifying the host tables added `abi_revision` to the engine table, so that was
 an engine ABI change (all engine `.so` files rebuild with the core); the
-rectifier table layout is unchanged.
+rectifier table layout was unchanged at the time.
 
-**Rule: new plugin plumbing goes into `cam-types::dynamic` first.** A
-rectifier-only addition belongs in `rectifier.rs` only when it is genuinely
-rectifier-specific (a new crossing type or factory kind); anything both
-plugin families could use - logging, trait-object transport, revision
-checks - is added once in `dynamic` and reused.
+**Rule: new plugin plumbing goes into `cam-types::dynamic` first.** Anything a
+plugin family could use - logging, trait-object transport, revision checks -
+is added once in `dynamic` and reused; there is no second rectifier ABI to add
+it to.
 
 ## 4. Model weights and loading
 
@@ -218,10 +238,9 @@ checks - is added once in `dynamic` and reused.
   not need tract.
 - Integration tests (`cam-isp/tests/test_rectifier_integration.rs`,
   `test_neural_controller_onnx.rs`) link `cam-rectifier` as a dev-dependency
-  (`rlib`) and call `softisp_rectifier_register_legacy` with a host table
-  built from the cam-isp rectifier registry callbacks; the engine test calls
-  `softisp_rectifier_register` with an `EngineHost` whose register callback
-  forwards to `cam_isp::engine::register_engine`. This runs the real tract
+  (`rlib`) and call `softisp_rectifier_register` with an `EngineHost` whose
+  register callback forwards to `cam_isp::engine::register_engine`
+  (`tests/common/mod.rs::register_rectifier_engine`). This runs the real tract
   plan on the real and mock ONNX models, hermetically (tract is pure Rust).
 - `cam-rectifier` has its own unit tests (params conversion, embedded model
   present); feature-vector packing is tested in `isp-rectifier`.
@@ -238,10 +257,7 @@ The plugin joins the staged set exactly like an engine:
 - `android-shim-app`: `libcam_rectifier.so` in `RUNTIME_DEPENDENCIES` and
   `OPTIONAL_DEPENDENCIES` (the shim stages and preloads it from Download).
 - `anw/src/engine_loader.rs`: `("libcam_rectifier.so", "softisp_rectifier_register")`
-  in the engine list (an `EngineHost` table, phase 2 of the engine
-  unification) plus `softisp_rectifier_register_legacy` loaded after the
-  engines with the old `RectifierHost` table until the neural controller moves
-  onto the engine registry
+  in the `ENGINE_LIBRARIES` list - the one registration path since phase 4
   ([`RECTIFIER_ENGINE_UNIFICATION.md`](RECTIFIER_ENGINE_UNIFICATION.md)).
 
 Init order: `activity.rs` runs `cam_isp::init()` then

@@ -4,6 +4,15 @@ Date: 2026-12-18. Status: decision memo (read-only analysis) on branch
 `agent-rectifier-plugin`. Related: `RECTIFIER_PLUGIN_DESIGN.md`,
 `DYNAMIC_ENGINE_ABI.md`.
 
+> **Phase-4 update (2026-12-18).** `cam_isp::rectifier_plugin` is deleted.
+> The availability check named below is now an engine-registry lookup:
+> `cam_isp::engine::select_engine_by_name("rectifier")` (or
+> `engine_names_with` with the stats capabilities) instead of
+> `rectifier_plugin::is_available()`, and the plugin registers through
+> `softisp_rectifier_register` only. The consumer map is the
+> pre-unification snapshot and is kept for history; see
+> `RECTIFIER_ENGINE_UNIFICATION.md` §12 for the current state.
+
 The plugin split moved the rectifier into `libcam_rectifier.so`, but loading
 it is still an `anw`-only responsibility while the neural controller is
 constructed in `cam-ipa` and `cam-isp`. This memo maps the consumers and
@@ -12,10 +21,9 @@ decides what to do.
 ## 1. Consumer map
 
 `NeuralController::with_default_model()` (`cam-isp/src/control/neural.rs:141`)
-only gets a model if something called
-`cam_isp::rectifier_plugin::register_factory` in the same process. Today that
-is the `anw` loader, the `cam-isp` test mock, or the `cam-isp` integration
-tests.
+only gets a model if a rectifier engine was registered in the process. Today
+that is the `anw` loader (through the engine registry), the `cam-isp` engine
+mock, or the `cam-isp` integration tests.
 
 | Consumer | Constructs a neural controller | Plugin registered in-process? | Result today |
 |---|---|---|---|
@@ -87,11 +95,12 @@ A library cannot know whether its embedding process staged an app-owned
 plugin. The loader belongs to the app; the library should only consume the
 registry and report clearly. Concretely:
 
-1. `cam-ipa/src/context.rs:45-49`: when `neural_enabled`, check
-   `cam_isp::rectifier_plugin::is_available()` first. If false, emit one
+1. `cam-ipa/src/context.rs:45-49`: when `neural_enabled`, check the engine
+   registry for a `"rectifier"` engine first. If absent, emit one
    `log::error!` naming `libcam_rectifier.so` and the fact that the rule-based
    controller is used, and keep `None`; do not call `with_default_model()`
-   just to get another `warn!`. If true, construct it and check `has_model()`.
+   just to get another `warn!`. If present, construct it and check
+   `has_model()`.
 2. `cam-ipa/src/context.rs`: add `pub fn neural_active(&self) -> bool`
    (`neural_controller.as_ref().is_some_and(|c| c.has_model())`).
 3. `cli/src/lib.rs`: after `IpaContext::new`, if `--neural` and

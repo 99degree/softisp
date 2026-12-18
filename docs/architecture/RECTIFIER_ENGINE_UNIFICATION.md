@@ -1101,3 +1101,32 @@ library like any other engine.
 - `isp_rectifier::FrameMetadata` is not changed by phase 4.
 - Line numbers were read at `dd64700d` and on `agent-rectifier-phase3-design`
   at `51e6b7a3`; they may shift after rebase.
+
+### 12.10 Phase 4 record (2026-12-18)
+
+Implemented in the §12.2 order: `c793e4fd` (anw stops loading the legacy entry
+point), `cdfce2f1` (cam-rectifier deletes the legacy entry point and
+factories, folds `RectifierPlugin` into `load_default_model()`),
+`c90448cb` (cam-isp deletes `rectifier_plugin`), `9abb8d72` (the model I/O
+types move into `cam-rectifier/src/types.rs`) and the docs commit.
+
+Decisions on the §12.8 open questions:
+
+1. `RectifierPlugin` is folded into `load_default_model() -> Option<OptimizedInference>`; the struct is gone.
+2. The two-hop conversion stays in phase 4 (`FrameMetadata → RectifierMetadata` in `cam-rectifier/src/types.rs`, `RectifierMetadata → isp_rectifier::FrameMetadata` in `lib.rs`); the moved equivalence test is the baseline for a phase-5 collapse.
+3. `repr(C)` is dropped from the moved structs.
+4. The module is `cam-rectifier/src/types.rs`.
+5. `sanitize` / `histogram_total` are duplicated: `cam-types` keeps its private copies for `derive_missing`, the projection carries its own.
+6. `params_default_is_identity` is kept (moved), because `abi_params` relies on `RectifierParams::default()` for the tone-LUT tail.
+
+`ENGINE_ABI_REVISION` stays 3: the `IspEngine` vtable and `EngineHost` layout
+are unchanged; only the separate rectifier plugin family and its handshake
+were deleted.
+
+Expected test-count deltas: cam-types -5 (three projection tests moved, one
+`params` test moved, the `rectifier_box` round-trip deleted), cam-isp -1 (the
+equivalence test moved), cam-rectifier +5 (the moved tests plus the surviving
+lib tests). Verification commands are the §12.5 list; the packaging check is
+`nm -D --defined-only <libcam_rectifier.so> | grep softisp_rectifier_register`
+→ exactly one line.
+

@@ -32,6 +32,23 @@
   deployed library (the white-frame regression turned out to be a stale
   `libsoftisp.so` deploy). Review note: `.agent/briefs/git-rev-stamp-review.md`.
 
+## Status (2026-12-18) — rectifier ABI removal (rectifier phase 4)
+
+- Landed: the rectifier-specific plugin ABI is gone. `cam_types::rectifier`
+  and `cam-isp/src/rectifier_plugin.rs` are deleted,
+  `softisp_rectifier_register_legacy` and the legacy factories are removed,
+  `anw` loads `libcam_rectifier.so` once through its `ENGINE_LIBRARIES` row,
+  and `RectifierMetadata` / `RectifierParams` / `TONE_CURVE_POINTS` /
+  `ABI_HISTOGRAM_TOTAL` / the `From<&FrameMetadata>` projection now live in
+  `cam-rectifier/src/types.rs` (`HISTOGRAM_BINS` stays in
+  `cam-types::frame_metadata`). `ENGINE_ABI_REVISION` stays 3 (no vtable or
+  host-table change).
+- Verified test counts: cam-types 23 (-5), cam-isp 979 (-1), cam-rectifier
+  17 (+6: the five moved tests and the null-host guard; the null-register
+  guard is untestable from Rust, see §12.5). Clippy clean on the three
+  crates; `cargo check -p softisp-anw` for aarch64.
+- Design/record:
+  [`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md`](../architecture/RECTIFIER_ENGINE_UNIFICATION.md) §12.
 ## Status (2026-12-18) — frame metadata unification (rectifier phase 1)
 
 - On branch `agent-rectifier-unify` (landing pending): `cam-types::FrameMetadata`
@@ -1938,9 +1955,10 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   `select_engine_by_name("rectifier")` like any burn/tract engine. Phase 0
   (design) is done; phase 1 (stats feedback via `IspFrame::aux`, the shared
   `FrameMetadata` format, `UnifiedPipeline::last_aux`) is implemented on
-  `agent-rectifier-unify` (landing pending); phases 2-5 (engine registration,
-  controller adapter, rectifier-ABI removal, frame-capable input) are
-  pending. Design: [`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md`](../architecture/RECTIFIER_ENGINE_UNIFICATION.md),
+  `agent-rectifier-unify` (landing pending); phases 2 and 3 (engine
+  registration, controller adapter) are landed; phase 4 (rectifier-ABI
+  removal) is implemented on `agent-rectifier-phase4-impl`; phase 5
+  (frame-capable input) is pending. Design: [`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md`](../architecture/RECTIFIER_ENGINE_UNIFICATION.md),
   phase-1 record: [`docs/architecture/FRAME_METADATA_UNIFICATION.md`](../architecture/FRAME_METADATA_UNIFICATION.md).
 
 ### P4 — Multi-Frontend IPA Plugin Architecture ✅ (implemented 2026-11-25)
