@@ -550,4 +550,35 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn stale_engine_host_is_refused() {
+        use std::sync::Mutex;
+
+        static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn record(name: *const c_char, _priority: i32, _factory: EngineFactory) {
+            if name.is_null() {
+                return;
+            }
+            let name = unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned();
+            NAMES.lock().unwrap().push(name);
+        }
+        unsafe extern "C" fn discard(_level: i32, _target: *const c_char, _message: *const c_char) {
+        }
+
+        // One revision behind: the entry point must refuse the table before
+        // reading any callback, so a stale engine library cannot register a
+        // vtable the core would then call through.
+        let host = EngineHost {
+            abi_revision: ENGINE_ABI_REVISION - 1,
+            register: record,
+            log: discard,
+        };
+        let rc = unsafe { softisp_rectifier_register(&host) };
+        assert_eq!(rc, -1);
+        assert!(NAMES.lock().unwrap().is_empty());
+    }
 }
