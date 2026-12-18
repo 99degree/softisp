@@ -257,9 +257,20 @@ fn abi_params(params: &ISPOptimizedParams) -> RectifierParams {
 
 /// Creates the default rectifier instance for the host registry.
 unsafe extern "C" fn create_default() -> RectifierBox {
-    // SAFETY: the turbofish names the unsized trait object.
-    unsafe {
-        rectifier_box::<dyn RectifierInference>(Box::new(RectifierPlugin::with_default_model()))
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: the turbofish names the unsized trait object.
+        unsafe {
+            rectifier_box::<dyn RectifierInference>(Box::new(RectifierPlugin::with_default_model()))
+        }
+    })) {
+        Ok(rectifier) => rectifier,
+        Err(_) => {
+            log::error!("rectifier plugin: factory panicked");
+            RectifierBox {
+                data: std::ptr::null_mut(),
+                vtable: std::ptr::null_mut(),
+            }
+        }
     }
 }
 
@@ -271,44 +282,47 @@ unsafe extern "C" fn create_default() -> RectifierBox {
 /// for the process lifetime (the host keeps the loaded library resident).
 #[no_mangle]
 pub unsafe extern "C" fn softisp_rectifier_register(host: *const RectifierHost) -> i32 {
-    let Some(host) = (unsafe { host.as_ref() }) else {
-        return -1;
-    };
-    // Function pointers can arrive as null from C; `as *const () as usize` is
-    // the null test for them (`is_null` needs a raw pointer).
-    let log = host.log as *const () as usize;
-    let register = host.register as *const () as usize;
-    if host.abi_revision != RECTIFIER_ABI_REVISION {
-        if log != 0 {
-            let message = CString::new(format!(
-                "rectifier ABI revision mismatch: host {}, plugin {}",
-                host.abi_revision, RECTIFIER_ABI_REVISION
-            ))
-            .unwrap_or_default();
-            // SAFETY: the host table is live for the process lifetime and
-            // `log` is non-null; the C strings live for the call.
-            unsafe { (host.log)(2, c"cam_rectifier".as_ptr(), message.as_ptr()) };
+    let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(host) = (unsafe { host.as_ref() }) else {
+            return -1;
+        };
+        // Function pointers can arrive as null from C; `as *const () as usize`
+        // is the null test for them (`is_null` needs a raw pointer).
+        let log = host.log as *const () as usize;
+        let register = host.register as *const () as usize;
+        if host.abi_revision != RECTIFIER_ABI_REVISION {
+            if log != 0 {
+                let message = CString::new(format!(
+                    "rectifier ABI revision mismatch: host {}, plugin {}",
+                    host.abi_revision, RECTIFIER_ABI_REVISION
+                ))
+                .unwrap_or_default();
+                // SAFETY: the host table is live for the process lifetime and
+                // `log` is non-null; the C strings live for the call.
+                unsafe { (host.log)(2, c"cam_rectifier".as_ptr(), message.as_ptr()) };
+            }
+            return -1;
         }
-        return -1;
-    }
-    if register == 0 {
-        return -1;
-    }
-    if log != 0 {
-        // This shared object has its own `log` facade: route its records to
-        // the host logger, or every log call in this library is dropped.
-        cam_types::dynamic::install_host_logger(host.log);
-    }
-    // SAFETY: the host table is live for the process lifetime, and the
-    // factory stays mapped because the host never unloads this library.
-    unsafe {
-        (host.register)(
-            c"isp_rectifier".as_ptr(),
-            RECTIFIER_PRIORITY,
-            create_default,
-        )
-    };
-    0
+        if register == 0 {
+            return -1;
+        }
+        if log != 0 {
+            // This shared object has its own `log` facade: route its records
+            // to the host logger, or every log call here is dropped.
+            cam_types::dynamic::install_host_logger(host.log);
+        }
+        // SAFETY: the host table is live for the process lifetime, and the
+        // factory stays mapped because the host never unloads this library.
+        unsafe {
+            (host.register)(
+                c"isp_rectifier".as_ptr(),
+                RECTIFIER_PRIORITY,
+                create_default,
+            )
+        };
+        0
+    }));
+    registered.unwrap_or(-1)
 }
 
 #[cfg(test)]
