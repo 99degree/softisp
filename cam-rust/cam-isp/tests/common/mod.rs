@@ -43,21 +43,6 @@ unsafe extern "C" fn register_engine_factory(
     });
 }
 
-/// Registers the real rectifier plugin's legacy controller factories.
-///
-/// The registry is process-global; registration is idempotent by name, and
-/// `Once` keeps concurrent tests from racing on it.
-pub fn register_rectifier() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let host = cam_isp::rectifier_plugin::host_table(discard_log as LogRecord);
-        // SAFETY: the host table outlives the call and the rlib stays linked
-        // into the test binary for the process lifetime.
-        let rc = unsafe { cam_rectifier::softisp_rectifier_register_legacy(&host) };
-        assert_eq!(rc, 0, "rectifier plugin registration failed");
-    });
-}
-
 /// Registers the rectifier as an `IspEngine` in the engine registry.
 pub fn register_rectifier_engine() {
     static ONCE: Once = Once::new();
