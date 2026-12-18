@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cam_isp::controller::IspController;
@@ -239,6 +240,10 @@ pub struct TractEngine {
     /// Whether this instance feeds the controller from its stats outputs.
     /// The second engine of a ping-pong pair runs with this off.
     stats_enabled: bool,
+    /// Frames already inspected by the display-speckle probe (see
+    /// [`display_channel_stats`]). The probe scans the first frames' display
+    /// bytes once each, so the hot path pays for at most that many scans.
+    speckle_probe: AtomicU32,
 }
 
 impl Default for TractEngine {
@@ -255,6 +260,7 @@ impl TractEngine {
             runtime: Mutex::new(None),
             normalizes_at_input: true,
             stats_enabled: true,
+            speckle_probe: AtomicU32::new(0),
         }
     }
 
@@ -957,6 +963,31 @@ impl IspEngine for TractEngine {
             .ok_or_else(|| IspError::Onnx("tract: plan produced no output".into()))?;
         let mut frame = frame_from_output(output)?;
 
+        // Silent-corruption guard: a backend kernel bug can leave whole
+        // display planes as stale device memory - per-pixel white noise with
+        // a perfectly healthy per-channel mean, which no byte-level assertion
+        // notices and which reaches the screen as chroma speckle (observed on
+        // device with the Wgpu plan: healthy rgb means, per-pixel green/
+        // magenta noise). Scan the first frames' display bytes once each and
+        // say out loud what a smooth and a corrupted frame look like.
+        if self.speckle_probe.fetch_add(1, Ordering::Relaxed) < SPECKLE_PROBE_FRAMES {
+            let stats = display_channel_stats(&frame.data);
+            let summary = stats
+                .iter()
+                .enumerate()
+                .map(|(channel, s)| format!("ch{channel} {s}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if stats.iter().any(ChannelBytes::is_speckle) {
+                log::warn!(
+                    "tract: display output carries per-pixel noise ({summary}); \
+                     compare against SOFTISP_TRACT_CPU=1 before trusting the picture"
+                );
+            } else {
+                log::info!("tract: display output is smooth ({summary})");
+            }
+        }
+
         // Feed the 3A controller from this frame's stats outputs, after the
         // display decoded so a failed frame does not advance the 3A state. The
         // result is applied to the next frame's parameter bindings (the same
@@ -1250,6 +1281,72 @@ fn frame_from_output(value: &TValue) -> IspResult<IspFrame> {
     // mapping-backed output producer yet.
     frame.data = FrameBytes::from(data);
     Ok(frame)
+}
+
+/// How many of the first frames the display-speckle probe inspects.
+const SPECKLE_PROBE_FRAMES: u32 = 3;
+
+/// Byte statistics of one display channel: mean, std and the mean absolute
+/// delta to the next pixel of the same channel ("roughness").
+#[derive(Debug, Clone, Copy)]
+struct ChannelBytes {
+    mean: f64,
+    std: f64,
+    rough: f64,
+}
+
+impl ChannelBytes {
+    /// Whether the channel looks like per-pixel white noise rather than an
+    /// image: a wide spread (more than a few codes of sensor noise) whose
+    /// neighbour delta is as large as the spread itself. A smooth picture has
+    /// a roughness far below its std; iid noise has rough ≈ std (≈1.13 for
+    /// uniform bytes), which is the chroma-speckle signature.
+    fn is_speckle(&self) -> bool {
+        self.std > 32.0 && self.rough / self.std > 0.9
+    }
+}
+
+impl std::fmt::Display for ChannelBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "mean {:.1} std {:.1} rough {:.1}",
+            self.mean, self.std, self.rough
+        )
+    }
+}
+
+/// Per-channel (B, G, R, A) [`ChannelBytes`] of an interleaved BGRA byte
+/// frame. A constant channel (the packed alpha) keeps std ≈ 0 and never trips
+/// [`ChannelBytes::is_speckle`].
+fn display_channel_stats(bytes: &[u8]) -> [ChannelBytes; 4] {
+    let pixels = bytes.len() / 4;
+    let mut stats = [ChannelBytes {
+        mean: 0.0,
+        std: 0.0,
+        rough: 0.0,
+    }; 4];
+    for (channel, stat) in stats.iter_mut().enumerate() {
+        let (mut sum, mut sumsq, mut delta) = (0u64, 0u64, 0u64);
+        let mut previous = None;
+        for pixel in 0..pixels {
+            let value = u64::from(bytes[pixel * 4 + channel]);
+            sum += value;
+            sumsq += value * value;
+            if let Some(previous) = previous {
+                delta += value.abs_diff(previous);
+            }
+            previous = Some(value);
+        }
+        let mean = sum as f64 / pixels.max(1) as f64;
+        let variance = (sumsq as f64 / pixels.max(1) as f64) - mean * mean;
+        *stat = ChannelBytes {
+            mean,
+            std: variance.max(0.0).sqrt(),
+            rough: delta as f64 / pixels.saturating_sub(1).max(1) as f64,
+        };
+    }
+    stats
 }
 
 #[cfg(test)]
@@ -2392,6 +2489,45 @@ mod tests {
             "golden mismatch: actual {checksum:#018x} — if the plan changed \
              legitimately (tract bump, fold fix), re-fill the constant from \
              this run"
+        );
+    }
+
+    /// The speckle guard must fire on per-pixel noise (the device's chroma
+    /// speckle signature: a healthy per-channel mean with white neighbour
+    /// deltas) and stay silent on smooth ramps, whose roughness is orders of
+    /// magnitude below their std.
+    #[test]
+    fn speckle_guard_fires_on_noise_and_passes_ramps() {
+        let pixels = 64usize * 32;
+        let mut smooth = Vec::with_capacity(pixels * 4);
+        let mut noise = Vec::with_capacity(pixels * 4);
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for i in 0..pixels {
+            let ramp = (255 * i) / (pixels - 1);
+            for channel in 0..3 {
+                smooth.push(((ramp + channel * 40) % 256) as u8);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                noise.push((state >> 33) as u8);
+            }
+            smooth.push(255);
+            noise.push(255);
+        }
+        let smooth_stats = display_channel_stats(&smooth);
+        assert!(
+            smooth_stats.iter().all(|s| !s.is_speckle()),
+            "a full-range ramp is not speckle: {smooth_stats:?}"
+        );
+        let noise_stats = display_channel_stats(&noise);
+        assert!(
+            noise_stats[..3].iter().all(|s| s.is_speckle()),
+            "uniform noise must be flagged: {noise_stats:?}"
+        );
+        assert!(
+            !noise_stats[3].is_speckle(),
+            "the constant alpha channel must stay silent: {:?}",
+            noise_stats[3]
         );
     }
 }
