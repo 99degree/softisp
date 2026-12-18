@@ -25,11 +25,12 @@
 //! memory. Each worker owns one generously sized slot for its session lifetime;
 //! the other worker has its own, so the two engines never contend.
 
+use std::ffi::c_int;
 use std::ffi::c_void;
 #[cfg(target_os = "android")]
-use std::ffi::{c_char, c_int, CStr};
+use std::ffi::{c_char, CStr};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -168,6 +169,7 @@ pub(crate) struct AhbView {
     len: usize,
     busy: Arc<AtomicBool>,
     handoff: Arc<(Mutex<()>, Condvar)>,
+    fence: Arc<AtomicI32>,
 }
 
 // The pointer is owned by the worker's `AhbOutputSlot`, which outlives every
@@ -184,6 +186,7 @@ impl AhbView {
             len: slot.display_bytes(),
             busy: Arc::clone(&slot.busy),
             handoff: Arc::clone(&slot.handoff),
+            fence: Arc::clone(&slot.fence),
         }
     }
 
@@ -247,14 +250,18 @@ impl AhbView {
 
     /// Release context for [`crate::ahb_display::PfnBufferRelease`].
     ///
-    /// The compositor invokes the callback when it is done with the presented
-    /// buffer; only then is the slot marked free for reuse.
+    /// The compositor invokes the callback when it releases the presented
+    /// buffer, possibly with a fence fd that signals only when the release
+    /// completes. The slot is marked free immediately (the worker's
+    /// backpressure point), but the fence is drained in `wait_free` before
+    /// the buffer is written again.
     pub(crate) fn release_context(
         &self,
     ) -> (*mut std::ffi::c_void, crate::ahb_display::PfnBufferRelease) {
         let context = Box::into_raw(Box::new(BufferRelease {
             busy: Arc::clone(&self.busy),
             handoff: Arc::clone(&self.handoff),
+            fence: Arc::clone(&self.fence),
         }))
         .cast::<std::ffi::c_void>();
         (context, buffer_released)
@@ -265,13 +272,33 @@ impl AhbView {
 struct BufferRelease {
     busy: Arc<AtomicBool>,
     handoff: Arc<(Mutex<()>, Condvar)>,
+    fence: Arc<AtomicI32>,
 }
 
 /// Runs on any thread the compositor releases the buffer from.
-extern "C" fn buffer_released(context: *mut std::ffi::c_void) {
+///
+/// The release fence (when `>= 0`) means the buffer is *not yet* released:
+/// it is stored under the handoff lock — ordering it before the busy clear
+/// the worker waits on — and drained (bounded wait + close) by the worker
+/// in [`AhbOutputSlot::wait_free`] before the next GPU write. Waiting here
+/// instead would block a framework-controlled callback thread per frame.
+extern "C" fn buffer_released(context: *mut std::ffi::c_void, release_fence_fd: c_int) {
     let release = unsafe { Box::from_raw(context.cast::<BufferRelease>()) };
     let (lock, cv) = release.handoff.as_ref();
     let _guard = lock.lock().unwrap();
+    let pending = release.fence.swap(release_fence_fd, Ordering::AcqRel);
+    if pending != -1 {
+        // Two releases in flight without an intervening drain: a protocol
+        // violation (the worker reuses a slot it never freed). The stale fd
+        // is closed here rather than leaked; the wait for it is lost, so this
+        // one frame may tear. Never expected on a correctly paced pipeline.
+        log::warn!(
+            "ahb-output: buffer release overwrote a pending fence ({pending} -> {release_fence_fd}); \
+             closing the undrained fd"
+        );
+        unsafe { libc::close(pending) };
+    }
+    slot_debug(format!("buffer released, fence_fd={release_fence_fd}"));
     release.busy.store(false, Ordering::Release);
     cv.notify_all();
 }
@@ -290,6 +317,9 @@ pub(crate) struct AhbOutputSlot {
     generation: u64,
     busy: Arc<AtomicBool>,
     handoff: Arc<(Mutex<()>, Condvar)>,
+    /// Pending compositor release fence fd (`-1` when none). Owned by the
+    /// slot; stored by the release callback, drained by [`Self::wait_free`].
+    fence: Arc<AtomicI32>,
     graphics: bool,
 }
 
@@ -437,6 +467,7 @@ impl AhbOutputSlot {
             generation,
             busy: Arc::new(AtomicBool::new(false)),
             handoff: Arc::new((Mutex::new(()), Condvar::new())),
+            fence: Arc::new(AtomicI32::new(-1)),
             graphics,
         })
     }
@@ -515,6 +546,12 @@ impl AhbOutputSlot {
     /// The waiter sleeps on a condition variable instead of burning CPU: a
     /// worker can outrun the presenter, and that backpressure is normal. The
     /// busy flag still prevents the GPU from overwriting pixels in flight.
+    ///
+    /// Clearing `busy` alone is not enough on the Path B handoff: the
+    /// compositor's release callback may carry a fence that signals only when
+    /// the buffer has actually been released. The fence fd is drained here —
+    /// bounded wait, then close — so the caller's `mark_busy` and the next
+    /// GPU write happen strictly after the buffer is reusable.
     pub(crate) fn wait_free(&self) {
         let (lock, cv) = self.handoff.as_ref();
         let mut guard = lock.lock().unwrap();
@@ -523,7 +560,11 @@ impl AhbOutputSlot {
             let (next, _) = cv.wait_timeout(guard, Duration::from_millis(500)).unwrap();
             guard = next;
         }
+        let fd = self.fence.swap(-1, Ordering::Acquire);
         drop(guard);
+        if fd >= 0 {
+            drain_release_fence(fd, self.generation);
+        }
         let waited = start.elapsed();
         if waited >= Duration::from_millis(100) {
             slot_debug(format!(
@@ -534,8 +575,53 @@ impl AhbOutputSlot {
     }
 }
 
+/// Longest the worker waits on a compositor release fence before reusing the
+/// slot anyway. Generous against a VSYNC-paced compositor; on timeout the
+/// frame may tear, which is logged instead of stalling the pipeline forever.
+const RELEASE_FENCE_TIMEOUT_MS: i64 = 250;
+
+/// Wait (bounded) for a compositor release fence to signal, then close it.
+///
+/// The fd is owned by softisp from the moment the release callback hands it
+/// over (NDK contract: "the recipient takes ownership ... and is responsible
+/// for closing it"), so every drain path ends in `close`. A poll error is
+/// treated like a signal: the fd must still be closed, and a failed wait is
+/// already the degraded case the timeout logs.
+fn drain_release_fence(fd: c_int, generation: u64) {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, RELEASE_FENCE_TIMEOUT_MS as i32) };
+    if rc == 0 {
+        log::warn!(
+            "ahb-output: release fence {fd} (generation {generation}) not signaled within \
+             {RELEASE_FENCE_TIMEOUT_MS}ms; reusing the slot early"
+        );
+    } else if rc < 0 {
+        slot_debug(format!(
+            "poll(release fence {fd}) failed; closing without wait"
+        ));
+    }
+    let closed = unsafe { libc::close(fd) };
+    if closed != 0 {
+        log::warn!("ahb-output: close(release fence {fd}) failed");
+    }
+    slot_debug(format!(
+        "drained release fence {fd} (generation {generation})"
+    ));
+}
+
 impl Drop for AhbOutputSlot {
     fn drop(&mut self) {
+        // A fence can still be pending if the slot is torn down between a
+        // Path B present and the next `wait_free` (engine switch, stop).
+        // Close it: the callback that owns it is gone with the slot.
+        let fd = self.fence.swap(-1, Ordering::AcqRel);
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+        }
         if !self.map.load(Ordering::Acquire).is_null() {
             unsafe {
                 sys::AHardwareBuffer_unlock(self.ahb, null_mut());

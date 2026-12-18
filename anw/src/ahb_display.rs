@@ -21,7 +21,7 @@
 //! `vulkan_display.rs` dlsyms the Vulkan loader).
 
 use std::ffi::CString;
-use std::os::raw::c_void;
+use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // ── Function pointer types ──────────────────────────────────────────────────
@@ -39,8 +39,16 @@ type PfnAsurfaceTransactionSetBuffer = extern "C" fn(
 );
 type PfnAsurfaceTransactionApply = extern "C" fn(*mut ASurfaceTransaction);
 
-/// Invoked when the compositor is done with a presented buffer.
-pub type PfnBufferRelease = extern "C" fn(*mut c_void);
+/// Invoked when the compositor releases a presented buffer.
+///
+/// Matches the NDK `ASurfaceTransaction_OnBufferRelease` typedef
+/// (`surface_control.h`): `release_fence_fd` is the fence that signals when
+/// the buffer has actually been released. `>= 0` means the buffer is **not
+/// yet released** and the recipient owns the fd (it must be closed); `-1`
+/// means the buffer is already released. Freeing the slot without honouring
+/// the fence lets the next GPU write land in a buffer that is still being
+/// scanned out — the torn-frame artifact this callback exists to prevent.
+pub type PfnBufferRelease = extern "C" fn(*mut c_void, release_fence_fd: c_int);
 
 type PfnAsurfaceTransactionSetBufferWithRelease = extern "C" fn(
     *mut ASurfaceTransaction,
@@ -266,7 +274,9 @@ impl AhbDisplay {
     ) -> Result<usize, String> {
         if ahb.is_null() {
             if let Some((context, callback)) = release {
-                callback(context);
+                // The buffer never reached the compositor: per the release
+                // contract it is already released (fence -1).
+                callback(context, -1);
             }
             return Err("null AHardwareBuffer".into());
         }
@@ -274,7 +284,7 @@ impl AhbDisplay {
         let txn = (self.loader.txn_create)();
         if txn.is_null() {
             if let Some((context, callback)) = release {
-                callback(context);
+                callback(context, -1);
             }
             return Err("ASurfaceTransaction_create returned null".into());
         }
@@ -282,7 +292,8 @@ impl AhbDisplay {
         // No acquire fence: the AHB write has completed before present, and the
         // framework takes ownership of whatever fd is passed. With the API 36
         // entry point the compositor reports the buffer as reusable through the
-        // callback; without it the callback runs right away, as before.
+        // callback (possibly via a release fence the callback must drain);
+        // without it the callback runs right away with fence -1, as before.
         match (self.loader.txn_set_buffer_with_release, release) {
             (Some(set_buffer_with_release), Some((context, callback))) => {
                 set_buffer_with_release(txn, self.control, ahb, -1, context, callback);
@@ -290,7 +301,7 @@ impl AhbDisplay {
             (_, release) => {
                 (self.loader.txn_set_buffer)(txn, self.control, ahb, -1);
                 if let Some((context, callback)) = release {
-                    callback(context);
+                    callback(context, -1);
                 }
             }
         }
