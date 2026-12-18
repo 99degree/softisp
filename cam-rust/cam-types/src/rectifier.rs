@@ -20,6 +20,12 @@ pub const HISTOGRAM_BINS: usize = 256;
 /// Number of tone-curve control points in [`RectifierParams`].
 pub const TONE_CURVE_POINTS: usize = 7;
 
+/// Revision of the host/plugin ABI.
+///
+/// Bumped whenever [`RectifierHost`], the crossing types or the trait layout
+/// change incompatibly; the plugin refuses a host table from another revision.
+pub const RECTIFIER_ABI_REVISION: u32 = 1;
+
 /// Frame metadata the core hands to the model.
 ///
 /// Mirrors the fields of `isp_rectifier::FrameMetadata`, but as plain data:
@@ -175,6 +181,8 @@ pub type RegisterRectifier =
 /// The host services a loaded rectifier library may call.
 #[repr(C)]
 pub struct RectifierHost {
+    /// Must equal [`RECTIFIER_ABI_REVISION`]; checked first by the plugin.
+    pub abi_revision: u32,
     pub register: RegisterRectifier,
     pub log: LogRecord,
 }

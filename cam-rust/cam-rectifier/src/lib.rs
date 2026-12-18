@@ -8,13 +8,13 @@
 
 use cam_types::rectifier::{
     rectifier_box, RectifierBox, RectifierHost, RectifierInference, RectifierMetadata,
-    RectifierParams,
+    RectifierParams, RECTIFIER_ABI_REVISION,
 };
 use isp_rectifier::{
     AutoExposure, AutoFocus, AutoWhiteBalance, FrameMetadata, ISPOptimizedParams,
     OptimizedInference,
 };
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, CStr, CString};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -274,9 +274,31 @@ pub unsafe extern "C" fn softisp_rectifier_register(host: *const RectifierHost) 
     let Some(host) = (unsafe { host.as_ref() }) else {
         return -1;
     };
-    // This shared object has its own `log` facade: route its records to the
-    // host logger, or every log call in this library is dropped.
-    cam_types::dynamic::install_host_logger(host.log);
+    // Function pointers can arrive as null from C; `as *const () as usize` is
+    // the null test for them (`is_null` needs a raw pointer).
+    let log = host.log as *const () as usize;
+    let register = host.register as *const () as usize;
+    if host.abi_revision != RECTIFIER_ABI_REVISION {
+        if log != 0 {
+            let message = CString::new(format!(
+                "rectifier ABI revision mismatch: host {}, plugin {}",
+                host.abi_revision, RECTIFIER_ABI_REVISION
+            ))
+            .unwrap_or_default();
+            // SAFETY: the host table is live for the process lifetime and
+            // `log` is non-null; the C strings live for the call.
+            unsafe { (host.log)(2, c"cam_rectifier".as_ptr(), message.as_ptr()) };
+        }
+        return -1;
+    }
+    if register == 0 {
+        return -1;
+    }
+    if log != 0 {
+        // This shared object has its own `log` facade: route its records to
+        // the host logger, or every log call in this library is dropped.
+        cam_types::dynamic::install_host_logger(host.log);
+    }
     // SAFETY: the host table is live for the process lifetime, and the
     // factory stays mapped because the host never unloads this library.
     unsafe {

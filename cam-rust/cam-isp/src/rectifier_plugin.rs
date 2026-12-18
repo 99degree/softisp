@@ -91,6 +91,7 @@ unsafe extern "C" fn host_register(name: *const c_char, priority: i32, factory: 
 /// a no-op) so this crate does not need a second logging implementation.
 pub fn host_table(log: cam_types::dynamic::LogRecord) -> cam_types::rectifier::RectifierHost {
     cam_types::rectifier::RectifierHost {
+        abi_revision: cam_types::rectifier::RECTIFIER_ABI_REVISION,
         register: host_register,
         log,
     }
