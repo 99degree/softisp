@@ -146,7 +146,11 @@ pub type EngineHost = PluginHost<RegisterEngine>;
 /// trait layout change incompatibly; an engine library refuses a host table
 /// from another revision. Every engine `.so` and the core must be rebuilt
 /// together when this changes.
-pub const ENGINE_ABI_REVISION: u32 = 1;
+///
+/// Revision 2 added the capability query and the model-loading hooks to
+/// `IspEngine` (the neural rectifier registers as an engine), so the vtable
+/// layout changed and every engine shared object must be rebuilt with it.
+pub const ENGINE_ABI_REVISION: u32 = 2;
 
 /// Forwards one log record from a loaded engine library to the host logger.
 ///

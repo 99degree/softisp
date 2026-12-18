@@ -378,6 +378,49 @@ impl fmt::Debug for EngineFactory {
     }
 }
 
+/// What an engine actually does with a frame.
+///
+/// The ISP has two directions: image engines turn the controller's
+/// coefficients into pixels and statistics (metadata -> stats), while the
+/// neural rectifier turns statistics into the next frame's coefficients
+/// (stats -> metadata). Selection has to tell them apart: the rectifier
+/// registers with a high priority, so an unfiltered automatic selection would
+/// pick it as the image engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineCapabilities {
+    /// Whether the engine fills [`IspFrame::data`] with processed pixels.
+    pub processes_frames: bool,
+    /// Whether the engine reads frame statistics as its input.
+    pub extracts_stats: bool,
+    /// Whether the engine consumes [`ProcessParams::isp_params`].
+    pub applies_coefficients: bool,
+}
+
+impl EngineCapabilities {
+    /// A normal ISP engine: processes frames and applies the controller's
+    /// coefficients.
+    pub const fn image() -> Self {
+        Self {
+            processes_frames: true,
+            extracts_stats: false,
+            applies_coefficients: true,
+        }
+    }
+
+    /// Whether `self` provides everything `required` asks for.
+    pub const fn satisfies(self, required: Self) -> bool {
+        (!required.processes_frames || self.processes_frames)
+            && (!required.extracts_stats || self.extracts_stats)
+            && (!required.applies_coefficients || self.applies_coefficients)
+    }
+}
+
+impl Default for EngineCapabilities {
+    fn default() -> Self {
+        Self::image()
+    }
+}
+
 /// Trait for an ISP processing engine.
 ///
 /// Implementations compile an IspBlock chain into a fused model and run per-frame inference.
@@ -401,6 +444,15 @@ pub trait IspEngine: Send + Sync {
 
     /// Engine priority (higher = preferred). Used by select_engine().
     fn priority(&self) -> i32;
+
+    /// What this engine does with a frame.
+    ///
+    /// Defaults to a full image engine. A coefficient-only engine (the neural
+    /// rectifier) overrides this so the automatic image-engine selection
+    /// skips it.
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities::default()
+    }
 
     /// Whether the engine has been built and is ready for inference.
     fn is_loaded(&self) -> bool;
@@ -467,6 +519,26 @@ pub trait IspEngine: Send + Sync {
 
     /// Compile the graph's kernels now instead of on the first frame.
     fn warm_up(&self, _width: u32, _height: u32) {}
+
+    /// Load a model from a filesystem path. Returns true on success.
+    ///
+    /// The object-safe counterpart of [`ControllerApi::load_model`]: a caller
+    /// cannot downcast to the concrete engine across a shared-library
+    /// boundary, so engines that own a model expose loading here. Engines
+    /// without a model keep the default.
+    ///
+    /// [`ControllerApi::load_model`]: crate::controller_api::ControllerApi::load_model
+    fn load_model(&mut self, _path: &str) -> bool {
+        false
+    }
+
+    /// Load a model from memory. Returns true on success.
+    ///
+    /// The in-memory twin of [`IspEngine::load_model`], used by tests and by
+    /// callers that already hold the model bytes.
+    fn load_model_bytes(&mut self, _bytes: &[u8]) -> bool {
+        false
+    }
 
     /// The GPU capability, when this engine owns a wgpu runtime.
     ///
@@ -643,10 +715,38 @@ pub fn unregister_engine(name: &str) -> bool {
     removed
 }
 
+/// Every registered engine name that provides `caps`, highest priority first.
+///
+/// Like [`select_engine_with`], this instantiates each engine to query its
+/// [`capabilities`](IspEngine::capabilities): the capability is a trait method,
+/// not registry data, because a factory registered across the shared-library
+/// ABI carries only a name, a priority and a constructor.
+pub fn engine_names_with(caps: EngineCapabilities) -> Vec<&'static str> {
+    let registry = REGISTRY
+        .lock()
+        .expect("Engine registry mutex poisoned - previous thread panicked during init");
+    registry
+        .all()
+        .filter(|factory| (factory.create_fn)().capabilities().satisfies(caps))
+        .map(|factory| factory.name)
+        .collect()
+}
+
 /// Select the best available engine by priority.
 ///
-/// Returns the highest-priority engine that can be created.
+/// Returns the highest-priority engine that can be created **and** is a full
+/// image engine: the neural rectifier registers at a high priority but only
+/// predicts coefficients, so it must never win the automatic image-engine
+/// selection ([`select_engine_with`] is the general form).
 pub fn select_engine() -> Option<Box<dyn IspEngine>> {
+    select_engine_with(EngineCapabilities::image())
+}
+
+/// Select the highest-priority engine that provides `caps`.
+///
+/// A named selection ([`select_engine_by_name`]) deliberately skips this
+/// filter: asking for an engine by name is an explicit opt-in.
+pub fn select_engine_with(caps: EngineCapabilities) -> Option<Box<dyn IspEngine>> {
     let registry = REGISTRY
         .lock()
         .expect("Engine registry mutex poisoned - previous thread panicked during init");
@@ -656,7 +756,7 @@ pub fn select_engine() -> Option<Box<dyn IspEngine>> {
             "Trying engine: {} (priority={})",
             factory.name, factory.priority
         );
-        if engine.priority() > 0 {
+        if engine.priority() > 0 && engine.capabilities().satisfies(caps) {
             return Some(engine);
         }
     }
@@ -827,5 +927,114 @@ mod tests {
         let named = select_engine_by_name("direct_vulkan")
             .expect("named selection should find direct Vulkan");
         assert_eq!(named.backend_name(), "direct_vulkan");
+    }
+
+    #[test]
+    fn test_engine_capabilities_default_is_image() {
+        let caps = EngineCapabilities::default();
+        assert_eq!(caps, EngineCapabilities::image());
+        assert!(caps.processes_frames);
+        assert!(!caps.extracts_stats);
+        assert!(caps.applies_coefficients);
+    }
+
+    #[test]
+    fn test_engine_capabilities_satisfies() {
+        let image = EngineCapabilities::image();
+        let stats_only = EngineCapabilities {
+            processes_frames: false,
+            extracts_stats: true,
+            applies_coefficients: true,
+        };
+        assert!(image.satisfies(image));
+        assert!(stats_only.satisfies(stats_only));
+        assert!(!stats_only.satisfies(image));
+        assert!(!image.satisfies(stats_only));
+    }
+
+    /// Minimal engine whose only interesting property is its capability set.
+    struct CapabilityProbe {
+        caps: EngineCapabilities,
+        controller: Mutex<IspController>,
+    }
+
+    impl IspEngine for CapabilityProbe {
+        fn backend_name(&self) -> &'static str {
+            "capability_probe"
+        }
+        fn priority(&self) -> i32 {
+            0
+        }
+        fn capabilities(&self) -> EngineCapabilities {
+            self.caps
+        }
+        fn is_loaded(&self) -> bool {
+            true
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn controller(&self) -> &Mutex<IspController> {
+            &self.controller
+        }
+        fn build(
+            &mut self,
+            _pipeline_head: Box<dyn IspBlock>,
+            _aux_blocks: Vec<Box<dyn IspBlock>>,
+            _warp_block: Option<Box<dyn IspBlock>>,
+            _opset_version: i64,
+        ) -> crate::error::IspResult<()> {
+            Ok(())
+        }
+        fn process(&self, _params: &ProcessParams) -> crate::error::IspResult<IspFrame> {
+            Err(crate::error::IspError::Unsupported(
+                "capability probe".into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn test_engine_names_with_filters_by_capability() {
+        register_engine(EngineFactory {
+            name: "test_capability_image",
+            priority: 0,
+            create_fn: Box::new(|| {
+                Box::new(CapabilityProbe {
+                    caps: EngineCapabilities::image(),
+                    controller: Mutex::new(IspController::new()),
+                })
+            }),
+        });
+        register_engine(EngineFactory {
+            name: "test_capability_stats",
+            priority: 0,
+            create_fn: Box::new(|| {
+                Box::new(CapabilityProbe {
+                    caps: EngineCapabilities {
+                        processes_frames: false,
+                        extracts_stats: true,
+                        applies_coefficients: true,
+                    },
+                    controller: Mutex::new(IspController::new()),
+                })
+            }),
+        });
+
+        let image_names = engine_names_with(EngineCapabilities::image());
+        assert!(image_names.contains(&"test_capability_image"));
+        assert!(!image_names.contains(&"test_capability_stats"));
+
+        let stats_names = engine_names_with(EngineCapabilities {
+            processes_frames: false,
+            extracts_stats: true,
+            applies_coefficients: true,
+        });
+        assert!(stats_names.contains(&"test_capability_stats"));
+
+        unregister_engine("test_capability_image");
+        unregister_engine("test_capability_stats");
     }
 }
