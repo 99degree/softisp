@@ -108,10 +108,7 @@ fn dlopen_path(path: &Path) -> Result<*mut c_void, String> {
 /// the stamp, so it is a debug note, never fatal.
 #[cfg(feature = "burn-dynamic")]
 fn log_library_rev(handle: *mut c_void, name: &str) {
-    let Ok(symbol) = CString::new("SOFTISP_GIT_REV") else {
-        return;
-    };
-    let stamp = unsafe { libc::dlsym(handle, symbol.as_ptr()) } as *const c_char;
+    let stamp = unsafe { libc::dlsym(handle, c"SOFTISP_GIT_REV".as_ptr()) } as *const c_char;
     if stamp.is_null() {
         log::debug!("engine library {name}: no git rev stamp");
         return;

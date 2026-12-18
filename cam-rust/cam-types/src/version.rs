@@ -16,7 +16,8 @@ pub const GIT_REV: &str = env!("SOFTISP_GIT_REV");
 ///
 /// Every engine and the core link this crate, so each `.so` exports the
 /// symbol; `anw::engine_loader` reads it after `dlopen` to log which changeset
-/// a deployed library came from.
+/// a deployed library came from. The NUL terminator is an ABI promise: a C
+/// consumer reads it as a bounded string and must stop at the first zero byte.
 #[no_mangle]
 pub static SOFTISP_GIT_REV: [u8; STAMP_LEN] = stamp(GIT_REV);
 
@@ -30,4 +31,39 @@ const fn stamp(rev: &str) -> [u8; STAMP_LEN] {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamp_is_nul_padded() {
+        let out = stamp("abc");
+        assert_eq!(&out[..4], b"abc\0");
+        assert!(out[4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn stamp_accepts_the_maximum_length() {
+        let rev = "x".repeat(STAMP_LEN - 1);
+        let out = stamp(&rev);
+        assert_eq!(&out[..STAMP_LEN - 1], rev.as_bytes());
+        assert_eq!(out[STAMP_LEN - 1], 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit")]
+    fn stamp_rejects_overflow() {
+        stamp(&"x".repeat(STAMP_LEN));
+    }
+
+    #[test]
+    fn stamp_matches_the_build_rev() {
+        let nul = SOFTISP_GIT_REV
+            .iter()
+            .position(|&b| b == 0)
+            .expect("the stamp is NUL-terminated");
+        assert_eq!(&SOFTISP_GIT_REV[..nul], GIT_REV.as_bytes());
+    }
 }

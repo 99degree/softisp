@@ -171,10 +171,12 @@ local_lib_path() {
     esac
 }
 
-# Whether a local library exports the SOFTISP_GIT_REV stamp.
+# Whether a local library exports the SOFTISP_GIT_REV stamp in its dynamic
+# symbol table. A static linked but not exported (LOCAL, or absent from
+# .dynsym) cannot be found by dlsym, so .symtab must not count.
 has_rev_stamp() {
-    readelf -sW "$1" 2>/dev/null \
-        | awk '$8 == "SOFTISP_GIT_REV" && $7 != "UND" { found = 1 } END { exit !found }'
+    readelf --dyn-syms -W "$1" 2>/dev/null \
+        | awk '$8 == "SOFTISP_GIT_REV" && $5 == "GLOBAL" && $7 != "UND" { found = 1 } END { exit !found }'
 }
 
 # Compare the revs logged by the app (core at startup, each engine after
@@ -183,6 +185,10 @@ has_rev_stamp() {
 # rev is a SKIP (it was not loaded), never a false failure.
 do_verify_revs() {
     local want got name path fails=0
+    if ! command -v readelf >/dev/null; then
+        echo "  WARN: readelf missing; rev verification skipped"
+        return 0
+    fi
     want="$(local_git_rev)"
     echo "  local checkout rev: $want"
     # Only the latest launch counts: log rotation keeps older runs.
@@ -212,14 +218,35 @@ do_verify_revs() {
             }
         }
     ' "$OUT/app-tail.log" | sort -u > "$OUT/actual-revs.txt"
+    # Libraries that registered this launch: a registered library with no rev
+    # line means its stamp is missing, not that it was never loaded.
+    awk '
+        {
+            p = index($0, "engine library ")
+            if (p > 0) {
+                rest = substr($0, p + length("engine library "))
+                c = index(rest, ": registration rc ")
+                if (c > 0) { print substr(rest, 1, c - 1) }
+            }
+        }
+    ' "$OUT/app-tail.log" | sort -u > "$OUT/registered.txt"
 
     while read -r name; do
         path="$(local_lib_path "$name")"
         [ -f "$path" ] || continue
-        has_rev_stamp "$path" || continue
+        # The core logs its rev from the Rust const, not dlsym, so it is
+        # checked even when the local symbol is not exported.
+        if [ "$name" != "$(basename "$CORE")" ] && ! has_rev_stamp "$path"; then
+            continue
+        fi
         got="$(awk -v n="$name" '$1 == n { print $2; exit }' "$OUT/actual-revs.txt")"
         if [ -z "$got" ]; then
-            echo "  rev $name: SKIP (no rev logged; library not loaded?)"
+            if grep -qx "$name" "$OUT/registered.txt"; then
+                echo "  rev $name: FAIL (registered but no rev logged; stamp missing?)"
+                fails=$((fails + 1))
+            else
+                echo "  rev $name: SKIP (no rev logged; library not loaded?)"
+            fi
         elif [ "$got" = "$want" ]; then
             echo "  rev $name: PASS ($got)"
         else

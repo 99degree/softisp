@@ -15,19 +15,22 @@
   clippy clean on the touched crates. Review note:
   `.agent/briefs/frame-metadata-review.md`.
 
-## TODO (2026-12-18) — stamp libraries with the build's git changeset
+## Status (2026-12-18) — libraries stamp the git changeset they were built from
 
-- Export `SOFTISP_GIT_REV` (a NUL-padded `#[no_mangle]` static in `cam-types`,
-  filled by its build script from `git rev-parse --short=12 HEAD` plus a
-  `-dirty` suffix when tracked files are modified) so the core and every
-  `libcam_*.so` report the rev they were built from. Log it at startup and
-  per loaded engine in `engine_loader`, and have `shim-debug.sh verify`
-  compare logged revs with the local checkout. Motivation: a grabbed
-  `softisp-app.log` then names the exact rev of each deployed library (the
-  white-frame regression turned out to be a stale `libsoftisp.so` deploy).
-  Use `cargo:rerun-if-env-changed=SOFTISP_GIT_REV` (exported by
-  `build-test-libs.sh`) so a changed rev forces a relink instead of serving a
-  stale stamp from the shared target dir.
+- Landed build/deploy provenance: `cam-types`' build script bakes
+  `SOFTISP_GIT_REV` (`git rev-parse --short=12 HEAD` plus `-dirty` when tracked
+  files are modified, or the value exported by `build-test-libs.sh`) into a
+  `#[no_mangle]` NUL-padded static, so the core and every `libcam_*.so` export
+  the rev they were built from; `engine_loader` logs it per loaded library and
+  `shim-debug.sh verify` compares the logged revs with the local checkout
+  (dynsym-only stamp check, warns when `readelf` is missing, fails a
+  registered library that logged no rev). `cargo:rerun-if-env-changed` forces
+  a relink when the rev changes instead of serving a stale stamp from the
+  shared target dir. Verified: cam-types 32 tests; `SOFTISP_GIT_REV` is a
+  defined GLOBAL OBJECT in `.dynsym` of a built engine `libcam_cpu.so`.
+  Motivation: a grabbed `softisp-app.log` now names the exact rev of each
+  deployed library (the white-frame regression turned out to be a stale
+  `libsoftisp.so` deploy). Review note: `.agent/briefs/git-rev-stamp-review.md`.
 
 ## Status (2026-12-18) — frame metadata unification (rectifier phase 1)
 
