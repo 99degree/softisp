@@ -293,6 +293,18 @@ fn test_rectifier_engine_fills_params() {
     assert!(frame.params.wb.g > 0.0);
     assert!(frame.params.wb.b > 0.0);
     assert_eq!(frame.timestamp_ns, params.timestamp_ns);
+
+    // The metadata-carrying entry point crosses the same trait object: a
+    // caller with measured statistics hands them in instead of the engine
+    // re-parsing pixels.
+    let metadata = cam_types::frame_metadata::FrameMetadata::from_histogram(vec![1.0; 256]);
+    let frame = engine
+        .process_with_metadata(&params, &metadata)
+        .expect("rectifier inference with metadata");
+    assert!(frame.params.wb.r > 0.0);
+    assert!(frame.params.wb.g > 0.0);
+    assert!(frame.params.wb.b > 0.0);
+    assert_eq!(frame.timestamp_ns, params.timestamp_ns);
 }
 
 /// Test both mock and real ONNX model produce params through `ControllerApi`.
