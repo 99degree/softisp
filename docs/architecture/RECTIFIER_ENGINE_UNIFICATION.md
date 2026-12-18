@@ -1,9 +1,9 @@
 # Rectifier engine unification
 
-Date: 2026-12-18. Status: design (phase 0) on branch
-`agent-rectifier-unify-design` (base `260b33f7`). Builds on the unlanded
-`agent-rectifier-shared-abi` branch (shared `cam_types::dynamic` plumbing) and
-on `docs/architecture/RECTIFIER_PLUGIN_DESIGN.md` /
+Date: 2026-12-18. Status: phase 0 (design) and phase 1 (stats feedback +
+common `FrameMetadata`) landed on master; phases 2-5 pending. Phase 1 record:
+[`FRAME_METADATA_UNIFICATION.md`](FRAME_METADATA_UNIFICATION.md). Builds on
+`docs/architecture/RECTIFIER_PLUGIN_DESIGN.md` /
 `RECTIFIER_PLUGIN_LOADING.md`.
 
 Goal, in the user's words: "only one api like burn/tract engine", "neural
@@ -78,36 +78,36 @@ packaging scripts (`build-test-libs.sh:29`, `push-test-libs.sh:86`,
 
 ### 3.1 How metadata reaches `process`
 
-`ProcessParams` (`engine.rs:156`) already carries pixels (`buf`), geometry,
-`isp_params: Option<IspParams>` (`:231`) and AHB/zero-copy handles.
+Landed in phase 1 (2026-12-18): the stats carrier is `IspFrame::aux`
+(`Option<IspAuxOutput>`), and `ProcessParams` is unchanged.
+
 `IspAuxOutput` (`frame.rs:72`) already carries `histogram`, `channel_means`,
 `zone_stats`, `tone_stats`, `wb_gains`, `cct`, `ae_gain`, `focus_metric`,
 `vcm_position`, `eis_compensation`, `calibration_stats` and `stats_measured`
-(`:109`).
+(`:109`). `UnifiedPipeline` retains the last frame's aux (`last_aux`) and puts
+it on the next frame's analysis `IspFrame`, so the controller sees measured
+stats with one frame of lag (the standard 3A loop). The controller's input is
+the common `FrameMetadata` format (`cam_types::frame_metadata`), built by
+`IspFrame::metadata()`: aux histogram when `stats_measured`, expanded to 256
+bins and normalized, else a pixel-parser fallback; `RectifierMetadata` is a
+projection of it.
 
 | Option | Sketch | Verdict |
 |---|---|---|
-| (a) `stats: Option<&'a IspAuxOutput>` on `ProcessParams` | `pub stats: Option<&'a IspAuxOutput>` | **recommended** |
-| (b) metadata in the frame buffer | today's dummy frame: `unified_pipeline.rs:320-336,384-398` builds an `IspFrame` from raw bytes; `neural.rs:319` re-parses pixels into a histogram | keep only as the fallback when stats are absent |
+| (a) `stats: Option<&'a IspAuxOutput>` on `ProcessParams` | `pub stats: Option<&'a IspAuxOutput>` | **rejected**: the field broke 44 exhaustive `ProcessParams` literals and was fully reverted |
+| (b) metadata in the frame (`IspFrame::aux` + `FrameMetadata`) | `UnifiedPipeline::last_aux` feeds `IspFrame::metadata()`; the pixel parser (formerly inline in `neural.rs`) is now the fallback in `frame.rs` when stats are absent | **landed** |
 | (c) `isp_params` carries it | `IspParams` is coefficients; `custom: HashMap<String, f32>` (`isp_params.rs:35`) holds scalars only | reject: cannot carry a 256-bin histogram or 3A sub-structs |
-
-Recommendation: **(a)**. It borrows (no copy of the `Vec` fields), matches the
-existing precedent that `ProcessParams` already carries Rust types
-(`isp_params: Option<IspParams>` contains a `HashMap` and `Vec`), and is the
-only option that reaches the plugin with the engine's already-measured stats.
-Option (b) stays supported (`stats == None` → the plugin measures the frame
-itself), which is exactly the long-term "real frame" path.
 
 ### 3.2 Field mapping (`RectifierMetadata` ← sources)
 
 | Rectifier field | Source today | Note |
 |---|---|---|
-| `histogram[256]` | `IspAuxOutput::histogram` | sum RGB bins to luminance, `f32` → `u32` |
-| `cct`, `wb_gains`, `af_position`, `af_sharpness` | `cct`, `wb_gains`, `vcm_position`, `focus_metric` | direct |
+| `histogram[256]` | `IspAuxOutput::histogram` | 16-bin readbacks expanded to 256 (sum-preserving), normalized to fractions, then scaled to the ABI's nominal 10 000 counts; the plugin renormalizes |
+| `cct`, `wb_gains`, `af_position`, `af_sharpness` | `cct`, `wb_gains`, `vcm_position`, `focus_metric` | direct; `vcm_position` is raw i32 units so `af_position` stays defaulted until a normalized field exists |
 | `awb_gains` | `channel_means` or `wb_gains` | direct / derived |
-| `brightness`, `contrast`, `noise_level` | derived from the histogram | same formulas as `neural.rs:233-293` |
+| `brightness`, `contrast`, `noise_level` | derived from the histogram | one implementation: `FrameMetadata::derive_missing` (was `neural.rs` + `cam-burn/src/features.rs`) |
 | `exposure_time`, `iso_gain`, `target_brightness`, `awb_confidence` | **no source** | default in v1; extend `IspAuxOutput` in phase 5 |
-| `timestamp` | `ProcessParams::timestamp_ns` (`engine.rs:229`) | direct |
+| `timestamp` | `IspFrame::timestamp_ns` | direct |
 
 `IspAuxOutput` is a cam-isp Rust type, not a `repr(C)` crossing type, so
 adding the four missing fields is the same kind of ABI change as any
@@ -250,7 +250,8 @@ Each phase builds, passes the existing tests, and is committed separately.
   docs / tests. Bump `ENGINE_ABI_REVISION`. Verify the full gate in AGENTS §3
   and the aarch64 NDK build of `libcam_rectifier.so` and the engines.
 - **Phase 5 - frame-capable input (later revision)**: when `stats` is `None`
-  the plugin measures `ProcessParams::buf` itself (today's `neural.rs:319`),
+  the plugin measures `ProcessParams::buf` itself (the pixel-parser fallback
+  that lived in `neural.rs` before phase 1),
   consumes previous stats and applies EMA in its `Mutex` state, and
   `IspAuxOutput` gains the four missing 3A fields. Verify with the real frame
   path and a device run.
@@ -288,9 +289,10 @@ Each phase builds, passes the existing tests, and is committed separately.
    plugin links `cam-isp` like every engine, so `libcam_rectifier.so` now
    contains a second copy of cam-isp's statics. It must push into the host
    registry and never read its own copy (DYNAMIC_ENGINE_ABI rule 2).
-2. **Stats carrier?** `IspAuxOutput` in v1 (it is the engine's measured
-   output); introduce a dedicated `FrameStats` only if the 3A fields outgrow
-   it in phase 5.
+2. **Stats carrier?** Decided in phase 1: `IspAuxOutput` on `IspFrame::aux`
+   (the engine's measured output), converted to the common `FrameMetadata`
+   format; `ProcessParams` stays unchanged. Introduce a dedicated
+   `FrameStats` only if the 3A fields outgrow it in phase 5.
 3. **Model loading?** Default methods `load_model(&mut self, &str)` /
    `load_model_bytes(&mut self, &[u8])` on `IspEngine`; keeps `--neural
    --model <path>` and the test injection working.
