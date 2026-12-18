@@ -543,7 +543,7 @@ impl LoweringContext {
                         .map(|(_, d)| d.unwrap_or(1))
                         .product();
                     let input_product: usize = x.shape.iter().product();
-                    if known_product == 0 || input_product % known_product != 0 {
+                    if known_product == 0 || !input_product.is_multiple_of(known_product) {
                         return Err(LowerError::Invalid {
                             node: output.name.clone(),
                             message: format!(
