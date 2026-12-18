@@ -30,6 +30,11 @@ fn test_mock_model_controller() {
     common::register_rectifier();
     // Test neural controller with generated mock model
     let mut ctrl = NeuralController::with_mock_model();
+    #[cfg(feature = "rectifier")]
+    assert!(
+        ctrl.has_model(),
+        "mock model did not load through the rectifier plugin"
+    );
 
     let frame = create_test_frame();
     let params = ctrl.analyze_and_update(&frame);
@@ -53,6 +58,11 @@ fn test_params_flow_to_frame() {
     common::register_rectifier();
     // Test that params flow from controller to frame
     let mut ctrl = NeuralController::with_mock_model();
+    #[cfg(feature = "rectifier")]
+    assert!(
+        ctrl.has_model(),
+        "mock model did not load through the rectifier plugin"
+    );
 
     let mut frame = create_test_frame();
     let params = ctrl.analyze_and_update(&frame);
@@ -77,6 +87,11 @@ fn test_per_frame_variation() {
     common::register_rectifier();
     // Test that different frames can produce different params
     let mut ctrl = NeuralController::with_mock_model();
+    #[cfg(feature = "rectifier")]
+    assert!(
+        ctrl.has_model(),
+        "mock model did not load through the rectifier plugin"
+    );
 
     // Frame 1: normal exposure
     let mut frame1 = create_test_frame();
