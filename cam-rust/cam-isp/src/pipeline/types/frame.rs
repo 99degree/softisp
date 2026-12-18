@@ -296,10 +296,18 @@ impl IspFrame {
 
         let mut metadata = FrameMetadata::from_histogram(histogram);
         metadata.timestamp_ns = self.timestamp_ns;
-        metadata.cct = aux.cct;
-        metadata.wb_gains = aux.wb_gains;
+        // Sanitize against a corrupt readback (un-clamped engine, partial
+        // stats write): the projection emits cct/wb_gains verbatim and the
+        // plugin divides by 10 000 without clamping, so only finite,
+        // positive values are accepted — anything else drops and the
+        // neutral defaults apply.
+        metadata.cct = aux.cct.filter(|cct| cct.is_finite() && *cct > 0.0);
+        let wb_gains = aux
+            .wb_gains
+            .filter(|gains| gains.iter().all(|gain| gain.is_finite() && *gain > 0.0));
+        metadata.wb_gains = wb_gains;
         // The measured gains are the best available AWB estimate.
-        metadata.awb_gains = aux.wb_gains;
+        metadata.awb_gains = wb_gains;
         metadata.derive_missing();
         metadata
     }
