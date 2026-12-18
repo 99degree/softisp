@@ -316,9 +316,11 @@ Each phase builds, passes the existing tests, and is committed separately.
 
 ## 10. Phase 2 record (2026-12-18)
 
-Branch `agent-rectifier-engine-unify`, based on `origin/master` `dc0fbb37`.
-Everything below is implemented; compilation and test runs are the main
-agent's step (a subagent does not run cargo build/check/test/clippy).
+Branch `agent-rectifier-engine-unify`, based on `dc0fbb37` (the worktree
+base; `origin/master` has since moved to `e7768912`, which only touches
+`ROADMAP.md` among this branch's files). Everything below is implemented;
+compilation and test runs are the main agent's step (a subagent does not run
+cargo build/check/test/clippy).
 
 ### 10.1 What landed
 
