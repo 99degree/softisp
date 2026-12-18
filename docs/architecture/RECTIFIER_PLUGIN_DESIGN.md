@@ -3,8 +3,8 @@
 Date: 2026-12-18. Status: design + first implementation on branch
 `agent-rectifier-plugin` (base `84658c97`).
 
-> **Phase-4 update (2026-12-18).** The engine unification is complete: the
-> rectifier is one more `IspEngine` plugin. `cam_types::rectifier`,
+> **Phase-4 update (2026-12-18).** The engine unification is implemented
+> (phase 4; landing pending): the rectifier is one more `IspEngine` plugin. `cam_types::rectifier`,
 > `cam_isp::rectifier_plugin` and `softisp_rectifier_register_legacy` are
 > deleted; the model I/O types are plugin-private in
 > `cam-rectifier/src/types.rs`; `softisp_rectifier_register` is the only entry

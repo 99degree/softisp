@@ -409,4 +409,10 @@ mod tests {
         assert_eq!(rc, -1);
         assert!(NAMES.lock().unwrap().is_empty());
     }
+
+    #[test]
+    fn null_host_is_refused() {
+        let rc = unsafe { softisp_rectifier_register(std::ptr::null()) };
+        assert_eq!(rc, -1);
+    }
 }

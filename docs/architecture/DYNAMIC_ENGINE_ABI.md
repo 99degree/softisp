@@ -13,7 +13,7 @@ the app.
   `RegisterEngines` engine names, `ENGINE_ABI_REVISION`). Plain repr-C data
   only. `trait_object_box` / `trait_object_from_box` are the one split/rebuild
   pair the engine plugins use.
-- The engine host table starts with `abi_revision` (currently 1,
+- The engine host table starts with `abi_revision` (currently 3,
   `ENGINE_ABI_REVISION`): every engine registration entry point checks it and
   returns -1 on a mismatch before reading any callback. This changed the
   `EngineHost` layout, so **all engine `.so` files must be rebuilt together

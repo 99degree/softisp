@@ -1,10 +1,9 @@
 # Rectifier engine unification
 
 Date: 2026-12-18. Status: phase 0 (design) and phase 1 (stats feedback +
-common `FrameMetadata`) landed on master; phase 2 is implemented on
-`agent-rectifier-engine-unify` and awaits central verification; phase 3 is
-implemented on `agent-rectifier-phase3-design` and under verification
-(§11); phase 4 is designed in §12 and not implemented; phase 5 pending.
+common `FrameMetadata`) landed on master; phases 2 and 3 landed (§10, §11);
+phase 4 is implemented on `agent-rectifier-phase4` and under verification
+(§12); phase 5 pending.
 Phase 1 record:
 [`FRAME_METADATA_UNIFICATION.md`](FRAME_METADATA_UNIFICATION.md); phase 2
 record: §10 below. Builds on `docs/architecture/RECTIFIER_PLUGIN_DESIGN.md` /
@@ -893,8 +892,8 @@ tests are the main agent's (AGENTS §1.10).
      `lib.rs:26-30`).
    Verify: `cargo test -p cam-types --lib`, `cargo test -p cam-rectifier --lib`,
    `cargo test -p cam-isp --lib --features rectifier`. Expected counts, as
-   deltas on the phase-3 ones: cam-types -5, cam-isp -1, cam-rectifier +5
-   (one cam-types test is deleted, five are moved; see §12.5).
+   deltas on the phase-3 ones: cam-types -5, cam-isp -1, cam-rectifier +6
+   (one cam-types test is deleted, five are moved, one guard test is added; see §12.5).
 5. **Docs.** `RECTIFIER_ENGINE_UNIFICATION.md` (this section becomes a
    record), `RECTIFIER_PLUGIN_DESIGN.md` (§2/§3 ABI sections marked
    superseded - the crossing data is plugin-private), `DYNAMIC_ENGINE_ABI.md`
@@ -990,7 +989,10 @@ and `engine.rs`'s `engine_reports_stats_capabilities`,
 
 1. `cam-rectifier`: `softisp_rectifier_register` with a host whose `register`
    callback is null returns -1 (the guard now lives only in the engine entry
-   point).
+   point). **Not added:** a null fn pointer is not a valid Rust value, so
+   constructing the host from Rust is UB - the test was written, trapped with
+   SIGTRAP on device, and was removed. The guard stays a C-boundary defense
+   with no unit test.
 2. `cam-rectifier`: `softisp_rectifier_register(std::ptr::null())` returns -1.
 3. `cam-rectifier`: `load_default_model()` finds the embedded model and
    `RectifierEngine::with_default_model().is_loaded()` - the fold of
@@ -1107,7 +1109,7 @@ library like any other engine.
 Implemented in the §12.2 order: `c793e4fd` (anw stops loading the legacy entry
 point), `cdfce2f1` (cam-rectifier deletes the legacy entry point and
 factories, folds `RectifierPlugin` into `load_default_model()`),
-`c90448cb` (cam-isp deletes `rectifier_plugin`), `9abb8d72` (the model I/O
+`c90448cb` (cam-isp deletes `rectifier_plugin`), `2ad5ac41` (the model I/O
 types move into `cam-rectifier/src/types.rs`) and the docs commit.
 
 Decisions on the §12.8 open questions:
@@ -1125,8 +1127,8 @@ were deleted.
 
 Expected test-count deltas: cam-types -5 (three projection tests moved, one
 `params` test moved, the `rectifier_box` round-trip deleted), cam-isp -1 (the
-equivalence test moved), cam-rectifier +5 (the moved tests plus the surviving
-lib tests). Verification commands are the §12.5 list; the packaging check is
+equivalence test moved), cam-rectifier +6 (the moved tests, the surviving
+lib tests, and the null-host guard test). Verification commands are the §12.5 list; the packaging check is
 `nm -D --defined-only <libcam_rectifier.so> | grep softisp_rectifier_register`
 → exactly one line.
 
