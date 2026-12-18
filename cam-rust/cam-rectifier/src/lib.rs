@@ -325,9 +325,8 @@ pub unsafe extern "C" fn softisp_rectifier_register(host: *const RectifierHost) 
         };
         // Function pointers can arrive as null from C; `as *const () as usize`
         // is the null test for them (`is_null` needs a raw pointer).
-        let log = host.log as *const () as usize;
-        let register = host.register as *const () as usize;
         if host.abi_revision != RECTIFIER_ABI_REVISION {
+            let log = host.log as *const () as usize;
             if log != 0 {
                 let Ok(message) = CString::new(format!(
                     "rectifier ABI revision mismatch: host {}, plugin {}",
@@ -341,7 +340,8 @@ pub unsafe extern "C" fn softisp_rectifier_register(host: *const RectifierHost) 
             }
             return -1;
         }
-        if register == 0 {
+        let log = host.log as *const () as usize;
+        if (host.register as *const () as usize) == 0 {
             return -1;
         }
         if log != 0 {
