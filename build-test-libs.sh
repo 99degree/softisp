@@ -12,6 +12,16 @@ export ANDROID_HOME="$HOME/android-sdk"
 cd "$(dirname "$0")"
 export RUSTC_WRAPPER="$PWD/scripts/libsoftisp-rustc-wrapper.sh"
 
+# Stamp every library with the changeset it was built from: cam-types' build
+# script embeds it as the C-visible `SOFTISP_GIT_REV` symbol, so a grabbed log
+# names the exact rev of each deployed .so. One exported value for the core
+# and every engine; a changed value forces a relink instead of a stale stamp.
+SOFTISP_GIT_REV="$(git -C "$PWD" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+if [ -n "$(git -C "$PWD" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    SOFTISP_GIT_REV="$SOFTISP_GIT_REV-dirty"
+fi
+export SOFTISP_GIT_REV
+
 CORE_LIB="target/aarch64-linux-android/debug/libsoftisp.so"
 MNN_DIR="cam-rust/lib/arm64-v8a"
 MNN_DIRS=(cam-rust/lib/arm64-v8a cam-rust/lib/aarch64-v8a)
