@@ -2,6 +2,21 @@
 
 > Last updated: 2026-12-18. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-18) — frame metadata unification (rectifier phase 1)
+
+- On branch `agent-rectifier-unify` (landing pending): `cam-types::FrameMetadata`
+  is the one extensible metadata format shared by every engine, with the
+  histogram derivations (brightness/contrast/noise/cct) in one place instead of
+  three copies. `IspFrame::metadata()` builds it from `aux` (16- or 256-bin
+  histogram expanded/normalized by `cam-engine-common`, pixel-parser fallback
+  when unmeasured), `RectifierMetadata` is a projection of it,
+  `NeuralController` shrinks to one line, Burn's features derive from it, and
+  `UnifiedPipeline::last_aux` feeds the previous frame's stats to the
+  controller (one frame of lag). `ProcessParams` is unchanged. Verified: 970
+  cam-isp lib tests (966 baseline + 4), cam-types 27, cam-engine-common 38,
+  cam-burn 56. Design/constraints/findings:
+  [`docs/architecture/FRAME_METADATA_UNIFICATION.md`](../architecture/FRAME_METADATA_UNIFICATION.md).
+
 ## Status (2026-12-18) — rectifier as a runtime plugin
 
 - Designed and implemented on branch `agent-rectifier-plugin` (based on
@@ -1843,9 +1858,12 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   rectifier becomes one more `IspEngine` plugin - one ABI, one registry, one
   loader - so `ControllerApi` picks it with
   `select_engine_by_name("rectifier")` like any burn/tract engine. Phase 0
-  (design) is done; phases 1-5 (stats on `ProcessParams`, engine registration,
+  (design) is done; phase 1 (stats feedback via `IspFrame::aux`, the shared
+  `FrameMetadata` format, `UnifiedPipeline::last_aux`) is implemented on
+  `agent-rectifier-unify` (landing pending); phases 2-5 (engine registration,
   controller adapter, rectifier-ABI removal, frame-capable input) are
-  pending. Design: [`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md`](../architecture/RECTIFIER_ENGINE_UNIFICATION.md).
+  pending. Design: [`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md`](../architecture/RECTIFIER_ENGINE_UNIFICATION.md),
+  phase-1 record: [`docs/architecture/FRAME_METADATA_UNIFICATION.md`](../architecture/FRAME_METADATA_UNIFICATION.md).
 
 ### P4 — Multi-Frontend IPA Plugin Architecture ✅ (implemented 2026-11-25)
 

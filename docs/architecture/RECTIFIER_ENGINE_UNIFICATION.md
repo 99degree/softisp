@@ -217,11 +217,21 @@ engine runs only when it was asked for.
 Each phase builds, passes the existing tests, and is committed separately.
 
 - **Phase 0 (this doc)**: design + ROADMAP entry. No code.
-- **Phase 1 - stats on `ProcessParams`**: add `stats: Option<&'a IspAuxOutput>`
-  (default `None` in `ProcessParams::new`, `engine.rs:236`) and pass the last
-  frame's aux from `UnifiedPipeline` (`unified_pipeline.rs:402-409`). Purely
-  additive; verify `cargo test -p cam-isp --lib --features rectifier` plus a
-  test that the field defaults to `None`. Prerequisite: the shared-abi branch.
+- **Phase 1 - stats feedback to the controller (DONE on `agent-rectifier-unify`,
+  2026-12-18)**: the stats carrier is `IspFrame::aux` (`Option<IspAuxOutput>`),
+  **not** a new `ProcessParams` field (the `ProcessParams.stats` experiment broke
+  44 exhaustive struct literals and was fully reverted). `UnifiedPipeline` keeps
+  the last frame's aux in `last_aux` and hands it to the controller on the next
+  frame's analysis `IspFrame` (one frame of lag, the standard 3A loop the
+  engines already document). The controller's input is the common
+  `FrameMetadata` format (`cam_types::frame_metadata`), built by
+  `IspFrame::metadata()` from the aux histogram (16- or 256-bin, expanded and
+  normalized by `cam_engine_common::stats`) with the pixel-parser fallback when
+  no stats were measured; `RectifierMetadata` is a projection of it. Burn's
+  rectifier features use the same format and derivations. Verify
+  `cargo test -p cam-isp --lib --features rectifier` (970 passed), plus the
+  cam-types / cam-engine-common / cam-burn suites. Design intent, constraints,
+  findings and deferred follow-ups: [`FRAME_METADATA_UNIFICATION.md`](FRAME_METADATA_UNIFICATION.md).
 - **Phase 2 - `RectifierEngine` registered under the engine ABI**:
   `cam-rectifier` implements `IspEngine`, registers `"rectifier"` (priority
   100) and `"rectifier_unloaded"` (90) through `softisp_rectifier_register`
