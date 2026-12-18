@@ -1443,13 +1443,13 @@ dependencies = [
  "cam-disp",
  "cam-engine-common",
  "cam-native-android",
+ "cam-rectifier",
  "cam-types",
  "cc",
  "clap",
  "env_logger 0.10.2",
  "half",
  "image",
- "isp-rectifier",
  "libc",
  "log",
  "ort",
@@ -1492,6 +1492,15 @@ dependencies = [
  "cam-types",
  "log",
  "ort",
+]
+
+[[package]]
+name = "cam-rectifier"
+version = "0.1.0"
+dependencies = [
+ "cam-types",
+ "isp-rectifier",
+ "log",
 ]
 
 [[package]]
