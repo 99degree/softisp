@@ -6,10 +6,10 @@ use std::time::Instant;
 
 use burn::prelude::Device;
 use cam_engine_common::bayer::gains_by_plane;
-use cam_isp::controller::IspController;
-use cam_isp::engine::{register_engine, EngineFactory, IspEngine, ProcessParams};
-use cam_isp::error::{IspError, IspResult};
-use cam_isp::pipeline::{BlockOpsetMode, FramePhaseTimings, IspAuxOutput, IspBlock, IspFrame};
+use cam_isp::contracts::{
+    register_engine, BlockOpsetMode, EngineFactory, FramePhaseTimings, IspAuxOutput, IspBlock,
+    IspController, IspEngine, IspError, IspFrame, IspResult, ProcessParams,
+};
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::FrameFormat;
 
@@ -1231,8 +1231,7 @@ pub fn register_factories() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cam_isp::engine::select_engine_by_name;
-    use cam_isp::pipeline::BlockOpsetMode;
+    use cam_isp::contracts::select_engine_by_name;
     use cam_isp::profile::PipelineProfile;
 
     fn primitive_chain(profile: PipelineProfile) -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {

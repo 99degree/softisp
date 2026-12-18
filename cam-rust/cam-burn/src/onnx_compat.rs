@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use cam_isp::onnx::proto::Proto;
+use cam_isp::contracts::Proto;
 
 #[derive(Debug, Clone)]
 pub struct Field {

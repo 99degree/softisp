@@ -10,6 +10,7 @@
 #![allow(unused_imports)] // Some imports used only with certain features
 #![allow(clippy::needless_return)] // Some returns are explicit for clarity
 
+pub mod contracts;
 pub mod control;
 pub use cam_engine_common::bayer as bayer_planes;
 pub use control::ae;

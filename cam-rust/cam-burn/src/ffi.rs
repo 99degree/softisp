@@ -10,7 +10,7 @@
 //! ([`EngineBox`]); the host rebuilds it with the same compiler and sources,
 //! which is what makes the vtable line up.
 
-use cam_isp::engine::IspEngine;
+use cam_isp::contracts::IspEngine;
 use cam_types::dynamic::{
     abi_revision_matches, engine_box, EngineBox, EngineHost, ENGINE_ABI_REVISION,
 };

@@ -13,7 +13,7 @@ use burn_ir::{
     ActivationOperationIr, BaseOperationIr, BoolOperationIr, FloatOperationIr, ModuleOperationIr,
     NumericOperationIr, OperationIr, TensorId, TensorIr, TensorStatus,
 };
-use cam_isp::error::{IspError, IspResult};
+use cam_isp::contracts::{IspError, IspResult};
 use onnx_ir_burn_ir::{lower, LoweredGraph};
 
 use super::kind::PipelineKind;
@@ -871,15 +871,15 @@ impl RuntimeSession {
     /// are baked into the lowered IR.
     pub(crate) fn from_blocks(
         kind: PipelineKind,
-        blocks: &[&dyn cam_isp::pipeline::IspBlock],
+        blocks: &[&dyn cam_isp::contracts::IspBlock],
         opset: i64,
         device: Device,
     ) -> IspResult<Self> {
-        let composed = cam_isp::pipeline::GraphComposer::compose_from_vec_with_mode(
+        let composed = cam_isp::contracts::GraphComposer::compose_from_vec_with_mode(
             blocks,
             &[],
             opset,
-            Some(cam_isp::pipeline::BlockOpsetMode::Primitive),
+            Some(cam_isp::contracts::BlockOpsetMode::Primitive),
         )
         .map_err(|error| IspError::Config(format!("runtime graph: compose ONNX: {error}")))?;
         let normalized = crate::onnx_compat::lift_squeeze_axes(&composed)
@@ -1024,9 +1024,7 @@ mod tests {
         apply_runtime_inputs, canonical_blocks, canonical_blocks_at, canonical_blocks_with,
         BurnPipeline,
     };
-    use cam_isp::controller::IspController;
-    use cam_isp::engine::{OutputFormat, ProcessParams};
-    use cam_isp::isp_params::IspParams;
+    use cam_isp::contracts::{IspController, IspParams, OutputFormat, ProcessParams};
     use std::sync::Mutex;
 
     const WIDTH: u32 = 64;
@@ -1162,9 +1160,9 @@ mod tests {
 
         let mut composed = canonical_blocks_with(kind, width, height, 1, stats_downscale_max);
         let composed_head = composed.remove(0);
-        let mut all: Vec<Box<dyn cam_isp::pipeline::IspBlock>> = vec![composed_head];
+        let mut all: Vec<Box<dyn cam_isp::contracts::IspBlock>> = vec![composed_head];
         all.extend(composed);
-        let refs: Vec<&dyn cam_isp::pipeline::IspBlock> =
+        let refs: Vec<&dyn cam_isp::contracts::IspBlock> =
             all.iter().map(|block| block.as_ref()).collect();
         let program =
             RuntimeSession::from_blocks(kind, &refs, 21, device.clone()).expect("runtime session");
@@ -1229,9 +1227,9 @@ mod tests {
 
         let mut composed_blocks = canonical_blocks_at(kind, width, height);
         let composed_head = composed_blocks.remove(0);
-        let mut all: Vec<Box<dyn cam_isp::pipeline::IspBlock>> = vec![composed_head];
+        let mut all: Vec<Box<dyn cam_isp::contracts::IspBlock>> = vec![composed_head];
         all.extend(composed_blocks);
-        let refs: Vec<&dyn cam_isp::pipeline::IspBlock> =
+        let refs: Vec<&dyn cam_isp::contracts::IspBlock> =
             all.iter().map(|block| block.as_ref()).collect();
         let program =
             RuntimeSession::from_blocks(kind, &refs, 21, device.clone()).expect("runtime session");
@@ -1295,9 +1293,9 @@ mod tests {
 
         let mut composed_blocks = canonical_blocks(kind);
         let composed_head = composed_blocks.remove(0);
-        let mut all: Vec<Box<dyn cam_isp::pipeline::IspBlock>> = vec![composed_head];
+        let mut all: Vec<Box<dyn cam_isp::contracts::IspBlock>> = vec![composed_head];
         all.extend(composed_blocks);
-        let refs: Vec<&dyn cam_isp::pipeline::IspBlock> =
+        let refs: Vec<&dyn cam_isp::contracts::IspBlock> =
             all.iter().map(|block| block.as_ref()).collect();
         let program = RuntimeSession::from_blocks(kind, &refs, 21, device.clone())
             .expect("runtime session: the in-graph LSC subgraph must lower");

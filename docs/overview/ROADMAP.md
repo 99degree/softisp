@@ -2,6 +2,34 @@
 
 > Last updated: 2026-12-19. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-19) — cam-burn / cam-isp decoupling phase 1 landing
+
+- Landed: cam-isp gains `src/contracts.rs` — a
+  single `pub use` re-export seam of exactly the contract items
+  (`IspError`/`IspResult`, engine trait set `IspEngine`/`GpuEngine`/
+  `OutputFormat`/`ProcessParams`/`GpuHandles`/`GpuBuffer`/`GpuDisplay`/
+  `EngineFactory`/`register_engine`/`select_engine_by_name`, `IspParams`/
+  `ToneParams`/`WbParams`/`CcmParams`, `IspBlock`/`BlockOpsetMode`/
+  `ExternalBuffer`/`IspFrame`/`IspAuxOutput`/`FramePhaseTimings`/
+  `GraphComposer`, `runtime_config::Flag`, tensor-name aliases, `IspController`,
+  `onnx::proto::Proto`). All existing `cam_isp::*` paths keep working
+  unchanged (re-exports of re-exports).
+- cam-burn re-points all contract imports to `cam_isp::contracts::{…}` across
+  `engine.rs`, `pipeline/mod.rs`, `pipeline/runtime_graph.rs`, `ffi.rs`,
+  `model.rs`, `onnx_compat.rs`, `features.rs`. Concrete blocks
+  (`DisplayBlock`, `VignettingBlock`, `RotateBlock`, `RawInputBlock`),
+  `PipelineProfile`, `ccm_engine::sanitize_ccm`, and
+  `controller::guard_awb_gains` stay on `cam_isp::` (implementation, not
+  contract).
+- Verified: fmt clean, `cargo clippy -p cam-burn --lib -- -D warnings` clean,
+  `cargo clippy -p cam-isp --lib --features rectifier -- -D warnings` clean,
+  `cargo test -p cam-burn --lib --no-fail-fast` 61 passed / 0 failed /
+  1 ignored, `cargo test -p cam-isp --lib --features rectifier --no-fail-fast`
+  979 passed / 0 failed / 6 ignored.
+- Next: Phase 2 — move leaf contract items (`tensor_names`, `runtime_config::Flag`,
+  `isp_params`, `IspError`/`IspResult`) down to `cam_types` with re-export-up
+  shims in `cam_isp::contracts`.
+
 ## Status (2026-12-19) — cam-burn / cam-isp decoupling phase 0 landing
 
 - Landed `e4693ef1` (+ two `chore` commits): cam-burn re-points its three

@@ -6,7 +6,7 @@
 //! valid parameters only for in-distribution inputs.
 
 use cam_engine_common::stats::{expand_histogram_to_256, normalize_histogram_counts};
-use cam_isp::{controller::IspController, engine::ProcessParams};
+use cam_isp::contracts::{IspController, ProcessParams};
 use cam_types::frame_metadata::{FrameMetadata, HISTOGRAM_BINS};
 
 pub const HISTOGRAM_LEN: usize = 256;
@@ -166,7 +166,6 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cam_isp::engine::ProcessParams;
 
     #[test]
     fn histogram_is_normalized_to_fixed_sum() {
