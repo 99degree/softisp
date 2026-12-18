@@ -47,6 +47,43 @@ pub fn normalize_histogram_counts(bins: &mut [f32]) {
     }
 }
 
+/// Expand a coarse luminance histogram to the canonical 256 bins.
+///
+/// Sum-preserving: each fine bin receives `coarse[i * n / 256] * n / 256`,
+/// so the 16-bin stats-grid readback expands exactly like the formula Burn
+/// used inline (`coarse[index / 16] / 16.0` — both are the exact f32
+/// `x / 16.0`), a 256-bin input passes through unchanged, and an empty
+/// input yields 256 zero bins ("not measured", which
+/// [`normalize_histogram_counts`] then leaves untouched). Non-finite or
+/// negative coarse values contribute zero, mirroring the clamping in
+/// [`normalize_histogram_counts`].
+///
+/// This is the other half of the histogram contract shared by every
+/// engine: readbacks arrive at 16 or 256 bins, `FrameMetadata`
+/// (cam-types) wants 256, and both conversions live here so no engine
+/// keeps its own copy.
+pub fn expand_histogram_to_256(bins: &[f32]) -> Vec<f32> {
+    const FINE_BINS: usize = 256;
+    let coarse_len = bins.len();
+    if coarse_len == FINE_BINS {
+        return bins.to_vec();
+    }
+    if coarse_len == 0 {
+        return vec![0.0; FINE_BINS];
+    }
+    let scale = coarse_len as f32 / FINE_BINS as f32;
+    let mut fine = vec![0.0f32; FINE_BINS];
+    for (index, value) in fine.iter_mut().enumerate() {
+        let coarse = bins[index * coarse_len / FINE_BINS];
+        *value = if coarse.is_finite() && coarse > 0.0 {
+            coarse * scale
+        } else {
+            0.0
+        };
+    }
+    fine
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +148,63 @@ mod tests {
         bins[1] = -1.0;
         normalize_histogram_counts(&mut bins);
         assert!(bins.iter().all(|value| *value == 0.0));
+    }
+
+    #[test]
+    fn expand_matches_the_inline_coarse_expansion() {
+        // The 16-bin readback expansion: each coarse bin spreads over 16
+        // fine bins — bit-identical to Burn's old `coarse[i / 16] / 16.0`.
+        let mut coarse = [0.0f32; 16];
+        coarse[0] = 16.0;
+        coarse[15] = 1.0;
+        let fine = expand_histogram_to_256(&coarse);
+        assert_eq!(fine.len(), 256);
+        assert_eq!(fine[0], 1.0);
+        assert_eq!(fine[15], 1.0);
+        // Fine bin 16 is coarse bin 1 (16/16), which is empty — the old
+        // `coarse[i / 16]` formula agrees.
+        assert_eq!(fine[16], 0.0);
+        assert_eq!(fine[240], 0.0625);
+        assert_eq!(fine[255], 0.0625);
+        let total: f32 = fine.iter().sum();
+        assert!((total - 17.0).abs() < 1e-4, "total={total}");
+    }
+
+    #[test]
+    fn expand_passes_256_bin_histograms_through_unchanged() {
+        let mut bins = vec![0.0f32; 256];
+        bins[42] = 0.5;
+        assert_eq!(expand_histogram_to_256(&bins), bins);
+    }
+
+    #[test]
+    fn expand_of_empty_input_is_256_zero_bins() {
+        let fine = expand_histogram_to_256(&[]);
+        assert_eq!(fine.len(), 256);
+        assert!(fine.iter().all(|&value| value == 0.0));
+    }
+
+    #[test]
+    fn expand_preserves_the_total_for_any_coarse_size() {
+        // One coarse bin: every fine bin gets value * n / 256, so the
+        // total survives the reshape. Exact when n divides 256, within
+        // one bin's worth of index rounding otherwise (n = 3).
+        for coarse in [vec![7.5f32], vec![0.0, 4.0, 3.5]] {
+            let expected: f32 = coarse.iter().sum();
+            let total: f32 = expand_histogram_to_256(&coarse).iter().sum();
+            assert!(
+                (total - expected).abs() <= expected * 0.01,
+                "expected {expected}, got {total}"
+            );
+        }
+    }
+
+    #[test]
+    fn expand_clamps_corrupt_coarse_bins() {
+        let fine = expand_histogram_to_256(&[f32::NAN, -4.0, 2.0]);
+        assert!(fine.iter().all(|&value| value.is_finite() && value >= 0.0));
+        let total: f32 = fine.iter().sum();
+        assert!((total - 2.0).abs() <= 0.02, "total={total}");
     }
 
     #[test]
