@@ -28,8 +28,11 @@ use isp_rectifier::{ISPOptimizedParams, OptimizedInference};
 
 use crate::{abi_params, frame_metadata, load_bytes, load_path, RectifierPlugin};
 
-/// Smoothing factor of the model-output EMA, matching
-/// `NeuralController::analyze_and_update`.
+/// Smoothing factor of the model-output EMA.
+///
+/// This is the single EMA on the neural path: the cam-isp adapter no longer
+/// smooths (it used to duplicate this step). `NeuralController::smooth_params`
+/// is the shared helper both use.
 const SMOOTHING_ALPHA: f32 = 0.3;
 
 /// The neural controller as an ISP engine.
@@ -213,7 +216,11 @@ impl IspEngine for RectifierEngine {
     fn load_model(&mut self, path: &str) -> bool {
         match load_path(path) {
             Some(inference) => {
-                self.lock_state().inference = Some(inference);
+                let mut state = self.lock_state();
+                state.inference = Some(inference);
+                // A new model invalidates the previous EMA seed.
+                state.last = None;
+                drop(state);
                 self.loaded.store(true, Ordering::Release);
                 true
             }
@@ -224,7 +231,11 @@ impl IspEngine for RectifierEngine {
     fn load_model_bytes(&mut self, bytes: &[u8]) -> bool {
         match load_bytes(bytes) {
             Some(inference) => {
-                self.lock_state().inference = Some(inference);
+                let mut state = self.lock_state();
+                state.inference = Some(inference);
+                // A new model invalidates the previous EMA seed.
+                state.last = None;
+                drop(state);
                 self.loaded.store(true, Ordering::Release);
                 true
             }

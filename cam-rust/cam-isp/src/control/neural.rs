@@ -351,6 +351,7 @@ impl crate::controller_api::ControllerApi for NeuralController {
 #[cfg(feature = "rectifier")]
 mod tests {
     use super::*;
+    use crate::controller_api::ControllerApi;
 
     fn create_test_frame() -> IspFrame {
         IspFrame {
