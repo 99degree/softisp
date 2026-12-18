@@ -2,6 +2,21 @@
 
 > Last updated: 2026-12-19. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-19) — cam-burn / cam-isp decoupling phase 0 landing
+
+- Landed `e4693ef1` (+ two `chore` commits): cam-burn re-points its three
+  `bayer_planes` sites (`engine.rs`, `pipeline/mod.rs`) at
+  `cam_engine_common::bayer` — the same functions cam-isp re-exports
+  verbatim. No behavior change; `bayer_planes` usage in cam-burn is now
+  sourced from the crate that owns the implementation.
+- Also fixed two pre-existing clippy-1.100 lints the phase gate surfaced
+  (`manual_is_multiple_of` in onnx-ir-burn-ir, four `reserve_after_initialization`
+  sites in cam-burn's decode.rs).
+- Verified: fmt clean, `cargo clippy -p cam-burn --lib -- -D warnings` clean,
+  `cargo test -p cam-burn --lib --no-fail-fast` 61 passed / 0 failed / 1 ignored.
+- Next: Phase 1 — `cam_isp::contracts` re-export seam + cam-burn re-points
+  (design: `docs/architecture/BURN_CAM_ISP_DECOUPLING.md` §3).
+
 ## Status (2026-12-19) — cam-burn / cam-isp decoupling design
 
 - Read-only audit of the pending "full decouple" TODO. Complete coupling
