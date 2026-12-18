@@ -1005,7 +1005,7 @@ mod tests {
                 Box::new(CapabilityProbe {
                     caps: EngineCapabilities::image(),
                     controller: Mutex::new(IspController::new()),
-                })
+                }) as Box<dyn IspEngine>
             }),
         });
         register_engine(EngineFactory {
@@ -1019,7 +1019,7 @@ mod tests {
                         applies_coefficients: true,
                     },
                     controller: Mutex::new(IspController::new()),
-                })
+                }) as Box<dyn IspEngine>
             }),
         });
 
