@@ -213,13 +213,18 @@ impl IspEngine for DirectVulkanEngine {
         let t0 = Instant::now();
         let dma = self.profile.dma_buf;
         let ahb_in = self.profile.ahb_import;
-        let controller = self.controller.try_lock().ok();
-        let mut params = self.plan.params(p, controller.as_deref());
-        // A chain with no ISP stage (a bare engine, the legacy preview) keeps
-        // the env-selected shader variant.
-        if params.flags == 0 && self.profile.mode & 1 != 0 {
-            params.flags |= crate::direct_vulkan_sys::DV_FLAG_AVERAGE;
-        }
+        // Read the controller under a short lock; the guard is dropped before
+        // the GPU dispatch so a slow frame never holds the 3A state.
+        let params = {
+            let controller = self.controller.try_lock().ok();
+            let mut params = self.plan.params(p, controller.as_deref());
+            // A chain with no ISP stage (a bare engine, the legacy preview)
+            // keeps the env-selected shader variant.
+            if params.flags == 0 && self.profile.mode & 1 != 0 {
+                params.flags |= crate::direct_vulkan_sys::DV_FLAG_AVERAGE;
+            }
+            params
+        };
         // Input side: the dma_buf fd whenever the device exposes it (the only
         // path that works where the AHB property query segfaults), otherwise
         // the AHB import the guarded probe approved. Output side: the slot's
