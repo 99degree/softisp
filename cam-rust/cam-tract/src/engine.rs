@@ -1070,18 +1070,31 @@ fn pin_one(mut model: InferenceModel, spec: &ParamSpec) -> IspResult<InferenceMo
     Ok(model)
 }
 
+/// Whether the pure-CPU plan is forced, for A/B comparisons.
+///
+/// `SOFTISP_TRACT_CPU` is the host/golden path; a device launched through
+/// `am start` never sees it (the app inherits the zygote environment), so the
+/// marker file below is the on-device switch — same pattern as the cam-burn
+/// `/sdcard/download/softisp-burn-*` markers.
+#[cfg(feature = "wgpu")]
+fn tract_cpu_forced() -> bool {
+    if let Ok(value) = std::env::var("SOFTISP_TRACT_CPU") {
+        return value != "0";
+    }
+    std::path::Path::new("/sdcard/download/softisp-tract-cpu").exists()
+}
+
 /// Translate the typed model to the GPU when a wgpu device is available.
 ///
 /// `WgpuTransform` only translates the ops tract-wgpu covers; everything else
 /// stays a CPU op in the same plan. So the engine still runs on a host without
-/// a usable adapter, and `SOFTISP_TRACT_CPU=1` forces the pure-CPU plan for
-/// A/B comparisons.
+/// a usable adapter, and `SOFTISP_TRACT_CPU=1` (or the
+/// `/sdcard/download/softisp-tract-cpu` marker on device) forces the pure-CPU
+/// plan for A/B comparisons.
 fn apply_backend(model: TypedModel) -> (TypedModel, Backend) {
     #[cfg(feature = "wgpu")]
     {
-        let forced_cpu = std::env::var("SOFTISP_TRACT_CPU")
-            .map(|value| value != "0")
-            .unwrap_or(false);
+        let forced_cpu = tract_cpu_forced();
         if !forced_cpu {
             match tract_wgpu::try_wgpu_context() {
                 Err(error) => {
