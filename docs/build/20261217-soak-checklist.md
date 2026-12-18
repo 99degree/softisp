@@ -150,6 +150,24 @@ Still needs the operator: visual S4 (γ/contrast, rectifier-off parity),
 rotation, the tract leg (`echo tract > /sdcard/download/softisp-engine`), the
 MNN leg, and a multi-minute RSS/fd plateau.
 
+### Tract leg (2026-12-18, master `fd32da3d`-era libs)
+
+- **§5b registration ✓** `tract (110)` selected from the marker file; frames
+  processed at 970x1296 with no `tract: unsupported frame input` error.
+- **All-white output found and fixed** (`0c306a6f`): the native
+  `UnpackCfaBlock` head widened RAW16 counts but never divided by the
+  `max_val` it declares, and the type-analysis fallback pinned every
+  parameter (including `max_val`) to its block default, which the optimizer
+  then folded. Device stats went from `rgb mean [255,255,255]` to
+  `[~107,127,128]`; the fallback now pins only `RgbDownscaleBlock/sizes`.
+- **3A feedback added** (`fd32da3d`): the plan's stats outputs now update the
+  shared controller, and AWB/CCM/tone bindings reach the plan through
+  `overrides()`. Device stats settle around `rgb mean [~120,124,128]` (R
+  lifted from 107 toward G/B instead of the uncorrected cast).
+- **MNN leg not reached:** with `echo mnn > …/softisp-engine` the app still
+  selected `tract (110)`; the MNN engine did not register in that run.
+- RSS/fd plateau and rotation still need the operator.
+
 ## Follow-ups spawned by this batch
 
 - `log::debug!` dump of `features.metadata[8..11]` + slot histogram
