@@ -5,7 +5,9 @@
 //! `isp-rectifier/src/types.rs::to_feature_vector`): the model predicts
 //! valid parameters only for in-distribution inputs.
 
+use cam_engine_common::stats::{expand_histogram_to_256, normalize_histogram_counts};
 use cam_isp::{controller::IspController, engine::ProcessParams};
+use cam_types::frame_metadata::{FrameMetadata, HISTOGRAM_BINS};
 
 pub const HISTOGRAM_LEN: usize = 256;
 pub const METADATA_LEN: usize = 52;
@@ -24,10 +26,13 @@ pub struct RectifierFeatures {
 impl RectifierFeatures {
     /// Build the model input from the current frame and controller state.
     ///
-    /// The histogram is taken from the controller's ready slot when available,
-    /// otherwise it is computed from the raw buffer as luminance counts.
-    /// Metadata follows the `isp-rectifier` 52-float layout; unused
-    /// dimensions stay zero.
+    /// Metadata is assembled in the common engine-neutral format
+    /// ([`FrameMetadata`]) and the shared derivations fill the fields the
+    /// engine did not measure; only the final packing into the
+    /// `isp-rectifier` 52-float training layout is local to Burn (tensor
+    /// shapes stay inside each rectifier implementation). The histogram is
+    /// taken from the controller's ready slot when available, otherwise it
+    /// is computed from the raw buffer as luminance counts.
     pub fn from_frame(params: &ProcessParams<'_>, controller: &IspController) -> Self {
         let ready = controller.ready_stats();
         let (mut histogram, hist_usable) =
@@ -47,48 +52,47 @@ impl RectifierFeatures {
         let exposure_ns = controller.ae_state.smoothed_exposure_ns.max(0) as f32;
         let iso = controller.ae_state.smoothed_iso.max(1) as f32;
 
-        // [8] brightness = luma mean 0-1, [9] contrast = luma std dev 0-1
-        // (training: mean(raw)/white_level, std(raw)/white_level).
-        let brightness = if hist_usable {
-            histogram_mean(&histogram) / 255.0
-        } else if tone_valid {
-            finite_or(tone[0], DEFAULT_FEATURE)
-        } else {
-            DEFAULT_FEATURE
-        };
-        let contrast = if hist_usable {
-            histogram_std(&histogram) / 255.0
-        } else {
-            DEFAULT_FEATURE
-        };
-        // [10] noise: histogram adjacent-bin estimator (the estimator
-        // NeuralController::extract_metadata uses), scaled like training.
-        let noise = if hist_usable {
-            histogram_noise(&histogram)
-        } else {
-            DEFAULT_NOISE
-        };
+        // Measured fields first, then the shared derivations
+        // (brightness = luma mean, contrast = luma std dev, noise =
+        // adjacent-bin estimator) in one place for every engine.
+        let mut meta = FrameMetadata::from_histogram(histogram.to_vec());
+        normalize_histogram_counts(&mut meta.histogram);
+        if !hist_usable {
+            // The uniform placeholder is not a measurement: do not derive
+            // from it. These explicit fallbacks keep the pre-unification
+            // values exactly.
+            meta.histogram = vec![0.0; HISTOGRAM_BINS];
+            if tone_valid {
+                meta.brightness = Some(finite_or(tone[0], DEFAULT_FEATURE));
+            }
+        }
+        meta.cct = Some(finite_or(
+            controller.estimated_cct.unwrap_or(6500) as f32,
+            6500.0,
+        ));
+        meta.wb_gains = Some(awb);
+        meta.exposure_time = Some(exposure_ns / 1_000_000_000.0);
+        meta.iso_gain = Some(iso);
+        meta.af_position = Some(finite_or(vcm, 0.0).clamp(0.0, 1.0));
+        meta.derive_missing();
 
         let mut metadata = [0.0f32; METADATA_LEN];
-        metadata[0] = finite_or(
-            controller.estimated_cct.unwrap_or(6500) as f32 / 10_000.0,
-            0.65,
-        )
-        .clamp(0.0, 1.2);
-        metadata[1] = finite_or(awb[0], 1.0).clamp(0.1, 5.0);
-        metadata[2] = finite_or(awb[1], 1.0).clamp(0.1, 5.0);
-        metadata[3] = finite_or(awb[2], 1.0).clamp(0.1, 5.0);
+        metadata[0] = finite_or(meta.cct.unwrap_or(6500.0) / 10_000.0, 0.65).clamp(0.0, 1.2);
+        let wb = meta.wb_gains.unwrap_or([1.0, 1.0, 1.0]);
+        metadata[1] = finite_or(wb[0], 1.0).clamp(0.1, 5.0);
+        metadata[2] = finite_or(wb[1], 1.0).clamp(0.1, 5.0);
+        metadata[3] = finite_or(wb[2], 1.0).clamp(0.1, 5.0);
         // [4] exposure time in seconds (training: raw exposure seconds).
-        metadata[4] = (exposure_ns / 1_000_000_000.0).clamp(0.0, 1.0);
+        metadata[4] = meta.exposure_time.unwrap_or(0.0).clamp(0.0, 1.0);
         // [5] log2(ISO)/14 over the absolute ISO (spec: [50, 12800]).
-        metadata[5] = (iso.log2() / 14.0).clamp(0.0, 1.0);
-        metadata[6] = finite_or(vcm, 0.0).clamp(0.0, 1.0);
+        metadata[5] = (meta.iso_gain.unwrap_or(1.0).log2() / 14.0).clamp(0.0, 1.0);
+        metadata[6] = meta.af_position.unwrap_or(0.0).clamp(0.0, 1.0);
         // [7] AF sharpness: no metric exists on IspController; the
         // training default stands in (as in NeuralController).
         metadata[7] = DEFAULT_FEATURE;
-        metadata[8] = brightness.clamp(0.0, 1.0);
-        metadata[9] = contrast.clamp(0.0, 1.0);
-        metadata[10] = (noise / 0.3).clamp(0.0, 1.0);
+        metadata[8] = meta.brightness.unwrap_or(DEFAULT_FEATURE).clamp(0.0, 1.0);
+        metadata[9] = meta.contrast.unwrap_or(DEFAULT_FEATURE).clamp(0.0, 1.0);
+        metadata[10] = (meta.noise_level.unwrap_or(DEFAULT_NOISE) / 0.3).clamp(0.0, 1.0);
 
         Self {
             histogram,
@@ -111,9 +115,7 @@ fn histogram_from_stats_or_raw(
 ) -> ([f32; HISTOGRAM_LEN], bool) {
     let mut histogram = [0.0f32; HISTOGRAM_LEN];
     if valid && coarse.iter().any(|value| *value > 0.0) {
-        for (index, value) in histogram.iter_mut().enumerate() {
-            *value = coarse[index / 16] / 16.0;
-        }
+        histogram.copy_from_slice(&expand_histogram_to_256(&coarse));
         return (histogram, true);
     }
 
@@ -151,55 +153,6 @@ fn normalize_histogram(histogram: &mut [f32; HISTOGRAM_LEN]) {
     for value in histogram.iter_mut() {
         *value = finite_or(*value, 0.0).max(0.0) * scale;
     }
-}
-
-/// Weighted mean bin index (0..255) of the luminance histogram.
-fn histogram_mean(histogram: &[f32; HISTOGRAM_LEN]) -> f32 {
-    let total: f32 = histogram.iter().sum();
-    if total <= 0.0 {
-        return 127.5;
-    }
-    histogram
-        .iter()
-        .enumerate()
-        .map(|(index, value)| index as f32 * value)
-        .sum::<f32>()
-        / total
-}
-
-/// Luma standard deviation in bin units (0..255) — the training
-/// `contrast` quantity (`std(raw)/white_level`).
-fn histogram_std(histogram: &[f32; HISTOGRAM_LEN]) -> f32 {
-    let total: f32 = histogram.iter().sum();
-    if total <= 0.0 {
-        return 0.0;
-    }
-    let mean = histogram_mean(histogram);
-    let var: f32 = histogram
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let diff = index as f32 - mean;
-            diff * diff * value
-        })
-        .sum::<f32>()
-        / total;
-    var.sqrt()
-}
-
-/// Noise proxy: adjacent-bin variation of the luminance histogram
-/// (the estimator `NeuralController::extract_metadata` uses), in
-/// [0, 0.3] — the training `noise_level` range.
-fn histogram_noise(histogram: &[f32; HISTOGRAM_LEN]) -> f32 {
-    let total: f32 = histogram.iter().sum();
-    if total <= 0.0 {
-        return DEFAULT_NOISE;
-    }
-    let mut adjacent_diff = 0.0f32;
-    for index in 1..HISTOGRAM_LEN {
-        adjacent_diff += (histogram[index] - histogram[index - 1]).abs();
-    }
-    (adjacent_diff / total / 2.0).clamp(0.0, 0.3)
 }
 
 fn finite_or(value: f32, fallback: f32) -> f32 {
