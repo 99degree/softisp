@@ -290,9 +290,10 @@ mod tests {
         assert_eq!(params.blc, [0.0; 4]);
         assert_eq!(params.wb, [1.0; 4]);
         assert_eq!(params.ccm, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-        // Neutral tone params: gamma 1 is the shader's identity, since no
-        // controller is supplied to fill the fused profile's 2.2.
-        assert_eq!(params.gamma, 1.0);
+        // ProcessParams::new carries the golden tone defaults (gamma 2.2,
+        // from default_tone_params), so the plan passes them through even
+        // without a controller.
+        assert_eq!(params.gamma, 2.2);
     }
 
     #[test]
