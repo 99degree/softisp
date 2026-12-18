@@ -283,10 +283,11 @@ impl IspFrame {
     pub fn metadata(&self) -> cam_types::frame_metadata::FrameMetadata {
         use cam_types::frame_metadata::FrameMetadata;
 
-        let aux = self.aux.as_ref().filter(|aux| aux.stats_measured);
-        let mut bins = aux
-            .and_then(|aux| aux.histogram.clone())
-            .unwrap_or_default();
+        let Some(aux) = self.aux.as_ref().filter(|aux| aux.stats_measured) else {
+            return Self::metadata_from_pixels(&self.data, self.format, self.timestamp_ns);
+        };
+
+        let mut bins = aux.histogram.clone().unwrap_or_default();
         if bins.is_empty() {
             bins = luma_histogram_from_pixels(&self.data, self.format);
         }
@@ -295,12 +296,35 @@ impl IspFrame {
 
         let mut metadata = FrameMetadata::from_histogram(histogram);
         metadata.timestamp_ns = self.timestamp_ns;
-        if let Some(aux) = aux {
-            metadata.cct = aux.cct;
-            metadata.wb_gains = aux.wb_gains;
-            // The measured gains are the best available AWB estimate.
-            metadata.awb_gains = aux.wb_gains;
-        }
+        metadata.cct = aux.cct;
+        metadata.wb_gains = aux.wb_gains;
+        // The measured gains are the best available AWB estimate.
+        metadata.awb_gains = aux.wb_gains;
+        metadata.derive_missing();
+        metadata
+    }
+
+    /// The same input stage as [`IspFrame::metadata`] from pixel bytes alone.
+    ///
+    /// An engine's `process` receives [`ProcessParams`], which carries pixels
+    /// but no frame to read aux statistics from; this parses the luma
+    /// histogram from `data`, canonicalizes it and fills the derived fields,
+    /// without owning or copying the buffer.
+    ///
+    /// [`ProcessParams`]: crate::engine::ProcessParams
+    pub fn metadata_from_pixels(
+        data: &[u8],
+        format: FrameFormat,
+        timestamp_ns: u64,
+    ) -> cam_types::frame_metadata::FrameMetadata {
+        use cam_types::frame_metadata::FrameMetadata;
+
+        let bins = luma_histogram_from_pixels(data, format);
+        let mut histogram = cam_engine_common::stats::expand_histogram_to_256(&bins);
+        cam_engine_common::stats::normalize_histogram_counts(&mut histogram);
+
+        let mut metadata = FrameMetadata::from_histogram(histogram);
+        metadata.timestamp_ns = timestamp_ns;
         metadata.derive_missing();
         metadata
     }

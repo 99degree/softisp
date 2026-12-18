@@ -259,7 +259,11 @@ impl NeuralController {
         params
     }
 
-    fn smooth_params(old: &IspParams, new: &IspParams, alpha: f32) -> IspParams {
+    /// Exponential smoothing of two parameter sets (`alpha` weights `new`).
+    ///
+    /// Public so a neural engine living in another crate (the rectifier
+    /// plugin) applies exactly the same EMA instead of a second copy.
+    pub fn smooth_params(old: &IspParams, new: &IspParams, alpha: f32) -> IspParams {
         let lerp = |a: f32, b: f32| a * (1.0 - alpha) + b * alpha;
 
         IspParams {
