@@ -122,7 +122,10 @@ pub fn host_table(log: cam_types::dynamic::LogRecord) -> cam_types::rectifier::R
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use cam_types::rectifier::{rectifier_box, RectifierMetadata, RectifierParams};
+    use cam_types::rectifier::{
+        rectifier_box, RectifierMetadata, RectifierParams, RECTIFIER_FACTORY,
+        RECTIFIER_UNLOADED_FACTORY,
+    };
     use std::sync::Once;
 
     /// Registers a deterministic in-crate rectifier once per test binary.
@@ -136,7 +139,12 @@ pub(crate) mod test_support {
                 // SAFETY: the turbofish names the unsized trait object.
                 unsafe { rectifier_box::<dyn RectifierInference>(Box::new(MockRectifier)) }
             }
-            register_factory("mock", 0, create_mock);
+            // The mock stands in for the real plugin, so it publishes the same
+            // factory names: the default one and the unloaded one the neural
+            // controller asks for before loading its own model.
+            for name in ["mock", RECTIFIER_FACTORY, RECTIFIER_UNLOADED_FACTORY] {
+                register_factory(name, 0, create_mock);
+            }
         });
     }
 
