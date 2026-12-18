@@ -182,13 +182,12 @@ pub unsafe fn rectifier_box<T: ?Sized>(rectifier: Box<T>) -> RectifierBox {
 }
 
 /// Creates one rectifier instance. Called once per registered name.
-pub type RectifierFactory = unsafe extern "C" fn() -> RectifierBox;
+pub type RectifierFactory = crate::dynamic::PluginFactory<RectifierBox>;
 
 /// Registers a factory under `name` with `priority`.
 ///
 /// Higher priority wins when the host creates an instance.
-pub type RegisterRectifier =
-    unsafe extern "C" fn(name: *const c_char, priority: i32, factory: RectifierFactory);
+pub type RegisterRectifier = crate::dynamic::RegisterPlugin<RectifierBox>;
 
 /// The host services a loaded rectifier library may call.
 #[repr(C)]
@@ -202,7 +201,7 @@ pub struct RectifierHost {
 /// Exported by the rectifier shared object to publish its factory.
 ///
 /// Returns 0 on success, negative on a bad host table.
-pub type RegisterRectifiers = unsafe extern "C" fn(host: *const RectifierHost) -> i32;
+pub type RegisterRectifiers = crate::dynamic::RegisterPlugins<RectifierHost>;
 
 #[cfg(test)]
 mod tests {

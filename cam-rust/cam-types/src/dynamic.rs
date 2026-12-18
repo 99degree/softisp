@@ -102,15 +102,26 @@ pub unsafe fn engine_box<T: ?Sized>(engine: Box<T>) -> EngineBox {
     EngineBox { data, vtable }
 }
 
+/// Creates one plugin instance. Called once per registered name.
+pub type PluginFactory<Boxed> = unsafe extern "C" fn() -> Boxed;
+
+/// Registers a factory under `name` with `priority`.
+pub type RegisterPlugin<Boxed> =
+    unsafe extern "C" fn(name: *const c_char, priority: i32, factory: PluginFactory<Boxed>);
+
+/// Exported by a plugin shared object to fill the host's registry.
+///
+/// Returns 0 on success, negative on a bad host table.
+pub type RegisterPlugins<Host> = unsafe extern "C" fn(host: *const Host) -> i32;
+
 /// Creates one engine instance. Called once per registered name.
-pub type EngineFactory = unsafe extern "C" fn() -> EngineBox;
+pub type EngineFactory = PluginFactory<EngineBox>;
 
 /// Registers a factory under `name` with `priority`.
 ///
 /// `priority` follows `cam_isp::engine::EngineFactory`: higher is preferred
 /// when an engine is selected by name or automatically.
-pub type RegisterEngine =
-    unsafe extern "C" fn(name: *const c_char, priority: i32, factory: EngineFactory);
+pub type RegisterEngine = RegisterPlugin<EngineBox>;
 
 /// The host services a loaded engine library may call.
 #[repr(C)]
@@ -179,7 +190,7 @@ impl log::Log for HostLogger {
 /// Exported by an engine shared object to fill the host's registry.
 ///
 /// Returns 0 on success, negative on a bad host table.
-pub type RegisterEngines = unsafe extern "C" fn(host: *const EngineHost) -> i32;
+pub type RegisterEngines = RegisterPlugins<EngineHost>;
 
 /// Whether the host table's ABI revision matches the plugin's.
 ///
