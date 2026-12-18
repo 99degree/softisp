@@ -171,8 +171,10 @@ branches under a running build:
   after rebase); the central verification turns those assumptions into facts.
   A finishing subagent reports its commit hash, file list, and assumptions; it
   does **not** push, rebase onto master, or land — landing is the main agent's
-  job (§1.10 Landing below). Keep two subagent slots active: top one up as
-  each completes, with non-overlapping file sets.
+  job (§1.10 Landing below). Keep two subagent slots active: when one
+  returns, either send it a follow-up or start a new one, so two keep
+  running; record each result (brief/ROADMAP) before its slot is reassigned,
+  and keep the file sets non-overlapping.
 * **Behavior-change commits get a parallel logic review; pure refactors
   don't.** A commit that changes semantics (the param-folding opt-in, the
   mmap/decode rewrites) is reviewed by a read-only subagent **in parallel with
