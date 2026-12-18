@@ -118,6 +118,15 @@ Per-site BLC/WB follow the existing engine convention (`ProcessParams::blc_value
 - **Demosaic**: box footprint, not edge-directed.
 - **FCS/LDCI/bilateral/sharpen/wavelet/colorspace/auto-contrast/HDR/warp**: no direct
   Vulkan form.
+- **Input convention**: the shaders read little-endian `u16` RAW samples (packed
+  pairs or one sample per word). The FLOAT32 sensor convention (`RawFloat`,
+  `force_input16`) is not handled.
+- **Per-site BLC/WB**: `blc_values` and `bayer_gains` are read in the existing
+  TL/TR/BL/BR site order, matching the MNN and CPU engines; the default gains are
+  RGGB-ordered, so a non-RGGB sensor relies on the caller passing pattern-ordered
+  values (the same pre-existing convention).
+- **Display slot format**: the image output assumes an `R8G8B8A8_UNORM` AHB
+  (`new_graphics` allocates exactly that); the shader writes RGBA bytes.
 
 ## Tests
 
