@@ -169,6 +169,14 @@ impl BurnPipeline {
         let params = ProcessParams::new(width, height, raw.as_slice());
         let controller = Mutex::new(IspController::new());
         let _ = self.run(&params, &IspParams::identity(), &controller)?;
+        // The statistics readback runs on a detached thread, so draining
+        // immediately can miss the zero-frame result and let it arrive as the
+        // first real frame's statistics (a bogus all-zero 3A update). Wait for
+        // the in-flight readback with a bounded timeout, then drain.
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while self.stats_inflight.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let _ = self.take_pending_stats()?;
         Ok(())
     }
