@@ -131,13 +131,15 @@ fi
 echo "  pushed libc++_shared.so ($LIBCPP_SOURCE, md5=$(md5sum "$DEST/libc++_shared.so" | cut -d' ' -f1)) -> $DEST/libc++_shared.so"
 
 # ── Push all MNN libs (and any staged libc++) from cam-rust/lib/arm64-v8a/ ──
+# The core and the engine libraries are pushed above from target/; this
+# directory is also refreshed by build-apk.sh and can hold stale copies, so
+# never let it overwrite a fresh one.
 count=0
 for so in "$MNN_DIR"/lib*.so; do
     [ -f "$so" ] || continue
-    if [ "$(basename "$so")" = "libc++_shared.so" ] \
-        || [ "$(basename "$so")" = "libsoftisp_vulkan.so" ]; then
-        continue
-    fi
+    case "$(basename "$so")" in
+        libc++_shared.so|libsoftisp_vulkan.so|libsoftisp.so|libcam_*.so) continue ;;
+    esac
     cp -f "$so" "$DEST/"
     count=$((count + 1))
 done
@@ -159,7 +161,7 @@ mkdir -p .tmp/shim-debug
         [ -f "$so" ] || continue
         name="$(basename "$so")"
         case "$name" in
-            libc++_shared.so|libsoftisp_vulkan.so|libvulkan.so|libvulkan_freedreno.so) continue ;;
+            libc++_shared.so|libsoftisp_vulkan.so|libvulkan.so|libvulkan_freedreno.so|libsoftisp.so|libcam_*.so) continue ;;
         esac
         printf '%s %s\n' "$name" "$(md5sum "$so" | cut -d' ' -f1)"
     done
