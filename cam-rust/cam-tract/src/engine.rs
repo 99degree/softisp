@@ -352,10 +352,11 @@ impl TractEngine {
 
         // The controller's 3A state fills whatever the caller did not set.
         // It is updated from this engine's stats outputs (`feed_stats`), so
-        // AWB, CCM and tone converge on the tract leg like on Burn/MNN. The
-        // frame count gates tone: before the first stats frame the controller
-        // holds constructor defaults, and the caller's tone is the better one.
-        let (ctrl_awb, ctrl_ccm, ctrl_tone, ctrl_frames) = self
+        // AWB, CCM and tone converge on the tract leg like on Burn/MNN. Tone
+        // is taken from the controller only once tone stats were actually fed:
+        // `avg_lum_mean` stays at 0 until `update_tone_stats` runs, while the
+        // frame count moves on channel means alone (LITE emits no tone stats).
+        let (ctrl_awb, ctrl_ccm, ctrl_tone, ctrl_tone_fed) = self
             .controller()
             .lock()
             .map(|c| {
@@ -363,14 +364,14 @@ impl TractEngine {
                     c.get_awb_gains(),
                     c.get_ccm(),
                     c.get_tone_params(),
-                    c.frame_count,
+                    c.frame_count > 0 && c.avg_lum_mean > 0.0,
                 )
             })
             .unwrap_or((
                 [1.0; 3],
                 [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
                 Default::default(),
-                0,
+                false,
             ));
 
         // WB/CCM folding. The gains default to identity when the frame does
@@ -435,7 +436,7 @@ impl TractEngine {
         // tract normalizes at the head, so the clip upper bound is always
         // 1.0. MNN keeps its own exposure split and `input_scale` clip rule
         // at its call site: kept divergences, documented in `folding.rs`.
-        let tone = if ctrl_frames > 0 {
+        let tone = if ctrl_tone_fed {
             &ctrl_tone
         } else {
             &p.tone_params
@@ -762,7 +763,7 @@ impl IspEngine for TractEngine {
                 // so tract cannot infer their output shape. Retry, pinning the
                 // smallest set of parameter inputs that lets shapes resolve.
                 log::warn!(
-                    "tract: type analysis failed ({error:?}); pinning parameter inputs to their defaults"
+                    "tract: type analysis failed ({error:?}); pinning parameter inputs until shapes resolve"
                 );
                 pin_until_typed(parsed, &specs)?
             }
@@ -951,17 +952,18 @@ impl IspEngine for TractEngine {
         let (outputs, display) = self.infer(p)?;
         let elapsed_ns = start.elapsed().as_nanos() as u64;
 
-        // Feed the 3A controller from this frame's stats outputs. The result
-        // is applied to the next frame's parameter bindings (the same
-        // one-frame pipelining Burn uses), never to this one.
-        if self.stats_enabled {
-            self.feed_stats(&outputs, p.bayer_pattern);
-        }
-
         let output = outputs
             .get(display)
             .ok_or_else(|| IspError::Onnx("tract: plan produced no output".into()))?;
         let mut frame = frame_from_output(output)?;
+
+        // Feed the 3A controller from this frame's stats outputs, after the
+        // display decoded so a failed frame does not advance the 3A state. The
+        // result is applied to the next frame's parameter bindings (the same
+        // one-frame pipelining Burn uses), never to this one.
+        if self.stats_enabled {
+            self.feed_stats(&outputs, p.bayer_pattern);
+        }
         frame.inference_duration_ns = elapsed_ns;
         frame.timestamp_ns = p.timestamp_ns;
         Ok(frame)
@@ -991,9 +993,19 @@ fn pin_until_typed(model: InferenceModel, specs: &[ParamSpec]) -> IspResult<Type
             Err(_) => continue,
         }
     }
+    // No single pin sufficed: accumulate in the same order (geometry first)
+    // and stop at the first set that types, so image parameters stay live
+    // whenever possible instead of being pinned wholesale.
     let mut pinned = model;
-    for spec in specs {
+    for spec in &order {
         pinned = pin_one(pinned, spec)?;
+        if let Ok(typed) = pinned.clone().into_typed() {
+            log::info!(
+                "tract: pinned '{}' (accumulated) to resolve shapes",
+                spec.name
+            );
+            return Ok(typed);
+        }
     }
     pinned
         .into_typed()
@@ -1499,6 +1511,49 @@ mod tests {
             "stats never reached the controller"
         );
         assert!(controller.zone_stats_enabled, "zone stats were not decoded");
+    }
+
+    /// Only engine A of a ping-pong pair feeds the shared controller: anw
+    /// calls `set_stats_enabled(false)` on engine B, so one frame is never
+    /// applied twice.
+    #[test]
+    fn stats_disabled_engine_leaves_the_controller_alone() {
+        let _cpu = CpuPlanGuard::new();
+        let (width, height) = (320u32, 240u32);
+        let shared = Arc::new(Mutex::new(IspController::new()));
+        let mut engines = Vec::new();
+        for stats in [false, true] {
+            let (head, blocks) = profile_blocks(PipelineProfile::LITE, width, height);
+            let mut engine = TractEngine::new();
+            engine.set_normalizes_at_input(true);
+            engine.set_stats_enabled(stats);
+            engine.share_controller(&shared);
+            engine.build(head, blocks, None, 21).expect("plan");
+            engines.push(engine);
+        }
+        let buf: Vec<u8> = (0..width as usize * height as usize)
+            .map(|i| {
+                let (x, y) = (i % width as usize, i / width as usize);
+                (100 + (x * 7 + y * 3) % 300) as u16
+            })
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut params = ProcessParams::new(width, height, &buf);
+        params.sensor_max = 1023.0;
+        params.bayer_pattern = 2;
+        params.output_format = OutputFormat::PackedRgb;
+
+        engines[0].process(&params).expect("engine B");
+        assert_eq!(
+            shared.lock().unwrap().frame_count,
+            0,
+            "engine B must not feed the controller"
+        );
+        engines[1].process(&params).expect("engine A");
+        assert!(
+            shared.lock().unwrap().frame_count > 0,
+            "engine A feeds the controller"
+        );
     }
 
     fn f32_values(bytes: &[u8]) -> Vec<f32> {

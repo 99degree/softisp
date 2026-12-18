@@ -6,12 +6,13 @@
 //!
 //! NativeInt16 mode:
 //!   Input:  INT16`[1,1,H,W]`      (raw Bayer samples)
-//!   Uses:   Cast(INT16→F32) → Conv(4ch, 2×2, stride=2) → `[1,4,H/2,W/2]`
+//!   Uses:   Cast(INT16→F32) → Div(max_val) → Conv(4ch, 2×2, stride=2)
+//!           → `[1,4,H/2,W/2]`
 //!   BLC + WB are fused into DemosaicCcmBlock's Conv1×1 weights.
 //!
 //! NativeFloat mode:
 //!   Input:  FLOAT`[1,1,H,W]`      (u16 samples widened by the engine)
-//!   Uses:   Conv(4ch, 2×2, stride=2) → `[1,4,H/2,W/2]`
+//!   Uses:   Div(max_val) → Conv(4ch, 2×2, stride=2) → `[1,4,H/2,W/2]`
 //!   The Cast is avoided because MNN's Vulkan backend cannot run it.
 //!
 //! Fuses UnpackBlock + NormalizeBlock + CfaBlock (+ optionally BlcBlock, BayerWbBlock)
@@ -864,7 +865,8 @@ mod tests {
             .with_concrete_dims(48, 64)
             .with_fast_unpack(true);
 
-        // Fast path: Cast(INT16→F32) + Conv(4ch,2×sw,stride=2×sw) = 2 nodes
+        // Fast path: Cast(INT16→F32) + Div(max_val) + Conv(4ch,2×sw,stride=2×sw)
+        // = 3 nodes
         let nodes = fast.nodes();
         assert_eq!(nodes.len(), 3, "Fast unpack: Cast+Div+Conv = 3 nodes");
         assert_eq!(fast.output_elem_type(), 1, "Fast unpack: FLOAT output");

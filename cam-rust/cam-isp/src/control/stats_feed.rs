@@ -2,9 +2,11 @@
 //!
 //! Every engine's stats branch produces the same signals (channel means,
 //! tone stats, a coarse histogram and per-zone means); the controller update
-//! that follows used to be copy-pasted per engine. This module is the one
-//! place that maps decoded statistics onto [`IspController`], so an engine
-//! only has to decode its graph outputs into a [`StatsFeed`].
+//! that follows was copy-pasted per engine. This module is the shared mapping
+//! of decoded statistics onto [`IspController`], so an engine only has to
+//! decode its graph outputs into a [`StatsFeed`]. `cam-burn` still carries
+//! its own richer copy (it also fills the rolling stats slot) until that is
+//! migrated.
 
 use crate::controller::IspController;
 

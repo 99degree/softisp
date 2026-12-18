@@ -27,11 +27,13 @@ controller; tract ran blind.
     `bayer_planes::planes_to_rgb`, zone tensor channel-major, histogram
     normalized to fractions) and calls `feed_stats` on the shared controller.
     Results apply to the next frame, the same one-frame pipelining Burn uses.
-  - `overrides()` now fills missing AWB/CCM/tone from the controller
-    (`gains_by_plane` for the four CFA gains, controller tone once
-    `frame_count > 0`); caller-supplied params still win.
+  - `overrides()` now fills missing AWB/CCM from the controller
+    (`gains_by_plane` for the four CFA gains) and takes the controller's tone
+    only once tone stats were actually fed (`avg_lum_mean > 0`); caller-supplied
+    params still win until then.
   - `set_stats_enabled` lets the second engine of a ping-pong pair stay out of
-    the controller, as Burn does.
+    the controller: anw enables stats on engine A and disables them on B, so a
+    frame is never applied twice.
 
 ## Tests
 
