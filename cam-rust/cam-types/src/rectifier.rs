@@ -174,6 +174,11 @@ pub struct RectifierBox {
 /// leaves the vtable half uninitialized. The halves are only valid when
 /// reassembled by a host built by the same compiler from the same sources.
 pub unsafe fn rectifier_box<T: ?Sized>(rectifier: Box<T>) -> RectifierBox {
+    debug_assert_eq!(
+        std::mem::size_of::<*mut T>(),
+        std::mem::size_of::<[*mut c_void; 2]>(),
+        "rectifier_box needs an unsized trait object (turbofish `dyn RectifierInference`)"
+    );
     let raw = Box::into_raw(rectifier);
     let [data, vtable] = unsafe { std::mem::transmute_copy::<*mut T, [*mut c_void; 2]>(&raw) };
     RectifierBox { data, vtable }
