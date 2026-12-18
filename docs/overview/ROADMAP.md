@@ -296,12 +296,21 @@
   Burn frame staging uses `TensorData::try_from_bytes` instead of the
   panicking variant; added `packed_rgb_rotation_permutes_pixels` and
   `test_write_warp_grid_matches_compute` coverage.
-- **Regression found (TODO, independent fix):** `7a5287a0` (SONAME-only scope)
-  deleted the 293-line `onnx-import` regeneration path from
-  `cam-rust/cam-burn/build.rs`; committed Burn models currently cannot be
-  regenerated and the ignored HEAVY/FUSED parity test stays blocked. Restore
-  from `7a5287a0^` (adopting the newer `#[cfg(any(test,
-  feature = "burn-runtime-graph"))]` OUTPUTS consts).
+- **Regression found (2026-12-17) — FIXED by `76a64316`:** `7a5287a0`
+  (SONAME-only scope) deleted the 293-line `onnx-import` regeneration path
+  from `cam-rust/cam-burn/build.rs`. Restored from `7a5287a0^` in `76a64316`
+  (kept the SONAME link arg; adopted the newer `#[cfg(any(test, feature =
+  "burn-runtime-graph"))]` OUTPUTS consts). Re-verified 2026-12-18 against
+  the current tree: every cam-isp API the script uses
+  (`PipelineProfile::{LITE,MED,HEAVY,FUSED}`, `build_blocks`/
+  `build_aux_blocks`/`set_opset_mode`, `compose_from_vec_with_mode`,
+  `cam_isp::onnx::proto::Proto`), the `src/onnx_compat.rs` helpers, and the
+  committed `pipeline_meta.rs` format all still match — no drift fixes were
+  needed. Verification with `--features onnx-import` is pending by the main
+  agent (compile check + actual regeneration): `RUSTFLAGS="-C
+  target-feature=+fullfp16" cargo check -p cam-burn --features onnx-import`
+  (docs/isp/20261128-burn-onnx-engine.md). The ignored HEAVY/FUSED parity
+  test unblocks once the models are regenerated.
 
 ## Status (2026-12-17) — Frame-sized host buffers moved to memmap2
 
