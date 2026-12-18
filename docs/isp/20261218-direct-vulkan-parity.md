@@ -54,7 +54,7 @@ display AHB (or dma_buf fds) as external memory, and runs one compute dispatch
 | display / BGRA | yes (`isp.display`) | partial (grey) | partial (BGRA / RGBA image; no other permutations) |
 | output geometry | target W×H | no (output = input) | yes (box resample to `target_width`/`target_height`) |
 | rotate | `RotateBlock` | no | no |
-| statistics / 3A loop | yes (aux chain) | no | **no** |
+| statistics / 3A loop | yes (aux chain) | no | partial (luma histogram + channel means; see [`20261218-direct-vulkan-aux-stats.md`](20261218-direct-vulkan-aux-stats.md)) |
 | FCS, LDCI, bilateral, sharpen, wavelet, colorspace, auto contrast | profile-gated | no | no |
 | HDR merge, EIS warp | profile-gated | no | no |
 
@@ -109,8 +109,10 @@ Per-site BLC/WB follow the existing engine convention (`ProcessParams::blc_value
 
 - **EE**: needs a neighbourhood pass over an RGB intermediate; the direct path is a single
   dispatch with no intermediate buffers. The plan reports it and the engine logs it.
-- **Statistics / 3A**: the aux chain has no counterpart; the direct path's controller loop
-  stays open. Implementing it needs a stats SSBO + readback.
+- **Statistics / 3A**: the direct engine now computes a 16-bin luma histogram and
+  CFA channel means on the GPU and feeds them to the controller. Zone stats, tone
+  stats and calibration stats (and the stats-interval throttle) are still missing
+  — see [`20261218-direct-vulkan-aux-stats.md`](20261218-direct-vulkan-aux-stats.md).
 - **Rotate**: the display geometry does not apply `rotate_mode`.
 - **Display permutations**: only the BGRA word layout (buffer) and RGBA bytes (image).
   The output image must be an RGBA8 slot; other AHB formats are not handled.

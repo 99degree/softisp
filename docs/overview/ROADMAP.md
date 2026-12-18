@@ -2067,6 +2067,13 @@ New crates added to the workspace:
   loop, rotate, and the FCS/LDCI/bilateral/sharpen/wavelet/colorspace/auto-
   contrast/HDR/warp stages still have no direct-Vulkan form and are logged as
   unsupported. Parity matrix and design: `docs/isp/20261218-direct-vulkan-parity.md`.
+- **Aux statistics (2026-12-18):** the direct engine now runs a statistics
+  dispatch over the camera input plane in the same submit as the ISP pass and
+  fills `IspFrame::aux` with a 16-bin luma histogram, CFA channel means and
+  grey-world WB gains, feeding `IspController` for the next frame. Zone stats,
+  tone stats, calibration stats, the stats-interval throttle and EE remain
+  missing and are logged as unsupported. Record:
+  `docs/isp/20261218-direct-vulkan-aux-stats.md`.
 - **Production check:** non-black frames (`rgb mean ~22`, `max 255`,
   `non-black 100.0%`) with clean logs and matching MD5s for all eight uploaded
   libraries.
