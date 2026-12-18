@@ -58,7 +58,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-engine-common cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
+          for crate in cam-types cam-engine-common cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android cam-rectifier; do
             echo "=== clippy lib: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               cargo clippy -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier" -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
@@ -233,7 +233,7 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: |
           ERRORS=0
-          for crate in cam-types cam-engine-common cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
+          for crate in cam-types cam-engine-common cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android cam-rectifier; do
             echo "=== clippy lib: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               cargo clippy -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier mnn" -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
@@ -294,7 +294,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android; do
+          for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android cam-rectifier; do
             echo "=== test: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --lib --no-fail-fast 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
@@ -515,7 +515,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android; do
+          for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android cam-rectifier; do
             echo "=== test: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --lib --no-fail-fast 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
