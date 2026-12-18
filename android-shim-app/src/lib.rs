@@ -60,6 +60,8 @@ const RUNTIME_DEPENDENCIES: &[&str] = &[
     "libcam_mnn.so",
     "libcam_cpu.so",
     "libcam_vulkan.so",
+    // The neural controller, loaded by the core with dlopen.
+    "libcam_rectifier.so",
 ];
 
 /// Dependencies that may be absent: the core registers whatever engines it
@@ -70,6 +72,7 @@ const OPTIONAL_DEPENDENCIES: &[&str] = &[
     "libcam_mnn.so",
     "libcam_cpu.so",
     "libcam_vulkan.so",
+    "libcam_rectifier.so",
 ];
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;

@@ -24,6 +24,8 @@ use std::sync::OnceLock;
 use cam_isp::engine::{register_engine, EngineFactory as HostFactory, IspEngine};
 #[cfg(feature = "burn-dynamic")]
 use cam_types::dynamic::{EngineBox, EngineFactory, EngineHost, RegisterEngines};
+#[cfg(feature = "burn-dynamic")]
+use cam_types::rectifier::RegisterRectifiers;
 
 /// Engine libraries loaded at startup, each with the registration entry point
 /// it exports.
@@ -40,6 +42,14 @@ const ENGINE_LIBRARIES: &[(&str, &str)] = &[
     ("libcam_cpu.so", "softisp_cpu_register"),
     ("libcam_vulkan.so", "softisp_vulkan_register"),
 ];
+
+/// The neural controller plugin and its registration entry point.
+///
+/// Loaded after the engines so a controller created once the pipeline starts
+/// finds it. Missing is a warning: the controller falls back to the rule-based
+/// analyzer.
+#[cfg(feature = "burn-dynamic")]
+const RECTIFIER_LIBRARY: (&str, &str) = ("libcam_rectifier.so", "softisp_rectifier_register");
 
 /// A loaded engine library.
 ///
@@ -172,6 +182,31 @@ fn load(name: &str, entry: &str) -> Result<*mut c_void, String> {
     Ok(handle)
 }
 
+/// Open the rectifier library and let it register its controller factory.
+#[cfg(feature = "burn-dynamic")]
+fn load_rectifier() -> Result<*mut c_void, String> {
+    let (name, entry) = RECTIFIER_LIBRARY;
+    let handle = dlopen_path(Path::new(name))?;
+    let entry =
+        CString::new(entry).map_err(|_| "registration entry point contains a NUL".to_string())?;
+    let symbol = unsafe { libc::dlsym(handle, entry.as_ptr()) };
+    if symbol.is_null() {
+        return Err(format!("{name}: no {} symbol", entry.to_string_lossy()));
+    }
+    // SAFETY: the symbol is the rectifier library's `extern "C"` registration
+    // entry point, signed as `RegisterRectifiers`.
+    let register_fn: RegisterRectifiers = unsafe { std::mem::transmute(symbol) };
+    let host = cam_isp::rectifier_plugin::host_table(host_log);
+    // SAFETY: the host table outlives the call (it is a local the library only
+    // reads during registration).
+    let rc = unsafe { register_fn(&host) };
+    log::info!("rectifier library {name}: registration rc {rc}");
+    if rc != 0 {
+        return Err(format!("{name}: registration returned {rc}"));
+    }
+    Ok(handle)
+}
+
 /// Load the engine libraries (once) and register the engines they export.
 ///
 /// Missing or unusable libraries leave the registry as it was: the call is a
@@ -188,6 +223,12 @@ pub(crate) fn register() {
                 match load(name, entry) {
                     Ok(handle) => loaded.push(Library { handle }),
                     Err(error) => log::warn!("no engine library {name} ({error})"),
+                }
+            }
+            match load_rectifier() {
+                Ok(handle) => loaded.push(Library { handle }),
+                Err(error) => {
+                    log::warn!("no rectifier library {} ({error})", RECTIFIER_LIBRARY.0)
                 }
             }
             loaded

@@ -26,7 +26,7 @@ Build the libraries used by softisp-test.apk without building the APK.
   --core-only    Rebuild libsoftisp.so + engines; keep the current MNN libs
   --engines-only Rebuild only the runtime engine libraries (skip the core)
   --core         Rebuild only libsoftisp.so
-  --engine NAME  Rebuild only one engine (burn|tract|mnn|cpu|vulkan); repeatable
+  --engine NAME  Rebuild only one engine (burn|tract|mnn|cpu|vulkan|rectifier); repeatable
   --loader-only  Regenerate and rebuild vulkan.*.so loader wrappers only
 
 Change in the core → --core; change in one engine → --engine NAME. cargo
@@ -53,8 +53,8 @@ while [ "$#" -gt 0 ]; do
         --engine)
             shift
             case "${1:-}" in
-                burn|tract|mnn|cpu|vulkan) ENGINES+=("$1") ;;
-                *) echo "ERROR: --engine needs one of burn|tract|mnn|cpu|vulkan" >&2; exit 2 ;;
+                burn|tract|mnn|cpu|vulkan|rectifier) ENGINES+=("$1") ;;
+                *) echo "ERROR: --engine needs one of burn|tract|mnn|cpu|vulkan|rectifier" >&2; exit 2 ;;
             esac
             MNN_BUILD=0
             ;;
@@ -215,7 +215,7 @@ fi
 if [ "$CORE_ONLY" -eq 1 ]; then
     ENGINES=()
 elif [ "${#ENGINES[@]}" -eq 0 ] && [ "$ENGINES_ONLY" -eq 0 ]; then
-    ENGINES=(tract mnn cpu vulkan burn)
+    ENGINES=(rectifier tract mnn cpu vulkan burn)
 fi
 for engine in "${ENGINES[@]}"; do
     case "$engine" in
