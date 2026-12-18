@@ -495,6 +495,21 @@ pub trait IspEngine: Send + Sync {
     /// The engine applies all configured blocks in sequence.
     fn process(&self, params: &ProcessParams) -> crate::error::IspResult<IspFrame>;
 
+    /// Process a frame with the metadata the controller derived from the
+    /// previous frame's statistics.
+    ///
+    /// Image engines keep [`IspEngine::process`]: the default forwards to it
+    /// and ignores `metadata`. A statistics engine (the neural rectifier)
+    /// reads `metadata` as its model input and may still read `params.buf`
+    /// when no statistics were measured.
+    fn process_with_metadata(
+        &self,
+        params: &ProcessParams,
+        _metadata: &cam_types::frame_metadata::FrameMetadata,
+    ) -> crate::error::IspResult<IspFrame> {
+        self.process(params)
+    }
+
     // ── Engine-specific configuration ───────────────────────────────────
     //
     // These are object-safe hooks so a caller never has to downcast to a
@@ -1036,5 +1051,70 @@ mod tests {
 
         unregister_engine("test_capability_image");
         unregister_engine("test_capability_stats");
+    }
+
+    /// Minimal engine that counts how often `process` runs, so the default
+    /// `process_with_metadata` can be shown to delegate to it.
+    struct MetadataDelegationProbe {
+        controller: Mutex<IspController>,
+        process_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl IspEngine for MetadataDelegationProbe {
+        fn backend_name(&self) -> &'static str {
+            "metadata_delegation_probe"
+        }
+        fn priority(&self) -> i32 {
+            0
+        }
+        fn is_loaded(&self) -> bool {
+            true
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn controller(&self) -> &Mutex<IspController> {
+            &self.controller
+        }
+        fn build(
+            &mut self,
+            _pipeline_head: Box<dyn IspBlock>,
+            _aux_blocks: Vec<Box<dyn IspBlock>>,
+            _warp_block: Option<Box<dyn IspBlock>>,
+            _opset_version: i64,
+        ) -> crate::error::IspResult<()> {
+            Ok(())
+        }
+        fn process(&self, _params: &ProcessParams) -> crate::error::IspResult<IspFrame> {
+            self.process_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(IspFrame::new_external(
+                0,
+                0,
+                cam_types::FrameFormat::RawSensor,
+            ))
+        }
+    }
+
+    #[test]
+    fn test_process_with_metadata_defaults_to_process() {
+        use std::sync::atomic::Ordering;
+
+        let probe = MetadataDelegationProbe {
+            controller: Mutex::new(IspController::new()),
+            process_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let data = vec![0u8; 16];
+        let params = ProcessParams::new(4, 4, &data);
+        let metadata = cam_types::frame_metadata::FrameMetadata::default();
+
+        probe
+            .process_with_metadata(&params, &metadata)
+            .expect("the default implementation delegates to process");
+
+        assert_eq!(probe.process_calls.load(Ordering::Relaxed), 1);
     }
 }

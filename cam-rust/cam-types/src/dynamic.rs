@@ -150,7 +150,10 @@ pub type EngineHost = PluginHost<RegisterEngine>;
 /// Revision 2 added the capability query and the model-loading hooks to
 /// `IspEngine` (the neural rectifier registers as an engine), so the vtable
 /// layout changed and every engine shared object must be rebuilt with it.
-pub const ENGINE_ABI_REVISION: u32 = 2;
+/// Revision 3 added `process_with_metadata`, the statistics carrier of the
+/// neural-controller adapter - one more vtable slot, so the same rebuild
+/// applies.
+pub const ENGINE_ABI_REVISION: u32 = 3;
 
 /// Forwards one log record from a loaded engine library to the host logger.
 ///
