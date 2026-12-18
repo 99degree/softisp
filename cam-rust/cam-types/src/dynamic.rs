@@ -21,30 +21,55 @@ pub struct EngineBox {
     pub vtable: *mut c_void,
 }
 
-/// Splits a boxed trait object into the raw parts the host rebuilds it from.
+/// Splits a boxed trait object into its `(data, vtable)` raw parts.
 ///
-/// The engine lives in the shared object, so the host rebuilds the trait
-/// object from its data and vtable pointers instead of naming the type (see
-/// [`EngineBox`]). A trait object is a (data, vtable) pair; both halves must
-/// travel verbatim, and the host reassembles them with `Box::from_raw`.
+/// Every plugin (ISP engines and the rectifier) crosses the boundary as a
+/// trait object it cannot name on the other side, so both the engine and the
+/// rectifier boxes delegate here and only differ in their repr-C wrapper.
+/// A trait object is a (data, vtable) pair; both halves must travel
+/// verbatim, and the host reassembles them with `Box::from_raw`.
 ///
 /// The split is spelled with [`std::mem::transmute_copy`] rather than
 /// [`std::mem::transmute`] because `transmute` cannot prove that `*mut T` is
 /// two words wide for a generic `T: ?Sized` (E0512, "dependently-sized
 /// types"); for the unsized trait objects this is used with, the two forms
-/// move the same bits.
+/// move the same bits. `transmute_copy` also leaves `raw` intact, which is
+/// what lets the `debug_assert_eq!` guard below run before the cast.
 ///
 /// # Safety
 ///
-/// `T` must be an unsized trait object (e.g. `dyn IspEngine`) — the
-/// `::<dyn IspEngine>` turbofish at every call site is mandatory: passing a
-/// `Box` of a sized type leaves the vtable half uninitialized (garbage the
-/// host would call through). The halves are only valid when reassembled by
-/// a host built by the same compiler from the same sources (see
-/// [`EngineBox`]).
-pub unsafe fn engine_box<T: ?Sized>(engine: Box<T>) -> EngineBox {
-    let raw = Box::into_raw(engine);
+/// `T` must be an unsized trait object (e.g. `dyn IspEngine` or
+/// `dyn RectifierInference`) - the turbofish at every call site is
+/// mandatory: passing a `Box` of a sized type leaves the vtable half
+/// uninitialized (garbage the host would call through). The halves are only
+/// valid when reassembled by a host built by the same compiler from the same
+/// sources.
+pub unsafe fn trait_object_box<T: ?Sized>(object: Box<T>) -> (*mut c_void, *mut c_void) {
+    debug_assert_eq!(
+        std::mem::size_of::<*mut T>(),
+        std::mem::size_of::<[*mut c_void; 2]>(),
+        "trait_object_box needs an unsized trait object (turbofish, e.g. `dyn IspEngine`)"
+    );
+    let raw = Box::into_raw(object);
     let [data, vtable] = unsafe { std::mem::transmute_copy::<*mut T, [*mut c_void; 2]>(&raw) };
+    (data, vtable)
+}
+
+/// Splits a boxed engine into the raw parts the host rebuilds it from.
+///
+/// The engine lives in the shared object, so the host rebuilds the trait
+/// object from its data and vtable pointers instead of naming the type (see
+/// [`EngineBox`]). Thin wrapper over [`trait_object_box`], which carries the
+/// unsafe reasoning.
+///
+/// # Safety
+///
+/// `T` must be an unsized trait object (e.g. `dyn IspEngine`) - the
+/// `::<dyn IspEngine>` turbofish at every call site is mandatory. The halves
+/// are only valid when reassembled by a host built by the same compiler from
+/// the same sources (see [`EngineBox`]).
+pub unsafe fn engine_box<T: ?Sized>(engine: Box<T>) -> EngineBox {
+    let (data, vtable) = unsafe { trait_object_box(engine) };
     EngineBox { data, vtable }
 }
 

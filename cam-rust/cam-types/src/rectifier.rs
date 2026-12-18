@@ -167,6 +167,9 @@ pub struct RectifierBox {
 
 /// Splits a boxed trait object into the raw parts the host rebuilds it from.
 ///
+/// Thin wrapper over [`crate::dynamic::trait_object_box`], which carries the
+/// unsafe reasoning; only the repr-C wrapper differs from the engine ABI.
+///
 /// # Safety
 ///
 /// `T` must be an unsized trait object (e.g. `dyn RectifierInference`) - the
@@ -174,13 +177,7 @@ pub struct RectifierBox {
 /// leaves the vtable half uninitialized. The halves are only valid when
 /// reassembled by a host built by the same compiler from the same sources.
 pub unsafe fn rectifier_box<T: ?Sized>(rectifier: Box<T>) -> RectifierBox {
-    debug_assert_eq!(
-        std::mem::size_of::<*mut T>(),
-        std::mem::size_of::<[*mut c_void; 2]>(),
-        "rectifier_box needs an unsized trait object (turbofish `dyn RectifierInference`)"
-    );
-    let raw = Box::into_raw(rectifier);
-    let [data, vtable] = unsafe { std::mem::transmute_copy::<*mut T, [*mut c_void; 2]>(&raw) };
+    let (data, vtable) = unsafe { crate::dynamic::trait_object_box(rectifier) };
     RectifierBox { data, vtable }
 }
 
