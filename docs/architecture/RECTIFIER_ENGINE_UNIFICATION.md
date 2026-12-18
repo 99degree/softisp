@@ -3,7 +3,9 @@
 Date: 2026-12-18. Status: phase 0 (design) and phase 1 (stats feedback +
 common `FrameMetadata`) landed on master; phase 2 is implemented on
 `agent-rectifier-engine-unify` and awaits central verification; phase 3 is
-designed (§11) and not implemented; phases 4-5 pending. Phase 1 record:
+implemented on `agent-rectifier-phase3-design` and under verification
+(§11); phase 4 is designed in §12 and not implemented; phase 5 pending.
+Phase 1 record:
 [`FRAME_METADATA_UNIFICATION.md`](FRAME_METADATA_UNIFICATION.md); phase 2
 record: §10 below. Builds on `docs/architecture/RECTIFIER_PLUGIN_DESIGN.md` /
 `RECTIFIER_PLUGIN_LOADING.md`.
@@ -252,9 +254,11 @@ Each phase builds, passes the existing tests, and is committed separately.
   controller tests (`controller_api.rs:140-224`, `neural.rs:458-563`) still
   pass with identical parameter assertions.
 - **Phase 4 - delete the rectifier ABI**: remove `cam_types::rectifier`,
-  `cam-isp/src/rectifier_plugin.rs`, `load_rectifier`, and update packaging /
-  docs / tests. Bump `ENGINE_ABI_REVISION`. Verify the full gate in AGENTS §3
-  and the aarch64 NDK build of `libcam_rectifier.so` and the engines.
+  `cam-isp/src/rectifier_plugin.rs`, `load_rectifier`, the legacy entry point,
+  and update packaging / docs / tests. No `ENGINE_ABI_REVISION` bump: the
+  `IspEngine` vtable and the `EngineHost` layout do not change (§12.4).
+  Design: §12. Verify the full gate in AGENTS §3 and the aarch64 NDK build of
+  `libcam_rectifier.so` and the engines.
 - **Phase 5 - frame-capable input (later revision)**: when `stats` is `None`
   the plugin measures `ProcessParams::buf` itself (the pixel-parser fallback
   that lived in `neural.rs` before phase 1),
@@ -740,3 +744,360 @@ stats test passes, and the stale-revision test proves fail-closed behavior.
 - `RectifierEngine::process` stays alive for the phase-2 integration test and
   the plain-`process` caller.
 - Line numbers were read at `d3f45f7f` and may shift after rebase.
+
+## 12. Phase 4 design (2026-12-18)
+
+Design only: no phase-4 code in this commit. Phase 4 deletes the
+rectifier-specific ABI, leaving the rectifier as one more `IspEngine` plugin
+with no second plugin family. It **assumes phase 3 landed**: on
+`agent-rectifier-phase3-design` (tip `51e6b7a3` over `dd64700d`) the neural
+controller is an adapter over `select_engine_by_name("rectifier")`
+(`neural.rs`, §11), `ENGINE_ABI_REVISION` is 3 (`cam-types/src/dynamic.rs:153`)
+and no `cam-isp` caller reads `RectifierInference` any more - only the
+now-uncalled legacy registry module, the unused legacy test helper and one
+projection test in `frame.rs` still name the rectifier ABI.
+
+Line references are from this worktree at `dd64700d` (the phase-3 base)
+unless they name the phase-3 branch.
+
+### 12.1 What is deleted, moved and kept
+
+**Deleted** (each row is a symbol the phase removes outright):
+
+| Symbol | Where today | Why it can go |
+|---|---|---|
+| `cam_types::rectifier` module, whole file | `cam-types/src/rectifier.rs` (255 lines) | the engine ABI in `cam_types::dynamic` is the only plugin ABI |
+| `pub mod rectifier;` | `cam-types/src/lib.rs:20` | module deleted |
+| `RECTIFIER_ABI_REVISION` | `rectifier.rs:27` | its host table (`RectifierHost`) is deleted; `ENGINE_ABI_REVISION` is the one handshake |
+| `RECTIFIER_FACTORY`, `RECTIFIER_UNLOADED_FACTORY` | `rectifier.rs:31,37` | the registry names `"rectifier"` / `"rectifier_unloaded"` (`cam-rectifier/src/lib.rs:53,56`) are the names |
+| `RectifierInference` | `rectifier.rs:131` | `IspEngine` replaces it |
+| `RectifierBox`, `rectifier_box` | `rectifier.rs:163,179` | `EngineBox` / `engine_box` (`cam-types/src/dynamic.rs`) replace them |
+| `RectifierFactory`, `RegisterRectifier`, `RectifierHost`, `RegisterRectifiers` | `rectifier.rs:185-202` | `EngineFactory`, `RegisterEngine`, `EngineHost`, `RegisterEngines` replace them |
+| `LogRecord` re-export | `rectifier.rs:15` | the canonical path `cam_types::dynamic::LogRecord` stays |
+| `cam_isp::rectifier_plugin` (`register_factory`, `is_available`, `create`, `create_unloaded`, `host_table`, `test_support`) | `cam-isp/src/rectifier_plugin.rs:31,44,49,62,112,121` | the engine registry is the registry |
+| `pub mod rectifier_plugin;` | `cam-isp/src/lib.rs:39` | module deleted |
+| `RECTIFIER_LIBRARY`, `load_rectifier`, `use cam_types::rectifier::RegisterRectifiers` | `anw/src/engine_loader.rs:31,59,194` | the `ENGINE_LIBRARIES` row (`:49`) is the one registration path |
+| `softisp_rectifier_register_legacy` | `cam-rectifier/src/lib.rs:431` | no caller after phase 3 |
+| `contained`, `create_default`, `create_unloaded`, `register_one` | `cam-rectifier/src/lib.rs:298-343` | only the legacy factories used them |
+| `impl RectifierInference for RectifierPlugin` | `cam-rectifier/src/lib.rs:189` | trait deleted |
+| `common::register_rectifier()` | `cam-isp/tests/common/mod.rs:50` | unused since phase 3 (`#![allow(dead_code)]` hid it); every test uses `register_rectifier_engine()` |
+
+**Moved into `cam-rectifier`** as plugin-private types (not ABI, no
+`repr(C)` requirement, no host/plugin layout contract):
+
+| Symbol | From | To |
+|---|---|---|
+| `RectifierMetadata` (+ `Default`) | `cam-types/src/rectifier.rs:47` | `cam-rectifier/src/types.rs` |
+| `RectifierParams` (+ `Default`) | `rectifier.rs:105` | `cam-rectifier/src/types.rs` |
+| `TONE_CURVE_POINTS` | `rectifier.rs:21` | `cam-rectifier/src/types.rs` |
+| `impl From<&FrameMetadata> for RectifierMetadata` + `ABI_HISTOGRAM_TOTAL` | `cam-types/src/frame_metadata.rs:223,55` | `cam-rectifier/src/types.rs` |
+| `metadata_projection_matches_the_pre_unification_values` + `legacy_extract_metadata` | `cam-isp/src/pipeline/types/frame.rs:573,463` | `cam-rectifier/src/types.rs` tests |
+| `projection_*` (3 tests) | `cam-types/src/frame_metadata.rs:390,412,438` | `cam-rectifier/src/types.rs` tests |
+| `params_default_is_identity` | `cam-types/src/rectifier.rs:249` | `cam-rectifier/src/types.rs` tests |
+
+`HISTOGRAM_BINS` is **not** rectifier-specific: it is the common format's bin
+count. It stays in `cam-types::frame_metadata` as its own
+`pub const HISTOGRAM_BINS: usize = 256;` where `frame_metadata.rs:26`
+currently re-exports it from `rectifier.rs:18`. All existing
+`cam_types::frame_metadata::HISTOGRAM_BINS` call sites (`cam-burn/src/features.rs:10`,
+`cam-isp/src/pipeline/types/frame.rs:349,397`, the cam-types tests) keep
+compiling; only `frame.rs:468`'s `cam_types::rectifier::{RectifierMetadata, HISTOGRAM_BINS}`
+import moves with the test.
+
+**Kept** (the surviving contract):
+
+| Item | Where after |
+|---|---|
+| `IspEngine`, `EngineCapabilities`, `process`, `process_with_metadata`, model hooks | `cam-isp/src/engine.rs` |
+| `EngineBox` / `engine_box`, `EngineFactory`, `RegisterEngine`, `EngineHost`, `RegisterEngines`, `ENGINE_ABI_REVISION`, `abi_revision_matches`, `trait_object_box` / `trait_object_from_box`, `LogRecord`, `install_host_logger` | `cam-types/src/dynamic.rs` |
+| `register_engine`, `engine_names_with`, `select_engine_with`, `select_engine_by_name`, `EngineRegistry` | `cam-isp/src/engine.rs` |
+| `FrameMetadata`, `HISTOGRAM_BINS`, `DEFAULT_*` | `cam-types/src/frame_metadata.rs` |
+| `RectifierEngine`, `load_path`, `load_bytes`, default-model candidates + embedded models, `frame_metadata`, `abi_params`, priorities and `"rectifier"` / `"rectifier_unloaded"` | `cam-rectifier/src/engine.rs`, `lib.rs`, `types.rs` |
+| `softisp_rectifier_register` | `cam-rectifier/src/lib.rs:385` |
+| `NeuralController` adapter, `Controller::neural`, `smooth_params` | `cam-isp/src/control/neural.rs`, `controller_api.rs` |
+| `rectifier_model` mock ONNX generator | `cam-isp/src/rectifier_model.rs` |
+
+`cam_types::dynamic`'s doc comments (`:42`, `:70`, `:220`) still name
+`RectifierInference` / `RECTIFIER_ABI_REVISION` as examples; they are
+text-only updates in the same commit. No `Cargo.toml` changes: `cam-rectifier`
+keeps its `cam-types`, `cam-isp` and `isp-rectifier` dependencies, so
+`Cargo.lock` is untouched.
+
+### 12.2 Migration order
+
+Five commits; every one compiles on its own and leaves at most one
+registration path. `cargo fmt` may run in a subagent worktree; builds and
+tests are the main agent's (AGENTS §1.10).
+
+1. **`anw`: stop loading the legacy entry point.** Delete
+   `use cam_types::rectifier::RegisterRectifiers;` (`engine_loader.rs:31`),
+   `RECTIFIER_LIBRARY` with its doc (`:52-60`), `load_rectifier` (`:191-215`)
+   and the `match load_rectifier()` arm in `register()` (`:235-240`). The
+   rectifier stays in `ENGINE_LIBRARIES` (`:49`) and is loaded once.
+   Verify: `cargo check -p softisp-anw` (feature `burn-dynamic`); on device
+   one `engine library libcam_rectifier.so: registration rc 0` line.
+   The export still exists after this commit, so the deploy is safe either
+   way.
+
+2. **`cam-rectifier`: delete the legacy entry point.** Remove
+   `softisp_rectifier_register_legacy` (`lib.rs:431-462`), the factories
+   `contained` / `create_default` / `create_unloaded` / `register_one`
+   (`:298-343`), the `RectifierInference` impl (`:189-241`) and the imports
+   only they use (`RectifierBox`, `RectifierFactory`, `RectifierHost`,
+   `rectifier_box`, `RECTIFIER_ABI_REVISION`, `RECTIFIER_FACTORY`,
+   `RECTIFIER_UNLOADED_FACTORY`; `CStr` / `c_char` stay because the surviving
+   tests use them through `use super::*`).
+   Fold `RectifierPlugin` (`:103-148`) into
+   `pub(crate) fn load_default_model() -> Option<OptimizedInference>` - the
+   candidate loop and embedded fallback are unchanged - and update
+   `engine.rs:88` (`RectifierPlugin::with_default_model().into_inference()`
+   → `load_default_model()`) plus `engine.rs:28`'s crate import list.
+   Rewrite the module doc (`:1-21`): one entry point, engine ABI only.
+   Verify: `cargo test -p cam-rectifier --lib` - every surviving test passes
+   (`embedded_models_are_present`, `abi_params_packs_row_major`,
+   `short_tone_curve_keeps_the_default_tail`, `frame_metadata_copies_every_field`,
+   `engine_registration_publishes_both_factories`, `stale_engine_host_is_refused`).
+
+3. **`cam-isp`: delete the legacy registry.** Delete
+   `cam-isp/src/rectifier_plugin.rs` and `pub mod rectifier_plugin;`
+   (`lib.rs:39`); delete `register_rectifier()` and its now-unused imports
+   in `cam-isp/tests/common/mod.rs:46-59` (`register_rectifier_engine` and
+   `discard_log` stay). Nothing else references the module on the phase-3
+   branch. Verify: `cargo test -p cam-isp --lib --features rectifier` and
+   `cargo test -p cam-isp --features rectifier --test test_rectifier_integration`
+   / `test_neural_controller_onnx`.
+
+4. **`cam-types` + `cam-isp` + `cam-rectifier`: move the model I/O types.**
+   This is one cross-crate commit because the `From<&FrameMetadata>` impl
+   must live where `RectifierMetadata` is defined (orphan rule), and the
+   tests that name it cannot be split without a transient duplicate copy of
+   the projection:
+   - `cam-rectifier/src/types.rs` (new): the two structs, `TONE_CURVE_POINTS`,
+     `ABI_HISTOGRAM_TOTAL`, the projection and private `sanitize` /
+     `histogram_total` copies (the originals stay in `cam-types` for
+     `derive_missing`, `frame_metadata.rs:266,272`; open question 5).
+     The file imports both `FrameMetadata`s under aliases
+     (`cam_types::frame_metadata::FrameMetadata as CommonMetadata`,
+     `isp_rectifier::FrameMetadata as ModelMetadata`) - the name collision is
+     the only subtlety of the move.
+   - `cam-types`: delete `rectifier.rs`; in `frame_metadata.rs` replace
+     `:24` and `:26` with `pub const HISTOGRAM_BINS: usize = 256;`, delete
+     `ABI_HISTOGRAM_TOTAL` (`:55`), the impl (`:223-262`) and the three
+     projection tests (`:390,412,438`); rewrite the module doc (`:1-8`) and
+     the `FrameMetadata` doc that points at the ABI projection.
+   - `cam-isp`: delete the legacy helper and its test
+     (`frame.rs:463-570` and `:572-628`, the last item of the test module) -
+     they move verbatim.
+   - `cam-rectifier`: `lib.rs` / `engine.rs` import the types from
+     `crate::types` instead of `cam_types::rectifier` (`engine.rs:25,171`,
+     `lib.rs:26-30`).
+   Verify: `cargo test -p cam-types --lib`, `cargo test -p cam-rectifier --lib`,
+   `cargo test -p cam-isp --lib --features rectifier`. Expected counts, as
+   deltas on the phase-3 ones: cam-types -5, cam-isp -1, cam-rectifier +5
+   (one cam-types test is deleted, five are moved; see §12.5).
+5. **Docs.** `RECTIFIER_ENGINE_UNIFICATION.md` (this section becomes a
+   record), `RECTIFIER_PLUGIN_DESIGN.md` (§2/§3 ABI sections marked
+   superseded - the crossing data is plugin-private), `DYNAMIC_ENGINE_ABI.md`
+   ("Current state" rectifier bullet and the rules that name the rectifier
+   table), `RECTIFIER_PLUGIN_LOADING.md` (the memo's `cam_isp::rectifier_plugin`
+   references; the availability check becomes the engine registry),
+   `NEURAL_CONTROLLER_VS_PIPELINE.md` (`:14, :75` name `RectifierInference`)
+   and `docs/overview/ROADMAP.md`.
+
+### 12.3 The legacy entry point and the loader transition
+
+Today `anw` opens `libcam_rectifier.so` twice: once through
+`ENGINE_LIBRARIES` (`engine_loader.rs:49`) for `softisp_rectifier_register`,
+and once through `load_rectifier` (`:194`) for
+`softisp_rectifier_register_legacy`. `dlopen` is refcounted, so both loads
+share one mapping and `LOADED` keeps two handles to a library that is never
+closed.
+
+After phase 4 there is exactly one path: the `ENGINE_LIBRARIES` row, the
+`EngineHost` table, `host_register`, and `softisp_rectifier_register`.
+The legacy symbol is removed in commit 2 (§12.2) and its last caller in
+commit 1. Transition behaviour:
+
+| Core / `libcam_rectifier.so` | Before phase 4 | After phase 4 |
+|---|---|---|
+| both phase 4 | engine row + legacy row register | engine row only |
+| phase-4 core + phase-3 `.so` | both register | engine registers; the extra legacy export is never `dlsym`ed - harmless |
+| phase-3 core + phase-4 `.so` | both register | engine registers; `dlsym(softisp_rectifier_register_legacy)` fails, one warning, the controller falls back to the rule-based analyzer |
+| revision mismatch | -1 before any callback | -1 before any callback (unchanged) |
+
+The library lifetime does not change (refcount 2 → 1, `LOADED` still holds
+the handle, and `dlclose` stays forbidden). The deploy rule is unchanged:
+the core and every `libcam_*.so` ship from one build.
+
+### 12.4 ABI revision
+
+**`ENGINE_ABI_REVISION` stays 3; phase 4 does not bump it.** Phase 3 bumped
+2 → 3 because `process_with_metadata` added a vtable slot
+(`cam-types/src/dynamic.rs:153` on the phase-3 branch). Phase 4 changes
+neither the `IspEngine` vtable nor the `EngineHost` layout: it deletes a
+separate plugin family whose handshake was `RECTIFIER_ABI_REVISION`, and the
+types that still cross (`ProcessParams`, `FrameMetadata`, `IspFrame`,
+`IspParams`, `EngineHost`) are untouched. A revision is a layout handshake,
+not a release marker - a bump with no layout change would force every engine
+`.so` to rebuild for nothing and train operators to ignore mismatches.
+The compatibility table in §12.3 shows there is no undefined-behaviour
+window in a mixed deploy: the stale library either matches the revision and
+only has an extra, uncalled export, or mismatches and fails closed with -1.
+
+The §7 phase-4 bullet's earlier "Bump `ENGINE_ABI_REVISION`" was written
+before phase 3's real bump and is superseded by this section. If the main
+agent wants a deliberate cutover marker anyway, a bump is safe (all libraries
+are rebuilt from one workspace) but redundant; `stale_engine_host_is_refused`
+keeps working because it uses `ENGINE_ABI_REVISION - 1`.
+
+### 12.5 Test plan
+
+**Moved** (subject survives, location changes - never dropped):
+
+| Test | From | To |
+|---|---|---|
+| `projection_keeps_the_historical_hardcoded_defaults` | `cam-types/src/frame_metadata.rs:390` | `cam-rectifier/src/types.rs` |
+| `projection_scales_histogram_and_projects_measured_fields` | `frame_metadata.rs:412` | `cam-rectifier/src/types.rs` |
+| `projection_skips_derivation_when_histogram_is_absent` | `frame_metadata.rs:438` | `cam-rectifier/src/types.rs` |
+| `metadata_projection_matches_the_pre_unification_values` + `legacy_extract_metadata` | `cam-isp/src/pipeline/types/frame.rs:573,463` | `cam-rectifier/src/types.rs` |
+| `params_default_is_identity` | `cam-types/src/rectifier.rs:249` | `cam-rectifier/src/types.rs` |
+
+The frame test is the only pin between the common format and the model
+input; it must move verbatim (it already runs `frame.metadata()` and
+compares against the pre-unification extractor).
+
+**Deleted with its subject:**
+
+| Test | Justification |
+|---|---|
+| `rectifier_box_round_trips_through_the_halves` (`cam-types/src/rectifier.rs:233`) | `rectifier_box` / `RectifierBox` are deleted; the generic split/rebuild they exercised stays covered by `engine_box_round_trips_through_the_halves` (`dynamic.rs:248`) and `trait_object_round_trips_through_from_box` (`dynamic.rs:268`) |
+
+**Kept unchanged** (the surviving contract): `cam-rectifier`'s
+`embedded_models_are_present`, `abi_params_packs_row_major`,
+`short_tone_curve_keeps_the_default_tail`, `frame_metadata_copies_every_field`,
+`engine_registration_publishes_both_factories`, `stale_engine_host_is_refused`,
+and `engine.rs`'s `engine_reports_stats_capabilities`,
+`process_without_a_model_is_a_configuration_error`,
+`default_model_engine_predicts_params_from_pixels`,
+`process_with_metadata_uses_supplied_metadata_without_pixels`,
+`process_with_metadata_without_a_model_is_a_configuration_error`; `cam-isp`'s
+`test_rectifier_engine_fills_params` and the phase-3 `neural.rs` adapter tests
+(`test_neural_controller_passes_measured_metadata`,
+`test_neural_controller_falls_back_to_pixels_without_stats`,
+`test_neural_controller_merges_engine_fields`, ...).
+
+**New tests** (pin the surviving contract after the legacy guards go):
+
+1. `cam-rectifier`: `softisp_rectifier_register` with a host whose `register`
+   callback is null returns -1 (the guard now lives only in the engine entry
+   point).
+2. `cam-rectifier`: `softisp_rectifier_register(std::ptr::null())` returns -1.
+3. `cam-rectifier`: `load_default_model()` finds the embedded model and
+   `RectifierEngine::with_default_model().is_loaded()` - the fold of
+   `RectifierPlugin` keeps the model source.
+
+A test cannot assert the *absence* of an exported symbol; that is covered by
+the packaging check in §12.6 instead.
+
+**Commands** (main agent, AGENTS §3 + §11.10):
+
+```bash
+cargo fmt --all -- --check
+for crate in cam-types cam-isp cam-rectifier; do cargo clippy -p "$crate" --lib -- -D warnings; done
+cargo test -p cam-types --lib
+cargo test -p cam-rectifier --lib
+cargo test -p cam-isp --lib --features rectifier
+cargo test -p cam-isp --features rectifier --test test_rectifier_integration
+cargo test -p cam-isp --features rectifier --test test_neural_controller_onnx
+cargo check -p cam-isp --all-targets --features rectifier
+cargo check -p softisp-anw
+cargo build -p cam-rectifier --target aarch64-linux-android
+```
+
+Plus the feature matrix (`--all-features`, `--no-default-features`) and the
+device check `shim-debug.sh cycle`: one rectifier registration line, a first
+frame with `capabilities = { stats, coefficients }`.
+
+### 12.6 Packaging
+
+Nothing changes. `cam-rectifier` stays an engine everywhere it already is:
+
+- `build-test-libs.sh:29,56-57` (`--engine rectifier`), `:218` (default
+  `ENGINES=(rectifier tract mnn cpu vulkan burn)`).
+- `push-test-libs.sh:86,168` (`cam_rectifier` in the engine copy loop and in
+  `pushed-libs.txt`).
+- `build-apk.sh:67,74` (`cargo build -p cam-rectifier`, copy
+  `libcam_rectifier.so`).
+- `android-shim-app/src/lib.rs:64,75` (`RUNTIME_DEPENDENCIES` and
+  `OPTIONAL_DEPENDENCIES`).
+- `anw/src/engine_loader.rs:49` (the loader row).
+
+The one packaging-visible change is the exported symbol set of
+`libcam_rectifier.so`. Verify once with
+`nm -D --defined-only target/aarch64-linux-android/debug/libcam_rectifier.so | grep softisp_rectifier_register`:
+exactly one line (`softisp_rectifier_register`) after phase 4, two before.
+`shim-debug.sh verify`'s md5 check is unaffected; the shim stages the rebuilt
+library like any other engine.
+
+### 12.7 Risks and rollback
+
+- **A hidden consumer of `cam_types::rectifier`.** The only remaining ones
+  are the moved test and doc text (§12.1). `cargo check --all-targets` on
+  cam-isp and the full workspace gate catch a missed import; the
+  `cam-types` crate has no other module referencing it after the move.
+- **Losing the projection equivalence test.** It is the one test that ties
+  `FrameMetadata` to the model input; §12.5 moves it rather than deleting it.
+- **Behaviour drift in the move.** Keep the projection verbatim (same
+  defaults, same 10 000-count scaling, same field order) and keep the two-hop
+  conversion `FrameMetadata → RectifierMetadata → isp_rectifier::FrameMetadata`
+  in phase 4; a one-hop collapse is a phase-5 simplification (§12.8).
+- **Mixed deploy.** Analysed in §12.3: no UB, worst case is a warning and
+  the rule-based fallback. Deploying `libsoftisp.so` and
+  `libcam_rectifier.so` from the same build remains mandatory.
+- **Silent statics duplication.** Unchanged: the plugin still links
+  `cam-isp` and must push into the host registry (DYNAMIC_ENGINE_ABI rule 2).
+- **Rollback.** `git revert` the commits in reverse order (docs, move,
+  cam-isp, cam-rectifier, anw). No data format or ABI revision changed, so a
+  reverted phase-4 tree is binary-compatible with the phase-3 `.so` set - but
+  the deployed library must be rolled back together with the core
+  (`shim-debug.sh verify` catches a stale pair).
+
+### 12.8 Open questions
+
+1. **`RectifierPlugin` struct.** Fold it into `load_default_model()` (this
+   design), or keep the struct as a model holder? Folding removes a name that
+   no longer describes a plugin family; keeping it is a smaller diff.
+2. **Two-hop conversion.** Collapse `FrameMetadata → RectifierMetadata →
+   isp_rectifier::FrameMetadata` into one `From` in phase 5? Phase 4 keeps it
+   to stay behaviour-preserving, and the moved equivalence test then becomes
+   the baseline for the collapse.
+3. **`repr(C)`.** The moved structs no longer cross a boundary, so the
+   attribute can be dropped (recommended) or kept for a minimal diff; it has
+   no behavioural effect.
+4. **Module name.** `cam-rectifier/src/types.rs` (this design) mirrors
+   `isp-rectifier/src/types.rs`; `abi.rs` would be misleading once nothing is
+   ABI.
+5. **`sanitize` / `histogram_total` duplication.** `cam-types` keeps its
+   private copies for `derive_missing`; the projection's copy moves. Expose
+   one shared accessor only if a third consumer appears.
+6. **`params_default_is_identity`.** Kept because `abi_params` relies on
+   `RectifierParams::default()` for the tone-LUT tail; drop it if the struct's
+   default stops mattering.
+
+### 12.9 Assumptions for the central verification
+
+- Phase 3 has landed (or is rebased under this work), so `neural.rs` no
+  longer imports `RectifierInference` / `RectifierMetadata` / `RectifierParams`
+  and `cam-isp/tests/common/mod.rs::register_rectifier` is unused.
+- The `cam-types` test baseline is the current ROADMAP count (28), not the
+  27 in the phase-1 record; the delta in §12.2 step 4 (-5) is what matters.
+- `cam_types::frame_metadata::HISTOGRAM_BINS` is the only path any crate uses
+  (checked: `cam-burn/src/features.rs:10`, `cam-isp/src/pipeline/types/frame.rs:349,397`;
+  `frame.rs:468` uses the `cam_types::rectifier` path only inside the moved test).
+- `FrameBytes` derefs to `[u8]`, so the moved `legacy_extract_metadata(&frame.data, ...)`
+  call compiles unchanged; otherwise pass `frame.data.as_slice()`.
+- `cam-rectifier` can see `IspFrame`, `FrameBytes` and `FrameFormat` through
+  its existing `cam-isp` / `cam-types` dependencies - no manifest change.
+- `isp_rectifier::FrameMetadata` is not changed by phase 4.
+- Line numbers were read at `dd64700d` and on `agent-rectifier-phase3-design`
+  at `51e6b7a3`; they may shift after rebase.
