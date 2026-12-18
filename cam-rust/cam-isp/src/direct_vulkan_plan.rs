@@ -1,0 +1,308 @@
+//! Stage planning for the direct Vulkan engine.
+//!
+//! The direct Vulkan engine runs one fused compute dispatch, so it cannot
+//! execute a block chain node by node. This module reads the chain the engine
+//! was built with and decides which of its stages the fused shader can apply,
+//! which ones have no direct-Vulkan form yet, and what per-frame parameters
+//! the shader needs.
+//!
+//! The fused profile (`PipelineProfile::FUSED`) is the reference: its chain is
+//! head → LSC → demosaic+CCM → tone → EE → saturation → display. The shader
+//! folds everything except EE into one pass; EE is reported as unsupported
+//! rather than silently dropped.
+
+use crate::controller::IspController;
+use crate::direct_vulkan_sys::{DvIspParams, DV_FLAG_ISP};
+use crate::engine::ProcessParams;
+use crate::pipeline::{BlockKind, IspBlock};
+
+/// Stages of a block chain the direct Vulkan fused shader can apply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectVulkanStages {
+    /// RAW unpack, black level, normalisation and CFA quad extraction.
+    pub head: bool,
+    /// Lens-shading correction on the Bayer quad.
+    pub lsc: bool,
+    /// Bayer demosaic (box footprint, includes the CFA quad).
+    pub demosaic: bool,
+    /// White balance folded into the demosaic.
+    pub white_balance: bool,
+    /// Colour-correction matrix.
+    pub ccm: bool,
+    /// Tone curve and gamma encode.
+    pub tone: bool,
+    /// Saturation around luma.
+    pub saturation: bool,
+    /// Display conversion to the output format.
+    pub display: bool,
+    /// Resampling to the output geometry.
+    pub downscale: bool,
+}
+
+impl DirectVulkanStages {
+    /// Every stage the fused shader implements.
+    pub const SHADER: Self = Self {
+        head: true,
+        lsc: true,
+        demosaic: true,
+        white_balance: true,
+        ccm: true,
+        tone: true,
+        saturation: true,
+        display: true,
+        downscale: true,
+    };
+}
+
+/// What the direct Vulkan engine can do with the chain it was built with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirectVulkanPlan {
+    /// Stages present in the chain and supported by the fused shader.
+    pub stages: DirectVulkanStages,
+    /// Stages present in the chain with no direct-Vulkan form yet.
+    pub unsupported: Vec<String>,
+}
+
+impl DirectVulkanPlan {
+    /// Classify the chain the engine receives from `IspEngine::build`.
+    ///
+    /// Blocks are not linked through `next()` in this codebase: the pipeline
+    /// builder hands the engine the head plus the remaining blocks as a slice
+    /// (`pipeline/build.rs`), so the order of `rest` is the chain order.
+    pub fn from_blocks(head: &dyn IspBlock, rest: &[Box<dyn IspBlock>]) -> Self {
+        let mut plan = Self::default();
+        plan.classify(head);
+        for block in rest.iter().take(Self::MAX_CHAIN) {
+            plan.classify(block.as_ref());
+        }
+        plan
+    }
+
+    /// Upper bound on a chain walk; real profiles stay well under this.
+    pub const MAX_CHAIN: usize = 512;
+
+    fn classify(&mut self, block: &dyn IspBlock) {
+        let kinds = block.kinds();
+        if kinds.is_empty() {
+            // Blocks that report no kind (e.g. `AdaptiveDownscaleBlock`) are
+            // recognised by what they do.
+            let id = block.id().to_ascii_lowercase();
+            if id.contains("downscale") || id.contains("resize") {
+                self.stages.downscale = true;
+            }
+            return;
+        }
+        for &kind in kinds {
+            self.classify_kind(kind);
+        }
+    }
+
+    fn classify_kind(&mut self, kind: BlockKind) {
+        let stages = &mut self.stages;
+        if kind.is_a(BlockKind::RawInput)
+            || kind.is_a(BlockKind::Unpack)
+            || kind.is_a(BlockKind::Normalize)
+            || kind.is_a(BlockKind::Cfa)
+            || kind.is_a(BlockKind::Blc)
+        {
+            stages.head = true;
+        } else if kind.is_a(BlockKind::Demosaic) {
+            stages.demosaic = true;
+        } else if kind.is_a(BlockKind::BayerWb) {
+            stages.white_balance = true;
+        } else if kind.is_a(BlockKind::Ccm) {
+            stages.ccm = true;
+        } else if kind.is_a(BlockKind::Tone) || kind.is_a(BlockKind::Gamma) {
+            stages.tone = true;
+        } else if kind.is_a(BlockKind::Saturation) {
+            stages.saturation = true;
+        } else if kind.is_a(BlockKind::Display) {
+            stages.display = true;
+        } else if kind.is_a(BlockKind::Vignetting) {
+            stages.lsc = true;
+        } else if kind.is_a(BlockKind::Downscale) || kind.is_a(BlockKind::Resize) {
+            stages.downscale = true;
+        } else if kind.is_a(BlockKind::Identity) {
+            // Statistics taps and elided stage slots: nothing to run.
+        } else {
+            let label = format!("{kind:?}");
+            if !self.unsupported.contains(&label) {
+                self.unsupported.push(label);
+            }
+        }
+    }
+
+    /// Whether every stage of the chain has a direct-Vulkan form.
+    pub fn is_shader_complete(&self) -> bool {
+        self.unsupported.is_empty()
+    }
+
+    /// Build the shader's parameter block for one frame.
+    ///
+    /// Values come from [`ProcessParams`] first; `controller` fills the ones
+    /// the caller left at their neutral default (the app's worker does not
+    /// attach the controller to `ProcessParams`, but the engine shares it).
+    pub fn params(&self, p: &ProcessParams<'_>, controller: Option<&IspController>) -> DvIspParams {
+        let fallback_ccm = controller.map(|c| c.get_ccm());
+        let fallback_awb = controller.map(|c| c.get_awb_gains());
+        let fallback_tone = controller.map(|c| c.get_tone_params());
+        let fallback_lsc = controller.map(|c| c.lsc_strength);
+
+        let isp = p.isp_params.as_ref();
+
+        let blc = p
+            .blc_values
+            .or_else(|| isp.map(|i| [i.blc.r, i.blc.gr, i.blc.gb, i.blc.b]));
+
+        let awb = p
+            .awb_gains
+            .or_else(|| isp.map(|i| [i.wb.r, i.wb.g, i.wb.b]).or(fallback_awb));
+        let wb = p
+            .bayer_gains
+            .or_else(|| awb.map(|g| [g[0], g[1], g[1], g[2]]));
+
+        let ccm = p
+            .ccm_matrix
+            .or_else(|| isp.map(|i| i.ccm.matrix))
+            .or(fallback_ccm);
+
+        let tone = &p.tone_params;
+        let tone_fallback = fallback_tone.unwrap_or_default();
+        // A neutral 1.0 gamma/saturation means "not set" here: the FUSED
+        // profile applies gamma 2.2 and the controller's default is 2.2.
+        let gamma = if tone.gamma > 1.0 {
+            tone.gamma
+        } else {
+            tone_fallback.gamma
+        };
+        let saturation = if (tone.saturation - 1.0).abs() > f32::EPSILON {
+            tone.saturation
+        } else {
+            tone_fallback.saturation
+        };
+
+        let lsc_strength = p
+            .lsc_gains
+            .and_then(|g| g.first().copied())
+            .or(fallback_lsc)
+            .unwrap_or(0.0);
+
+        DvIspParams {
+            in_width: p.width.max(1),
+            in_height: p.height.max(1),
+            out_width: p.target_width.max(1),
+            out_height: p.target_height.max(1),
+            flags: if self.stages == DirectVulkanStages::default() {
+                0
+            } else {
+                DV_FLAG_ISP
+            },
+            bayer_pattern: p.bayer_pattern.clamp(0, 3) as u32,
+            input_stride_bytes: p.input_row_stride.max(p.width.saturating_mul(2)),
+            sensor_max: p.sensor_max,
+            blc: blc.unwrap_or([0.0; 4]),
+            wb: wb.unwrap_or([1.0; 4]),
+            ccm: ccm.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+            gamma,
+            contrast: tone.contrast,
+            brightness: tone.brightness,
+            saturation,
+            lsc_strength,
+            exposure: controller.map(|c| c.exposure_gain).unwrap_or(1.0),
+            ..DvIspParams::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::PipelineProfile;
+
+    fn walk(profile: PipelineProfile) -> DirectVulkanPlan {
+        let mut blocks = profile.build_blocks(320, 180, 0);
+        let head = blocks.remove(0);
+        DirectVulkanPlan::from_blocks(head.as_ref(), &blocks)
+    }
+
+    #[test]
+    fn fused_profile_is_fully_planned() {
+        let plan = walk(PipelineProfile::FUSED);
+        assert!(plan.stages.head);
+        assert!(plan.stages.lsc);
+        assert!(plan.stages.demosaic);
+        assert!(plan.stages.ccm);
+        assert!(plan.stages.tone);
+        assert!(plan.stages.saturation);
+        assert!(plan.stages.display);
+        // FUSED runs `isp.ee`, which the fused shader does not implement yet.
+        assert!(plan.unsupported.contains(&"Ee".to_string()));
+    }
+
+    #[test]
+    fn lite_profile_has_no_lsc_or_ee() {
+        let plan = walk(PipelineProfile::LITE);
+        assert!(plan.stages.head);
+        assert!(plan.stages.demosaic);
+        assert!(plan.stages.display);
+        assert!(!plan.stages.lsc);
+        assert!(plan.unsupported.is_empty(), "{:?}", plan.unsupported);
+    }
+
+    #[test]
+    fn plan_reports_downscale_for_declared_working_size() {
+        // LITE declares its RGB working size with an explicit downscale.
+        let plan = walk(PipelineProfile::LITE);
+        assert!(plan.stages.downscale);
+    }
+
+    #[test]
+    fn params_fold_process_values_and_keep_geometry() {
+        let plan = walk(PipelineProfile::FUSED);
+        let raw = vec![0u8; 64 * 32 * 2];
+        let mut p = ProcessParams::new(64, 32, &raw);
+        p.target_width = 32;
+        p.target_height = 16;
+        p.sensor_max = 4095.0;
+        p.bayer_pattern = 1;
+        p.blc_values = Some([16.0, 16.0, 16.0, 16.0]);
+        p.bayer_gains = Some([2.0, 1.0, 1.0, 0.5]);
+        p.ccm_matrix = Some([0.5, 0.25, 0.25, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let params = plan.params(&p, None);
+        assert_eq!(params.in_width, 64);
+        assert_eq!(params.in_height, 32);
+        assert_eq!(params.out_width, 32);
+        assert_eq!(params.out_height, 16);
+        assert_eq!(params.flags & DV_FLAG_ISP, DV_FLAG_ISP);
+        assert_eq!(params.bayer_pattern, 1);
+        assert_eq!(params.sensor_max, 4095.0);
+        assert_eq!(params.blc, [16.0; 4]);
+        assert_eq!(params.wb, [2.0, 1.0, 1.0, 0.5]);
+        assert_eq!(params.ccm[0], 0.5);
+    }
+
+    #[test]
+    fn params_identity_when_nothing_is_set() {
+        let plan = walk(PipelineProfile::LITE);
+        let raw = vec![0u8; 16 * 8 * 2];
+        let p = ProcessParams::new(16, 8, &raw);
+        let params = plan.params(&p, None);
+        assert_eq!(params.blc, [0.0; 4]);
+        assert_eq!(params.wb, [1.0; 4]);
+        assert_eq!(params.ccm, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        // Neutral tone params: gamma 1 is the shader's identity, since no
+        // controller is supplied to fill the fused profile's 2.2.
+        assert_eq!(params.gamma, 1.0);
+    }
+
+    #[test]
+    fn controller_fills_neutral_tone_and_ccm() {
+        let plan = walk(PipelineProfile::FUSED);
+        let raw = vec![0u8; 16 * 8 * 2];
+        let p = ProcessParams::new(16, 8, &raw);
+        let ctrl = IspController::new();
+        let params = plan.params(&p, Some(&ctrl));
+        assert_eq!(params.gamma, ctrl.get_tone_params().gamma);
+        assert_eq!(params.ccm, ctrl.get_ccm());
+    }
+}

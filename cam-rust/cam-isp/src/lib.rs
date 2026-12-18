@@ -81,6 +81,8 @@ pub mod deshake;
 #[cfg(feature = "direct_vulkan")]
 pub mod direct_vulkan;
 #[cfg(feature = "direct_vulkan")]
+pub mod direct_vulkan_plan;
+#[cfg(feature = "direct_vulkan")]
 pub mod direct_vulkan_sys;
 pub mod eis;
 pub mod format_convert;

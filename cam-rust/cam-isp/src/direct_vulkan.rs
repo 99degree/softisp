@@ -12,6 +12,7 @@ use cam_types::FrameFormat;
 use log::info;
 
 use crate::controller::IspController;
+use crate::direct_vulkan_plan::DirectVulkanPlan;
 use crate::direct_vulkan_sys::DirectVulkanContext;
 use crate::engine::{EngineFactory, IspEngine, ProcessParams};
 use crate::error::{IspError, IspResult};
@@ -50,6 +51,10 @@ pub struct DirectVulkanEngine {
     controller: Arc<Mutex<IspController>>,
     loaded: bool,
     profile: DirectVulkanProfile,
+    /// What the fused shader can apply from the chain this engine was built
+    /// with. Set by [`IspEngine::build`]; the empty plan (no ISP stages) is
+    /// the preview-only shape a default engine starts in.
+    plan: DirectVulkanPlan,
 }
 
 impl DirectVulkanEngine {
@@ -65,6 +70,7 @@ impl DirectVulkanEngine {
             controller: Arc::new(Mutex::new(IspController::new())),
             loaded: false,
             profile,
+            plan: DirectVulkanPlan::default(),
         }
     }
 
@@ -161,8 +167,8 @@ impl IspEngine for DirectVulkanEngine {
 
     fn build(
         &mut self,
-        _pipeline_head: Box<dyn IspBlock>,
-        _aux_blocks: Vec<Box<dyn IspBlock>>,
+        pipeline_head: Box<dyn IspBlock>,
+        aux_blocks: Vec<Box<dyn IspBlock>>,
         _warp_block: Option<Box<dyn IspBlock>>,
         _opset_version: i64,
     ) -> IspResult<()> {
@@ -170,10 +176,20 @@ impl IspEngine for DirectVulkanEngine {
             self.context = Some(DirectVulkanContext::new().map_err(IspError::Pipeline)?);
         }
         self.profile = Self::profile_of(&self.context, self.profile.mode);
+        // The fused shader runs the chain as one pass, so the chain is read
+        // once here: which stages it contains, and which of those have no
+        // direct-Vulkan form yet.
+        self.plan = DirectVulkanPlan::from_blocks(pipeline_head.as_ref(), &aux_blocks);
+        if !self.plan.unsupported.is_empty() {
+            log::warn!(
+                "DirectVulkanEngine: stages without a direct Vulkan form are not applied: {:?}",
+                self.plan.unsupported
+            );
+        }
         self.loaded = true;
         info!(
-            "DirectVulkanEngine ready — direct vulkan profile: {} mode={}",
-            self.profile.summary, self.profile.mode
+            "DirectVulkanEngine ready — direct vulkan profile: {} mode={} plan={:?}",
+            self.profile.summary, self.profile.mode, self.plan.stages
         );
         Ok(())
     }
@@ -194,59 +210,34 @@ impl IspEngine for DirectVulkanEngine {
             ));
         };
         let ctx = self.context()?;
-        let width = p.width.max(1);
-        let height = p.height.max(1);
         let t0 = Instant::now();
         let dma = self.profile.dma_buf;
         let ahb_in = self.profile.ahb_import;
+        let controller = self.controller.try_lock().ok();
+        let mut params = self.plan.params(p, controller.as_deref());
+        // A chain with no ISP stage (a bare engine, the legacy preview) keeps
+        // the env-selected shader variant.
+        if params.flags == 0 && self.profile.mode & 1 != 0 {
+            params.flags |= crate::direct_vulkan_sys::DV_FLAG_AVERAGE;
+        }
         // Input side: the dma_buf fd whenever the device exposes it (the only
         // path that works where the AHB property query segfaults), otherwise
         // the AHB import the guarded probe approved. Output side: the slot's
         // own format decides image vs raw-byte import.
         if ahb_in && ctx.output_is_image(output.ptr) {
             if dma {
-                ctx.run_ahb_fd_image(
-                    input.ptr,
-                    input.len,
-                    output.ptr,
-                    width,
-                    height,
-                    self.profile.mode,
-                )
-                .map_err(IspError::Pipeline)?;
+                ctx.run_ahb_fd_image_isp(input.ptr, input.len, output.ptr, &params)
+                    .map_err(IspError::Pipeline)?;
             } else {
-                ctx.run_ahb_image(
-                    input.ptr,
-                    input.len,
-                    output.ptr,
-                    width,
-                    height,
-                    self.profile.mode,
-                )
-                .map_err(IspError::Pipeline)?;
+                ctx.run_ahb_image_isp(input.ptr, input.len, output.ptr, &params)
+                    .map_err(IspError::Pipeline)?;
             }
         } else if dma {
-            ctx.run_fd(
-                input.ptr,
-                input.len,
-                output.ptr,
-                output.len,
-                width,
-                height,
-                self.profile.mode,
-            )
-            .map_err(IspError::Pipeline)?;
+            ctx.run_fd_isp(input.ptr, input.len, output.ptr, output.len, &params)
+                .map_err(IspError::Pipeline)?;
         } else if ahb_in {
-            ctx.run_ahb(
-                input.ptr,
-                input.len,
-                output.ptr,
-                output.len,
-                width,
-                height,
-                self.profile.mode,
-            )
-            .map_err(IspError::Pipeline)?;
+            ctx.run_ahb_isp(input.ptr, input.len, output.ptr, output.len, &params)
+                .map_err(IspError::Pipeline)?;
         } else {
             return Err(IspError::Pipeline(format!(
                 "no usable direct Vulkan AHB import path (dma_buf=0, ahb_import=0): {}",
@@ -254,8 +245,11 @@ impl IspEngine for DirectVulkanEngine {
             )));
         }
 
-        let mut frame =
-            IspFrame::new_external(p.width.max(1), p.height.max(1), FrameFormat::Rgba8888);
+        let mut frame = IspFrame::new_external(
+            p.target_width.max(1),
+            p.target_height.max(1),
+            FrameFormat::Rgba8888,
+        );
         frame.inference_duration_ns = t0.elapsed().as_nanos() as u64;
         frame.timestamp_ns = p.timestamp_ns;
         Ok(frame)
