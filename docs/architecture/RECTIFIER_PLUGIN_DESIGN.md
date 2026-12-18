@@ -117,7 +117,11 @@ pub trait RectifierInference: Send {
 pub type RectifierFactory = unsafe extern "C" fn() -> RectifierBox;
 pub type RegisterRectifier =
     unsafe extern "C" fn(name: *const c_char, priority: i32, factory: RectifierFactory);
-#[repr(C)] pub struct RectifierHost { pub register: RegisterRectifier, pub log: LogRecord }
+#[repr(C)] pub struct RectifierHost {
+    pub abi_revision: u32,
+    pub register: RegisterRectifier,
+    pub log: LogRecord,
+}
 pub type RegisterRectifiers = unsafe extern "C" fn(host: *const RectifierHost) -> i32;
 ```
 
@@ -132,9 +136,13 @@ returned `RectifierBox`.
 
 ### Version handshake
 
-Not added in this step. As with the engines, the deploy must ship artifacts
-built from the same workspace and toolchain. A future ABI revision field
-(`DYNAMIC_ENGINE_ABI.md` work item 1) covers both ABIs.
+`RectifierHost.abi_revision` carries
+`cam_types::rectifier::RECTIFIER_ABI_REVISION`. `softisp_rectifier_register`
+checks it before the callbacks and returns -1 without registering on a
+mismatch, logging through `host.log` when it is non-null. It also refuses a
+null `register`/`log`. As with the engines, the deploy must still ship
+artifacts built from the same workspace and toolchain: the revision catches a
+stale table, not a mismatched trait-object vtable.
 
 ## 4. Model weights and loading
 
@@ -147,9 +155,10 @@ built from the same workspace and toolchain. A future ABI revision field
   factory returns an instance with the plugin's default model already loaded.
   If no plugin registered, the controller falls back to the rule-based
   analyzer (unchanged behaviour).
-- `with_model(path)` / `load_from_bytes(bytes)` create an instance and call
-  `load_model` / `load_model_bytes`, so tests and the CLI can still inject a
-  model.
+- `with_model(path)` / `load_from_bytes(bytes)` create an instance through the
+  plugin's `isp_rectifier_unloaded` factory (no default-model load) and then
+  call `load_model` / `load_model_bytes`, so tests and the CLI can still inject
+  a model.
 
 ## 5. Feature gate and fallback
 
