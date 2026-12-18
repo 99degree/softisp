@@ -144,6 +144,31 @@ null `register`/`log`. As with the engines, the deploy must still ship
 artifacts built from the same workspace and toolchain: the revision catches a
 stale table, not a mismatched trait-object vtable.
 
+### Shared ABI reuse
+
+The rectifier plugin reuses the engine ABI's plumbing from
+`cam_types::dynamic` instead of carrying a parallel copy:
+
+- **Shared** (`cam-types/src/dynamic.rs`): `LogRecord` (re-exported as
+  `cam_types::rectifier::LogRecord`), `install_host_logger` (the plugin's
+  `log` facade is routed to the host logger at registration), `trait_object_box`
+  (the one implementation of the data/vtable split; `rectifier_box` and
+  `engine_box` are thin wrappers over it), and the ABI-revision convention
+  (`abi_revision_matches`, used by `softisp_rectifier_register`).
+- **Rectifier-specific** (`cam-types/src/rectifier.rs`): the host table
+  (`RectifierHost`), the repr-C trait-object wrapper (`RectifierBox`), the
+  factory/registration types (`RectifierFactory`, `RegisterRectifier`,
+  `RegisterRectifiers`) and the revision constant (`RECTIFIER_ABI_REVISION`).
+
+The wrappers stay `#[repr(C)]` with the same layout, so the split is an
+internal refactor, not an ABI change.
+
+**Rule: new plugin plumbing goes into `cam-types::dynamic` first.** A
+rectifier-only addition belongs in `rectifier.rs` only when it is genuinely
+rectifier-specific (a new crossing type or factory kind); anything both
+plugin families could use - logging, trait-object transport, revision
+checks - is added once in `dynamic` and reused.
+
 ## 4. Model weights and loading
 
 - Weights stay committed once, in `isp-rectifier/models/` (512 KiB FP32 /
