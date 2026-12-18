@@ -614,10 +614,20 @@ impl UnpackCfaBlock {
         } else {
             self.input_source.clone()
         };
+        // Normalize to [0,1] before the CFA Conv, exactly like the packed
+        // path: `max_val` is the white level, and every downstream block
+        // clips against (zero, one).
+        let normalized = format!("{}/input_norm", ns);
+        nodes.push(Proto::node(
+            "Div",
+            &[&conv_source, &format!("{}/max_val", ns)],
+            &[&normalized],
+            &[],
+        ));
         nodes.push(Proto::node(
             "Conv",
             &[
-                &conv_source,
+                &normalized,
                 &format!("{}/unpack_w", ns),
                 &format!("{}/unpack_b", ns),
             ],
@@ -681,7 +691,7 @@ mod tests {
             .with_mode(UnpackMode::NativeInt16)
             .with_concrete_dims(48, 64);
         let nodes = block.nodes();
-        assert_eq!(nodes.len(), 2, "Native no-BLC/WB: Cast+Conv = 2 nodes");
+        assert_eq!(nodes.len(), 3, "Native no-BLC/WB: Cast+Div+Conv = 3 nodes");
         let inits = block.extra_input_defaults();
         assert_eq!(
             inits.len(),
@@ -697,7 +707,11 @@ mod tests {
             .with_mode(UnpackMode::NativeInt16)
             .with_concrete_dims(48, 64)
             .with_blc(true);
-        assert_eq!(block2.nodes().len(), 2, "Native + BLC: Cast+Conv = 2 nodes");
+        assert_eq!(
+            block2.nodes().len(),
+            3,
+            "Native + BLC: Cast+Div+Conv = 3 nodes"
+        );
         assert_eq!(block2.output_elem_type(), 1, "Native + BLC: output F32");
         // max_val + blc_vals = 2 (no zero/one for NativeInt16 PackedInt32 mode)
         assert_eq!(
@@ -717,7 +731,11 @@ mod tests {
             .with_mode(UnpackMode::NativeInt16)
             .with_concrete_dims(48, 64)
             .with_wb(true);
-        assert_eq!(block3.nodes().len(), 2, "Native + WB: Cast+Conv = 2 nodes");
+        assert_eq!(
+            block3.nodes().len(),
+            3,
+            "Native + WB: Cast+Div+Conv = 3 nodes"
+        );
         assert_eq!(block3.output_elem_type(), 1, "Native + WB: output F32");
         // max_val + wb_gains = 2
         assert_eq!(
@@ -740,8 +758,8 @@ mod tests {
             .with_wb(true);
         assert_eq!(
             block4.nodes().len(),
-            2,
-            "Native + BLC+WB: Cast+Conv = 2 nodes"
+            3,
+            "Native + BLC+WB: Cast+Div+Conv = 3 nodes"
         );
         assert_eq!(block4.output_elem_type(), 1, "Native + BLC+WB: output F32");
         // max_val + blc_vals + wb_gains = 3
@@ -766,8 +784,8 @@ mod tests {
             .with_concrete_dims(48, 64);
         assert_eq!(
             block.nodes().len(),
-            1,
-            "FLOAT input needs no Cast: Conv only"
+            2,
+            "FLOAT input needs no Cast: Div+Conv"
         );
         assert_eq!(block.input_elem_type(), 1);
         assert_eq!(block.output_elem_type(), 1);
@@ -848,7 +866,7 @@ mod tests {
 
         // Fast path: Cast(INT16→F32) + Conv(4ch,2×sw,stride=2×sw) = 2 nodes
         let nodes = fast.nodes();
-        assert_eq!(nodes.len(), 2, "Fast unpack: Cast+Conv = 2 nodes");
+        assert_eq!(nodes.len(), 3, "Fast unpack: Cast+Div+Conv = 3 nodes");
         assert_eq!(fast.output_elem_type(), 1, "Fast unpack: FLOAT output");
 
         // Check Conv weights exist

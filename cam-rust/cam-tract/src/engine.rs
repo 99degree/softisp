@@ -617,15 +617,12 @@ impl IspEngine for TractEngine {
             Ok(model) => model,
             Err(error) => {
                 // Some blocks keep geometry (Resize sizes) as run-time inputs,
-                // so tract cannot infer their output shape. Retry with every
-                // parameter input pinned to its block default: shapes resolve,
-                // at the cost of per-frame updates for those tensors.
+                // so tract cannot infer their output shape. Retry, pinning the
+                // smallest set of parameter inputs that lets shapes resolve.
                 log::warn!(
                     "tract: type analysis failed ({error:?}); pinning parameter inputs to their defaults"
                 );
-                pin_inputs(parsed, &specs)?
-                    .into_typed()
-                    .map_err(|e| IspError::Onnx(format!("tract parse: {e:?}")))?
+                pin_until_typed(parsed, &specs)?
             }
         };
         let (model, backend) = apply_backend(typed);
@@ -810,29 +807,61 @@ impl IspEngine for TractEngine {
     }
 }
 
-/// Give every parameter input its block default as a value fact.
+/// Pin the smallest set of parameter inputs that lets type analysis succeed.
 ///
 /// Used only when tract's type analysis cannot resolve the graph with the
-/// parameters as plain inputs. The plan then runs with these values; names the
-/// optimizer keeps as inputs are still fed per frame in `process`.
-fn pin_inputs(mut model: InferenceModel, specs: &[ParamSpec]) -> IspResult<InferenceModel> {
+/// parameters as plain inputs. Pinning *every* parameter would freeze the
+/// image parameters (white level, CCM, tone, ...) to their block defaults,
+/// and the optimizer then folds them away, so the controller's per-frame
+/// bindings never reach the picture. Instead, try one input at a time,
+/// integer-typed geometry parameters first, and keep the first pin that makes
+/// the graph type; pin everything only if no single pin does.
+fn pin_until_typed(model: InferenceModel, specs: &[ParamSpec]) -> IspResult<TypedModel> {
+    let mut order: Vec<&ParamSpec> = specs.iter().collect();
+    order.sort_by_key(|spec| {
+        !matches!(spec.datum, DatumType::I64 | DatumType::I32 | DatumType::U32)
+    });
+    for spec in &order {
+        match pin_one(model.clone(), spec)?.into_typed() {
+            Ok(typed) => {
+                log::info!("tract: pinned '{}' to resolve shapes", spec.name);
+                return Ok(typed);
+            }
+            Err(_) => continue,
+        }
+    }
+    let mut pinned = model;
+    for spec in specs {
+        pinned = pin_one(pinned, spec)?;
+    }
+    pinned
+        .into_typed()
+        .map_err(|e| IspError::Onnx(format!("tract parse: {e:?}")))
+}
+
+/// Give one parameter input its block default as a value fact.
+///
+/// The input is not removed: names the optimizer keeps as inputs are still fed
+/// per frame in `process`, but a constant fact lets shape propagation finish
+/// (and may let the optimizer fold the tensor).
+fn pin_one(mut model: InferenceModel, spec: &ParamSpec) -> IspResult<InferenceModel> {
     let outlets = model.inputs.clone();
     for (ix, outlet) in outlets.iter().enumerate() {
-        let name = model.node(outlet.node).name.clone();
-        let Some(spec) = specs.iter().find(|spec| spec.name == name) else {
+        if model.node(outlet.node).name != spec.name {
             continue;
-        };
+        }
         let tensor = tensor_from_bytes(spec.datum, &spec.dims, &spec.bytes).map_err(|error| {
             IspError::Onnx(format!(
-                "tract pin {name}: {error} (dims {:?}, {} bytes)",
+                "tract pin {}: {error} (dims {:?}, {} bytes)",
+                spec.name,
                 spec.dims,
                 spec.bytes.len()
             ))
         })?;
-        log::info!("tract: pinning input '{name}' to its default");
         model
             .set_input_fact(ix, InferenceFact::from(tensor))
-            .map_err(|e| IspError::Onnx(format!("tract pin {name}: {e:?}")))?;
+            .map_err(|e| IspError::Onnx(format!("tract pin {}: {e:?}", spec.name)))?;
+        return Ok(model);
     }
     Ok(model)
 }
@@ -1234,6 +1263,39 @@ mod tests {
     #[test]
     fn lite_profile_processes_a_frame() {
         processes_a_frame(PipelineProfile::LITE);
+    }
+
+    /// The device's RAW16 contract: real sensor counts with a real white
+    /// level. The native head used to hand counts to blocks that clamp
+    /// against one, so every frame saturated to white.
+    #[test]
+    fn raw_counts_are_normalized_by_the_sensor_max() {
+        let _cpu = CpuPlanGuard::new();
+        let (width, height) = (320u32, 240u32);
+        let (head, blocks) = profile_blocks(PipelineProfile::LITE, width, height);
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        engine.build(head, blocks, None, 21).expect("plan");
+        let buf: Vec<u8> = (0..width as usize * height as usize)
+            .map(|i| {
+                let (x, y) = (i % width as usize, i / width as usize);
+                (100 + (x * 7 + y * 3) % 300) as u16
+            })
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut params = ProcessParams::new(width, height, &buf);
+        params.sensor_max = 1023.0;
+        params.blc_values = Some([64.0; 4]);
+        params.bayer_pattern = 2;
+        params.output_format = OutputFormat::PackedRgb;
+        let frame = engine.process(&params).expect("process");
+        let (mean, _, max) = color_byte_summary(&frame.data);
+        eprintln!("raw counts: mean {mean:.1} max {max}");
+        assert!(
+            mean < 240.0,
+            "the RAW16 frame saturated to white (mean {mean:.1} max {max})"
+        );
+        assert!(mean > 1.0, "the frame collapsed to black (mean {mean:.1})");
     }
 
     fn f32_values(bytes: &[u8]) -> Vec<f32> {
@@ -1820,11 +1882,11 @@ mod tests {
     }
 
     /// The fixed RAW16 frame for the LSC differ test: a diagonal ramp spanning
-    /// the full u16 range, so the post-head frame covers [0, 1] (the Primitive
-    /// head divides by its own `max_val` default of 65535.0 — the white-level
-    /// aliases do not reach it) and the radial LSC gain (corner ~1.33x at
-    /// strength 0.5) moves display bytes whether the tone stage stays bound or
-    /// is folded into the plan by the pin_inputs fallback.
+    /// the full u16 range, so the post-head frame covers [0, 1] when the white
+    /// level is the u16 maximum (the head divides by the bound `max_val`) and
+    /// the radial LSC gain (corner ~1.33x at strength 0.5) moves display
+    /// bytes whether the tone stage stays bound or is folded into the plan by
+    /// the pin fallback.
     fn lsc_diff_frame(width: usize, height: usize) -> Vec<u8> {
         let span = (width + height - 2).max(1);
         (0..width * height)
@@ -1856,6 +1918,7 @@ mod tests {
 
         let buf = lsc_diff_frame(width as usize, height as usize);
         let mut params = ProcessParams::new(width, height, &buf);
+        params.sensor_max = 65535.0;
         params.bayer_pattern = 2;
         params.target_width = width / 2;
         params.target_height = height / 2;
@@ -1880,31 +1943,33 @@ mod tests {
     }
 
     /// Golden checksum of the fixed-input LITE run below, captured from the
-    /// first verification run (aarch64 + tract 0.23.11). Device- and
-    /// version-pinned by construction: a tract bump or a CPU-feature change
-    /// may legitimately re-fail it — that is the intended re-validation.
-    /// P2h step 5 (`docs/architecture/ENGINE_COMMON_ANALYSIS.md` §4-§5)
+    /// first verification run (aarch64 + tract 0.23.11) and re-filled when
+    /// `pin_until_typed` stopped pinning image parameters (only geometry is
+    /// pinned now, so the CCM/tone/white-level bindings reach the plan).
+    /// Device- and version-pinned by construction: a tract bump or a
+    /// CPU-feature change may legitimately re-fail it — that is the intended
+    /// re-validation. P2h step 5
+    /// (`docs/architecture/ENGINE_COMMON_ANALYSIS.md` §4-§5)
     /// migrates tract onto the shared param folding — this constant turns any
     /// fold-math drift into a failing golden instead of a silent output
     /// change. See the test's range derivation for what this chain's plan
-    /// actually applies (the pin_inputs fallback folds some bindings).
-    const GOLDEN_CHECKSUM: u64 = 0xb8cb_7745_e797_4b25;
+    /// actually applies.
+    const GOLDEN_CHECKSUM: u64 = 0xf5b0_10a0_986b_b425;
 
     /// The fixed RAW16 frame: diagonal two-value stripes `((x + 2y) % 4 < 2)`.
     ///
     /// A pure function of the pixel coordinates — no randomness, no
-    /// timestamps. Exactly half the samples are 1 (every row of 320 columns
-    /// carries 160 ones for either parity of `y`), and every 2x2 CFA quad is
-    /// `[1,1,0,0]` or `[0,0,1,1]`, so all four Bayer planes stay 50% ones and
-    /// the demosaic has real interpolation work on every quad. The values live
-    /// in [0,1] on purpose: the LITE head widens RAW16 to FLOAT without
-    /// normalizing (the `force_input16` chain has no `NormalizeBlock`), and
-    /// the BLC `Clip(0,1)` would collapse any larger counts to a constant.
+    /// timestamps. Exactly half the samples are full scale (every row of 320
+    /// columns carries 160 of them for either parity of `y`), and every 2x2
+    /// CFA quad is `[1,1,0,0]` or `[0,0,1,1]`, so all four Bayer planes stay
+    /// 50% ones and the demosaic has real interpolation work on every quad.
+    /// The two levels are `0` and `sensor_max` (1023): real RAW16 counts, so
+    /// the head's `Div(max_val)` is exercised with the real white level.
     fn golden_raw_frame(width: usize, height: usize) -> Vec<u8> {
         (0..width * height)
             .flat_map(|i| {
                 let (x, y) = (i % width, i / width);
-                u16::from((x + 2 * y) % 4 < 2).to_le_bytes()
+                (u16::from((x + 2 * y) % 4 < 2) * 1023).to_le_bytes()
             })
             .collect()
     }
@@ -1913,22 +1978,17 @@ mod tests {
     /// the golden cannot drift when a block default or the controller moves.
     ///
     /// The overrides write BLC, the CCM matrix, the Bayer WB gains and the
-    /// tone contrast/brightness/inverse-gamma — but on THIS chain the
-    /// pin_inputs fallback (LITE's geometry Resize breaks tract's type
-    /// analysis) pins every parameter to its block default, and the optimizer
-    /// can fold identity-default chains and drop their inputs: the first
-    /// verification run showed the tone stage NOT applied (see the test's
-    /// range derivation). The golden anchors the resulting plan, not the
-    /// intended bindings.
+    /// tone contrast/brightness/inverse-gamma. LITE's geometry Resize still
+    /// breaks tract's type analysis, but the fallback pins only the geometry
+    /// input(s) needed for shapes (see `pin_until_typed`), so the image
+    /// parameters stay live and these bindings reach the picture.
     ///
     /// Inert by construction regardless: the Bayer WB gains (identity gains
     /// make BayerWbBlock emit an Identity passthrough that declares no graph
-    /// input), `sensor_max` (the `force_input16` chain has no block declaring
-    /// a white-level alias), `isp_params` (tract ignores it today), plus
-    /// `analog_gain`, `bayer_pattern` (baked into the DemosaicBlock
-    /// constructor), tone `saturation` (`use_saturation: false`),
-    /// `target_width`/`output_format` (the engine ignores both) and
-    /// `timestamp_ns` (frame metadata only).
+    /// input), `isp_params` (tract ignores it today), plus `analog_gain`,
+    /// `bayer_pattern` (baked into the DemosaicBlock constructor), tone
+    /// `saturation` (`use_saturation: false`), `target_width`/`output_format`
+    /// (the engine ignores both) and `timestamp_ns` (frame metadata only).
     fn golden_params(buf: &[u8], width: u32, height: u32) -> ProcessParams<'_> {
         let mut params = ProcessParams::new(width, height, buf);
         params.sensor_max = 1023.0;
@@ -2040,14 +2100,11 @@ mod tests {
 
         // Range derivation — from the OBSERVED plan behavior, not the
         // intended bindings: LITE carries a geometry Resize, so tract's type
-        // analysis fails and the pin_inputs fallback pins every parameter to
-        // its block default; the optimizer can then fold identity-default
-        // chains and drop their inputs. The first verification run showed the
-        // tone stage NOT applied (mean 127.5 = 0.5*255 and min 0, versus
-        // ~209/~65 with the golden tone bindings live). What the plan does
-        // apply: density-1/2 stripes through demosaic/CCM/pack — mean ~0.5*255,
-        // min 0 (the binary field reaches black), max 255 (it reaches
-        // white). Step 5 must not assume tone/WB are policed on this chain;
+        // analysis fails; `pin_until_typed` pins only the geometry input(s)
+        // needed for shapes, so the image parameters stay live. Observed with
+        // those bindings: mean ~147, min ~66, max 255 (the tone stage is now
+        // applied, unlike the pre-selective-pin baseline of mean 127.5 and
+        // min 0). Step 5 must not assume tone/WB are policed on this chain;
         // the checksum pins whatever bindings survive.
         let (mean, min, max) = color_byte_summary(&first.data);
         eprintln!("golden run: checksum {checksum:#018x} mean {mean:.2} min {min} max {max}");

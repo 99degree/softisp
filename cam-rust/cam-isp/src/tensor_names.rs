@@ -118,17 +118,21 @@ pub const TONE_EXPOSURE_ALIASES: [&str; 2] = [TONE_EXPOSURE, TONE_EXPOSURE_LEGAC
 /// Sensor white level `[1]` — canonical name.
 ///
 /// Emitted by fused RAW heads (`isp_unpack_blc`, `isp_unpack16_blc`,
-/// `isp_unpack32_blc`) and by `NormalizeBlock`.
+/// `isp_unpack32_blc`), by `NormalizeBlock`, and by the native
+/// (`INT16`/`FLOAT`) `UnpackCfaBlock` head.
 pub const ISP_WHITE_LEVEL: &str = "ISP_PIPELINE/WHITE";
 /// Legacy spelling for `isp_pipeline`.
 pub const ISP_WHITE_LEVEL_LEGACY_PIPELINE: &str = "isp_pipeline/white";
 /// Legacy spelling for `NormalizeBlock`.
 pub const ISP_WHITE_LEVEL_LEGACY_NORMALIZE: &str = "NormalizeBlock/max_val";
+/// Legacy spelling for the native `UnpackCfaBlock` head.
+pub const ISP_WHITE_LEVEL_LEGACY_UNPACK_CFA: &str = "UnpackCfaBlock/max_val";
 /// Canonical-first aliases for white level.
-pub const ISP_WHITE_LEVEL_ALIASES: [&str; 3] = [
+pub const ISP_WHITE_LEVEL_ALIASES: [&str; 4] = [
     ISP_WHITE_LEVEL,
     ISP_WHITE_LEVEL_LEGACY_PIPELINE,
     ISP_WHITE_LEVEL_LEGACY_NORMALIZE,
+    ISP_WHITE_LEVEL_LEGACY_UNPACK_CFA,
 ];
 
 /// Clip zero bound `[1]` — shared by `BlcBlock`, `ToneBlock`, `AutoContrastBlock`,
