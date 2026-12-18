@@ -1,5 +1,7 @@
 //! Performance benchmark for neural controller ONNX models
 
+mod common;
+
 use cam_isp::controller_api::ControllerApi;
 use cam_isp::isp_params::IspParams;
 use cam_isp::neural_controller::NeuralController;
@@ -27,6 +29,7 @@ fn create_test_frame() -> IspFrame {
 #[test]
 #[ignore = "benchmark"]
 fn bench_neural_controller_mock() {
+    common::register_rectifier_engine();
     let mut ctrl = NeuralController::with_mock_model();
     let frame = create_test_frame();
 
@@ -85,6 +88,7 @@ fn bench_rule_based_controller() {
 #[test]
 #[ignore = "benchmark"]
 fn bench_comparison() {
+    common::register_rectifier_engine();
     let frame = create_test_frame();
     let iterations = 100;
 

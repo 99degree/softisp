@@ -46,9 +46,19 @@ impl Controller {
         Self::RuleBased(Box::default())
     }
 
-    /// Create neural controller (without model).
+    /// Create the neural controller, using the registered neural engine when
+    /// one is available.
     pub fn neural() -> Self {
-        Self::Neural(Box::default())
+        #[cfg(feature = "rectifier")]
+        {
+            Self::Neural(Box::new(
+                crate::neural_controller::NeuralController::with_default_model(),
+            ))
+        }
+        #[cfg(not(feature = "rectifier"))]
+        {
+            Self::Neural(Box::default())
+        }
     }
 
     /// Create neural controller with model.
@@ -84,18 +94,7 @@ impl ControllerApi for Controller {
     fn load_model(&mut self, model_path: &str) -> bool {
         match self {
             Self::RuleBased(_) => false,
-            Self::Neural(_c) => {
-                #[cfg(feature = "rectifier")]
-                {
-                    **_c = crate::neural_controller::NeuralController::with_model(model_path);
-                    _c.has_model()
-                }
-                #[cfg(not(feature = "rectifier"))]
-                {
-                    let _ = model_path;
-                    false
-                }
-            }
+            Self::Neural(c) => c.load_model(model_path),
         }
     }
 

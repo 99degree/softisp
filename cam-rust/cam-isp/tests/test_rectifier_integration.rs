@@ -48,7 +48,7 @@ fn test_mock_model_generation() {
 
 #[test]
 fn test_neural_controller_with_mock() {
-    common::register_rectifier();
+    common::register_rectifier_engine();
     // Create neural controller with mock model
     let mut controller = NeuralController::with_mock_model();
     #[cfg(feature = "rectifier")]
@@ -117,7 +117,7 @@ fn test_mock_model_compatibility() {
 
 #[test]
 fn test_multiple_frame_processing() {
-    common::register_rectifier();
+    common::register_rectifier_engine();
     let mut controller = NeuralController::with_mock_model();
     #[cfg(feature = "rectifier")]
     assert!(
@@ -165,7 +165,7 @@ fn test_rule_based_vs_neural() {
 /// the model files), the test asserts the fallback path still works.
 #[test]
 fn test_real_onnx_model_variants() {
-    common::register_rectifier();
+    common::register_rectifier_engine();
     let candidates = [
         concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -246,7 +246,7 @@ fn test_real_onnx_model_variants() {
 /// otherwise falls back gracefully.
 #[test]
 fn test_with_default_model() {
-    common::register_rectifier();
+    common::register_rectifier_engine();
     let mut ctrl = NeuralController::with_default_model();
 
     let frame = create_test_frame();
@@ -298,7 +298,7 @@ fn test_rectifier_engine_fills_params() {
 /// Test both mock and real ONNX model produce params through `ControllerApi`.
 #[test]
 fn test_mock_and_real_model_through_controller_api() {
-    common::register_rectifier();
+    common::register_rectifier_engine();
     // Mock model path
     let mut mock_ctrl = NeuralController::with_mock_model();
     let mock_has_model = mock_ctrl.has_model();

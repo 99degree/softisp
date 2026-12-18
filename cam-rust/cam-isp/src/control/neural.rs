@@ -1,29 +1,33 @@
 //! Neural Controller — ISP parameter prediction via distilled model.
 //!
-//! Wraps the rectifier plugin (`cam_types::rectifier::RectifierInference`)
-//! with automatic fallback to the rule-based `FrameAnalyzer` when the plugin or
+//! Adapts the registered neural engine (`IspEngine`, resolved as
+//! `"rectifier"`) to [`ControllerApi`](crate::controller_api::ControllerApi),
+//! with automatic fallback to the rule-based `FrameAnalyzer` when the engine or
 //! model is unavailable, or inference fails.
 //!
 //! The model itself (ONNX runtime, weights, default-model probing) lives in
-//! `libcam_rectifier.so`; this crate only measures the frame and applies the
-//! returned parameters. Multiple pre-trained model variants are supported by
-//! the plugin. For testing/CI, `with_mock_model()` generates a self-contained
-//! ONNX that matches the real interface (hist[256] + meta[52] →
-//! wb/ccm/tone/zoom).
+//! `libcam_rectifier.so`; this crate only converts the analysis frame to the
+//! common metadata, hands it to the engine, and merges the predicted
+//! coefficients with the rule-based remainder. Multiple pre-trained model
+//! variants are supported by the plugin. For testing/CI, `with_mock_model()`
+//! generates a self-contained ONNX that matches the real interface
+//! (hist[256] + meta[52] → wb/ccm/tone/zoom).
 
+#[cfg(feature = "rectifier")]
+use crate::engine::{IspEngine, ProcessParams};
 use crate::isp_controller::FrameAnalyzer;
 use crate::isp_params::*;
 use crate::pipeline::IspFrame;
 #[cfg(feature = "rectifier")]
-use cam_types::rectifier::{RectifierInference, RectifierMetadata, RectifierParams};
+use cam_types::frame_metadata::FrameMetadata;
 #[cfg(feature = "rectifier")]
 use log::{info, warn};
 
 /// Neural controller with fallback to rule-based controller.
 pub struct NeuralController {
-    /// Primary: distilled neural network controller (from the loaded plugin)
+    /// The registered neural engine (from the engine registry), if any.
     #[cfg(feature = "rectifier")]
-    rectifier: Option<Box<dyn RectifierInference>>,
+    engine: Option<Box<dyn IspEngine>>,
 
     /// Fallback: rule-based controller
     fallback: FrameAnalyzer,
@@ -37,7 +41,20 @@ impl NeuralController {
     pub fn new() -> Self {
         Self {
             #[cfg(feature = "rectifier")]
-            rectifier: None,
+            engine: None,
+            fallback: FrameAnalyzer::new(),
+            last_params: None,
+        }
+    }
+
+    /// Wrap an already-created neural engine.
+    ///
+    /// Used by tests and by callers that selected the engine themselves; the
+    /// registry constructors below are the normal path.
+    #[cfg(feature = "rectifier")]
+    pub fn with_engine(engine: Box<dyn IspEngine>) -> Self {
+        Self {
+            engine: Some(engine),
             fallback: FrameAnalyzer::new(),
             last_params: None,
         }
@@ -45,51 +62,48 @@ impl NeuralController {
 
     /// Create controller with mock model for testing.
     /// Uses the rectifier_model module to generate a valid ONNX model.
+    #[cfg(feature = "rectifier")]
     pub fn with_mock_model() -> Self {
         let model_bytes = crate::rectifier_model::generate_rectifier_model();
 
-        #[cfg(feature = "rectifier")]
-        {
-            match Self::load_from_bytes(&model_bytes) {
-                Ok(ctrl) => {
-                    log::info!(
-                        "NeuralController: loaded mock model ({} bytes)",
-                        model_bytes.len()
-                    );
-                    ctrl
-                }
-                Err(e) => {
-                    log::warn!(
-                        "NeuralController: failed to load mock model: {}, using fallback",
-                        e
-                    );
-                    Self::new()
-                }
+        match Self::load_from_bytes(&model_bytes) {
+            Ok(ctrl) => {
+                log::info!(
+                    "NeuralController: loaded mock model ({} bytes)",
+                    model_bytes.len()
+                );
+                ctrl
+            }
+            Err(e) => {
+                log::warn!(
+                    "NeuralController: failed to load mock model: {}, using fallback",
+                    e
+                );
+                Self::new()
             }
         }
-        #[cfg(not(feature = "rectifier"))]
-        {
-            let _ = model_bytes;
-            log::info!("NeuralController: rectifier feature disabled, using fallback");
-            Self::new()
-        }
+    }
+
+    /// Create controller with mock model for testing.
+    ///
+    /// Without the `rectifier` feature there is no neural path: the generated
+    /// model is discarded and the rule-based controller is returned.
+    #[cfg(not(feature = "rectifier"))]
+    pub fn with_mock_model() -> Self {
+        let _ = crate::rectifier_model::generate_rectifier_model();
+        log::info!("NeuralController: rectifier feature disabled, using fallback");
+        Self::new()
     }
 
     /// Load model from bytes (for testing or in-memory models).
     ///
-    /// The bytes are handed to the plugin, which owns the ONNX runtime and any
+    /// The bytes are handed to the engine, which owns the ONNX runtime and any
     /// temporary-file bridge the runtime needs.
     #[cfg(feature = "rectifier")]
     pub fn load_from_bytes(model_bytes: &[u8]) -> Result<Self, String> {
-        let mut rectifier = crate::rectifier_plugin::create_unloaded()
-            .ok_or_else(|| "rectifier plugin not loaded".to_string())?;
-        // SAFETY: `model_bytes` is a live slice for the duration of the call.
-        if unsafe { rectifier.load_model_bytes(model_bytes.as_ptr(), model_bytes.len()) } {
-            Ok(Self {
-                rectifier: Some(rectifier),
-                fallback: FrameAnalyzer::new(),
-                last_params: None,
-            })
+        let mut controller = Self::new();
+        if controller.load_model_bytes(model_bytes) {
+            Ok(controller)
         } else {
             Err("Failed to load model bytes".to_string())
         }
@@ -98,57 +112,73 @@ impl NeuralController {
     /// Create controller with ONNX model path.
     #[cfg(feature = "rectifier")]
     pub fn with_model(model_path: &str) -> Self {
-        let rectifier = match (
-            std::ffi::CString::new(model_path).ok(),
-            crate::rectifier_plugin::create_unloaded(),
-        ) {
-            (Some(path), Some(mut rectifier)) => {
-                // SAFETY: `path` is a valid NUL-terminated C string.
-                if unsafe { rectifier.load_model(path.as_ptr()) } {
-                    info!("NeuralController: loaded model from {}", model_path);
-                    Some(rectifier)
-                } else {
-                    warn!(
-                        "NeuralController: failed to load model from {}, using fallback",
-                        model_path
-                    );
-                    None
-                }
-            }
-            _ => {
-                warn!("NeuralController: rectifier plugin not loaded, using fallback");
-                None
-            }
-        };
-
-        Self {
-            rectifier,
-            fallback: FrameAnalyzer::new(),
-            last_params: None,
+        let mut controller = Self::new();
+        if controller.load_model(model_path) {
+            info!("NeuralController: loaded model from {}", model_path);
+        } else {
+            warn!(
+                "NeuralController: failed to load model from {}, using fallback",
+                model_path
+            );
         }
+        controller
     }
 
-    /// Create controller with the plugin's default pre-trained ONNX model.
+    /// Create controller with the engine registry's default neural engine.
     ///
-    /// The plugin owns the model candidates and the embedded fallback bytes; if
-    /// no plugin is loaded, or it has no model, the rule-based controller is
-    /// used.
+    /// Resolves `"rectifier"` (the entry with the plugin's pre-trained model).
+    /// If no engine is registered, or it has no model, the rule-based
+    /// controller is used.
     #[cfg(feature = "rectifier")]
     pub fn with_default_model() -> Self {
-        match crate::rectifier_plugin::create() {
-            Some(rectifier) if rectifier.has_model() => Self {
-                rectifier: Some(rectifier),
-                fallback: FrameAnalyzer::new(),
-                last_params: None,
-            },
+        match crate::engine::select_engine_by_name("rectifier") {
+            Some(engine) if engine.is_loaded() => Self::with_engine(engine),
             Some(_) => {
-                warn!("NeuralController: rectifier plugin has no model, using fallback");
+                warn!("NeuralController: neural engine has no model, using fallback");
                 Self::new()
             }
             None => {
-                warn!("NeuralController: rectifier plugin not loaded, using fallback");
+                warn!("NeuralController: no \"rectifier\" engine registered, using fallback");
                 Self::new()
             }
+        }
+    }
+
+    /// The engine, resolving the unloaded registry entry on first use.
+    #[cfg(feature = "rectifier")]
+    fn ensure_engine(&mut self) -> Option<&mut Box<dyn IspEngine>> {
+        if self.engine.is_none() {
+            self.engine = crate::engine::select_engine_by_name("rectifier_unloaded");
+        }
+        self.engine.as_mut()
+    }
+
+    /// Load a model into the engine (resolving one if necessary).
+    #[cfg(feature = "rectifier")]
+    pub fn load_model(&mut self, model_path: &str) -> bool {
+        match self.ensure_engine() {
+            Some(engine) => engine.load_model(model_path),
+            None => false,
+        }
+    }
+
+    /// Load a model from memory into the engine (resolving one if necessary).
+    #[cfg(feature = "rectifier")]
+    pub fn load_model_bytes(&mut self, model_bytes: &[u8]) -> bool {
+        match self.ensure_engine() {
+            Some(engine) => engine.load_model_bytes(model_bytes),
+            None => false,
+        }
+    }
+
+    /// Share the 3A controller with the neural engine instance.
+    #[cfg(feature = "rectifier")]
+    pub fn share_controller(
+        &mut self,
+        controller: &std::sync::Arc<std::sync::Mutex<crate::controller::IspController>>,
+    ) {
+        if let Some(engine) = self.ensure_engine() {
+            engine.share_controller(controller);
         }
     }
 
@@ -156,9 +186,9 @@ impl NeuralController {
     pub fn has_model(&self) -> bool {
         #[cfg(feature = "rectifier")]
         {
-            self.rectifier
+            self.engine
                 .as_ref()
-                .is_some_and(|rectifier| rectifier.has_model())
+                .is_some_and(|engine| engine.is_loaded())
         }
         #[cfg(not(feature = "rectifier"))]
         {
@@ -169,39 +199,24 @@ impl NeuralController {
     /// Analyze frame and produce ISP parameters.
     pub fn analyze_and_update(&mut self, frame: &IspFrame) -> IspParams {
         let params = self.analyze_inner(frame);
-
-        let smoothed = if let Some(ref last) = self.last_params {
-            Self::smooth_params(last, &params, 0.3)
-        } else {
-            params.clone()
-        };
-
-        self.last_params = Some(smoothed.clone());
-        smoothed
+        self.last_params = Some(params.clone());
+        params
     }
 
     #[cfg(feature = "rectifier")]
     fn analyze_inner(&mut self, frame: &IspFrame) -> IspParams {
-        // The neural engine's input stage: stats -> metadata.
-        let metadata = self.extract_metadata(frame);
-
-        if let Some(ref mut rectifier) = self.rectifier {
-            let mut optimized = RectifierParams::default();
-            match rectifier.optimize(&metadata, &mut optimized) {
-                0 => {
-                    info!("NeuralController: neural model succeeded");
-                    self.params_from_optimized(frame, &optimized)
-                }
-                status => {
-                    warn!(
-                        "NeuralController: model inference failed ({}), using fallback",
-                        status
-                    );
-                    self.fallback.analyze_and_update(frame).clone()
-                }
+        match self.analyze_neural(frame) {
+            Some(neural) => {
+                // The engine already smoothed the model fields with its own
+                // EMA; the rule-based analyzer supplies everything else.
+                let mut params = self
+                    .fallback
+                    .analyze_and_update_partial(frame, true, true)
+                    .clone();
+                merge_neural(&mut params, &neural);
+                params
             }
-        } else {
-            self.fallback.analyze_and_update(frame).clone()
+            None => self.fallback.analyze_and_update(frame).clone(),
         }
     }
 
@@ -210,53 +225,30 @@ impl NeuralController {
         self.fallback.analyze_and_update(frame).clone()
     }
 
+    /// Run the registered neural engine on the analysis frame's metadata.
+    ///
+    /// The frame already carries the previous frame's statistics (`aux`), so
+    /// this keeps the one-frame 3A lag; `IspFrame::metadata()` is the single
+    /// stats -> metadata conversion, with the pixel-parser fallback when no
+    /// statistics were measured.
     #[cfg(feature = "rectifier")]
-    fn extract_metadata(&self, frame: &IspFrame) -> RectifierMetadata {
-        RectifierMetadata::from(&frame.metadata())
-    }
+    fn analyze_neural(&self, frame: &IspFrame) -> Option<IspParams> {
+        let engine = self.engine.as_ref()?;
+        if !engine.is_loaded() {
+            return None;
+        }
 
-    #[cfg(feature = "rectifier")]
-    fn params_from_optimized(
-        &mut self,
-        frame: &IspFrame,
-        optimized: &RectifierParams,
-    ) -> IspParams {
-        // Neural model predicts WB gains, CCM matrix, tone curve LUT, and zoom.
-        // Ask the rule-based controller to compute the remaining fields
-        // (BLC, denoise, sharpen, saturation, parametric tone contrast/brightness/
-        // gamma, lens) while SKIPPING white-balance and tone — those would be
-        // recomputed by FrameAnalyzer only to be immediately overwritten by the
-        // neural values below. This avoids wasted compute on coefficients that get
-        // dropped.
-        let mut params = self
-            .fallback
-            .analyze_and_update_partial(frame, true, true)
-            .clone();
+        let metadata = frame.metadata();
+        let mut params = ProcessParams::new(frame.width, frame.height, frame.data.as_slice());
+        params.timestamp_ns = frame.timestamp_ns;
 
-        // Neural model outputs override the rule-based defaults:
-        // the WB passes the shared gatekeeper (reference G=1, register
-        // range, CCT-capped B) just like the ONNX override path.
-        let guarded_wb = crate::controller::guard_awb_gains(&optimized.wb_gains, 5500);
-        params.wb.r = guarded_wb[0];
-        params.wb.g = guarded_wb[1];
-        params.wb.b = guarded_wb[2];
-
-        params.ccm.matrix = optimized.ccm;
-        // Last gatekeeper: the neural CCM passes sanitize_ccm (the same
-        // goalkeeper the rule-based path uses) before these params are
-        // summarized and fed to the engine.
-        crate::ccm_engine::sanitize_ccm(&mut params.ccm.matrix, 5500, "neural", None, None);
-
-        params.tone.contrast = 1.0;
-        params.tone.brightness = 0.0;
-        params.tone.gamma = 1.0;
-        params.tone.black_crush = 0.0;
-        params.tone.white_clip = 1.0;
-        params.tone.curve_lut = optimized.tone_curve_lut.to_vec();
-
-        params.zoom = optimized.zoom_factor;
-
-        params
+        match engine.process_with_metadata(&params, &metadata) {
+            Ok(output) => Some(output.params),
+            Err(error) => {
+                warn!("NeuralController: neural engine failed: {error}, using fallback");
+                None
+            }
+        }
     }
 
     /// Exponential smoothing of two parameter sets (`alpha` weights `new`).
@@ -310,6 +302,19 @@ impl NeuralController {
     }
 }
 
+/// Overwrite the fields the neural model owns on a rule-based parameter set.
+///
+/// The rectifier engine returns only the model-owned fields (`wb`, `ccm`,
+/// `tone`, `zoom`); everything else stays the rule-based analyzer's. Keep this
+/// list in sync with `cam-rectifier`'s `params_from_optimized`.
+#[cfg(feature = "rectifier")]
+fn merge_neural(base: &mut IspParams, neural: &IspParams) {
+    base.wb = neural.wb.clone();
+    base.ccm = neural.ccm.clone();
+    base.tone = neural.tone.clone();
+    base.zoom = neural.zoom;
+}
+
 impl Default for NeuralController {
     fn default() -> Self {
         Self::new()
@@ -323,6 +328,18 @@ impl crate::controller_api::ControllerApi for NeuralController {
 
     fn has_model(&self) -> bool {
         self.has_model()
+    }
+
+    fn load_model(&mut self, model_path: &str) -> bool {
+        #[cfg(feature = "rectifier")]
+        {
+            NeuralController::load_model(self, model_path)
+        }
+        #[cfg(not(feature = "rectifier"))]
+        {
+            let _ = model_path;
+            false
+        }
     }
 
     fn last_params(&self) -> Option<&IspParams> {
@@ -352,6 +369,130 @@ mod tests {
         }
     }
 
+    fn create_stats_frame() -> IspFrame {
+        let mut aux = crate::pipeline::types::IspAuxOutput::default();
+        let mut histogram = vec![0.0f32; 16];
+        histogram[0] = 1.0;
+        aux.histogram = Some(histogram);
+        aux.wb_gains = Some([2.0, 1.0, 0.5]);
+        aux.cct = Some(3_200.0);
+        IspFrame {
+            aux: Some(aux),
+            ..create_test_frame()
+        }
+    }
+
+    /// Engine stand-in that records the metadata it was handed and returns a
+    /// distinctive parameter set so the adapter's merge is observable.
+    struct MockStatsEngine {
+        loaded: std::sync::atomic::AtomicBool,
+        controller: std::sync::Mutex<crate::controller::IspController>,
+        seen: std::sync::Arc<std::sync::Mutex<Option<FrameMetadata>>>,
+        process_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MockStatsEngine {
+        fn new(loaded: bool) -> Self {
+            Self {
+                loaded: std::sync::atomic::AtomicBool::new(loaded),
+                controller: std::sync::Mutex::new(crate::controller::IspController::new()),
+                seen: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                process_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn shared(
+            &self,
+        ) -> (
+            std::sync::Arc<std::sync::Mutex<Option<FrameMetadata>>>,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            (self.seen.clone(), self.process_calls.clone())
+        }
+    }
+
+    impl IspEngine for MockStatsEngine {
+        fn backend_name(&self) -> &'static str {
+            "mock_rectifier"
+        }
+
+        fn priority(&self) -> i32 {
+            100
+        }
+
+        fn capabilities(&self) -> crate::engine::EngineCapabilities {
+            crate::engine::EngineCapabilities {
+                processes_frames: false,
+                extracts_stats: true,
+                applies_coefficients: true,
+            }
+        }
+
+        fn is_loaded(&self) -> bool {
+            self.loaded.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+
+        fn controller(&self) -> &std::sync::Mutex<crate::controller::IspController> {
+            &self.controller
+        }
+
+        fn build(
+            &mut self,
+            _pipeline_head: Box<dyn crate::pipeline::IspBlock>,
+            _aux_blocks: Vec<Box<dyn crate::pipeline::IspBlock>>,
+            _warp_block: Option<Box<dyn crate::pipeline::IspBlock>>,
+            _opset_version: i64,
+        ) -> crate::error::IspResult<()> {
+            Ok(())
+        }
+
+        fn process(&self, _params: &ProcessParams) -> crate::error::IspResult<IspFrame> {
+            Err(crate::error::IspError::Unsupported(
+                "mock only implements process_with_metadata".into(),
+            ))
+        }
+
+        fn process_with_metadata(
+            &self,
+            params: &ProcessParams,
+            metadata: &FrameMetadata,
+        ) -> crate::error::IspResult<IspFrame> {
+            self.process_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *self.seen.lock().unwrap() = Some(metadata.clone());
+
+            let mut frame = IspFrame::new_external(0, 0, cam_types::FrameFormat::RawSensor);
+            frame.params = IspParams {
+                wb: WbParams::new(1.2, 1.0, 0.9),
+                zoom: 1.5,
+                ..IspParams::default()
+            };
+            frame.params.tone.curve_lut = vec![0.0, 0.5, 1.0];
+            frame.timestamp_ns = params.timestamp_ns;
+            Ok(frame)
+        }
+
+        fn load_model(&mut self, _path: &str) -> bool {
+            self.loaded
+                .store(true, std::sync::atomic::Ordering::Release);
+            true
+        }
+
+        fn load_model_bytes(&mut self, _bytes: &[u8]) -> bool {
+            self.loaded
+                .store(true, std::sync::atomic::Ordering::Release);
+            true
+        }
+    }
+
     #[test]
     fn test_neural_controller_fallback() {
         let mut ctrl = NeuralController::new();
@@ -364,38 +505,84 @@ mod tests {
 
     #[test]
     fn test_neural_controller_mock_model() {
-        crate::rectifier_plugin::test_support::register_mock();
-        // Test that mock model can be generated
+        // The mock model can still be generated...
         let model_bytes = crate::rectifier_model::generate_rectifier_model();
         assert!(!model_bytes.is_empty());
         assert!(model_bytes.len() > 1000);
 
-        // Create controller with mock model
-        let mut ctrl = NeuralController::with_mock_model();
+        // ...and the adapter drives the engine contract with a model loaded
+        // (the ONNX load itself is covered by the integration tests).
+        let engine = MockStatsEngine::new(true);
+        let (seen, calls) = engine.shared();
+        let mut ctrl = NeuralController::with_engine(Box::new(engine));
 
-        let frame = create_test_frame();
+        let frame = create_stats_frame();
         let params = ctrl.analyze_and_update(&frame);
 
-        // Should produce valid parameters
         assert!(params.wb.r > 0.0);
         assert!(params.wb.g > 0.0);
         assert!(params.wb.b > 0.0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(seen.lock().unwrap().is_some());
     }
 
     #[test]
     fn test_mock_model_load_from_bytes() {
-        crate::rectifier_plugin::test_support::register_mock();
+        let mut ctrl = NeuralController::with_engine(Box::new(MockStatsEngine::new(false)));
+        assert!(!ctrl.has_model());
+
         let model_bytes = crate::rectifier_model::generate_rectifier_model();
-
-        let result = NeuralController::load_from_bytes(&model_bytes);
-        assert!(result.is_ok());
-
-        let mut ctrl = result.unwrap();
+        assert!(ctrl.load_model_bytes(&model_bytes));
         assert!(ctrl.has_model());
 
         let frame = create_test_frame();
         let params = ctrl.analyze_and_update(&frame);
         assert!(params.wb.r > 0.0);
+    }
+
+    #[test]
+    fn test_neural_controller_passes_measured_metadata() {
+        let engine = MockStatsEngine::new(true);
+        let (seen, _) = engine.shared();
+        let mut ctrl = NeuralController::with_engine(Box::new(engine));
+
+        ctrl.analyze_and_update(&create_stats_frame());
+
+        let metadata = seen.lock().unwrap().clone().expect("engine saw metadata");
+        assert_eq!(metadata.wb_gains, Some([2.0, 1.0, 0.5]));
+        assert_eq!(metadata.cct, Some(3_200.0));
+        assert_eq!(metadata.histogram.len(), 256);
+    }
+
+    #[test]
+    fn test_neural_controller_falls_back_to_pixels_without_stats() {
+        let engine = MockStatsEngine::new(true);
+        let (seen, _) = engine.shared();
+        let mut ctrl = NeuralController::with_engine(Box::new(engine));
+
+        // aux is None: the common format comes from the pixel buffer.
+        ctrl.analyze_and_update(&create_test_frame());
+
+        let metadata = seen.lock().unwrap().clone().expect("engine saw metadata");
+        assert_eq!(metadata.histogram.len(), 256);
+        assert_eq!(metadata.wb_gains, None);
+        assert!((metadata.brightness.unwrap() - 128.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_neural_controller_merges_engine_fields() {
+        let mut ctrl = NeuralController::with_engine(Box::new(MockStatsEngine::new(true)));
+
+        let params = ctrl.analyze_and_update(&create_test_frame());
+
+        // Model-owned fields come from the engine...
+        assert_eq!(params.wb.r, 1.2);
+        assert_eq!(params.wb.g, 1.0);
+        assert_eq!(params.wb.b, 0.9);
+        assert_eq!(params.zoom, 1.5);
+        assert_eq!(params.tone.curve_lut, vec![0.0, 0.5, 1.0]);
+        // ...and the adapter records exactly what it returned.
+        assert_eq!(ctrl.last_params().unwrap().wb.r, params.wb.r);
     }
 
     #[test]
