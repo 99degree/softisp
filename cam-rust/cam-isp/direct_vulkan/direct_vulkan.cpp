@@ -34,6 +34,38 @@ struct NativeHandleLite {
     int data[1];
 };
 
+// Push-constant payload shared by every direct-Vulkan shader. 128 bytes is the
+// minimum maxPushConstantsSize a Vulkan device must support. The field order is
+// mirrored by the GLSL `Params` block in raw16_bgra*.comp and by DvIspParams in
+// cam-isp/src/direct_vulkan_sys.rs; change all three together.
+struct DvIspParams {
+    uint32_t in_width;
+    uint32_t in_height;
+    uint32_t out_width;
+    uint32_t out_height;
+    uint32_t flags;
+    uint32_t bayer_pattern;
+    uint32_t input_stride_bytes;
+    uint32_t reserved;
+    float sensor_max;
+    float blc[4];
+    float wb[4];
+    float ccm[9];
+    float gamma;
+    float contrast;
+    float brightness;
+    float saturation;
+    float lsc_strength;
+    float exposure;
+};
+
+static_assert(sizeof(DvIspParams) == 128, "DvIspParams must stay at 128 bytes");
+
+// `flags` bits, mirrored by DirectVulkanFlags in direct_vulkan_sys.rs.
+constexpr uint32_t DV_FLAG_ISP = 1u;      // run the fused ISP instead of the grey preview
+constexpr uint32_t DV_FLAG_AVERAGE = 2u;  // legacy preview: average each packed pair
+constexpr uint32_t DV_FLAG_INVERT = 4u;   // legacy strided preview: invert the sample
+
 extern "C" const NativeHandleLite* AHardwareBuffer_getNativeHandle(const AHardwareBuffer* buffer);
 
 namespace {
@@ -626,8 +658,8 @@ Image* get_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height) {
     return &ctx->image_cache.back().image;
 }
 
-bool submit_image(Context* ctx, const Buffer& input, const Image& output, uint32_t width,
-                  uint32_t height, uint32_t mode) {
+bool submit_image(Context* ctx, const Buffer& input, const Image& output,
+                  const DvIspParams& p) {
     VkWriteDescriptorSet writes[2]{};
     VkDescriptorBufferInfo in_info{};
     VkDescriptorImageInfo out_info{};
@@ -663,7 +695,6 @@ bool submit_image(Context* ctx, const Buffer& input, const Image& output, uint32
         vkUpdateDescriptorSets(ctx->device, write_count, writes, 0, nullptr);
     }
 
-    uint32_t params[3] = {width, height, mode};
     DV_CHECK(vkResetFences(ctx->device, 1, &ctx->fence), "vkResetFences(image)");
     DV_CHECK(vkResetCommandBuffer(ctx->command_buffer, 0), "vkResetCommandBuffer(image)");
     VkCommandBufferBeginInfo begin{};
@@ -672,12 +703,14 @@ bool submit_image(Context* ctx, const Buffer& input, const Image& output, uint32
     DV_CHECK(vkBeginCommandBuffer(ctx->command_buffer, &begin), "vkBeginCommandBuffer(image)");
     vkCmdBindPipeline(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->image_pipeline);
     vkCmdPushConstants(ctx->command_buffer, ctx->image_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                       0, sizeof(params), params);
+                       0, sizeof(p), &p);
     vkCmdBindDescriptorSets(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             ctx->image_pipeline_layout, 0, 1, &ctx->image_descriptor_set, 0,
                             nullptr);
-    uint32_t words = (width * height + 1u) / 2u;
-    vkCmdDispatch(ctx->command_buffer, (words + 255u) / 256u, 1, 1);
+    uint32_t work_items = (p.flags & DV_FLAG_ISP) != 0u
+                              ? p.out_width * p.out_height
+                              : (p.in_width * p.in_height + 1u) / 2u;
+    vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
     DV_CHECK(vkEndCommandBuffer(ctx->command_buffer), "vkEndCommandBuffer(image)");
 
     VkSubmitInfo submit_info{};
@@ -690,8 +723,8 @@ bool submit_image(Context* ctx, const Buffer& input, const Image& output, uint32
     return true;
 }
 
-bool submit_strided_image(Context* ctx, const Buffer& input, const Image& output, uint32_t width,
-                          uint32_t height, uint32_t input_stride_bytes, uint32_t mode) {
+bool submit_strided_image(Context* ctx, const Buffer& input, const Image& output,
+                          const DvIspParams& p) {
     VkWriteDescriptorSet writes[2]{};
     VkDescriptorBufferInfo in_info{};
     VkDescriptorImageInfo out_info{};
@@ -726,7 +759,6 @@ bool submit_strided_image(Context* ctx, const Buffer& input, const Image& output
         vkUpdateDescriptorSets(ctx->device, write_count, writes, 0, nullptr);
     }
 
-    uint32_t params[4] = {width, height, input_stride_bytes, mode};
     DV_CHECK(vkResetFences(ctx->device, 1, &ctx->fence), "vkResetFences(strided image)");
     DV_CHECK(vkResetCommandBuffer(ctx->command_buffer, 0), "vkResetCommandBuffer(strided image)");
     VkCommandBufferBeginInfo begin{};
@@ -737,12 +769,14 @@ bool submit_strided_image(Context* ctx, const Buffer& input, const Image& output
     vkCmdBindPipeline(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                       ctx->strided_pipeline);
     vkCmdPushConstants(ctx->command_buffer, ctx->strided_pipeline_layout,
-                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
     vkCmdBindDescriptorSets(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             ctx->strided_pipeline_layout, 0, 1, &ctx->image_descriptor_set, 0,
                             nullptr);
-    uint32_t pixels = width * height;
-    vkCmdDispatch(ctx->command_buffer, (pixels + 255u) / 256u, 1, 1);
+    uint32_t work_items = (p.flags & DV_FLAG_ISP) != 0u
+                              ? p.out_width * p.out_height
+                              : p.in_width * p.in_height;
+    vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
     DV_CHECK(vkEndCommandBuffer(ctx->command_buffer), "vkEndCommandBuffer(strided image)");
 
     VkSubmitInfo submit_info{};
@@ -756,8 +790,7 @@ bool submit_strided_image(Context* ctx, const Buffer& input, const Image& output
     return true;
 }
 
-bool submit(Context* ctx, const Buffer& input, const Buffer& output, uint32_t width,
-            uint32_t height, uint32_t mode) {
+bool submit(Context* ctx, const Buffer& input, const Buffer& output, const DvIspParams& p) {
     VkWriteDescriptorSet writes[2]{};
     uint32_t write_count = 0;
     VkDescriptorBufferInfo in_info{};
@@ -791,7 +824,6 @@ bool submit(Context* ctx, const Buffer& input, const Buffer& output, uint32_t wi
         vkUpdateDescriptorSets(ctx->device, write_count, writes, 0, nullptr);
     }
 
-    uint32_t params[3] = {width, height, mode};
     DV_CHECK(vkResetFences(ctx->device, 1, &ctx->fence), "vkResetFences");
     DV_CHECK(vkResetCommandBuffer(ctx->command_buffer, 0), "vkResetCommandBuffer");
 
@@ -802,11 +834,13 @@ bool submit(Context* ctx, const Buffer& input, const Buffer& output, uint32_t wi
 
     vkCmdBindPipeline(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipeline);
     vkCmdPushConstants(ctx->command_buffer, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                       sizeof(params), params);
+                       sizeof(p), &p);
     vkCmdBindDescriptorSets(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             ctx->pipeline_layout, 0, 1, &ctx->descriptor_set, 0, nullptr);
-    uint32_t words = (width * height + 1u) / 2u;
-    vkCmdDispatch(ctx->command_buffer, (words + 255u) / 256u, 1, 1);
+    uint32_t work_items = (p.flags & DV_FLAG_ISP) != 0u
+                              ? p.out_width * p.out_height
+                              : (p.in_width * p.in_height + 1u) / 2u;
+    vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
     DV_CHECK(vkEndCommandBuffer(ctx->command_buffer), "vkEndCommandBuffer");
 
     VkSubmitInfo submit_info{};
@@ -872,7 +906,7 @@ bool create_pipeline(Context* ctx) {
     VkPushConstantRange range{};
     range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     range.offset = 0;
-    range.size = 12;
+    range.size = sizeof(DvIspParams);
     VkPipelineLayoutCreateInfo pipeline_layout_info{};
     pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipeline_layout_info.setLayoutCount = 1;
@@ -961,7 +995,7 @@ bool create_image_pipeline(Context* ctx) {
     VkPushConstantRange range{};
     range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     range.offset = 0;
-    range.size = 12;
+    range.size = sizeof(DvIspParams);
     VkPipelineLayoutCreateInfo pipeline_layout_info{};
     pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipeline_layout_info.setLayoutCount = 1;
@@ -1005,7 +1039,7 @@ bool create_strided_image_pipeline(Context* ctx) {
     VkPushConstantRange range{};
     range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     range.offset = 0;
-    range.size = 16;
+    range.size = sizeof(DvIspParams);
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     layout_info.setLayoutCount = 1;
@@ -1127,6 +1161,37 @@ public:
 private:
     bool ok_ = false;
 };
+
+// Params for the legacy grey preview: no ISP stage, geometry equal to the
+// input, and `mode` mapped onto the shader's preview bit.
+DvIspParams preview_params(uint32_t width, uint32_t height, uint32_t mode,
+                           uint32_t stride_bytes) {
+    DvIspParams p{};
+    p.in_width = width;
+    p.in_height = height;
+    p.out_width = width;
+    p.out_height = height;
+    p.flags = mode != 0u ? DV_FLAG_AVERAGE : 0u;
+    p.bayer_pattern = 0;
+    p.input_stride_bytes = stride_bytes;
+    p.sensor_max = 1023.0f;
+    p.wb[0] = p.wb[1] = p.wb[2] = p.wb[3] = 1.0f;
+    p.ccm[0] = p.ccm[4] = p.ccm[8] = 1.0f;
+    p.gamma = 1.0f;
+    p.contrast = 1.0f;
+    p.saturation = 1.0f;
+    return p;
+}
+
+bool check_isp_params(const DvIspParams* p) {
+    if (p == nullptr) {
+        return fail("null direct Vulkan ISP parameters");
+    }
+    if (p->in_width == 0 || p->in_height == 0 || p->out_width == 0 || p->out_height == 0) {
+        return fail("zero geometry in direct Vulkan ISP parameters");
+    }
+    return true;
+}
 
 } // namespace
 
@@ -1419,7 +1484,52 @@ int dv_run_ahb(void* handle, void* input_ahb, size_t input_len, void* output_ahb
     if (output == nullptr) {
         return -1;
     }
-    if (!submit(ctx, *input, *output, width, height, mode)) {
+    DvIspParams p = preview_params(width, height, mode, width * 2u);
+    if (!submit(ctx, *input, *output, p)) {
+        return -1;
+    }
+    return 0;
+}
+
+// ISP variant of dv_run_ahb: `params` carries the fused-profile stage
+// parameters and the output geometry.
+int dv_run_ahb_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
+                   size_t output_len, const DvIspParams* params) {
+    g_last_error.clear();
+    auto* ctx = static_cast<Context*>(handle);
+    if (!ctx || !ctx->device) {
+        fail("null direct Vulkan context");
+        return -1;
+    }
+    if (!check_isp_params(params)) {
+        return -1;
+    }
+    // The camera plane may be row-padded even when it is imported as an AHB.
+    AhbLayout desc{};
+    const bool have_layout =
+        ahb_layout(input_ahb, &desc) && desc.stride >= params->in_width;
+    const uint32_t stride_bytes =
+        have_layout ? desc.stride * 2u : params->in_width * 2u;
+    VkDeviceSize need_in = (VkDeviceSize)stride_bytes * params->in_height;
+    VkDeviceSize need_out = (VkDeviceSize)params->out_width * params->out_height * 4u;
+    if (!input_ahb || !output_ahb || input_len < (size_t)need_in ||
+        output_len < (size_t)need_out) {
+        fail("AHB too small for ISP run: in=%zu need=%llu out=%zu need=%llu", input_len,
+             (unsigned long long)need_in, output_len, (unsigned long long)need_out);
+        return -1;
+    }
+    Buffer* input = get_ahb_buffer(ctx, input_ahb, need_in);
+    if (input == nullptr) {
+        return -1;
+    }
+    Buffer* output = get_ahb_buffer(ctx, output_ahb, need_out);
+    if (output == nullptr) {
+        return -1;
+    }
+    DvIspParams p = *params;
+    p.flags |= DV_FLAG_ISP;
+    p.input_stride_bytes = stride_bytes;
+    if (!submit(ctx, *input, *output, p)) {
         return -1;
     }
     return 0;
@@ -1453,7 +1563,54 @@ int dv_run_ahb_fd(void* handle, void* input_ahb, size_t input_len, void* output_
     if (output == nullptr) {
         return -1;
     }
-    if (!submit(ctx, *input, *output, width, height, mode)) {
+    DvIspParams p = preview_params(width, height, mode, width * 2u);
+    if (!submit(ctx, *input, *output, p)) {
+        return -1;
+    }
+    return 0;
+}
+
+// ISP variant of dv_run_ahb_fd.
+int dv_run_ahb_fd_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
+                      size_t output_len, const DvIspParams* params) {
+    g_last_error.clear();
+    auto* ctx = static_cast<Context*>(handle);
+    if (!ctx || !ctx->device) {
+        fail("null direct Vulkan context");
+        return -1;
+    }
+    if (!check_isp_params(params)) {
+        return -1;
+    }
+    AhbLayout desc{};
+    const bool have_layout =
+        ahb_layout(input_ahb, &desc) && desc.stride >= params->in_width;
+    const uint32_t stride_bytes =
+        have_layout ? desc.stride * 2u : params->in_width * 2u;
+    VkDeviceSize need_in = (VkDeviceSize)stride_bytes * params->in_height;
+    VkDeviceSize need_out = (VkDeviceSize)params->out_width * params->out_height * 4u;
+    if (!input_ahb || !output_ahb || input_len < (size_t)need_in ||
+        output_len < (size_t)need_out) {
+        fail("AHB too small for fd ISP run: in=%zu need=%llu out=%zu need=%llu", input_len,
+             (unsigned long long)need_in, output_len, (unsigned long long)need_out);
+        return -1;
+    }
+    if (!ctx->fd_supported) {
+        fail("dma_buf external memory unavailable");
+        return -1;
+    }
+    Buffer* input = get_fd_buffer(ctx, input_ahb, need_in);
+    if (input == nullptr) {
+        return -1;
+    }
+    Buffer* output = get_fd_buffer(ctx, output_ahb, need_out);
+    if (output == nullptr) {
+        return -1;
+    }
+    DvIspParams p = *params;
+    p.flags |= DV_FLAG_ISP;
+    p.input_stride_bytes = stride_bytes;
+    if (!submit(ctx, *input, *output, p)) {
         return -1;
     }
     return 0;
@@ -1482,7 +1639,49 @@ int dv_run_ahb_image(void* handle, void* input_ahb, size_t input_len, void* outp
     if (output == nullptr) {
         return -1;
     }
-    if (!submit_image(ctx, *input, *output, width, height, mode)) {
+    DvIspParams p = preview_params(width, height, mode, width * 2u);
+    if (!submit_image(ctx, *input, *output, p)) {
+        return -1;
+    }
+    return 0;
+}
+
+// ISP variant of dv_run_ahb_image: the output image is created at the
+// parameter block's output geometry.
+int dv_run_ahb_image_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
+                         const DvIspParams* params) {
+    g_last_error.clear();
+    auto* ctx = static_cast<Context*>(handle);
+    if (!ctx || !ctx->device) {
+        fail("null direct Vulkan context");
+        return -1;
+    }
+    if (!check_isp_params(params)) {
+        return -1;
+    }
+    AhbLayout desc{};
+    const bool have_layout =
+        ahb_layout(input_ahb, &desc) && desc.stride >= params->in_width;
+    const uint32_t stride_bytes =
+        have_layout ? desc.stride * 2u : params->in_width * 2u;
+    VkDeviceSize need_in = (VkDeviceSize)stride_bytes * params->in_height;
+    if (!input_ahb || !output_ahb || input_len < (size_t)need_in) {
+        fail("AHB too small for image ISP run: in=%zu need=%llu", input_len,
+             (unsigned long long)need_in);
+        return -1;
+    }
+    Buffer* input = get_ahb_buffer(ctx, input_ahb, need_in);
+    if (input == nullptr) {
+        return -1;
+    }
+    Image* output = get_ahb_image(ctx, output_ahb, params->out_width, params->out_height);
+    if (output == nullptr) {
+        return -1;
+    }
+    DvIspParams p = *params;
+    p.flags |= DV_FLAG_ISP;
+    p.input_stride_bytes = stride_bytes;
+    if (!submit_image(ctx, *input, *output, p)) {
         return -1;
     }
     return 0;
@@ -1606,7 +1805,66 @@ int dv_run_ahb_fd_image(void* handle, void* input_ahb, size_t input_len, void* o
     if (output == nullptr) {
         return -1;
     }
-    if (!submit_strided_image(ctx, *input, *output, width, height, desc.stride * 2u, mode)) {
+    DvIspParams p = preview_params(width, height, 0, desc.stride * 2u);
+    if (mode != 0u) {
+        p.flags = DV_FLAG_INVERT;
+    }
+    if (!submit_strided_image(ctx, *input, *output, p)) {
+        return -1;
+    }
+    return 0;
+}
+
+// ISP variant of dv_run_ahb_fd_image: the camera plane keeps its native row
+// stride, the output image is created at the parameter block's output
+// geometry, and the shader runs the fused ISP.
+int dv_run_ahb_fd_image_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
+                            const DvIspParams* params) {
+    g_last_error.clear();
+    auto* ctx = static_cast<Context*>(handle);
+    if (!ctx || !ctx->device) {
+        fail("null direct Vulkan context");
+        return -1;
+    }
+    if (!ctx->dma_buf_supported || !ctx->fd_supported || !ctx->ahb_supported) {
+        fail("dma_buf external memory or AHB output import unavailable");
+        return -1;
+    }
+    if (!input_ahb || !output_ahb || !check_isp_params(params)) {
+        return -1;
+    }
+
+    AhbLayout desc{};
+    if (!ahb_layout(input_ahb, &desc)) {
+        fail("input AHB native handle has no layout ints");
+        return -1;
+    }
+    constexpr uint32_t kRaw16Format = 0x20;
+    if (desc.format != kRaw16Format || desc.width < params->in_width ||
+        desc.height < params->in_height || desc.stride < params->in_width) {
+        fail("input AHB is not a RAW16 plane: fmt=%u %ux%u stride=%u", (unsigned)desc.format,
+             desc.width, desc.height, desc.stride);
+        return -1;
+    }
+    VkDeviceSize need_in = (VkDeviceSize)desc.stride * params->in_height * 2u;
+    if (input_len < (size_t)need_in) {
+        fail("camera AHB too small: in=%zu need=%llu", input_len,
+             (unsigned long long)need_in);
+        return -1;
+    }
+
+    Buffer* input = get_fd_buffer(ctx, input_ahb, need_in);
+    if (input == nullptr) {
+        return -1;
+    }
+    Image* output = get_ahb_image(ctx, output_ahb, params->out_width, params->out_height);
+    if (output == nullptr) {
+        return -1;
+    }
+    DvIspParams p = *params;
+    p.flags |= DV_FLAG_ISP;
+    p.input_stride_bytes = desc.stride * 2u;
+    if (!submit_strided_image(ctx, *input, *output, p)) {
         return -1;
     }
     return 0;

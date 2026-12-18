@@ -3,6 +3,11 @@
 // Opaque RAW16 words -> packed BGRA words.
 // One invocation consumes two little-endian u16 samples packed into a u32 and
 // writes two BGRA8888 pixels. The RAW word is never interpreted as float.
+//
+// With config.x bit 0 set the same bindings carry the fused ISP instead: black
+// level, lens shading, Bayer demosaic, white balance, CCM, tone/gamma and
+// saturation, box-resampled to the output geometry (one BGRA word per output
+// pixel). The legacy grey preview is unchanged when the bit is clear.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -14,10 +19,25 @@ layout(std430, set = 0, binding = 1) writeonly buffer OutBuf {
     uint words[];
 } out_buf;
 
+// 128 bytes: the minimum maxPushConstantsSize every Vulkan device supports.
+// Mirrored by DvIspParams in cam-isp/src/direct_vulkan_sys.rs.
 layout(push_constant) uniform Params {
-    uvec2 size;
-    uint mode;
+    uvec4 size;      // in width, in height, out width, out height
+    uvec4 config;    // flags, bayer pattern, input stride bytes, reserved
+    float sensor_max;
+    float blc[4];
+    float wb[4];
+    float ccm[9];
+    float gamma;
+    float contrast;
+    float brightness;
+    float saturation;
+    float lsc_strength;
+    float exposure;
 } params;
+
+const uint FLAG_ISP = 1u;
+const uint FLAG_AVERAGE = 2u;
 
 uint grey(uint value) {
     return (value * 255u + 511u) / 1023u;
@@ -28,8 +48,100 @@ uint bgra(uint value) {
     return 0xff000000u | (g << 16u) | (g << 8u) | g;
 }
 
+uint sample_at(uint x, uint y) {
+    uint stride = params.config.z != 0u ? params.config.z : params.size.x * 2u;
+    uint byte_offset = y * stride + x * 2u;
+    uint word = in_buf.words[byte_offset >> 2u];
+    return (word >> ((byte_offset & 3u) * 8u)) & 0xffffu;
+}
+
+// Radial lens-shading gain: 1 at the centre, 1 + lsc_strength at a corner.
+float lsc_gain(float nx, float ny) {
+    float dx = nx * 2.0 - 1.0;
+    float dy = ny * 2.0 - 1.0;
+    return 1.0 + params.lsc_strength * (dx * dx + dy * dy) * 0.5;
+}
+
+vec3 isp_pixel(uint ox, uint oy) {
+    float in_w = float(params.size.x);
+    float in_h = float(params.size.y);
+    float out_w = float(params.size.z);
+    float out_h = float(params.size.w);
+
+    // The Bayer cell is 2x2, so a window narrower than that cannot
+    // reconstruct all three colours; below half resolution the window is
+    // the output pixel's source footprint (demosaic + downscale together).
+    float sx = max(in_w / out_w, 2.0);
+    float sy = max(in_h / out_h, 2.0);
+    float cx = (float(ox) + 0.5) * in_w / out_w;
+    float cy = (float(oy) + 0.5) * in_h / out_h;
+    // Snap the window to the Bayer grid (even offsets) so every CFA site
+    // gets the same number of samples and no colour is biased by parity.
+    int x0 = max(int(floor(cx - sx * 0.5)) & ~1, 0);
+    int y0 = max(int(floor(cy - sy * 0.5)) & ~1, 0);
+    int x1 = min((int(ceil(cx + sx * 0.5)) + 1) & ~1, int(in_w));
+    int y1 = min((int(ceil(cy + sy * 0.5)) + 1) & ~1, int(in_h));
+
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float cnt[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            uint site = (uint(y) & 1u) * 2u + (uint(x) & 1u);
+            float v = float(sample_at(uint(x), uint(y)));
+            v = (v - params.blc[site]) * params.wb[site];
+            v *= lsc_gain((float(x) + 0.5) / in_w, (float(y) + 0.5) / in_h);
+            acc[site] += v;
+            cnt[site] += 1.0;
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        acc[i] = cnt[i] > 0.0 ? acc[i] / cnt[i] : 0.0;
+    }
+
+    // Site order is the SpaceToDepth quad: TL, TR, BL, BR.
+    uint p = params.config.y;
+    uint r_site = p == 0u ? 0u : (p == 1u ? 1u : (p == 2u ? 2u : 3u));
+    uint b_site = p == 0u ? 3u : (p == 1u ? 2u : (p == 2u ? 1u : 0u));
+    uint g0 = (p == 0u || p == 3u) ? 1u : 0u;
+    uint g1 = (p == 0u || p == 3u) ? 2u : 3u;
+
+    vec3 rgb = vec3(acc[r_site], (acc[g0] + acc[g1]) * 0.5, acc[b_site]);
+    rgb = clamp(rgb / max(params.sensor_max, 1.0), 0.0, 1.0);
+
+    vec3 corrected;
+    corrected.r = params.ccm[0] * rgb.r + params.ccm[1] * rgb.g + params.ccm[2] * rgb.b;
+    corrected.g = params.ccm[3] * rgb.r + params.ccm[4] * rgb.g + params.ccm[5] * rgb.b;
+    corrected.b = params.ccm[6] * rgb.r + params.ccm[7] * rgb.g + params.ccm[8] * rgb.b;
+    corrected = clamp(corrected, 0.0, 1.0);
+
+    corrected = clamp(corrected * params.exposure * params.contrast + params.brightness,
+                      0.0, 1.0);
+    float inv_gamma = params.gamma > 0.0 ? 1.0 / params.gamma : 1.0;
+    corrected = pow(corrected, vec3(inv_gamma));
+
+    float luma = dot(corrected, vec3(0.299, 0.587, 0.114));
+    return clamp(mix(vec3(luma), corrected, params.saturation), 0.0, 1.0);
+}
+
+uint pack_bgra(vec3 rgb) {
+    uvec3 q = uvec3(clamp(rgb, 0.0, 1.0) * 255.0 + 0.5);
+    return 0xff000000u | (q.r << 16u) | (q.g << 8u) | q.b;
+}
+
 void main() {
     uint index = gl_GlobalInvocationID.x;
+
+    if ((params.config.x & FLAG_ISP) != 0u) {
+        uint pixels = params.size.z * params.size.w;
+        if (index >= pixels) {
+            return;
+        }
+        uint x = index % params.size.z;
+        uint y = index / params.size.z;
+        out_buf.words[index] = pack_bgra(isp_pixel(x, y));
+        return;
+    }
+
     uint pixels = params.size.x * params.size.y;
     uint words_total = (pixels + 1u) / 2u;
     if (index >= words_total) {
@@ -41,7 +153,7 @@ void main() {
     uint hi = (word >> 16u) & 0xffffu;
     uint out_index = index * 2u;
 
-    if (params.mode == 0u) {
+    if ((params.config.x & FLAG_AVERAGE) == 0u) {
         out_buf.words[out_index] = bgra(lo);
         if (out_index + 1u < pixels) {
             out_buf.words[out_index + 1u] = bgra(hi);
