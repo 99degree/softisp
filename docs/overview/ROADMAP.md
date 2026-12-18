@@ -2,6 +2,20 @@
 
 > Last updated: 2026-12-18. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## TODO (2026-12-18) — stamp libraries with the build's git changeset
+
+- Export `SOFTISP_GIT_REV` (a NUL-padded `#[no_mangle]` static in `cam-types`,
+  filled by its build script from `git rev-parse --short=12 HEAD` plus a
+  `-dirty` suffix when tracked files are modified) so the core and every
+  `libcam_*.so` report the rev they were built from. Log it at startup and
+  per loaded engine in `engine_loader`, and have `shim-debug.sh verify`
+  compare logged revs with the local checkout. Motivation: a grabbed
+  `softisp-app.log` then names the exact rev of each deployed library (the
+  white-frame regression turned out to be a stale `libsoftisp.so` deploy).
+  Use `cargo:rerun-if-env-changed=SOFTISP_GIT_REV` (exported by
+  `build-test-libs.sh`) so a changed rev forces a relink instead of serving a
+  stale stamp from the shared target dir.
+
 ## Status (2026-12-18) — frame metadata unification (rectifier phase 1)
 
 - On branch `agent-rectifier-unify` (landing pending): `cam-types::FrameMetadata`
