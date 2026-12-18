@@ -6,6 +6,7 @@ description = "ANativeWindow application owner for softisp on Android"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+cam-engine-common = { path = "../cam-rust/cam-engine-common" }
 cam-ipa = { path = "../cam-rust/cam-ipa" }
 cam-isp = { path = "../cam-rust/cam-isp", features = ["rectifier"] }
 cam-types = { path = "../cam-rust/cam-types" }

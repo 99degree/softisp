@@ -36,8 +36,8 @@ pub mod wgpu_present;
 pub(crate) mod app;
 pub(crate) mod debug_capture;
 mod engine_loader;
-mod frame_stats;
-mod geometry;
+pub(crate) use cam_engine_common::frame_stats;
+pub(crate) use cam_engine_common::geometry;
 mod present;
 mod runtime_config;
 

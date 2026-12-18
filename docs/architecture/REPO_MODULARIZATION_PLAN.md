@@ -422,8 +422,8 @@ anw/src/
   activity.rs         // android_main, lifecycle, storage_note (re-export as `app`)
   preview.rs          // Preview, render_once, repaint_last, ensure_camera
   present.rs          // PresentSource, Presenter trait, present_frame, repaint_allowed
-  frame_stats.rs      // FrameStats, frame_stats, planar_rgb_stats, raw_stats
-  geometry.rs         // post_ccm_downscale, rotate_mode_from_sensor_orientation, gcd
+  frame_stats.rs      // re-export of cam-engine-common::frame_stats
+  geometry.rs         // re-export of cam-engine-common::geometry
   engine_select.rs    // ENGINE_NAME consts, engine_needs_ahb_output, ...
   camera/
     mod.rs            // CameraSession lifecycle + accessors
@@ -453,6 +453,8 @@ anw/src/
    functions verbatim. `app.rs` keeps `pub use` so `pipeline_runner.rs`'s
    `crate::app::{raw_stats, ...}` imports still work. Gate with
    `cargo clippy -p softisp-anw --all-features --no-deps -- -D warnings`.
+   (`frame_stats` and `geometry` have since moved to `cam-engine-common`;
+   `anw` re-exports them under the same names.)
 2. Move `Preview` into `preview.rs`, then extract `present_frame` behind the
    `Presenter` trait (one impl per current branch).
 3. Split `camera.rs` into `camera/` by moving `metadata`/`callbacks`/`frame`
@@ -614,7 +616,8 @@ These are load-bearing contracts (AGENTS §4, §6, §8):
 3. **Collapse the 7 `*_REPORTED` statics** in `mnnengine.rs` into a
    `ProbeOnce` type.
 4. **Move the pure helpers out of `anw/app.rs`** into `frame_stats.rs`,
-   `geometry.rs`, `present.rs` (no ownership, no cfg).
+   `geometry.rs`, `present.rs` (no ownership, no cfg). `frame_stats` and
+   `geometry` now live in `cam-engine-common` and are re-exported.
 5. **Split `mnnengine.rs` leaf types** into `layout.rs` / `output.rs` (no
    logic changes).
 6. **Replace `ROTATE_*` i32 constants** with a `RotateMode` newtype while
@@ -670,6 +673,7 @@ AGENTS §3.
 | 2026-12-12 | Plan created from a measured survey of the largest units; intra-unit scope defined against the existing crate-level plans. |
 | 2026-12-14 | §2.5 started: `anw` helpers split into `frame_stats`/`geometry`/`present`, `camera/` gained `frame`, `metadata`, `callbacks`, and `app/` gained `preview`. `softisp-anw` now builds locally by reusing a prebuilt MNN wrapper (`MNN_PREBUILT_WRAPPER=...`, check-only). |
 | 2026-12-14 | §2.1 (`mnnengine/`), §2.2 (`profile/` + `chain/`), §2.3 (`pipeline/types/`), §2.4 step 2 (`control/` with old paths aliased) and §2.6 (`cam-burn/pipeline/`) landed as move-only commits. Remaining: the §2.1 `ParamWriter` family peel (step 5), §2.4 sub-state composition (steps 3–5), and §2.5. §2.5 is blocked locally: `cam-isp`'s build script compiles `mnn_wrapper.cpp`, and the Termux `$HOME/MNN` source checkout is gone, so `softisp-anw`/`cam-ipa` cannot be built here. |
+| 2026-12-18 | The zero-dependency `frame_stats` and `geometry` helpers moved from `anw` to `cam-engine-common` (public modules); `anw` re-exports them so its call sites are unchanged. |
 
 When MNN is absent, `mnn`-gated Rust can still be type-checked without the C++ tree (no linking):
 

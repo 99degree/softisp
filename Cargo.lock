@@ -6873,6 +6873,7 @@ dependencies = [
  "android-activity",
  "android_logger",
  "ash",
+ "cam-engine-common",
  "cam-ipa",
  "cam-isp",
  "cam-types",
