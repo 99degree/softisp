@@ -1,9 +1,11 @@
 # Rectifier engine unification
 
 Date: 2026-12-18. Status: phase 0 (design) and phase 1 (stats feedback +
-common `FrameMetadata`) landed on master; phases 2-5 pending. Phase 1 record:
-[`FRAME_METADATA_UNIFICATION.md`](FRAME_METADATA_UNIFICATION.md). Builds on
-`docs/architecture/RECTIFIER_PLUGIN_DESIGN.md` /
+common `FrameMetadata`) landed on master; phase 2 is implemented on
+`agent-rectifier-engine-unify` and awaits central verification; phases 3-5
+pending. Phase 1 record:
+[`FRAME_METADATA_UNIFICATION.md`](FRAME_METADATA_UNIFICATION.md); phase 2
+record: §10 below. Builds on `docs/architecture/RECTIFIER_PLUGIN_DESIGN.md` /
 `RECTIFIER_PLUGIN_LOADING.md`.
 
 Goal, in the user's words: "only one api like burn/tract engine", "neural
@@ -232,13 +234,17 @@ Each phase builds, passes the existing tests, and is committed separately.
   `cargo test -p cam-isp --lib --features rectifier` (970 passed), plus the
   cam-types / cam-engine-common / cam-burn suites. Design intent, constraints,
   findings and deferred follow-ups: [`FRAME_METADATA_UNIFICATION.md`](FRAME_METADATA_UNIFICATION.md).
-- **Phase 2 - `RectifierEngine` registered under the engine ABI**:
-  `cam-rectifier` implements `IspEngine`, registers `"rectifier"` (priority
-  100) and `"rectifier_unloaded"` (90) through `softisp_rectifier_register`
-  now typed `RegisterEngines`. Keep the old `RectifierInference` path alive in
-  the same `.so` until phase 3 lands. Verify with a cam-isp integration test
-  that `select_engine_by_name("rectifier")` returns an engine whose `process`
-  fills `IspFrame::params`, and `cargo test -p cam-rectifier --lib`.
+- **Phase 2 - `RectifierEngine` registered under the engine ABI (IMPLEMENTED on
+  `agent-rectifier-engine-unify`, 2026-12-18; verification is the main agent's
+  step)**: `cam-rectifier` implements `IspEngine` (`cam-rectifier/src/engine.rs`),
+  registers `"rectifier"` (priority 100) and `"rectifier_unloaded"` (90)
+  through `softisp_rectifier_register` now typed `RegisterEngines`. The old
+  `RectifierInference` path stays alive in the same `.so` through a second
+  entry point, `softisp_rectifier_register_legacy`, until phase 3 lands. The
+  cam-isp integration test `test_rectifier_engine_fills_params` covers
+  `select_engine_by_name("rectifier")` → `process` filling `IspFrame::params`,
+  plus the capability filter excluding it from image-engine selection. Details
+  and assumptions: §10.
 - **Phase 3 - `NeuralController` becomes an adapter over the registry**:
   `Controller::neural()` resolves `select_engine_by_name("rectifier")`;
   `NeuralController` keeps only the metadata conversion and smoothing calls
@@ -307,3 +313,56 @@ Each phase builds, passes the existing tests, and is committed separately.
    must keep the default-model entry first.
 7. **One-frame latency?** Accept it: stats of frame N drive coefficients of
    frame N+1, which is the standard 3A loop; the plugin's EMA smooths the step.
+
+## 10. Phase 2 record (2026-12-18)
+
+Branch `agent-rectifier-engine-unify`, based on `origin/master` `dc0fbb37`.
+Everything below is implemented; compilation and test runs are the main
+agent's step (a subagent does not run cargo build/check/test/clippy).
+
+### 10.1 What landed
+
+| Piece | Where |
+|---|---|
+| `EngineCapabilities { processes_frames, extracts_stats, applies_coefficients }`, `image()`, `satisfies()`; `IspEngine::{capabilities, load_model, load_model_bytes}` defaults | `cam-isp/src/engine.rs` |
+| `engine_names_with(caps)` / `select_engine_with(caps)`; `select_engine()` = image-capability selection | `cam-isp/src/engine.rs` |
+| `ENGINE_ABI_REVISION` 1 → 2 (the `IspEngine` vtable changed) | `cam-types/src/dynamic.rs` |
+| `IspFrame::metadata_from_pixels` (the phase-1 input stage without a frame) | `cam-isp/src/pipeline/types/frame.rs` |
+| `NeuralController::smooth_params` made `pub` (one EMA for both engines) | `cam-isp/src/control/neural.rs` |
+| `RectifierEngine` (`IspEngine`), `RectifierState { inference, last }`, capability set, `process` → `IspFrame::params` | `cam-rectifier/src/engine.rs` |
+| Engine entry point `softisp_rectifier_register(EngineHost)` registering `"rectifier"` (100) / `"rectifier_unloaded"` (90) | `cam-rectifier/src/lib.rs` |
+| Legacy entry point `softisp_rectifier_register_legacy(RectifierHost)` (unchanged factories) | `cam-rectifier/src/lib.rs` |
+| Rectifier row in `ENGINE_LIBRARIES`; legacy row kept; `candidate_names` filters on `processes_frames` | `anw/src/engine_loader.rs` |
+| Integration test `test_rectifier_engine_fills_params`; test host table in `tests/common/mod.rs` | `cam-isp/tests/` |
+
+### 10.2 Two entry points, one library
+
+`softisp_rectifier_register` is now the engine-ABI entry point (the loader
+calls it through `ENGINE_LIBRARIES`); `softisp_rectifier_register_legacy`
+serves the still-live `RectifierInference` registry until phase 3 replaces the
+neural controller with the registry adapter. Both are exported from the same
+`.so`, and `anw` loads the library twice (dlopen is refcounted) so both
+registries are filled.
+
+### 10.3 `process` input
+
+`ProcessParams` carries pixels, not the analysis frame, so
+`RectifierEngine::process` derives the common metadata from the pixel buffer
+with `IspFrame::metadata_from_pixels` (the phase-1 fallback) rather than from
+`IspFrame::aux`. The output is coefficients-only: an `IspFrame` with
+`params` filled, `aux: None` and no pixels. Feeding measured stats into
+`process` is the phase-5 item.
+
+### 10.4 Assumptions handed to the central verification
+
+- `OptimizedInference` is `Send`, so `Mutex<RectifierState>` is `Sync` and
+  `RectifierEngine` satisfies `IspEngine: Send + Sync`.
+- Cargo permits the dev-dependency cycle `cam-isp (dev) → cam-rectifier →
+  cam-isp` (validated by `cargo metadata --offline`; `Cargo.lock` gains only
+  the `cam-isp` edge under `cam-rectifier`).
+- The embedded default model runs on the flat 128-luma metadata
+  (`cam-rectifier`'s `default_model_engine_predicts_params_from_pixels` and
+  `cam-isp`'s integration test assert `process` returns `Ok`).
+- `engine_names_with` instantiates each factory to ask for its capabilities
+  (the ABI carries no capability metadata); this happens at pipeline setup,
+  not per frame.

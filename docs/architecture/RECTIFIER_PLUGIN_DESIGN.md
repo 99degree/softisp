@@ -229,7 +229,11 @@ The plugin joins the staged set exactly like an engine:
 - `android-shim-app`: `libcam_rectifier.so` in `RUNTIME_DEPENDENCIES` and
   `OPTIONAL_DEPENDENCIES` (the shim stages and preloads it from Download).
 - `anw/src/engine_loader.rs`: `("libcam_rectifier.so", "softisp_rectifier_register")`
-  loaded after the engines, using a `RectifierHost` table.
+  in the engine list (an `EngineHost` table, phase 2 of the engine
+  unification) plus `softisp_rectifier_register_legacy` loaded after the
+  engines with the old `RectifierHost` table until the neural controller moves
+  onto the engine registry
+  ([`RECTIFIER_ENGINE_UNIFICATION.md`](RECTIFIER_ENGINE_UNIFICATION.md)).
 
 Init order: `activity.rs` runs `cam_isp::init()` then
 `engine_loader::register()` before the preview pipeline (and thus any

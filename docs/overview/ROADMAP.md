@@ -49,6 +49,30 @@
   cam-burn 56. Design/constraints/findings:
   [`docs/architecture/FRAME_METADATA_UNIFICATION.md`](../architecture/FRAME_METADATA_UNIFICATION.md).
 
+## Status (2026-12-18) — rectifier as an IspEngine plugin (rectifier phase 2)
+
+- On branch `agent-rectifier-engine-unify` (based on `dc0fbb37`; central
+  verification pending): `cam-rectifier` implements `IspEngine`
+  (`RectifierEngine`) and `softisp_rectifier_register` is now the engine-ABI
+  entry point registering `"rectifier"` (priority 100) and
+  `"rectifier_unloaded"` (90). The legacy `RectifierInference` factories stay
+  in the same `.so` behind `softisp_rectifier_register_legacy` until phase 3.
+- `cam-isp::engine` gains `EngineCapabilities` (`processes_frames`,
+  `extracts_stats`, `applies_coefficients`), `IspEngine::{capabilities,
+  load_model, load_model_bytes}` defaults, and `engine_names_with` /
+  `select_engine_with`; `select_engine()` and `anw`'s `candidate_names` only
+  consider image engines, so the rectifier's priority-100 registration cannot
+  win the image path. `ENGINE_ABI_REVISION` is 2 (every engine `.so` rebuilds).
+- `RectifierEngine::process` derives metadata from the incoming pixels
+  (`IspFrame::metadata_from_pixels`) and returns an `IspFrame` whose `params`
+  carry the predicted WB/CCM/tone/zoom (aux `None`, no pixels). Feeding
+  measured stats instead is phase 5.
+- Verification (main agent): `cargo test -p cam-rectifier --lib`,
+  `cargo test -p cam-isp --lib --features rectifier`, the cam-isp rectifier
+  integration tests, `cargo test -p cam-types --lib`, and `cargo clippy` for
+  cam-isp/cam-rectifier. Design:
+  [`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md`](../architecture/RECTIFIER_ENGINE_UNIFICATION.md) §10.
+
 ## Status (2026-12-18) — rectifier as a runtime plugin
 
 - Designed and implemented on branch `agent-rectifier-plugin` (based on
