@@ -219,6 +219,22 @@ mod tests {
     }
 
     #[test]
+    fn metadata_noise_slot_pins_the_estimator() {
+        // Two RAW16 spikes (words 0 and 512 -> bins 0 and 255): the
+        // adjacent-diff estimator sums to 2 * total (raw value 1.0), so
+        // it clamps to the top of the [0, 0.3] training range and
+        // meta[10] = 0.3 / 0.3 = 1.0.
+        let raw = [0x00, 0x00, 0x00, 0x02];
+        let params = ProcessParams::new(2, 1, &raw);
+        let features = RectifierFeatures::from_frame(&params, &IspController::new());
+        assert!(
+            (features.metadata[10] - 1.0).abs() < 1e-6,
+            "meta[10]={}",
+            features.metadata[10]
+        );
+    }
+
+    #[test]
     fn raw_buffer_histogram_is_luminance_counts() {
         // Two RAW16 words: 0 and 512 -> max 512 -> bins 0 and 255.
         let raw = [0x00, 0x00, 0x00, 0x02];

@@ -347,6 +347,31 @@ mod tests {
     }
 
     #[test]
+    fn derive_noise_pins_the_adjacent_bin_estimator() {
+        // Two isolated interior spikes (masses 3 and 1): every transition
+        // contributes one spike's worth of mass, so sum|diff| = 2 * total
+        // and the raw estimator is exactly 1.0 -> clamped to the top of
+        // the [0, 0.3] training range.
+        let mut histogram = vec![0.0; HISTOGRAM_BINS];
+        histogram[64] = 3.0;
+        histogram[192] = 1.0;
+        let mut meta = FrameMetadata::from_histogram(histogram);
+        meta.derive_missing();
+        assert_eq!(meta.noise_level.unwrap(), 0.3);
+
+        // A plateau spread over 10 interior bins keeps the estimator
+        // unclamped: sum|diff| = 2 bins' worth of mass (the rise and the
+        // fall) over a 10-bin total -> 2/10/2 = 0.1.
+        let mut histogram = vec![0.0; HISTOGRAM_BINS];
+        for bin in 100..110 {
+            histogram[bin] = 1.0;
+        }
+        let mut meta = FrameMetadata::from_histogram(histogram);
+        meta.derive_missing();
+        assert!((meta.noise_level.unwrap() - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
     fn derive_tolerates_corrupt_bins() {
         let mut histogram = vec![0.0; HISTOGRAM_BINS];
         histogram[0] = f32::NAN;
