@@ -8,7 +8,6 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 cam-ipa = { path = "../cam-rust/cam-ipa" }
 cam-isp = { path = "../cam-rust/cam-isp", features = ["rectifier"] }
-cam-burn = { path = "../cam-rust/cam-burn", optional = true }
 cam-types = { path = "../cam-rust/cam-types" }
 libc = { workspace = true }
 ndk-sys = { workspace = true, features = ["nativewindow"] }
@@ -48,24 +47,25 @@ direct_vulkan = ["cam-isp/direct_vulkan"]
 
 # Burn inference engine. The generated models and BurnPack weights are
 # committed in cam-burn, so this adds no ONNX importer or network dependency.
+# The Burn engine itself is built as `libcam_burn.so` and loaded at runtime,
+# so the core links nothing from it.
 burn = []
-
-# Link the Burn engine into the core (the default).
-burn-static = ["burn", "dep:cam-burn"]
 
 # Burn Vulkan backend (cubecl/wgpu over the device's libvulkan). Kept separate
 # from `burn-wgpu` because it needs the native Vulkan storage-buffer
 # extensions; used by the on-device backend benchmark
 # (`tests/bench_engine_backends.rs`).
-burn-vulkan = ["burn", "cam-burn?/vulkan"]
+#
+# The backend is compiled into `libcam_burn.so` (build-test-libs.sh), not into
+# the core: these features only gate the core's backend-agnostic helper code.
+burn-vulkan = ["burn"]
 
 # Burn wgpu/WGSL backend. Unlike `burn-vulkan` it does not need the native
 # Vulkan storage-buffer extensions, so it works on the Adreno 618.
-burn-wgpu = ["burn", "cam-burn?/wgpu", "cam-burn?/burn-runtime-graph"]
+burn-wgpu = ["burn"]
 
-# Load the Burn engine from libcam_burn.so instead of linking it (see
-# src/engine_loader.rs). Combine with --no-default-features so cam-burn is
-# not linked as well.
+# Load the Burn engine from libcam_burn.so (see src/engine_loader.rs).
+# This is the default: the core links no Burn code.
 burn-dynamic = ["burn-wgpu"]
 
 

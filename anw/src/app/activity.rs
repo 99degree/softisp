@@ -33,8 +33,6 @@ pub(super) fn android_main(app: AndroidApp) {
     // matches nothing, and the first frame dies with "no ISP engine matching
     // ...". It is idempotent, so a recreated activity may call it again.
     cam_isp::init();
-    #[cfg(all(feature = "burn", not(feature = "burn-dynamic")))]
-    cam_burn::register_factories();
     // Every engine library the shim staged registers here (Burn, tract, MNN
     // when present); the runtime then picks one by name.
     crate::engine_loader::register();

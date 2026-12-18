@@ -6872,7 +6872,6 @@ dependencies = [
  "android-activity",
  "android_logger",
  "ash",
- "cam-burn",
  "cam-ipa",
  "cam-isp",
  "cam-types",

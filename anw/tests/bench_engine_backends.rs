@@ -1,6 +1,6 @@
-//! On-device A/B benchmark of the ISP engine backends on one synthetic
-//! RAW16 stream: `burn_cpu`, `burn_vulkan` (with the `burn-vulkan` feature)
-//! and `mnn_vulkan`.
+//! On-device benchmark of the ISP engine backends on one synthetic RAW16
+//! stream: `mnn_vulkan` here; the Burn engine is a separate plugin
+//! (`libcam_burn.so`) and is benchmarked in `cam-burn`'s own tests.
 //!
 //! Deliberately `#[ignore]`d: it needs a Vulkan device and the bundled MNN
 //! runtime libraries, so it is not part of the hermetic default suite.
@@ -8,13 +8,11 @@
 //! Run on the device from the workspace root:
 //!
 //! ```text
-//! cargo test -p softisp-anw --features "burn burn-vulkan" \
+//! cargo test -p softisp-anw --features "mnn" \
 //!   --test bench_engine_backends -- --ignored --nocapture
 //! ```
 
-// With `burn-dynamic` there is no cam-burn to link, so the Burn benchmark
-// blocks below compile out and leave their helpers unused.
-#![cfg_attr(not(feature = "burn-static"), allow(dead_code, unused_mut))]
+#![allow(dead_code, unused_mut)]
 
 use std::time::Instant;
 
@@ -224,11 +222,6 @@ fn bench_backends() {
         .parse_default_env()
         .try_init();
     cam_isp::init();
-    #[cfg(feature = "burn-static")]
-    {
-        println!("[bench] cam_burn::register_factories...");
-        cam_burn::register_factories();
-    }
 
     println!("[bench] synthesizing {WIDTH}x{HEIGHT} RAW16 frame...");
     let raw = synth_raw16();
@@ -240,28 +233,6 @@ fn bench_backends() {
     params.output_format = cam_isp::engine::OutputFormat::PackedRgb;
     println!("[bench] frame ready, starting backends");
     let mut rows: Vec<Row> = Vec::new();
-
-    #[cfg(feature = "burn-static")]
-    {
-        let mut engine: Box<dyn IspEngine> =
-            Box::new(cam_burn::BurnEngine::new(cam_burn::BurnBackend::Cpu));
-        rows.push(bench("burn_cpu", &mut engine, &params, |e| {
-            let (head, tail) = chain(true);
-            e.build(head, tail, None, OPCODE_VERSION)
-                .expect("burn_cpu build");
-        }));
-
-        #[cfg(feature = "burn-vulkan")]
-        {
-            let mut engine: Box<dyn IspEngine> =
-                Box::new(cam_burn::BurnEngine::new(cam_burn::BurnBackend::Vulkan));
-            rows.push(bench("burn_vulkan", &mut engine, &params, |e| {
-                let (head, tail) = chain(true);
-                e.build(head, tail, None, OPCODE_VERSION)
-                    .expect("burn_vulkan build");
-            }));
-        }
-    }
 
     #[cfg(feature = "mnn")]
     {
