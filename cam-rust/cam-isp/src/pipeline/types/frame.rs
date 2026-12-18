@@ -340,11 +340,10 @@ impl IspFrame {
 
 /// Parse a 256-bin luminance histogram from raw pixel bytes, as counts.
 ///
-/// The sampling matches what `NeuralController::extract_metadata` did
-/// inline before the metadata format unification: RAW16 little-endian high
-/// byte for `RawSensor`, one byte per stride step otherwise. An empty
-/// buffer yields all-zero counts — "not measured", which normalization
-/// leaves untouched.
+/// The sampling matches what the neural controller did inline before the
+/// metadata format unification: RAW16 little-endian high byte for
+/// `RawSensor`, one byte per stride step otherwise. An empty buffer yields
+/// all-zero counts — "not measured", which normalization leaves untouched.
 fn luma_histogram_from_pixels(data: &[u8], format: FrameFormat) -> Vec<f32> {
     let mut counts = vec![0u32; cam_types::frame_metadata::HISTOGRAM_BINS];
     if data.is_empty() {
