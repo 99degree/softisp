@@ -69,6 +69,26 @@ impl CaptureSize {
 /// still bounding the backlog to ~60 MB of RAW16 buffers.
 const MAX_IMAGES: i32 = 6;
 
+/// Acquire the newest queued image without blocking.
+///
+/// `AImageReader_acquireLatestImage` waits on the HAL's acquire fence when the
+/// queue is empty, so a producer that never fills it blocks the capture worker
+/// forever (no polls, no diagnostics). The async variant entered the NDK in API
+/// 33 and returns `NO_BUFFER_AVAILABLE` immediately instead; the worker already
+/// polls, so the behavior is otherwise identical.
+fn acquire_latest(
+    reader: *mut sys::AImageReader,
+    image: &mut *mut sys::AImage,
+) -> sys::media_status_t {
+    #[cfg(target_os = "android")]
+    if crate::ahb_output::device_api_level() >= 33 {
+        // The third argument is the acquire fence; a null fence means the
+        // image is already usable by the caller.
+        return unsafe { sys::AImageReader_acquireLatestImageAsync(reader, image, null_mut()) };
+    }
+    unsafe { sys::AImageReader_acquireLatestImage(reader, image) }
+}
+
 /// Start of the current run of empty `acquireLatestImage` calls and the last
 /// stall length already logged, so a stuck producer is reported periodically
 /// instead of every loop tick.
@@ -599,7 +619,7 @@ impl CameraSession {
         // a stalled consumer resumes on the current scene rather than working
         // through a backlog of stale ones.
         let acquire_t0 = Instant::now();
-        let status = unsafe { sys::AImageReader_acquireLatestImage(self.reader, &mut image) };
+        let status = acquire_latest(self.reader, &mut image);
         // The reader locks the buffer for CPU read while acquiring it, so this
         // call waits on the HAL's acquire fence. Anything above the frame
         // budget means the capture path — not the ISP — is what is stuck.

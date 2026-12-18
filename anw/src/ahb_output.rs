@@ -42,7 +42,7 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "android")]
-fn device_api_level() -> i32 {
+pub(crate) fn device_api_level() -> i32 {
     let mut value = [0u8; 8];
     let len = unsafe {
         __system_property_get(
