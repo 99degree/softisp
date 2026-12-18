@@ -2,6 +2,24 @@
 
 > Last updated: 2026-12-18. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## TODO (2026-12-18) — frame-metadata review follow-ups
+
+- From the independent review of the phase-1 unification
+  (`.agent/briefs/frame-metadata-review.md`; no behavioral regressions, two
+  latent gaps):
+  (a) sanitize `aux.cct` / `aux.wb_gains` in `IspFrame::metadata()` (or in the
+  rectifier projection) so a corrupt readback cannot inject NaN/Inf into the
+  model input;
+  (b) make `expand_histogram_to_256`'s 256-bin passthrough honor its
+  documented clamping contract;
+  (c) document the main-vs-tiled `last_aux` write policy (main stores
+  post-processed aux every frame, tiled stores per-tile aux only when
+  present);
+  (d) add the missing tests: aux NaN/Inf through the projection, old-vs-new
+  `extract_metadata` equivalence, noise-level pinning, hybrid aux
+  (measured histogram + missing cct), `last_aux` behavior, 256-bin
+  passthrough.
+
 ## TODO (2026-12-18) — stamp libraries with the build's git changeset
 
 - Export `SOFTISP_GIT_REV` (a NUL-padded `#[no_mangle]` static in `cam-types`,
