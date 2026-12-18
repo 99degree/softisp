@@ -1,6 +1,32 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-12-18. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+> Last updated: 2026-12-19. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+
+## Status (2026-12-19) — cam-burn / cam-isp decoupling design
+
+- Read-only audit of the pending "full decouple" TODO. Complete coupling
+  inventory (~30 distinct cam-isp items across 12 modules, 13 import sites in
+  cam-burn) grouped by purpose: engine contract, errors, frame/params types,
+  3A controller, isp_params, block graph/compose, profile chain builders,
+  tensor names, runtime-config flags, ONNX proto, concrete blocks,
+  build.rs/examples, tests. Design brief with the contract-vs-implementation
+  split and a compile-safe 5-phase migration plan:
+  [`docs/architecture/BURN_CAM_ISP_DECOUPLING.md`](../architecture/BURN_CAM_ISP_DECOUPLING.md).
+- Recommendation: no new crate. Phase 0 = zero-risk `bayer_planes` re-point
+  (cam-isp already re-exports `cam_engine_common::bayer` verbatim); Phase 1 =
+  `cam_isp::contracts` re-export seam + cam-burn re-points; Phase 2–3 = move
+  leaf contract items (tensor_names, runtime_config::Flag, isp_params,
+  IspError/IspResult, then IspFrame/aux/timings/ExternalBuffer) down into
+  cam-types with re-export-up shims; Phase 4 = fence the compose surface
+  (`IspBlock`/`GraphComposer`/`Proto`) behind the boundary and defer removal
+  to M17 (typed ONNX node IR) or a discussed new crate.
+- Explicit non-moves: `IspEngine`/`GpuEngine` traits + registry (all six
+  engine crates + cam-core + anw depend on `cam_isp::engine`; the C ABI in
+  `cam_types::dynamic` is already the plugin stability boundary), the 3A
+  controller/`control/` modules, `PipelineProfile::build_blocks` and concrete
+  blocks, `ExternalBuffer` SAFETY wrappers, `onnx_compat`.
+- No code changes in this batch (design only); phases land as separate
+  changesets with the §3 gate.
 
 ## Status (2026-12-18) — MNN torn image: compositor release-fence contract fix
 
