@@ -22,6 +22,7 @@ use cam_isp::isp_params::IspParams;
 use cam_isp::neural_controller::NeuralController;
 use cam_isp::pipeline::{IspBlock, IspFrame};
 use cam_types::dynamic::{engine_box, EngineBox};
+use cam_types::frame_metadata::FrameMetadata;
 use cam_types::rectifier::RectifierMetadata;
 use isp_rectifier::{ISPOptimizedParams, OptimizedInference};
 
@@ -99,6 +100,33 @@ impl RectifierEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// Run the model on already-canonical metadata and return the smoothed
+    /// coefficients on a pixels-less frame.
+    ///
+    /// Both `process` entry points funnel here, so the model, the EMA and the
+    /// output mapping have one implementation regardless of where the metadata
+    /// came from.
+    fn predict(&self, timestamp_ns: u64, metadata: &FrameMetadata) -> IspResult<IspFrame> {
+        let model_metadata = frame_metadata(&RectifierMetadata::from(metadata));
+
+        let mut state = self.lock_state();
+        let inference = state
+            .inference
+            .as_mut()
+            .ok_or_else(|| IspError::Config("rectifier: no model loaded".into()))?;
+        let optimized = inference
+            .optimize(&model_metadata)
+            .map_err(|error| IspError::Config(format!("rectifier inference: {error}")))?;
+        let isp_params = state.smooth(&optimized);
+        drop(state);
+
+        // Coefficients only: no pixels and no aux output.
+        let mut frame = IspFrame::new_external(0, 0, cam_types::FrameFormat::RawSensor);
+        frame.params = isp_params;
+        frame.timestamp_ns = timestamp_ns;
+        Ok(frame)
+    }
 }
 
 impl Default for RectifierEngine {
@@ -161,31 +189,25 @@ impl IspEngine for RectifierEngine {
     fn process(&self, params: &ProcessParams) -> IspResult<IspFrame> {
         // Statistics reach the controller on `IspFrame::aux`, but an engine's
         // `process` only sees `ProcessParams`; derive the common metadata from
-        // the incoming pixels (the phase-1 input stage's fallback) until a
-        // stats carrier exists here.
+        // the incoming pixels (the phase-1 input stage's fallback) when the
+        // caller has no metadata to hand in.
         let metadata = IspFrame::metadata_from_pixels(
             params.buf,
             cam_types::FrameFormat::RawSensor,
             params.timestamp_ns,
         );
-        let model_metadata = frame_metadata(&RectifierMetadata::from(&metadata));
+        self.predict(params.timestamp_ns, &metadata)
+    }
 
-        let mut state = self.lock_state();
-        let inference = state
-            .inference
-            .as_mut()
-            .ok_or_else(|| IspError::Config("rectifier: no model loaded".into()))?;
-        let optimized = inference
-            .optimize(&model_metadata)
-            .map_err(|error| IspError::Config(format!("rectifier inference: {error}")))?;
-        let isp_params = state.smooth(&optimized);
-        drop(state);
-
-        // Coefficients only: no pixels and no aux output.
-        let mut frame = IspFrame::new_external(0, 0, cam_types::FrameFormat::RawSensor);
-        frame.params = isp_params;
-        frame.timestamp_ns = params.timestamp_ns;
-        Ok(frame)
+    fn process_with_metadata(
+        &self,
+        params: &ProcessParams,
+        metadata: &FrameMetadata,
+    ) -> IspResult<IspFrame> {
+        // The caller already converted the analysis frame with
+        // `IspFrame::metadata()`: use those measured statistics instead of
+        // re-parsing pixels.
+        self.predict(params.timestamp_ns, metadata)
     }
 
     fn load_model(&mut self, path: &str) -> bool {
@@ -320,5 +342,42 @@ mod tests {
         assert!(frame.params.wb.g > 0.0);
         assert!(frame.params.wb.b > 0.0);
         assert_eq!(frame.timestamp_ns, params.timestamp_ns);
+    }
+
+    #[test]
+    fn process_with_metadata_uses_supplied_metadata_without_pixels() {
+        let engine = RectifierEngine::with_default_model();
+        assert!(engine.is_loaded());
+
+        // Empty pixel buffer: `process` could only derive a default
+        // metadata, so a successful run proves the argument was used.
+        let data: Vec<u8> = Vec::new();
+        let params = ProcessParams::new(1, 1, &data);
+        let mut metadata = FrameMetadata::from_histogram(vec![0.0; 256]);
+        metadata.histogram[200] = 1.0;
+        metadata.wb_gains = Some([2.0, 1.0, 0.5]);
+        metadata.cct = Some(3_200.0);
+        metadata.derive_missing();
+
+        let frame = engine
+            .process_with_metadata(&params, &metadata)
+            .expect("the embedded default model should run on supplied metadata");
+
+        assert!(frame.data.is_empty(), "the rectifier emits no pixels");
+        assert!(frame.aux.is_none(), "the rectifier emits no stats");
+        assert!(frame.params.wb.r > 0.0);
+        assert!(frame.params.wb.g > 0.0);
+        assert!(frame.params.wb.b > 0.0);
+        assert_eq!(frame.timestamp_ns, params.timestamp_ns);
+    }
+
+    #[test]
+    fn process_with_metadata_without_a_model_is_a_configuration_error() {
+        let engine = RectifierEngine::new();
+        let data = vec![0u8; 16 * 8 * 2];
+        let params = ProcessParams::new(16, 8, &data);
+        let metadata = FrameMetadata::default();
+        let result = engine.process_with_metadata(&params, &metadata);
+        assert!(matches!(result, Err(IspError::Config(_))));
     }
 }
