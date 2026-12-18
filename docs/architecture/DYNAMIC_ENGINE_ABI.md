@@ -56,7 +56,9 @@ the app.
   `cam-types::rectifier` is the ABI (plain-data `RectifierMetadata` /
   `RectifierParams`, the `RectifierInference` trait and a `RectifierHost`
   registration table), `cam-rectifier` builds `rlib` + `cdylib`
-  (`libcam_rectifier.so`) and exports `softisp_rectifier_register`, and
+  (`libcam_rectifier.so`) and exports `softisp_rectifier_register` (the engine
+  ABI, phase 2 of the engine unification) plus
+  `softisp_rectifier_register_legacy` (the old `RectifierHost` table), and
   `anw/src/engine_loader.rs` loads it beside the engines. `cam-isp` no longer
   links `isp-rectifier`; its `rectifier` feature only gates the
   neural-controller path, which falls back to the rule-based analyzer when the

@@ -120,9 +120,15 @@ pub type RectifierHost = cam_types::dynamic::PluginHost<RegisterRectifier>;
 pub type RegisterRectifiers = cam_types::dynamic::RegisterPlugins<RectifierHost>;
 ```
 
-The plugin exports `softisp_rectifier_register(host)` and registers one factory
-named `isp_rectifier` at priority 100. It installs `host.log` over its own
-`log` facade (`install_host_logger`), like every engine library.
+The plugin exports two entry points during the engine unification
+([`RECTIFIER_ENGINE_UNIFICATION.md`](RECTIFIER_ENGINE_UNIFICATION.md)):
+`softisp_rectifier_register(EngineHost)` registers the `IspEngine` factories
+`rectifier` (priority 100) and `rectifier_unloaded` (90), and
+`softisp_rectifier_register_legacy(RectifierHost)` keeps the old
+`isp_rectifier` / `isp_rectifier_unloaded` controller factories until the
+neural controller moves onto the engine registry. Both install `host.log`
+over their own `log` facade (`install_host_logger`), like every engine
+library.
 
 The host registry lives in `cam-isp/src/rectifier_plugin.rs`
 (`register_factory`, `create`, `is_available`, `host_table`); `create()`
@@ -132,12 +138,13 @@ returned `RectifierBox`.
 ### Version handshake
 
 `RectifierHost.abi_revision` carries
-`cam_types::rectifier::RECTIFIER_ABI_REVISION`. `softisp_rectifier_register`
-checks it before the callbacks and returns -1 without registering on a
-mismatch, logging through `host.log` when it is non-null. It also refuses a
-null `register`/`log`. As with the engines, the deploy must still ship
-artifacts built from the same workspace and toolchain: the revision catches a
-stale table, not a mismatched trait-object vtable.
+`cam_types::rectifier::RECTIFIER_ABI_REVISION` and `EngineHost.abi_revision`
+carries `cam_types::dynamic::ENGINE_ABI_REVISION`. Each entry point checks its
+own revision before the callbacks and returns -1 without registering on a
+mismatch, logging through `host.log` when it is non-null. Both also refuse a
+null `register`. As with the engines, the deploy must still ship artifacts
+built from the same workspace and toolchain: the revision catches a stale
+table, not a mismatched trait-object vtable.
 
 The engine host table now carries the same field (`ENGINE_ABI_REVISION` in
 `cam_types::dynamic`), so the engine table layout changed too: every engine
@@ -211,9 +218,11 @@ checks - is added once in `dynamic` and reused.
   not need tract.
 - Integration tests (`cam-isp/tests/test_rectifier_integration.rs`,
   `test_neural_controller_onnx.rs`) link `cam-rectifier` as a dev-dependency
-  (`rlib`) and call `softisp_rectifier_register` with a host table built from
-  the cam-isp registry callbacks. This runs the real tract plan on the real
-  and mock ONNX models, hermetically (tract is pure Rust).
+  (`rlib`) and call `softisp_rectifier_register_legacy` with a host table
+  built from the cam-isp rectifier registry callbacks; the engine test calls
+  `softisp_rectifier_register` with an `EngineHost` whose register callback
+  forwards to `cam_isp::engine::register_engine`. This runs the real tract
+  plan on the real and mock ONNX models, hermetically (tract is pure Rust).
 - `cam-rectifier` has its own unit tests (params conversion, embedded model
   present); feature-vector packing is tested in `isp-rectifier`.
 
