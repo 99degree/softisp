@@ -609,9 +609,10 @@ impl LoweringContext {
         } else {
             axes
         };
+        let input_shape = x.shape.clone();
         let mut current = x;
         let mut last_out = current.clone();
-        for axis in axes {
+        for &axis in &axes {
             let id = self.next_id();
             let op = ReduceDimOpIr::create(current, axis, 1, || id);
             last_out = op.out.clone();
@@ -623,7 +624,29 @@ impl LoweringContext {
         if config.keepdims {
             self.output(output, &last_out);
         } else {
-            let shape = static_shape(output)?;
+            let shape = match output.ty.static_shape_known() {
+                Some(shape) => Shape::from(shape),
+                None => {
+                    // onnx-ir can leave a reduce output's shape dynamic even when
+                    // the input is fully static (e.g. ReduceMean over the spatial
+                    // axes of a frame-sized tensor). Compute the squeezed shape
+                    // from the concrete input shape instead of failing.
+                    let mut dims: Vec<usize> = input_shape.to_vec();
+                    let mut removed = axes.clone();
+                    removed.sort_unstable();
+                    removed.dedup();
+                    for axis in removed.into_iter().rev() {
+                        if axis < dims.len() {
+                            dims.remove(axis);
+                        }
+                    }
+                    if dims.is_empty() {
+                        Shape::new([1])
+                    } else {
+                        Shape::from(dims)
+                    }
+                }
+            };
             let id = self.next_id();
             let op = ShapeOpIr::reshape(current, shape, || id);
             let dtype = op.out.dtype;

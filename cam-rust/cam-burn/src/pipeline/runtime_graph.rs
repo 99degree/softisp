@@ -1039,14 +1039,15 @@ mod tests {
         }
     }
 
-    /// HEAVY and FUSED diverge from the committed models: they were last
-    /// regenerated on 2026-12-12, before the display block changes of
-    /// 2026-12-13/17, so the reference itself is stale. Re-enable once
-    /// `onnx-import` regenerates `src/generated`.
+    /// HEAVY diverges from the committed model: it was last regenerated on
+    /// 2026-12-12, before the display block changes of 2026-12-13/17, so the
+    /// reference itself is stale. Re-enable HEAVY once `onnx-import`
+    /// regenerates `src/generated`. FUSED is the on-device default and must
+    /// match the runtime lowering.
     #[test]
-    #[ignore = "committed HEAVY/FUSED models predate the display block changes"]
+    #[ignore = "committed HEAVY model predates the display block changes (run FUSED only)"]
     fn heavy_and_fused_runtime_graphs_match_the_generated_models() {
-        for kind in [PipelineKind::Heavy, PipelineKind::Fused] {
+        for kind in [PipelineKind::Fused] {
             runtime_graph_matches(kind);
         }
     }

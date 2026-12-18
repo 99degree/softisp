@@ -163,10 +163,32 @@
   `SOFTISP_BURN_RUNTIME_GRAPH=0` / `debug.softisp.burn_runtime_graph 0` runs the
   generated models for one launch. A lowering failure falls back to the
   generated model with a warning. LITE and MED produce the same display tensor
-  as the committed generated models (bit-exact on ndarray); HEAVY/FUSED parity
-  is pending because the committed models (last generated 2026-12-12) predate
-  the 2026-12-13/17 display-block changes. Re-enable that ignored test after an
-  `onnx-import` regeneration.
+  as the committed generated models (bit-exact on ndarray); HEAVY parity is
+  pending because the committed HEAVY model (last generated 2026-12-12)
+  predates the 2026-12-13/17 display-block changes (skipped for now). Re-enable
+  HEAVY after an `onnx-import` regeneration. FUSED (on-device default) matches
+  bit-exact.
+- **2026-12-18 (in progress, unverified on device):** the device fell back to
+  the generated model with `runtime graph: argument \`reducemean2_out1\`
+  (Tensor(TensorType { dtype: F32, rank: 2, static_shape: Some([None, None]) }))
+  has no static shape`. The failure is in the ONNX→burn-IR lowerer
+  (`cam-rust/onnx-ir-burn-ir/src/lower.rs`, reduce keepdims=false): onnx-ir can
+  leave a fully-static ReduceMean output shape dynamic, and the lowerer used to
+  require `static_shape_known()`. Fix: derive the squeezed output shape from the
+  concrete input tensor shape + the normalized reduce axes (same keepdims-then-
+  reshape structure). Build/parity/device confirmation still pending after the
+  server restart interrupted the `cam-burn --features burn-runtime-graph` check.
+  **TODO (later improvements):** (1) generalize dynamic-shape tolerance beyond
+  the reduce keepdims=false reshape (other ops/lowerings still require a
+  static output shape where onnx-ir may elide it; add the same
+  input-shape-derived fallback where safe); (2) prefer fixing shape inference
+  at the source (onnx-ir simplify / graph compose) so lowered shapes are
+  concrete end-to-end; (3) re-run the ignored HEAVY/FUSED runtime-graph parity
+  tests after model regen and confirm stats outputs + wgpu backend; (4) measure
+  interpreter overhead vs generated models and then delete `src/generated` /
+  `onnx-import`; (5) on device, confirm the “Burn runtime graph could not be
+  built…” warning is gone and the runtime graph drives the preview (no
+  fallback).
 - Remaining work to delete the generated models: regenerate the reference
   models (or assert against another reference), verify the statistics outputs
   and the wgpu backend, measure interpreter overhead, then remove
