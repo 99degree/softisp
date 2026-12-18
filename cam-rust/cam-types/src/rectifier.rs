@@ -26,6 +26,16 @@ pub const TONE_CURVE_POINTS: usize = 7;
 /// change incompatibly; the plugin refuses a host table from another revision.
 pub const RECTIFIER_ABI_REVISION: u32 = 1;
 
+/// Registry name of the factory that creates a rectifier with its default
+/// pre-trained model already loaded.
+pub const RECTIFIER_FACTORY: &str = "isp_rectifier";
+
+/// Registry name of the factory that creates a rectifier with no model.
+///
+/// Callers that immediately load their own model use this one, so the plugin
+/// does not load the default model only to replace it.
+pub const RECTIFIER_UNLOADED_FACTORY: &str = "isp_rectifier_unloaded";
+
 /// Frame metadata the core hands to the model.
 ///
 /// Mirrors the fields of `isp_rectifier::FrameMetadata`, but as plain data:

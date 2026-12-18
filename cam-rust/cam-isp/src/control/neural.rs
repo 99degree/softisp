@@ -85,7 +85,7 @@ impl NeuralController {
     /// temporary-file bridge the runtime needs.
     #[cfg(feature = "rectifier")]
     pub fn load_from_bytes(model_bytes: &[u8]) -> Result<Self, String> {
-        let mut rectifier = crate::rectifier_plugin::create()
+        let mut rectifier = crate::rectifier_plugin::create_unloaded()
             .ok_or_else(|| "rectifier plugin not loaded".to_string())?;
         // SAFETY: `model_bytes` is a live slice for the duration of the call.
         if unsafe { rectifier.load_model_bytes(model_bytes.as_ptr(), model_bytes.len()) } {
@@ -104,7 +104,7 @@ impl NeuralController {
     pub fn with_model(model_path: &str) -> Self {
         let rectifier = match (
             std::ffi::CString::new(model_path).ok(),
-            crate::rectifier_plugin::create(),
+            crate::rectifier_plugin::create_unloaded(),
         ) {
             (Some(path), Some(mut rectifier)) => {
                 // SAFETY: `path` is a valid NUL-terminated C string.

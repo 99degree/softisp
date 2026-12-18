@@ -7,8 +7,9 @@
 //! library never relinks the core.
 
 use cam_types::rectifier::{
-    rectifier_box, RectifierBox, RectifierHost, RectifierInference, RectifierMetadata,
-    RectifierParams, RECTIFIER_ABI_REVISION,
+    rectifier_box, RectifierBox, RectifierFactory, RectifierHost, RectifierInference,
+    RectifierMetadata, RectifierParams, RECTIFIER_ABI_REVISION, RECTIFIER_FACTORY,
+    RECTIFIER_UNLOADED_FACTORY,
 };
 use isp_rectifier::{
     AutoExposure, AutoFocus, AutoWhiteBalance, FrameMetadata, ISPOptimizedParams,
@@ -20,6 +21,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Priority of the rectifier factory in the host registry.
 pub const RECTIFIER_PRIORITY: i32 = 100;
+
+/// Priority of the unloaded factory.
+///
+/// Below [`RECTIFIER_PRIORITY`] so the automatic selection in `create()` keeps
+/// preferring the instance with the default model; the core asks for this one
+/// by name when it loads its own model.
+pub const RECTIFIER_UNLOADED_PRIORITY: i32 = 90;
 
 /// Default pre-trained model candidates, in priority order (fastest first).
 /// All variants share the same interface: hist[256] + meta[52] →
@@ -255,23 +263,52 @@ fn abi_params(params: &ISPOptimizedParams) -> RectifierParams {
     out
 }
 
-/// Creates the default rectifier instance for the host registry.
-unsafe extern "C" fn create_default() -> RectifierBox {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: the turbofish names the unsized trait object.
-        unsafe {
-            rectifier_box::<dyn RectifierInference>(Box::new(RectifierPlugin::with_default_model()))
-        }
-    })) {
+/// Runs a factory body, turning a panic into an empty [`RectifierBox`].
+fn contained(label: &str, create: impl FnOnce() -> RectifierBox) -> RectifierBox {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(create)) {
         Ok(rectifier) => rectifier,
         Err(_) => {
-            log::error!("rectifier plugin: factory panicked");
+            log::error!("rectifier plugin: {label} factory panicked");
             RectifierBox {
                 data: std::ptr::null_mut(),
                 vtable: std::ptr::null_mut(),
             }
         }
     }
+}
+
+/// Creates the default rectifier instance for the host registry.
+unsafe extern "C" fn create_default() -> RectifierBox {
+    contained("default", || {
+        // SAFETY: the turbofish names the unsized trait object.
+        unsafe {
+            rectifier_box::<dyn RectifierInference>(Box::new(RectifierPlugin::with_default_model()))
+        }
+    })
+}
+
+/// Creates a rectifier with no model loaded.
+///
+/// The core asks for this factory when it is about to load a model itself
+/// (`with_model` / `load_from_bytes`), avoiding a default-model load that
+/// would be discarded immediately.
+unsafe extern "C" fn create_unloaded() -> RectifierBox {
+    contained("unloaded", || {
+        // SAFETY: the turbofish names the unsized trait object.
+        unsafe {
+            rectifier_box::<dyn RectifierInference>(Box::new(RectifierPlugin { inference: None }))
+        }
+    })
+}
+
+/// Publishes one factory under `name`.
+fn register_one(host: &RectifierHost, name: &str, priority: i32, factory: RectifierFactory) {
+    let Ok(name) = CString::new(name) else {
+        return;
+    };
+    // SAFETY: the host table is live for the process lifetime, and the
+    // factory stays mapped because the host never unloads this library.
+    unsafe { (host.register)(name.as_ptr(), priority, factory) };
 }
 
 /// Registers this library's rectifier with the host registry.
@@ -311,15 +348,13 @@ pub unsafe extern "C" fn softisp_rectifier_register(host: *const RectifierHost) 
             // to the host logger, or every log call here is dropped.
             cam_types::dynamic::install_host_logger(host.log);
         }
-        // SAFETY: the host table is live for the process lifetime, and the
-        // factory stays mapped because the host never unloads this library.
-        unsafe {
-            (host.register)(
-                c"isp_rectifier".as_ptr(),
-                RECTIFIER_PRIORITY,
-                create_default,
-            )
-        };
+        register_one(host, RECTIFIER_FACTORY, RECTIFIER_PRIORITY, create_default);
+        register_one(
+            host,
+            RECTIFIER_UNLOADED_FACTORY,
+            RECTIFIER_UNLOADED_PRIORITY,
+            create_unloaded,
+        );
         0
     }));
     registered.unwrap_or(-1)

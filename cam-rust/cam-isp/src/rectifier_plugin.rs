@@ -52,6 +52,28 @@ pub fn create() -> Option<Box<dyn RectifierInference>> {
         let entry = entries.first()?;
         (entry.name, entry.factory)
     };
+    instantiate(name, factory)
+}
+
+/// Creates the rectifier registered under the unloaded factory name.
+///
+/// Callers that load their own model immediately use this: the default
+/// factory would load the pre-trained model only to have it replaced.
+pub fn create_unloaded() -> Option<Box<dyn RectifierInference>> {
+    let (name, factory) = {
+        let entries = lock();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.name == cam_types::rectifier::RECTIFIER_UNLOADED_FACTORY)?;
+        (entry.name, entry.factory)
+    };
+    instantiate(name, factory)
+}
+
+fn instantiate(
+    name: &'static str,
+    factory: RectifierFactory,
+) -> Option<Box<dyn RectifierInference>> {
     // SAFETY: the factory lives in the loaded library, which stays mapped for
     // the process lifetime.
     let RectifierBox { data, vtable } = unsafe { factory() };
