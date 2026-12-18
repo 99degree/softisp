@@ -959,6 +959,14 @@ impl RuntimeSession {
                 Value::Int4(frame.clone())
             } else {
                 let spec = inputs.spec(&binding.name)?;
+                // `spec_data` zero-fills an unbound spec, which would turn a
+                // missing binding into a silent black frame: fail loudly.
+                if spec.f32_values.is_empty() && spec.int_values.is_empty() {
+                    return Err(IspError::Config(format!(
+                        "runtime graph: input `{}` is consumed by the lowered graph but has no bound value",
+                        binding.name
+                    )));
+                }
                 let data = spec_data(spec, &binding.tensor)?;
                 from_data(&data, &self.device)?
             };

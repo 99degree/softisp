@@ -271,6 +271,14 @@
   `onnx-import`; (5) on device, confirm the “Burn runtime graph could not be
   built…” warning is gone and the runtime graph drives the preview (no
   fallback) - done for the warning, still open for the black first frame.
+- **2026-12-18 (LSC input warning):** the device logged `Burn FUSED graph
+  inputs without a block default (must be bound at runtime):
+  vignetting_lsc_gain_map`. On the IR-IR path the gain map is computed in-graph
+  from the strength scalar, so the message is now debug-level there; the
+  generated/maintenance path keeps the warning. The real hazard behind it is
+  fixed too: `spec_data` zero-fills an unbound spec, so `RuntimeSession::run`
+  now errors when the lowered graph consumes an input with no bound value
+  instead of silently producing a black frame.
 - Remaining work to delete the generated models: regenerate the reference
   models (or assert against another reference), verify the statistics outputs
   and the wgpu backend, measure interpreter overhead, then remove

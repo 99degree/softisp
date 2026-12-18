@@ -53,7 +53,7 @@ impl BurnPipeline {
             ));
         }
         let blocks = canonical_blocks(kind);
-        let inputs = Inputs::from_blocks(&blocks, kind)?;
+        let inputs = Inputs::from_blocks(&blocks, kind, runtime_graph)?;
         // IR-IR runtime graph is the default execution path: compose the block
         // chain to ONNX at launch, lower it to Burn IR, and execute it. The
         // generated Rust models (`src/generated/`) are maintenance/reference

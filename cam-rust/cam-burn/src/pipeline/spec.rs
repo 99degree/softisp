@@ -17,7 +17,11 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
-    pub(super) fn from_blocks(blocks: &[Box<dyn IspBlock>], kind: PipelineKind) -> IspResult<Self> {
+    pub(super) fn from_blocks(
+        blocks: &[Box<dyn IspBlock>],
+        kind: PipelineKind,
+        runtime_graph: bool,
+    ) -> IspResult<Self> {
         let input_names = kind.inputs();
         let mut canonical_by_key = HashMap::new();
         for name in input_names {
@@ -63,11 +67,23 @@ impl Inputs {
             // Not fatal: the engine binds these per frame. Naming them at build
             // time is the safety net that turns a later "tensor has no runtime
             // value" into an actionable list.
-            log::warn!(
-                "Burn {} graph inputs without a block default (must be bound at runtime): {}",
-                kind.label(),
-                unbound.join(", ")
-            );
+            if runtime_graph {
+                // The IR-IR path is validated against the lowered graph's
+                // real input list at run time (`RuntimeSession::run` errors
+                // instead of zero-filling), and the LSC gain map is computed
+                // in-graph from the strength scalar there.
+                log::debug!(
+                    "Burn {} graph inputs without a block default (bound at runtime): {}",
+                    kind.label(),
+                    unbound.join(", ")
+                );
+            } else {
+                log::warn!(
+                    "Burn {} graph inputs without a block default (must be bound at runtime): {}",
+                    kind.label(),
+                    unbound.join(", ")
+                );
+            }
         }
 
         // Inputs the chain declares but the generated model's metadata does not
