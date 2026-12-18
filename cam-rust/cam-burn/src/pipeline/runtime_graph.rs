@@ -1012,7 +1012,9 @@ impl RuntimeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::{apply_runtime_inputs, canonical_blocks, BurnPipeline};
+    use crate::pipeline::{
+        apply_runtime_inputs, canonical_blocks, canonical_blocks_at, BurnPipeline,
+    };
     use cam_isp::controller::IspController;
     use cam_isp::engine::{OutputFormat, ProcessParams};
     use cam_isp::isp_params::IspParams;
@@ -1027,9 +1029,13 @@ mod tests {
     }
 
     fn raw_frame() -> Vec<u8> {
+        raw_frame_at(WIDTH, HEIGHT)
+    }
+
+    fn raw_frame_at(width: u32, height: u32) -> Vec<u8> {
         let mut raw = Vec::new();
-        for y in 0..HEIGHT {
-            for x in 0..WIDTH {
+        for y in 0..height {
+            for x in 0..width {
                 let value: u16 = 2000 + (x * 37 + y * 11) as u16;
                 raw.extend_from_slice(&value.to_le_bytes());
             }
@@ -1058,14 +1064,40 @@ mod tests {
     }
 
     fn runtime_graph_matches(kind: PipelineKind) {
-        let device = ndarray();
-        let mut blocks = canonical_blocks(kind);
+        runtime_graph_matches_at(kind, WIDTH, HEIGHT);
+    }
+
+    /// The same parity assertion at a non-square frame size: the device runs
+    /// 1600x1200, while the default test chain is a square 64x64.
+    #[test]
+    fn runtime_graph_matches_the_generated_models_at_frame_size() {
+        runtime_graph_matches_at(PipelineKind::Fused, 192, 128);
+    }
+
+    fn runtime_graph_matches_at(kind: PipelineKind, width: u32, height: u32) {
+        run_parity(kind, width, height, ndarray());
+    }
+
+    /// The device runs the lowered graph on the Vulkan-pinned wgpu backend,
+    /// not ndarray: a backend-specific kernel difference would only show here.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn runtime_graph_matches_the_generated_models_on_wgpu() {
+        let (device, _setup) = Device::wgpu_options()
+            .graphics_api(burn_dispatch::devices::WgpuBackend::Vulkan)
+            .init_with_setup()
+            .expect("wgpu vulkan device");
+        run_parity(PipelineKind::Fused, 128, 96, device);
+    }
+
+    fn run_parity(kind: PipelineKind, width: u32, height: u32, device: Device) {
+        let mut blocks = canonical_blocks_at(kind, width, height);
         let head = blocks.remove(0);
         let pipeline = BurnPipeline::new(head.as_ref(), &blocks, device.clone(), 21, false, false)
             .expect("pipeline");
 
-        let raw = raw_frame();
-        let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+        let raw = raw_frame_at(width, height);
+        let mut params = ProcessParams::new(width, height, &raw);
         params.sensor_max = 4095.0;
         params.output_format = OutputFormat::FloatRgb;
         let controller = Mutex::new(IspController::new());
@@ -1078,7 +1110,7 @@ mod tests {
         // the host-bound gain map; the runtime session reads the same specs.
         apply_runtime_inputs(&mut inputs, &context, false);
 
-        let mut composed_blocks = canonical_blocks(kind);
+        let mut composed_blocks = canonical_blocks_at(kind, width, height);
         let composed_head = composed_blocks.remove(0);
         let mut all: Vec<Box<dyn cam_isp::pipeline::IspBlock>> = vec![composed_head];
         all.extend(composed_blocks);

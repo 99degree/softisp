@@ -243,7 +243,16 @@
   lowerings now derive output shapes from concrete input shape + static
   config/constant shape inputs when onnx-ir elides them (rejecting truly-dynamic
   targets). LITE/MED/FUSED runtime-graph parity passes bit-exact; HEAVY skipped
-  (stale committed reference). Device confirmation pending redeploy.
+  (stale committed reference). Device confirmation (2026-12-18): the lowered
+  graph now runs on device - `Burn runtime graph: lowered FUSED (336
+  operations)` / `reusing the lowered FUSED graph`, no generated-model
+  fallback. New issue: the first frame trips the black-output trap
+  (`input 0.133 output means [0.0, 0.0, 0.0]`, histogram all-zero), so the
+  runtime graph's display output is zero at 1600x1200 on wgpu while the
+  generated model showed a real preview. Parity is bit-exact on ndarray at
+  64x64 and 192x128, so the difference is size/backend/app-chain specific
+  (rotate + stats downscale are app-added and absent from the canonical
+  test chain); a Vulkan-pinned wgpu parity test is the current repro attempt.
   **TODO (later improvements):** (1) generalize dynamic-shape tolerance beyond
   the reduce keepdims=false reshape (other ops/lowerings still require a
   static output shape where onnx-ir may elide it; add the same
@@ -254,7 +263,7 @@
   interpreter overhead vs generated models and then delete `src/generated` /
   `onnx-import`; (5) on device, confirm the “Burn runtime graph could not be
   built…” warning is gone and the runtime graph drives the preview (no
-  fallback).
+  fallback) - done for the warning, still open for the black first frame.
 - Remaining work to delete the generated models: regenerate the reference
   models (or assert against another reference), verify the statistics outputs
   and the wgpu backend, measure interpreter overhead, then remove

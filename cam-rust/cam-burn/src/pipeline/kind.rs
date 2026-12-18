@@ -60,9 +60,19 @@ impl PipelineKind {
     }
 }
 pub(super) fn canonical_blocks(kind: PipelineKind) -> Vec<Box<dyn IspBlock>> {
+    canonical_blocks_at(kind, 64, 64)
+}
+
+/// The canonical chain configured for an arbitrary frame size. The parity
+/// tests run the real sensor geometry through the same block list.
+pub(super) fn canonical_blocks_at(
+    kind: PipelineKind,
+    width: u32,
+    height: u32,
+) -> Vec<Box<dyn IspBlock>> {
     let profile = kind.profile();
-    let mut blocks = profile.build_blocks(64, 64, 0);
-    blocks.extend(profile.build_aux_blocks(64, 64));
+    let mut blocks = profile.build_blocks(width, height, 0);
+    blocks.extend(profile.build_aux_blocks(height as i64, width as i64));
     for block in &mut blocks {
         block.set_opset_mode(BlockOpsetMode::Primitive);
     }
