@@ -126,7 +126,7 @@ named `isp_rectifier` at priority 100. It installs `host.log` over its own
 `log` facade (`install_host_logger`), like every engine library.
 
 The host registry lives in `cam-isp/src/rectifier_plugin.rs`
-(`register_factory`, `create`, `is_available`, `host_register`); `create()`
+(`register_factory`, `create`, `is_available`, `host_table`); `create()`
 picks the highest-priority factory and rebuilds the trait object from the
 returned `RectifierBox`.
 
