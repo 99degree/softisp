@@ -54,13 +54,15 @@ impl BurnPipeline {
         }
         let blocks = canonical_blocks(kind);
         let inputs = Inputs::from_blocks(&blocks, kind)?;
-        // `build()` receives the model data from the installed `ModelSource`:
-        // the embedded BurnPack by default, or a launch-time artifact (memfd).
-        // The mapping only has to outlive the weight application below.
+        // IR-IR runtime graph is the default execution path: compose the block
+        // chain to ONNX at launch, lower it to Burn IR, and execute it. The
+        // generated Rust models (`src/generated/`) are maintenance/reference
+        // fallback only.
         #[cfg(feature = "burn-runtime-graph")]
         if runtime_graph {
             match RuntimeSession::from_blocks(kind, &chain, opset_version, device.clone()) {
                 Ok(program) => {
+                    log::info!("Burn pipeline using IR-IR runtime graph ({})", kind.label());
                     let (stats_tx, stats_rx) = std::sync::mpsc::channel();
                     return Ok(Self {
                         device,
@@ -88,12 +90,21 @@ impl BurnPipeline {
                     });
                 }
                 Err(error) => log::warn!(
-                    "Burn runtime graph could not be built; using the generated model: {error}"
+                    "Burn runtime graph could not be built; using generated model fallback (maintenance-only): {error}"
                 ),
             }
         }
         #[cfg(not(feature = "burn-runtime-graph"))]
-        let _ = runtime_graph;
+        {
+            let _ = runtime_graph;
+            log::warn!(
+                "Burn runtime graph feature is disabled; using generated model fallback (maintenance-only)"
+            );
+        }
+        log::warn!(
+            "Burn pipeline using generated model fallback (maintenance-only, {})",
+            kind.label()
+        );
         let mut store = crate::model_source::payload()
             .map_err(|error| IspError::Config(format!("map the Burn model artifact: {error}")))?
             .into_store();

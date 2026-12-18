@@ -859,7 +859,12 @@ fn cache_key(bytes: &[u8]) -> u64 {
 }
 
 impl RuntimeSession {
-    /// Compose the ONNX graph from the block chain and lower it.
+    /// Compose the ONNX graph from the block chain and lower it (IR-IR path).
+    ///
+    /// Coupling note: graph composition currently reuses `cam_isp::pipeline`
+    /// (`GraphComposer` + `IspBlock`). This is the remaining runtime-graph
+    /// dependency on cam-isp's graph/block model; the generated-model fallback
+    /// below is the other major coupling point.
     ///
     /// The chain must be configured for the frame size it will run: shapes the
     /// ONNX graph infers statically (squeeze/reshape targets, pool windows)

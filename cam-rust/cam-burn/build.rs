@@ -7,6 +7,9 @@
 //! With the `onnx-import` feature this script also regenerates the committed
 //! Burn models under `src/generated/` from the ONNX sources; the regeneration
 //! command is documented in `docs/isp/20261128-burn-onnx-engine.md`.
+//!
+//! Maintenance-only: `src/generated/` is a reference/fallback path. Default
+//! runtime execution uses IR-IR (`burn-runtime-graph`) instead of generated Rust.
 
 #[cfg(feature = "onnx-import")]
 use burn_onnx::{LoadStrategy, ModelGen};

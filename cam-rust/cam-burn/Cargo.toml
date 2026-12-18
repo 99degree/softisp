@@ -32,7 +32,13 @@ burn-onnx = { version = "0.22.0", optional = true }
 cam-isp = { path = "../cam-isp", optional = true }
 
 [features]
-default = []
+# IR-IR (runtime graph) is the default execution path: compose the block chain
+# to ONNX at launch and lower it onto Burn IR via onnx-ir + onnx-ir-burn-ir.
+# The build-time generated Rust models under `src/generated/` are kept only as
+# a maintenance/reference fallback (see `onnx-import` for regeneration).
+default = ["burn-runtime-graph"]
+# Maintenance-only: regenerate committed reference models in `src/generated/`.
+# Not used by the default IR-IR runtime path.
 onnx-import = ["dep:burn-onnx", "dep:cam-isp"]
 # Runtime graph: compose ONNX from the block chain at launch and lower it onto
 # Burn IR instead of running the build-time generated Rust models.

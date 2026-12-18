@@ -1,8 +1,9 @@
 //! Composed Burn pipeline execution for primitive ISP graphs.
 //!
-//! The generated models in `src/generated` are imported from the same ONNX
-//! protobuf that `MnnEngine` consumes. Normal builds load the committed Rust
-//! plus BurnPack weights; `onnx-import` only regenerates them.
+//! Default execution path is IR-IR runtime graph lowering:
+//! compose the block chain to ONNX, lower it via `onnx-ir` + `onnx-ir-burn-ir`,
+//! then execute Burn IR. The generated Rust models in `src/generated/` are a
+//! maintenance/reference fallback only (`onnx-import` regenerates them).
 
 use std::collections::HashMap;
 #[cfg(feature = "wgpu")]

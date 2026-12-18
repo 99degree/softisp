@@ -184,19 +184,29 @@
   the block chain) lower successfully.
 - `cam-burn` feature `burn-runtime-graph`: a `burn-ir` interpreter executes the
   lowered graph per frame (`src/pipeline/runtime_graph.rs`). It is the default
-  when the feature is compiled in (the `burn-wgpu` app feature enables it), and
-  `SOFTISP_BURN_RUNTIME_GRAPH=0` / `debug.softisp.burn_runtime_graph 0` runs the
-  generated models for one launch. A lowering failure falls back to the
-  generated model with a warning. LITE and MED produce the same display tensor
-  as the committed generated models (bit-exact on ndarray); HEAVY parity is
-  pending because the committed HEAVY model (last generated 2026-12-12)
-  predates the 2026-12-13/17 display-block changes (skipped for now). Re-enable
-  HEAVY after an `onnx-import` regeneration. FUSED (on-device default) matches
-  bit-exact.
-- **2026-12-18 (in progress, device-confirmed):** the device fell back to the
-  generated model with `runtime graph: argument \`reducemean2_out1\`
-  (Tensor(TensorType { dtype: F32, rank: 2, static_shape: Some([None, None]) }))
-  has no static shape`. Fix (landed): `onnx-ir-burn-ir` reduce keepdims=false
+  execution path (`cam-burn` default feature enables it; the `burn-wgpu` app
+  feature also enables it). `SOFTISP_BURN_RUNTIME_GRAPH=0` /
+  `debug.softisp.burn_runtime_graph 0` forces the generated-model fallback for
+  one launch. A lowering failure falls back to the generated model with an
+  explicit warning (`generated model fallback (maintenance-only)`). Generated
+  Rust models in `src/generated/` are reference/maintenance-only (regenerated
+  via `onnx-import`); IR-IR is the supported runtime path. LITE and MED produce
+  the same display tensor as the committed generated models (bit-exact on
+  ndarray); HEAVY parity is pending because the committed HEAVY model (last
+  generated 2026-12-12) predates the 2026-12-13/17 display-block changes
+  (skipped for now). Re-enable HEAVY after an `onnx-import` regeneration. FUSED
+  (on-device default) matches bit-exact.
+- **2026-12-18 (cam-burn IR-IR default/fallback fence):** `cam-burn` defaults
+  to `burn-runtime-graph` (IR-IR). Generated models are fenced as
+  maintenance-only fallback; runtime/build logs/comments name the fallback
+  explicitly. Coupling remains: runtime-graph composition uses
+  `cam_isp::pipeline::GraphComposer`/`IspBlock` and cam-burn still depends on
+  cam-isp for engine/controller/params/frame/tensor-name contracts. Full
+  dependency removal would require moving shared ISP contracts out of cam-isp.
+- **2026-12-18 (runtime-graph shape fallbacks, device-driven):** the device
+  fell back to the generated model with `runtime graph: argument
+  \`reducemean2_out1\` (Tensor(TensorType { dtype: F32, rank: 2,
+  static_shape: Some([None, None]) })) has no static shape`. Fix (landed): `onnx-ir-burn-ir` reduce keepdims=false
   derives the squeezed output shape from the concrete input tensor shape +
   normalized reduce axes. After deploying that fix, the next device fallback was
   `reshape2_out1` (`rank 1, static_shape Some([None])`) from the FUSED stats

@@ -115,7 +115,7 @@ fn stats_stride_from_env() -> usize {
         .max(1)
 }
 
-/// Runtime switch for the launch-time ONNX graph lowering.
+/// Runtime switch for the launch-time IR-IR graph lowering (default path).
 ///
 /// Enabled by `SOFTISP_BURN_RUNTIME_GRAPH`, the Android property
 /// `debug.softisp.burn_runtime_graph`, or
@@ -127,10 +127,11 @@ const RUNTIME_GRAPH: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Fl
     Some("/sdcard/download/softisp-burn-runtime-graph"),
 );
 
-/// Whether to execute the launch-time ONNX graph.
+/// Whether to execute the launch-time IR-IR runtime graph.
 ///
-/// Default on when the feature is compiled in; an explicit `0`/`off` from any
-/// flag source turns it off for one launch without a rebuild.
+/// Default ON (IR-IR is the primary path). An explicit `0`/`off` from any
+/// flag source forces the generated-model fallback (maintenance-only) for one
+/// launch without a rebuild.
 fn runtime_graph_enabled() -> bool {
     match RUNTIME_GRAPH.value() {
         Some(value) => cam_isp::runtime_config::Flag::is_enabled(Some(&value)),
@@ -963,15 +964,22 @@ impl IspEngine for BurnEngine {
             block.set_opset_mode(BlockOpsetMode::Primitive);
         }
         let device = self.backend_device()?;
-        // Runs the ONNX graph lowered at launch instead of the build-time
-        // generated models (see
-        // docs/architecture/CAM_BURN_RUNTIME_GRAPH_PLAN.md). Compiled in only
-        // with the `burn-runtime-graph` feature, where it is the default.
+        // Default path: IR-IR runtime graph (ONNX composed at launch, lowered
+        // to Burn IR). The build-time generated Rust models are maintenance-
+        // only fallback (see docs/architecture/CAM_BURN_RUNTIME_GRAPH_PLAN.md).
         let runtime_graph = cfg!(feature = "burn-runtime-graph") && runtime_graph_enabled();
         if cfg!(feature = "burn-runtime-graph") {
             log::info!(
-                "Burn runtime graph: {}",
-                if runtime_graph { "on" } else { "off" }
+                "Burn IR-IR runtime graph: {} (generated fallback is maintenance-only)",
+                if runtime_graph {
+                    "on (default)"
+                } else {
+                    "off, forcing fallback"
+                }
+            );
+        } else {
+            log::warn!(
+                "Burn IR-IR runtime graph feature not compiled; using generated model fallback (maintenance-only)"
             );
         }
         let pipeline = BurnPipeline::new(
