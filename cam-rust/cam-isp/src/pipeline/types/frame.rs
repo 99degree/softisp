@@ -454,4 +454,176 @@ mod tests {
             Some(cam_types::frame_metadata::DEFAULT_BRIGHTNESS)
         );
     }
+
+    /// The pre-unification `NeuralController::extract_metadata` +
+    /// `compute_histogram` (585f338a, `cam-rust/cam-isp/src/control/
+    /// neural.rs`), verbatim: u32 counts from the pixel parser, integer
+    /// adjacent-diff noise, hardcoded 3A placeholders. Reference for the
+    /// equivalence test below — do not "clean up".
+    fn legacy_extract_metadata(
+        data: &[u8],
+        format: FrameFormat,
+        timestamp_ns: u64,
+    ) -> cam_types::rectifier::RectifierMetadata {
+        use cam_types::rectifier::{RectifierMetadata, HISTOGRAM_BINS};
+
+        let mut counts = [0u32; HISTOGRAM_BINS];
+        if !data.is_empty() {
+            let bytes_per_pixel = match format {
+                FrameFormat::RawSensor => 2,
+                FrameFormat::Raw10 => 1,
+                FrameFormat::Raw12 => 1,
+                _ => 4,
+            };
+
+            let step = bytes_per_pixel.max(1);
+            for i in (0..data.len()).step_by(step) {
+                let val = if bytes_per_pixel == 2 && i + 1 < data.len() {
+                    let raw = (data[i] as u16) | ((data[i + 1] as u16) << 8);
+                    (raw >> 8) as u8
+                } else {
+                    data[i]
+                };
+                counts[val as usize] += 1;
+            }
+        }
+
+        // Compute basic statistics from histogram
+        let total: u32 = counts.iter().sum();
+        let brightness = if total > 0 {
+            let mean: f32 = counts
+                .iter()
+                .enumerate()
+                .map(|(i, &count)| i as f32 * count as f32)
+                .sum::<f32>()
+                / total as f32
+                / 255.0;
+            mean.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+
+        // Contrast: standard deviation of luminance, normalized
+        let contrast = if total > 0 {
+            let mean: f32 = counts
+                .iter()
+                .enumerate()
+                .map(|(i, &count)| i as f32 * count as f32)
+                .sum::<f32>()
+                / total as f32;
+            let var: f32 = counts
+                .iter()
+                .enumerate()
+                .map(|(i, &count)| {
+                    let diff = i as f32 - mean;
+                    diff * diff * count as f32
+                })
+                .sum::<f32>()
+                / total as f32;
+            (var.sqrt() / 255.0).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+
+        // Estimate color temperature from histogram balance:
+        // weight low bins as warmer, high bins as cooler
+        let cct = if total > 0 {
+            let warm: u32 = counts[..64].iter().sum();
+            let cool: u32 = counts[192..].iter().sum();
+            let ratio = if warm + cool > 0 {
+                cool as f32 / (warm + cool) as f32
+            } else {
+                0.5
+            };
+            2000.0 + ratio * 8000.0 // 2000K (warm) → 10000K (cool)
+        } else {
+            5500.0
+        };
+
+        // Noise level: estimate from high-frequency histogram variation
+        let noise_level = if total > 0 {
+            let mut adjacent_diff: f32 = 0.0;
+            for i in 1..256 {
+                adjacent_diff += (counts[i] as i32 - counts[i - 1] as i32).abs() as f32;
+            }
+            (adjacent_diff / total as f32 / 2.0).clamp(0.0, 0.3)
+        } else {
+            0.1
+        };
+
+        RectifierMetadata {
+            histogram: counts,
+            cct,
+            wb_gains: [1.0, 1.0, 1.0],
+            exposure_time: 0.033,
+            iso_gain: 1.0,
+            target_brightness: 0.5,
+            af_position: 0.5,
+            af_sharpness: 0.5,
+            awb_gains: [1.0, 1.0, 1.0],
+            awb_confidence: 0.5,
+            brightness,
+            contrast,
+            noise_level,
+            timestamp: timestamp_ns,
+        }
+    }
+
+    #[test]
+    fn metadata_projection_matches_the_pre_unification_values() {
+        // A realistic 16x16 RAW16 frame: a dark 8-bin luma band over 12
+        // columns and a bright 8-bin band over 4 columns, so the mean,
+        // the band-edge noise and the warm/cool cct balance are all
+        // exercised with deterministic counts (24 per dark bin, 8 per
+        // bright bin, 256 pixels total).
+        let mut data = Vec::with_capacity(16 * 16 * 2);
+        for x in 0..16u32 {
+            for y in 0..16u32 {
+                let luma = if x < 12 { 32 + (y % 8) } else { 200 + (y % 8) };
+                // RAW16 little-endian, high byte carries the luma.
+                data.extend_from_slice(&((luma as u16) << 8).to_le_bytes());
+            }
+        }
+        let mut frame = IspFrame::new(16, 16, FrameFormat::RawSensor);
+        frame.data = FrameBytes::from(data);
+        frame.timestamp_ns = 987_654_321;
+
+        let projected = cam_types::rectifier::RectifierMetadata::from(&frame.metadata());
+        let legacy = legacy_extract_metadata(&frame.data, frame.format, frame.timestamp_ns);
+
+        // Hardcoded placeholders and the timestamp are exact.
+        assert_eq!(projected.wb_gains, legacy.wb_gains);
+        assert_eq!(projected.exposure_time, legacy.exposure_time);
+        assert_eq!(projected.iso_gain, legacy.iso_gain);
+        assert_eq!(projected.target_brightness, legacy.target_brightness);
+        assert_eq!(projected.af_position, legacy.af_position);
+        assert_eq!(projected.af_sharpness, legacy.af_sharpness);
+        assert_eq!(projected.awb_gains, legacy.awb_gains);
+        assert_eq!(projected.awb_confidence, legacy.awb_confidence);
+        assert_eq!(projected.timestamp, legacy.timestamp);
+
+        // Derivations: the old code computed them from u32 counts, the
+        // new one from normalized f32 fractions — scale-equivalent but
+        // not bit-identical (f32 rounding differs in the last ulps), so
+        // the tolerances are pinned explicitly (review note §1).
+        assert!((projected.brightness - legacy.brightness).abs() < 1e-4);
+        assert!((projected.contrast - legacy.contrast).abs() < 1e-4);
+        assert!((projected.noise_level - legacy.noise_level).abs() < 1e-4);
+        // cct is a ratio of warm/cool mass sums: fraction rounding
+        // shifts it by well under 1 K for this histogram.
+        assert!((projected.cct - legacy.cct).abs() < 1.0);
+
+        // Histogram: the projection scales fractions to 10 000 counts
+        // (the plugin renormalizes, so the distribution is preserved);
+        // compare as fractions per bin.
+        let legacy_total: f32 = legacy.histogram.iter().sum::<u32>() as f32;
+        for bin in 0..256 {
+            let old_fraction = legacy.histogram[bin] as f32 / legacy_total;
+            let new_fraction = projected.histogram[bin] as f32 / 10_000.0;
+            assert!(
+                (new_fraction - old_fraction).abs() < 2e-4,
+                "bin {bin}: legacy={old_fraction} projected={new_fraction}"
+            );
+        }
+    }
 }
