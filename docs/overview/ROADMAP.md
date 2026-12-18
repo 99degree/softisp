@@ -2,6 +2,21 @@
 
 > Last updated: 2026-12-18. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-18) — camera RAW stall: clean stop, stall diagnostics, non-blocking acquire
+
+- The shim `stop` control intent now asks the core to cancel before exiting
+  (5 s grace instead of a blind 2 s exit), so the RAW stream is released
+  rather than abandoned while the HAL still owns it (`d165b185`).
+- An empty `AImageReader` queue is logged every 5 s (`no camera frame for Ns`)
+  and, on Android API 33+, acquisition uses
+  `AImageReader_acquireLatestImageAsync`, so a stuck HAL producer can no
+  longer block the capture worker forever (`a2381447`; the blocking call
+  stays for API < 33).
+- Device state: the camera 20 RAW stream stays stuck (zero frames,
+  `ERROR_CAMERA_DEVICE`) across relaunches while the builtin camera is
+  healthy; a reboot/force-stop is still required to clear it. After that the
+  new log distinguishes a stuck producer from a slow ISP.
+
 ## Status (2026-12-18) — frame-metadata review follow-ups ✅
 
 - Landed (`6b95d6d9`): sanitized the aux-sourced `cct` / `wb_gains` in
