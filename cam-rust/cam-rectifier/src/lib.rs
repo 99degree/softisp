@@ -1,38 +1,28 @@
-//! The neural ISP controller (rectifier) as a loadable plugin.
+//! The neural ISP controller (rectifier) as a loadable engine plugin.
 //!
-//! The core measures the frame and calls through [`RectifierInference`]
-//! (`cam_types::rectifier`); this library owns the ONNX runtime, the model
-//! weights and the default-model probing, and is loaded as
-//! `libcam_rectifier.so` beside the ISP engines. Rebuilding or replacing this
-//! library never relinks the core.
+//! This library owns the ONNX runtime, the model weights and the
+//! default-model probing, and is loaded as `libcam_rectifier.so` beside the
+//! other ISP engines. Rebuilding or replacing it never relinks the core.
 //!
-//! Host plumbing is shared with the engine plugins through
+//! Host plumbing is shared with every engine plugin through
 //! [`cam_types::dynamic`]: the [`LogRecord`](cam_types::dynamic::LogRecord)
 //! callback type, [`install_host_logger`](cam_types::dynamic::install_host_logger)
 //! and the [`abi_revision_matches`](cam_types::dynamic::abi_revision_matches)
-//! check. Only the rectifier host table and factory types are its own.
-//!
-//! Two registration entry points coexist during the unification
-//! (`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md` phase 2):
-//! [`softisp_rectifier_register`] publishes the neural controller as an
-//! `IspEngine` in the engine registry, while
-//! [`softisp_rectifier_register_legacy`] keeps the old
-//! `RectifierInference` factories alive until phase 3 moves the controller
-//! onto the engine registry.
+//! check. [`softisp_rectifier_register`] is the one entry point: it publishes
+//! the neural controller as an `IspEngine` in the engine registry
+//! (`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md`).
 
 pub mod engine;
 
 use cam_types::dynamic::{abi_revision_matches, EngineFactory, EngineHost, ENGINE_ABI_REVISION};
-use cam_types::rectifier::{
-    rectifier_box, RectifierBox, RectifierFactory, RectifierHost, RectifierInference,
-    RectifierMetadata, RectifierParams, RECTIFIER_ABI_REVISION, RECTIFIER_FACTORY,
-    RECTIFIER_UNLOADED_FACTORY,
-};
+use cam_types::rectifier::{RectifierMetadata, RectifierParams};
 use isp_rectifier::{
     AutoExposure, AutoFocus, AutoWhiteBalance, FrameMetadata, ISPOptimizedParams,
     OptimizedInference,
 };
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::CString;
+#[cfg(test)]
+use std::ffi::{c_char, CStr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -99,52 +89,36 @@ const EMBEDDED_MODEL_FP32: &[u8] = include_bytes!(concat!(
     "/../../isp-rectifier/models/fusedispcontroller_light.onnx"
 ));
 
-/// The rectifier instance the core drives.
-pub struct RectifierPlugin {
-    inference: Option<OptimizedInference>,
-}
-
-impl RectifierPlugin {
-    /// Creates an instance with the default pre-trained model.
-    ///
-    /// Tries each candidate path in order (dev/CI runs from the repo), then
-    /// the embedded model bytes (device), and finally gives up: the instance
-    /// stays usable but `has_model()` is false and the core falls back to its
-    /// rule-based controller.
-    pub fn with_default_model() -> Self {
-        for &path in DEFAULT_MODEL_CANDIDATES {
-            if Path::new(path).exists() {
-                if let Some(inference) = load_path(path) {
-                    log::info!("rectifier plugin: loaded model from {path}");
-                    return Self {
-                        inference: Some(inference),
-                    };
-                }
+/// Loads the default pre-trained model.
+///
+/// Tries each candidate path in order (dev/CI runs from the repo), then the
+/// embedded model bytes (device), and finally gives up: the caller stays
+/// usable without a model and the core falls back to its rule-based
+/// controller.
+pub(crate) fn load_default_model() -> Option<OptimizedInference> {
+    for &path in DEFAULT_MODEL_CANDIDATES {
+        if Path::new(path).exists() {
+            if let Some(inference) = load_path(path) {
+                log::info!("rectifier plugin: loaded model from {path}");
+                return Some(inference);
             }
         }
+    }
 
-        for embedded in [EMBEDDED_MODEL_INT8, EMBEDDED_MODEL_FP32] {
-            if !embedded.is_empty() {
-                if let Some(inference) = load_bytes(embedded) {
-                    log::info!(
-                        "rectifier plugin: loaded embedded model ({} bytes)",
-                        embedded.len()
-                    );
-                    return Self {
-                        inference: Some(inference),
-                    };
-                }
+    for embedded in [EMBEDDED_MODEL_INT8, EMBEDDED_MODEL_FP32] {
+        if !embedded.is_empty() {
+            if let Some(inference) = load_bytes(embedded) {
+                log::info!(
+                    "rectifier plugin: loaded embedded model ({} bytes)",
+                    embedded.len()
+                );
+                return Some(inference);
             }
         }
-
-        log::warn!("rectifier plugin: no pre-trained ONNX model found");
-        Self { inference: None }
     }
 
-    /// Takes the loaded model out of the plugin.
-    pub(crate) fn into_inference(self) -> Option<OptimizedInference> {
-        self.inference
-    }
+    log::warn!("rectifier plugin: no pre-trained ONNX model found");
+    None
 }
 
 /// Loads a model from a filesystem path.
@@ -186,61 +160,7 @@ pub(crate) fn load_bytes(bytes: &[u8]) -> Option<OptimizedInference> {
     inference
 }
 
-impl RectifierInference for RectifierPlugin {
-    fn has_model(&self) -> bool {
-        self.inference.is_some()
-    }
-
-    unsafe fn load_model(&mut self, path: *const c_char) -> bool {
-        if path.is_null() {
-            return false;
-        }
-        let path = unsafe { CStr::from_ptr(path) };
-        let Ok(path) = path.to_str() else {
-            return false;
-        };
-        match load_path(path) {
-            Some(inference) => {
-                self.inference = Some(inference);
-                true
-            }
-            None => false,
-        }
-    }
-
-    unsafe fn load_model_bytes(&mut self, bytes: *const u8, len: usize) -> bool {
-        if bytes.is_null() || len == 0 {
-            return false;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
-        match load_bytes(bytes) {
-            Some(inference) => {
-                self.inference = Some(inference);
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn optimize(&mut self, metadata: &RectifierMetadata, out: &mut RectifierParams) -> i32 {
-        let Some(inference) = self.inference.as_mut() else {
-            return -1;
-        };
-        let frame = frame_metadata(metadata);
-        match inference.optimize(&frame) {
-            Ok(params) => {
-                *out = abi_params(&params);
-                0
-            }
-            Err(error) => {
-                log::warn!("rectifier plugin: inference failed: {error}");
-                -2
-            }
-        }
-    }
-}
-
-/// Converts the plain-data ABI metadata to the model crate's type.
+/// Converts the plain-data metadata to the model crate's type.
 pub(crate) fn frame_metadata(metadata: &RectifierMetadata) -> FrameMetadata {
     FrameMetadata {
         histogram: metadata.histogram.to_vec(),
@@ -294,54 +214,6 @@ pub(crate) fn abi_params(params: &ISPOptimizedParams) -> RectifierParams {
     out
 }
 
-/// Runs a factory body, turning a panic into an empty [`RectifierBox`].
-fn contained(label: &str, create: impl FnOnce() -> RectifierBox) -> RectifierBox {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(create)) {
-        Ok(rectifier) => rectifier,
-        Err(_) => {
-            log::error!("rectifier plugin: {label} factory panicked");
-            RectifierBox {
-                data: std::ptr::null_mut(),
-                vtable: std::ptr::null_mut(),
-            }
-        }
-    }
-}
-
-/// Creates the default rectifier instance for the host registry.
-unsafe extern "C" fn create_default() -> RectifierBox {
-    contained("default", || {
-        // SAFETY: the turbofish names the unsized trait object.
-        unsafe {
-            rectifier_box::<dyn RectifierInference>(Box::new(RectifierPlugin::with_default_model()))
-        }
-    })
-}
-
-/// Creates a rectifier with no model loaded.
-///
-/// The core asks for this factory when it is about to load a model itself
-/// (`with_model` / `load_from_bytes`), avoiding a default-model load that
-/// would be discarded immediately.
-unsafe extern "C" fn create_unloaded() -> RectifierBox {
-    contained("unloaded", || {
-        // SAFETY: the turbofish names the unsized trait object.
-        unsafe {
-            rectifier_box::<dyn RectifierInference>(Box::new(RectifierPlugin { inference: None }))
-        }
-    })
-}
-
-/// Publishes one legacy factory under `name`.
-fn register_one(host: &RectifierHost, name: &str, priority: i32, factory: RectifierFactory) {
-    let Ok(name) = CString::new(name) else {
-        return;
-    };
-    // SAFETY: the host table is live for the process lifetime, and the
-    // factory stays mapped because the host never unloads this library.
-    unsafe { (host.register)(name.as_ptr(), priority, factory) };
-}
-
 /// Publishes one engine factory under `name`.
 fn register_engine_one(host: &EngineHost, name: &str, priority: i32, factory: EngineFactory) {
     let Ok(name) = CString::new(name) else {
@@ -373,9 +245,7 @@ fn log_abi_mismatch(log: cam_types::dynamic::LogRecord, family: &str, found: u32
 ///
 /// Publishes two factories: `"rectifier"` (priority 100) with the default
 /// pre-trained model and `"rectifier_unloaded"` (priority 90) for callers
-/// that load their own model. The legacy `RectifierInference` factories stay
-/// available through [`softisp_rectifier_register_legacy`] until the
-/// controller moves onto the engine registry.
+/// that load their own model.
 ///
 /// # Safety
 ///
@@ -411,50 +281,6 @@ pub unsafe extern "C" fn softisp_rectifier_register(host: *const EngineHost) -> 
             RECTIFIER_UNLOADED_ENGINE,
             RECTIFIER_UNLOADED_PRIORITY,
             engine::create_unloaded_engine,
-        );
-        0
-    }));
-    registered.unwrap_or(-1)
-}
-
-/// Registers this library's legacy `RectifierInference` factories.
-///
-/// Kept during the engine unification transition: the neural controller
-/// still resolves its model through `cam_isp::rectifier_plugin` until it is
-/// moved onto the engine registry.
-///
-/// # Safety
-///
-/// `host` must point at a valid [`RectifierHost`] whose callbacks stay live
-/// for the process lifetime (the host keeps the loaded library resident).
-#[no_mangle]
-pub unsafe extern "C" fn softisp_rectifier_register_legacy(host: *const RectifierHost) -> i32 {
-    let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(host) = (unsafe { host.as_ref() }) else {
-            return -1;
-        };
-        if !abi_revision_matches(host.abi_revision, RECTIFIER_ABI_REVISION) {
-            log_abi_mismatch(
-                host.log,
-                "rectifier",
-                host.abi_revision,
-                RECTIFIER_ABI_REVISION,
-            );
-            return -1;
-        }
-        let log = host.log as *const () as usize;
-        if (host.register as *const () as usize) == 0 {
-            return -1;
-        }
-        if log != 0 {
-            cam_types::dynamic::install_host_logger(host.log);
-        }
-        register_one(host, RECTIFIER_FACTORY, RECTIFIER_PRIORITY, create_default);
-        register_one(
-            host,
-            RECTIFIER_UNLOADED_FACTORY,
-            RECTIFIER_UNLOADED_PRIORITY,
-            create_unloaded,
         );
         0
     }));

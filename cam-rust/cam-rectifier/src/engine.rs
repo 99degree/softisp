@@ -26,7 +26,7 @@ use cam_types::frame_metadata::FrameMetadata;
 use cam_types::rectifier::RectifierMetadata;
 use isp_rectifier::{ISPOptimizedParams, OptimizedInference};
 
-use crate::{abi_params, frame_metadata, load_bytes, load_path, RectifierPlugin};
+use crate::{abi_params, frame_metadata, load_bytes, load_default_model, load_path};
 
 /// Smoothing factor of the model-output EMA.
 ///
@@ -86,10 +86,10 @@ impl RectifierEngine {
 
     /// An engine with the plugin's default pre-trained model.
     ///
-    /// Reuses [`RectifierPlugin::with_default_model`] so the candidate paths
-    /// and embedded fallback stay in one place.
+    /// Reuses [`load_default_model`] so the candidate paths and embedded
+    /// fallback stay in one place.
     pub fn with_default_model() -> Self {
-        let inference = RectifierPlugin::with_default_model().into_inference();
+        let inference = load_default_model();
         let loaded = inference.is_some();
         Self {
             controller: Arc::new(Mutex::new(IspController::new())),
@@ -246,9 +246,9 @@ impl IspEngine for RectifierEngine {
 
 /// Map the model output onto the parameter bundle the image engine consumes.
 ///
-/// Goes through the ABI packing so the field mapping stays shared with the
-/// `RectifierInference` path, then applies the same gatekeepers the neural
-/// controller does: guarded WB gains and a sanitized CCM.
+/// Goes through the parameter packing so the field mapping stays in one
+/// place, then applies the same gatekeepers the neural controller does:
+/// guarded WB gains and a sanitized CCM.
 fn params_from_optimized(optimized: &ISPOptimizedParams) -> IspParams {
     let abi = abi_params(optimized);
     let mut params = IspParams::default();
