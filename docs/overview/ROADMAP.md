@@ -2021,6 +2021,15 @@ New crates added to the workspace:
   cannot be imported as storage buffers on this device, so one de-stride copy
   into the BLOB input slot remains the final CPU step. Design and verification:
   `docs/isp/20261128-direct-vulkan-ahb-engine-design.md`.
+- **Fused-profile parity (2026-12-18):** the engine now reads the block chain it
+  is built with (`DirectVulkanPlan`) instead of discarding it, and the shaders
+  apply a fused ISP equivalent to the FUSED profile's head, LSC, demosaic, WB,
+  CCM, tone/gamma and saturation stages, resampled to the target geometry. The
+  per-frame parameter block is a 128-byte push constant filled from
+  `ProcessParams` and the shared `IspController`. EE, the aux statistics / 3A
+  loop, rotate, and the FCS/LDCI/bilateral/sharpen/wavelet/colorspace/auto-
+  contrast/HDR/warp stages still have no direct-Vulkan form and are logged as
+  unsupported. Parity matrix and design: `docs/isp/20261218-direct-vulkan-parity.md`.
 - **Production check:** non-black frames (`rgb mean ~22`, `max 255`,
   `non-black 100.0%`) with clean logs and matching MD5s for all eight uploaded
   libraries.
