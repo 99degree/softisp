@@ -40,6 +40,9 @@ pub(super) fn android_main(app: AndroidApp) {
     let engine_name = engine_name();
     let sdk = AndroidApp::sdk_version();
     log::info!("softisp camera starting (sdk {sdk}, engine {engine_name})");
+    // The core's build stamp: a grabbed log then names the exact changeset the
+    // deployed libsoftisp.so came from (shim-debug.sh verify compares it).
+    log::info!("softisp git rev: {}", cam_types::version::GIT_REV);
     if let Some(p) = crashlog::active_path() {
         log::info!("log file: {}", p.display());
     }

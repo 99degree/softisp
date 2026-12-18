@@ -47,8 +47,7 @@ Commands:
   clean          Ask the app to delete legacy .so files from its private cache
   stop           Ask the app to finish itself (no shell force-stop needed)
   logs           Dump logcat + app log into .tmp/shim-debug and print a tail
-  verify         Compare logged MD5s with local md5sum of core, libc++, and
-                 all uploaded .so files
+  verify         Compare logged MD5s and git revs with the local build outputs
   cycle          core -> reload -> wait -> log flush -> logs -> verify
   help           Show this message
 
@@ -153,6 +152,84 @@ expected_sums() {
     done
 }
 
+# The checkout's rev, in the same shape cam-types' build.rs stamps.
+local_git_rev() {
+    local rev
+    rev="$(git -C "$PWD" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+    if [ -n "$(git -C "$PWD" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+        rev="$rev-dirty"
+    fi
+    printf '%s' "$rev"
+}
+
+# Local path of an uploaded library, by name.
+local_lib_path() {
+    case "$1" in
+        libsoftisp.so) printf '%s\n' "$CORE" ;;
+        libcam_*.so) printf '%s\n' "target/aarch64-linux-android/debug/$1" ;;
+        *) printf '%s\n' "$MNN_DIR/$1" ;;
+    esac
+}
+
+# Whether a local library exports the SOFTISP_GIT_REV stamp.
+has_rev_stamp() {
+    readelf -sW "$1" 2>/dev/null \
+        | awk '$8 == "SOFTISP_GIT_REV" && $7 != "UND" { found = 1 } END { exit !found }'
+}
+
+# Compare the revs logged by the app (core at startup, each engine after
+# dlopen) with this checkout's rev. A logged mismatch is a FAIL: the deployed
+# library came from another changeset. A stamped library that never logged a
+# rev is a SKIP (it was not loaded), never a false failure.
+do_verify_revs() {
+    local want got name path fails=0
+    want="$(local_git_rev)"
+    echo "  local checkout rev: $want"
+    # Only the latest launch counts: log rotation keeps older runs.
+    awk '
+        /\[shim\] launcher started/ { tail = "" }
+        { tail = tail $0 "\n" }
+        END { printf "%s", tail }
+    ' "$OUT/app.log" > "$OUT/app-tail.log"
+    awk -v core="$(basename "$CORE")" '
+        {
+            p = index($0, "engine library ")
+            if (p > 0) {
+                rest = substr($0, p + length("engine library "))
+                c = index(rest, ": rev ")
+                if (c > 0) {
+                    name = substr(rest, 1, c - 1)
+                    rev = substr(rest, c + length(": rev "))
+                    sub(/ .*/, "", rev)
+                    print name, rev
+                }
+            }
+            p = index($0, "softisp git rev: ")
+            if (p > 0) {
+                rev = substr($0, p + length("softisp git rev: "))
+                sub(/ .*/, "", rev)
+                print core, rev
+            }
+        }
+    ' "$OUT/app-tail.log" | sort -u > "$OUT/actual-revs.txt"
+
+    while read -r name; do
+        path="$(local_lib_path "$name")"
+        [ -f "$path" ] || continue
+        has_rev_stamp "$path" || continue
+        got="$(awk -v n="$name" '$1 == n { print $2; exit }' "$OUT/actual-revs.txt")"
+        if [ -z "$got" ]; then
+            echo "  rev $name: SKIP (no rev logged; library not loaded?)"
+        elif [ "$got" = "$want" ]; then
+            echo "  rev $name: PASS ($got)"
+        else
+            echo "  rev $name: FAIL (logged $got, checkout $want)"
+            fails=$((fails + 1))
+        fi
+    done < <(awk '{ print $1 }' "$OUT/expected.txt" | sort -u)
+    [ "$fails" -eq 0 ]
+}
+
 do_verify() {
     mkdir -p "$OUT"
     if [ ! -f "$LOG" ]; then
@@ -202,6 +279,7 @@ do_verify() {
         echo "  WARN: unrelated .so files present outside the uploaded set:" >&2
         echo "$extras" >&2
     fi
+    do_verify_revs
 }
 
 do_cycle() {

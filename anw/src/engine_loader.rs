@@ -101,6 +101,27 @@ fn dlopen_path(path: &Path) -> Result<*mut c_void, String> {
     Ok(handle)
 }
 
+/// Log the git changeset a loaded library was built from.
+///
+/// Every library links cam-types, which exports the NUL-padded
+/// `SOFTISP_GIT_REV` stamp. A missing symbol only means the library predates
+/// the stamp, so it is a debug note, never fatal.
+#[cfg(feature = "burn-dynamic")]
+fn log_library_rev(handle: *mut c_void, name: &str) {
+    let Ok(symbol) = CString::new("SOFTISP_GIT_REV") else {
+        return;
+    };
+    let stamp = unsafe { libc::dlsym(handle, symbol.as_ptr()) } as *const c_char;
+    if stamp.is_null() {
+        log::debug!("engine library {name}: no git rev stamp");
+        return;
+    }
+    // SAFETY: the stamp is a NUL-terminated static array inside the mapped
+    // library, which stays loaded for the process lifetime.
+    let rev = unsafe { CStr::from_ptr(stamp) }.to_string_lossy();
+    log::info!("engine library {name}: rev {rev}");
+}
+
 /// Host callback the engine libraries use to publish their factories.
 #[cfg(feature = "burn-dynamic")]
 unsafe extern "C" fn host_register(name: *const c_char, priority: i32, factory: EngineFactory) {
@@ -164,6 +185,7 @@ unsafe extern "C" fn host_log(level: i32, target: *const c_char, message: *const
 #[cfg(feature = "burn-dynamic")]
 fn load(name: &str, entry: &str) -> Result<*mut c_void, String> {
     let handle = dlopen_path(Path::new(name))?;
+    log_library_rev(handle, name);
     let entry =
         CString::new(entry).map_err(|_| "registration entry point contains a NUL".to_string())?;
     let symbol = unsafe { libc::dlsym(handle, entry.as_ptr()) };
@@ -194,6 +216,7 @@ fn load(name: &str, entry: &str) -> Result<*mut c_void, String> {
 fn load_rectifier() -> Result<*mut c_void, String> {
     let (name, entry) = RECTIFIER_LIBRARY;
     let handle = dlopen_path(Path::new(name))?;
+    log_library_rev(handle, name);
     let entry =
         CString::new(entry).map_err(|_| "registration entry point contains a NUL".to_string())?;
     let symbol = unsafe { libc::dlsym(handle, entry.as_ptr()) };
