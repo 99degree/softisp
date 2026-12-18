@@ -114,15 +114,10 @@ pub trait RectifierInference: Send {
 - Registration mirrors the engines:
 
 ```rust
-pub type RectifierFactory = unsafe extern "C" fn() -> RectifierBox;
-pub type RegisterRectifier =
-    unsafe extern "C" fn(name: *const c_char, priority: i32, factory: RectifierFactory);
-#[repr(C)] pub struct RectifierHost {
-    pub abi_revision: u32,
-    pub register: RegisterRectifier,
-    pub log: LogRecord,
-}
-pub type RegisterRectifiers = unsafe extern "C" fn(host: *const RectifierHost) -> i32;
+pub type RectifierFactory = cam_types::dynamic::PluginFactory<RectifierBox>;
+pub type RegisterRectifier = cam_types::dynamic::RegisterPlugin<RectifierBox>;
+pub type RectifierHost = cam_types::dynamic::PluginHost<RegisterRectifier>;
+pub type RegisterRectifiers = cam_types::dynamic::RegisterPlugins<RectifierHost>;
 ```
 
 The plugin exports `softisp_rectifier_register(host)` and registers one factory
@@ -144,6 +139,11 @@ null `register`/`log`. As with the engines, the deploy must still ship
 artifacts built from the same workspace and toolchain: the revision catches a
 stale table, not a mismatched trait-object vtable.
 
+The engine host table now carries the same field (`ENGINE_ABI_REVISION` in
+`cam_types::dynamic`), so the engine table layout changed too: every engine
+`.so` must be rebuilt together with the core, and a stale engine library fails
+closed with -1 at registration.
+
 ### Shared ABI reuse
 
 The rectifier plugin reuses the engine ABI's plumbing from
@@ -151,17 +151,24 @@ The rectifier plugin reuses the engine ABI's plumbing from
 
 - **Shared** (`cam-types/src/dynamic.rs`): `LogRecord` (re-exported as
   `cam_types::rectifier::LogRecord`), `install_host_logger` (the plugin's
-  `log` facade is routed to the host logger at registration), `trait_object_box`
-  (the one implementation of the data/vtable split; `rectifier_box` and
-  `engine_box` are thin wrappers over it), and the ABI-revision convention
-  (`abi_revision_matches`, used by `softisp_rectifier_register`).
-- **Rectifier-specific** (`cam-types/src/rectifier.rs`): the host table
-  (`RectifierHost`), the repr-C trait-object wrapper (`RectifierBox`), the
-  factory/registration types (`RectifierFactory`, `RegisterRectifier`,
-  `RegisterRectifiers`) and the revision constant (`RECTIFIER_ABI_REVISION`).
+  `log` facade is routed to the host logger at registration), the
+  `trait_object_box` / `trait_object_from_box` pair (the one split/rebuild
+  implementation; `engine_box` and `rectifier_box` are thin wrappers), the
+  generic plugin aliases (`PluginFactory`, `RegisterPlugin`, `RegisterPlugins`),
+  the host table (`PluginHost<Register>` - `EngineHost` and `RectifierHost`
+  are instantiations) and the ABI-revision convention
+  (`abi_revision_matches`; `ENGINE_ABI_REVISION` lives here,
+  `RECTIFIER_ABI_REVISION` in `rectifier.rs`).
+- **Rectifier-specific** (`cam-types/src/rectifier.rs`): the crossing data
+  (`RectifierMetadata`, `RectifierParams`), the `RectifierInference` trait,
+  the repr-C trait-object wrapper (`RectifierBox`), the rectifier names for
+  the generic aliases (`RectifierFactory`, `RegisterRectifier`,
+  `RegisterRectifiers`), its host-table name (`RectifierHost`) and the
+  revision constant (`RECTIFIER_ABI_REVISION`).
 
-The wrappers stay `#[repr(C)]` with the same layout, so the split is an
-internal refactor, not an ABI change.
+Unifying the host tables added `abi_revision` to the engine table, so that is
+an engine ABI change (all engine `.so` files rebuild with the core); the
+rectifier table layout is unchanged.
 
 **Rule: new plugin plumbing goes into `cam-types::dynamic` first.** A
 rectifier-only addition belongs in `rectifier.rs` only when it is genuinely

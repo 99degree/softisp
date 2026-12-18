@@ -7,9 +7,18 @@ the app.
 
 ## Current state
 
-- ABI types: `cam-types::dynamic` (`EngineBox`, `EngineHost`,
-  `EngineFactory`, `RegisterEngine`, `RegisterEngines`). Plain repr-C data
-  only.
+- ABI types: `cam-types::dynamic` (`EngineBox`, `PluginHost` and its
+  `EngineHost` instantiation, the generic `PluginFactory` / `RegisterPlugin` /
+  `RegisterPlugins` aliases with their `EngineFactory` / `RegisterEngine` /
+  `RegisterEngines` engine names, `ENGINE_ABI_REVISION`). Plain repr-C data
+  only. `trait_object_box` / `trait_object_from_box` are the one split/rebuild
+  pair both the engine and rectifier plugins use.
+- The engine host table starts with `abi_revision` (currently 1,
+  `ENGINE_ABI_REVISION`): every engine registration entry point checks it and
+  returns -1 on a mismatch before reading any callback. This changed the
+  `EngineHost` layout, so **all engine `.so` files must be rebuilt together
+  with the core**; a stale engine library fails closed at registration instead
+  of misreading the table.
 - Logging crosses the boundary too: `EngineHost` carries a `log` callback,
   and each library installs it over its own copy of the `log` facade at
   registration (`cam_types::dynamic::install_host_logger`). Without it,
@@ -36,8 +45,9 @@ the app.
   (`libcam_burn.so`, `libcam_tract.so`, `libcam_mnn.so`, `libcam_cpu.so`,
   `libcam_vulkan.so`) by name - the shim stages them (memfd) and preloads them
   like the core itself - and rebuilds each registered factory's trait object
-  from its raw parts. A same-named registration replaces the linked factory,
-  so a loaded library is authoritative.
+  from its raw parts with `cam_types::dynamic::trait_object_from_box`. A
+  same-named registration replaces the linked factory, so a loaded library is
+  authoritative.
 - Selection is at runtime: `SOFTISP_ENGINE` (env) or
   `setprop debug.softisp.engine <name>` picks `burn`, `tract`, `mnn`, `cpu` or
   `auto` (default: highest priority). If the preferred engine cannot build the
@@ -72,11 +82,14 @@ the app.
 ## Work
 
 ### 1. Harden the ABI (`cam-types::dynamic`)
-- Add `ABI_REVISION: u32` and a version struct passed to the library; the
-  library returns an error on mismatch.
-- Add an engine descriptor (name, priority, backend kind) so the host does
+- Landed: `ENGINE_ABI_REVISION` is the first field of the host table; every
+  engine library checks it and returns -1 on mismatch. The engine and
+  rectifier tables share the `PluginHost` layout, so there is one version
+  convention (`abi_revision_matches`) instead of two handshakes.
+- Open: an engine descriptor (name, priority, backend kind) so the host does
   not hardcode names.
-- Add panic guards in the host callback and in the library entry point.
+- Open: panic guards in the host callback and in the engine library entry
+  points (the rectifier entry point is already guarded).
 
 ### 2. Tract engine
 - `cam-tract` composes the primitive ONNX graph, loads it as an optimized

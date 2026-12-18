@@ -25,6 +25,7 @@ use cam_isp::engine::{register_engine, EngineFactory as HostFactory, IspEngine};
 #[cfg(feature = "burn-dynamic")]
 use cam_types::dynamic::{
     trait_object_from_box, EngineBox, EngineFactory, EngineHost, RegisterEngines,
+    ENGINE_ABI_REVISION,
 };
 #[cfg(feature = "burn-dynamic")]
 use cam_types::rectifier::RegisterRectifiers;
@@ -168,6 +169,7 @@ fn load(name: &str, entry: &str) -> Result<*mut c_void, String> {
     // entry point, signed as `RegisterEngines`.
     let register_fn: RegisterEngines = unsafe { std::mem::transmute(symbol) };
     let host = EngineHost {
+        abi_revision: ENGINE_ABI_REVISION,
         register: host_register,
         log: host_log,
     };

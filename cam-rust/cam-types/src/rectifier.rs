@@ -190,13 +190,11 @@ pub type RectifierFactory = crate::dynamic::PluginFactory<RectifierBox>;
 pub type RegisterRectifier = crate::dynamic::RegisterPlugin<RectifierBox>;
 
 /// The host services a loaded rectifier library may call.
-#[repr(C)]
-pub struct RectifierHost {
-    /// Must equal [`RECTIFIER_ABI_REVISION`]; checked first by the plugin.
-    pub abi_revision: u32,
-    pub register: RegisterRectifier,
-    pub log: LogRecord,
-}
+///
+/// The same layout as the engine host table ([`crate::dynamic::PluginHost`]):
+/// `abi_revision` (must equal [`RECTIFIER_ABI_REVISION`], checked first),
+/// `register` and `log`.
+pub type RectifierHost = crate::dynamic::PluginHost<RegisterRectifier>;
 
 /// Exported by the rectifier shared object to publish its factory.
 ///

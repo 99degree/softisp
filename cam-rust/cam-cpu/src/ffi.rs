@@ -12,7 +12,9 @@
 
 use cam_isp::cpu::CpuEngine;
 use cam_isp::engine::IspEngine;
-use cam_types::dynamic::{engine_box, EngineBox, EngineHost};
+use cam_types::dynamic::{
+    abi_revision_matches, engine_box, EngineBox, EngineHost, ENGINE_ABI_REVISION,
+};
 
 /// Matches `cam_isp::cpu::register_cpu_engine`; the registry replaces the
 /// linked factory with this one when the library registers later.
@@ -33,6 +35,9 @@ pub unsafe extern "C" fn softisp_cpu_register(host: *const EngineHost) -> i32 {
     let Some(host) = host.as_ref() else {
         return -1;
     };
+    if !abi_revision_matches(host.abi_revision, ENGINE_ABI_REVISION) {
+        return -1;
+    }
     // This shared object has its own `log` facade: route its records to the
     // host logger, or every log call in this library is dropped.
     cam_types::dynamic::install_host_logger(host.log);

@@ -123,12 +123,30 @@ pub type EngineFactory = PluginFactory<EngineBox>;
 /// when an engine is selected by name or automatically.
 pub type RegisterEngine = RegisterPlugin<EngineBox>;
 
-/// The host services a loaded engine library may call.
+/// The host services a loaded plugin library may call.
+///
+/// `Register` is the plugin family's registration callback, so the engine and
+/// rectifier host tables share one layout - `abi_revision`, `register`, `log` -
+/// and differ only in that callback's type. The revision is first: a plugin
+/// checks it before touching any callback.
 #[repr(C)]
-pub struct EngineHost {
-    pub register: RegisterEngine,
+pub struct PluginHost<Register> {
+    /// Must equal the plugin family's ABI revision; checked first.
+    pub abi_revision: u32,
+    pub register: Register,
     pub log: LogRecord,
 }
+
+/// The host services a loaded engine library may call.
+pub type EngineHost = PluginHost<RegisterEngine>;
+
+/// Revision of the engine host/plugin ABI.
+///
+/// Bumped whenever [`EngineHost`], the crossing types or the `IspEngine`
+/// trait layout change incompatibly; an engine library refuses a host table
+/// from another revision. Every engine `.so` and the core must be rebuilt
+/// together when this changes.
+pub const ENGINE_ABI_REVISION: u32 = 1;
 
 /// Forwards one log record from a loaded engine library to the host logger.
 ///
