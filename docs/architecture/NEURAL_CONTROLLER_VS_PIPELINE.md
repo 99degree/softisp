@@ -11,7 +11,7 @@ SoftISP has **two distinct inference subsystems** that are easy to confuse:
 | **ONNX runtime** | `tract-onnx` (CPU, direct ONNX) | ONNX → `.mnn` via `libMNNConvertDeps`, then MNN/Vulkan |
 | **Graph source** | Pre-trained `fusedispcontroller_*.onnx` | Built from `IspBlock` chain via `GraphComposer` |
 | **Conversion** | None — loads ONNX directly | `convert_onnx_buffer()` ONNX→MNN |
-| **Engine** | `isp_rectifier::OptimizedInference` | `cam_isp::mnnengine::MnnEngine` |
+| **Engine** | `cam-rectifier` plugin (`RectifierInference`, `libcam_rectifier.so`) | `cam_isp::mnnengine::MnnEngine` |
 | **Device** | CPU | Vulkan GPU |
 | **Per-frame cost** | ~1–2 ms (tiny tensors) | ~50–140 ms at 4K (full-frame) |
 
@@ -72,7 +72,7 @@ NeuralController::analyze_and_update(&frame)
                                                       (fed to pipeline)
 ```
 
-**Key point**: The rectifier model is a **pre-trained ONNX file** (`fusedispcontroller_light.onnx`, `_int8`, `_fp16`). It is **not** built from `IspBlock`s. It is loaded directly by `tract-onnx` — no `convert_onnx_buffer`, no MNN session, no Vulkan. The model file lives in `isp-rectifier/models/`.
+**Key point**: The rectifier model is a **pre-trained ONNX file** (`fusedispcontroller_light.onnx`, `_int8`, `_fp16`). It is **not** built from `IspBlock`s. It runs on `tract-onnx` inside the `cam-rectifier` plugin (`libcam_rectifier.so`) — no `convert_onnx_buffer`, no MNN session, no Vulkan. The core talks to the plugin through `cam_types::rectifier::RectifierInference` (plain-data metadata in, parameters out) and falls back to the rule-based analyzer when the plugin is not loaded. The model file lives in `isp-rectifier/models/` and is embedded into the plugin at build time.
 
 **Interface** (verified on the real pre-trained models):
 

@@ -1,6 +1,31 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-12-17. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+> Last updated: 2026-12-18. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+
+## Status (2026-12-18) — rectifier as a runtime plugin
+
+- Designed and implemented on branch `agent-rectifier-plugin` (based on
+  `84658c97`; central verification pending): the neural controller
+  (rectifier) is now a standalone plugin, `cam-rust/cam-rectifier` →
+  `libcam_rectifier.so`, loaded at runtime by `anw/src/engine_loader.rs`
+  beside the ISP engines. `cam-isp`'s `rectifier` feature no longer links
+  `isp-rectifier`; it only gates the neural-controller code path.
+- ABI (`cam-types::rectifier`): `RectifierMetadata` / `RectifierParams`
+  (`repr(C)`, plain data), the object-safe `RectifierInference` trait, and the
+  `RectifierBox` / `RectifierFactory` / `RectifierHost` / `RegisterRectifiers`
+  registration types mirroring `cam-types::dynamic`. The host registry lives
+  in `cam-isp/src/rectifier_plugin.rs`.
+- The plugin owns the tract ONNX runtime, the model candidate probing and the
+  embedded INT8/FP32 weights; weights stay committed once in
+  `isp-rectifier/models/`. Missing plugin → rule-based fallback (unchanged).
+- Packaging: `build-test-libs.sh --engine rectifier`, `push-test-libs.sh`,
+  `build-apk.sh` and the shim's `RUNTIME_DEPENDENCIES` stage the plugin like
+  an engine (optional: a missing library is a warning).
+- Design: [`docs/architecture/RECTIFIER_PLUGIN_DESIGN.md`](../architecture/RECTIFIER_PLUGIN_DESIGN.md).
+  Verification: `cargo fmt --all -- --check`; `cargo test -p cam-isp --lib
+  --features rectifier`; `cargo test -p cam-rectifier --lib`; the cam-isp
+  rectifier integration tests (dev-dependency plugin); `cargo clippy -p
+  cam-rectifier --lib -- -D warnings`; an aarch64 NDK build of the plugin.
 
 ## Status (2026-12-17) — cam-engine-common display core (P2h step 2)
 
@@ -1790,6 +1815,18 @@ writes `tensor->buffer().device = dev` + `flags`, the two backends diverge compl
   legacy `softisp_anw_*` IPA API. Moving MNN fully into `libcam_mnn.so` needs
   anw's MNN prepare path gated behind an anw `mnn` feature and the legacy IPA
   API made optional - a follow-up, not a feature flip.
+
+### P2l — Rectifier as a runtime plugin ✅ (implemented 2026-12-18, verification pending)
+
+- **User request**: move the rectifier / neural ISP controller out of the
+  engine crates into a standalone shared library so it can be rebuilt or
+  replaced independently, like the engine cdylibs.
+- **Landed on `agent-rectifier-plugin`**: `cam-rectifier` builds `rlib` +
+  `cdylib` (`libcam_rectifier.so`) and exports `softisp_rectifier_register`
+  through `cam-types::rectifier`; `anw/src/engine_loader.rs` loads it beside
+  the engines; `cam-isp` drops its `isp-rectifier` dependency and drives the
+  controller through the plugin ABI with a rule-based fallback.
+- **Design / verification**: `docs/architecture/RECTIFIER_PLUGIN_DESIGN.md`.
 
 ### P4 — Multi-Frontend IPA Plugin Architecture ✅ (implemented 2026-11-25)
 

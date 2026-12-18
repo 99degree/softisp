@@ -42,6 +42,15 @@ the app.
   `setprop debug.softisp.engine <name>` picks `burn`, `tract`, `mnn`, `cpu` or
   `auto` (default: highest priority). If the preferred engine cannot build the
   pipeline, `Preview` falls through the remaining engines in priority order.
+- The neural controller (rectifier) follows the same pattern:
+  `cam-types::rectifier` is the ABI (plain-data `RectifierMetadata` /
+  `RectifierParams`, the `RectifierInference` trait and a `RectifierHost`
+  registration table), `cam-rectifier` builds `rlib` + `cdylib`
+  (`libcam_rectifier.so`) and exports `softisp_rectifier_register`, and
+  `anw/src/engine_loader.rs` loads it beside the engines. `cam-isp` no longer
+  links `isp-rectifier`; its `rectifier` feature only gates the
+  neural-controller path, which falls back to the rule-based analyzer when the
+  plugin is absent. Design: `docs/architecture/RECTIFIER_PLUGIN_DESIGN.md`.
 - Per-frame/engine geometry no longer downcasts: `IspEngine` has object-safe
   configuration hooks and `as_gpu()` -> `GpuEngine` with repr-C
   `GpuHandles`/`GpuBuffer`/`GpuDisplay` (`cam-isp/src/engine.rs`).
@@ -111,8 +120,10 @@ the app.
 
 ### 6. Packaging / deploy
 - Shim `RUNTIME_DEPENDENCIES` lists the engine libraries; they are optional,
-  so a missing one does not abort startup.
-- `build-test-libs.sh`, `build-apk.sh`: build each engine cdylib.
+  so a missing one does not abort startup. `libcam_rectifier.so` is listed the
+  same way.
+- `build-test-libs.sh`, `build-apk.sh`: build each engine cdylib (and
+  `cam-rectifier`).
 - `push-test-libs.sh`: push them; `shim-debug.sh verify` covers their md5s.
 
 ### 7. Verification
