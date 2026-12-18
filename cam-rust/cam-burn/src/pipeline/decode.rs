@@ -223,8 +223,7 @@ pub(super) fn decode_rgb(
     // planes in place.
     match format {
         OutputFormat::FloatRgb => {
-            let mut raw = Vec::new();
-            raw.reserve(values.len() * 4);
+            let mut raw = Vec::with_capacity(values.len() * 4);
             for value in values {
                 raw.extend_from_slice(&value.to_le_bytes());
             }
@@ -237,8 +236,7 @@ pub(super) fn decode_rgb(
             planar.extend(g.iter().map(|value| value * 255.0));
             planar.extend(r.iter().map(|value| value * 255.0));
             planar.extend(std::iter::repeat_n(255.0, plane));
-            let mut raw = Vec::new();
-            raw.reserve(planar.len() * 4);
+            let mut raw = Vec::with_capacity(planar.len() * 4);
             for value in &planar {
                 raw.extend_from_slice(&value.to_le_bytes());
             }
@@ -247,8 +245,7 @@ pub(super) fn decode_rgb(
         }
         OutputFormat::Float16Rgb => {
             let planar: Vec<f32> = values.iter().map(|value| value * 255.0).collect();
-            let mut raw = Vec::new();
-            raw.reserve(planar.len() * 2);
+            let mut raw = Vec::with_capacity(planar.len() * 2);
             for value in &planar {
                 raw.extend_from_slice(&f32_to_f16(*value).to_le_bytes());
             }
@@ -261,8 +258,7 @@ pub(super) fn decode_rgb(
             planar.extend(g.iter().map(|value| value * 255.0));
             planar.extend(r.iter().map(|value| value * 255.0));
             planar.extend(std::iter::repeat_n(255.0, plane));
-            let mut raw = Vec::new();
-            raw.reserve(planar.len() * 2);
+            let mut raw = Vec::with_capacity(planar.len() * 2);
             for value in &planar {
                 raw.extend_from_slice(&f32_to_f16(*value).to_le_bytes());
             }
