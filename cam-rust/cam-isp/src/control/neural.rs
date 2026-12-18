@@ -11,15 +11,11 @@
 //! ONNX that matches the real interface (hist[256] + meta[52] →
 //! wb/ccm/tone/zoom).
 
-#[cfg(feature = "rectifier")]
-use crate::error::IspResult;
 use crate::isp_controller::FrameAnalyzer;
 use crate::isp_params::*;
 use crate::pipeline::IspFrame;
 #[cfg(feature = "rectifier")]
-use cam_types::rectifier::{
-    RectifierInference, RectifierMetadata, RectifierParams, HISTOGRAM_BINS,
-};
+use cam_types::rectifier::{RectifierInference, RectifierMetadata, RectifierParams};
 #[cfg(feature = "rectifier")]
 use log::{info, warn};
 
@@ -186,31 +182,20 @@ impl NeuralController {
 
     #[cfg(feature = "rectifier")]
     fn analyze_inner(&mut self, frame: &IspFrame) -> IspParams {
-        // Extract metadata first (borrows self immutably)
+        // The neural engine's input stage: stats -> metadata.
         let metadata = self.extract_metadata(frame);
 
         if let Some(ref mut rectifier) = self.rectifier {
-            match metadata {
-                Ok(meta) => {
-                    let mut optimized = RectifierParams::default();
-                    match rectifier.optimize(&meta, &mut optimized) {
-                        0 => {
-                            info!("NeuralController: neural model succeeded");
-                            self.params_from_optimized(frame, &optimized)
-                        }
-                        status => {
-                            warn!(
-                                "NeuralController: model inference failed ({}), using fallback",
-                                status
-                            );
-                            self.fallback.analyze_and_update(frame).clone()
-                        }
-                    }
+            let mut optimized = RectifierParams::default();
+            match rectifier.optimize(&metadata, &mut optimized) {
+                0 => {
+                    info!("NeuralController: neural model succeeded");
+                    self.params_from_optimized(frame, &optimized)
                 }
-                Err(e) => {
+                status => {
                     warn!(
-                        "NeuralController: metadata extraction failed: {}, using fallback",
-                        e
+                        "NeuralController: model inference failed ({}), using fallback",
+                        status
                     );
                     self.fallback.analyze_and_update(frame).clone()
                 }
@@ -226,122 +211,8 @@ impl NeuralController {
     }
 
     #[cfg(feature = "rectifier")]
-    fn extract_metadata(&self, frame: &IspFrame) -> IspResult<RectifierMetadata> {
-        let histogram = self.compute_histogram(frame)?;
-
-        // Compute basic statistics from histogram
-        let total: u32 = histogram.iter().sum();
-        let brightness = if total > 0 {
-            let mean: f32 = histogram
-                .iter()
-                .enumerate()
-                .map(|(i, &count)| i as f32 * count as f32)
-                .sum::<f32>()
-                / total as f32
-                / 255.0;
-            mean.clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-
-        // Contrast: standard deviation of luminance, normalized
-        let contrast = if total > 0 {
-            let mean: f32 = histogram
-                .iter()
-                .enumerate()
-                .map(|(i, &count)| i as f32 * count as f32)
-                .sum::<f32>()
-                / total as f32;
-            let var: f32 = histogram
-                .iter()
-                .enumerate()
-                .map(|(i, &count)| {
-                    let diff = i as f32 - mean;
-                    diff * diff * count as f32
-                })
-                .sum::<f32>()
-                / total as f32;
-            (var.sqrt() / 255.0).clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-
-        // Estimate color temperature from histogram balance:
-        // weight low bins as warmer, high bins as cooler
-        let cct = if total > 0 {
-            let warm: u32 = histogram[..64].iter().sum();
-            let cool: u32 = histogram[192..].iter().sum();
-            let ratio = if warm + cool > 0 {
-                cool as f32 / (warm + cool) as f32
-            } else {
-                0.5
-            };
-            2000.0 + ratio * 8000.0 // 2000K (warm) → 10000K (cool)
-        } else {
-            5500.0
-        };
-
-        // Noise level: estimate from high-frequency histogram variation
-        let noise_level = if total > 0 {
-            let mut adjacent_diff: f32 = 0.0;
-            for i in 1..256 {
-                adjacent_diff += (histogram[i] as i32 - histogram[i - 1] as i32).abs() as f32;
-            }
-            (adjacent_diff / total as f32 / 2.0).clamp(0.0, 0.3)
-        } else {
-            0.1
-        };
-
-        let mut bins = [0u32; HISTOGRAM_BINS];
-        for (bin, count) in bins.iter_mut().zip(histogram.iter()) {
-            *bin = *count;
-        }
-
-        Ok(RectifierMetadata {
-            histogram: bins,
-            cct,
-            wb_gains: [1.0, 1.0, 1.0],
-            exposure_time: 0.033,
-            iso_gain: 1.0,
-            target_brightness: 0.5,
-            af_position: 0.5,
-            af_sharpness: 0.5,
-            awb_gains: [1.0, 1.0, 1.0],
-            awb_confidence: 0.5,
-            brightness,
-            contrast,
-            noise_level,
-            timestamp: frame.timestamp_ns,
-        })
-    }
-
-    #[cfg(feature = "rectifier")]
-    fn compute_histogram(&self, frame: &IspFrame) -> IspResult<Vec<u32>> {
-        let mut histogram = vec![0u32; 256];
-
-        if frame.data.is_empty() {
-            return Ok(histogram);
-        }
-
-        let bytes_per_pixel = match frame.format {
-            cam_types::FrameFormat::RawSensor => 2,
-            cam_types::FrameFormat::Raw10 => 1,
-            cam_types::FrameFormat::Raw12 => 1,
-            _ => 4,
-        };
-
-        let step = bytes_per_pixel.max(1);
-        for i in (0..frame.data.len()).step_by(step) {
-            let val = if bytes_per_pixel == 2 && i + 1 < frame.data.len() {
-                let raw = (frame.data[i] as u16) | ((frame.data[i + 1] as u16) << 8);
-                (raw >> 8) as u8
-            } else {
-                frame.data[i]
-            };
-            histogram[val as usize] += 1;
-        }
-
-        Ok(histogram)
+    fn extract_metadata(&self, frame: &IspFrame) -> RectifierMetadata {
+        RectifierMetadata::from(&frame.metadata())
     }
 
     #[cfg(feature = "rectifier")]

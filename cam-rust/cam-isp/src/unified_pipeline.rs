@@ -20,7 +20,7 @@ use crate::format_convert::FormatConvertEngine;
 use crate::controller_api::ControllerApi;
 use crate::hdr::{EnhancedFrame, HdrCaptureQueue};
 use crate::isp_controller::FrameAnalyzer;
-use crate::pipeline::types::IspFrame;
+use crate::pipeline::types::{IspAuxOutput, IspFrame};
 use crate::postprocess::{PostProcessConfig, PostProcessPipeline};
 use log::{info, warn};
 use std::sync::Arc;
@@ -188,6 +188,13 @@ pub struct UnifiedPipeline {
     /// VCM focus position [0.0, 1.0] from AF engine, injected into warp params.
     /// 0.0 = infinity focus, 1.0 = macro. Overrides neural controller default (0.0).
     vcm_position: f32,
+    /// Most recent measured statistics, fed back to the controller.
+    ///
+    /// The controller runs *before* this frame is processed, so it sees the
+    /// previous frame's readback (one frame of lag, as the engines document:
+    /// frame N reports frame N-1's measurements). This closes the loop
+    /// image engine (metadata → stats) → neural engine (stats → metadata).
+    last_aux: Option<IspAuxOutput>,
 }
 
 impl UnifiedPipeline {
@@ -289,6 +296,7 @@ impl UnifiedPipeline {
             hdr_queue,
             hdr_frames: Vec::new(),
             vcm_position: 0.0,
+            last_aux: None,
         })
     }
 
@@ -318,6 +326,7 @@ impl UnifiedPipeline {
         height: u32,
     ) -> crate::error::IspResult<IspFrame> {
         let isp_params = {
+            let previous_aux = self.last_aux.clone();
             let frame = IspFrame {
                 params: crate::isp_params::IspParams::default(),
                 data: cam_types::frame_bytes::FrameBytes::from(raw_data.to_vec()),
@@ -325,7 +334,7 @@ impl UnifiedPipeline {
                 height,
                 format: cam_types::FrameFormat::RawSensor,
                 float_data: None,
-                aux: None,
+                aux: previous_aux,
                 timestamp_ns: 0,
                 prep_duration_ns: 0,
                 inference_duration_ns: 0,
@@ -388,7 +397,7 @@ impl UnifiedPipeline {
             height,
             format: cam_types::FrameFormat::RawSensor,
             float_data: None,
-            aux: None,
+            aux: self.last_aux.clone(),
             timestamp_ns: 0,
             prep_duration_ns: 0,
             inference_duration_ns: 0,
@@ -466,6 +475,9 @@ impl UnifiedPipeline {
                 .process(&isp_output)
                 .map_err(|e| crate::error::IspError::Pipeline(format!("postprocess: {}", e)))?
         };
+
+        // Feed this frame's measured statistics back to the controller.
+        self.last_aux = post_output.aux.clone();
 
         // GPU format conversion: float→target format via ONNX
         #[cfg(feature = "mnn")]
@@ -564,6 +576,9 @@ impl UnifiedPipeline {
                 .map_err(|e| crate::error::IspError::Pipeline(format!("postprocess: {}", e)))?
         };
 
+        // Feed this frame's measured statistics back to the controller.
+        self.last_aux = post_output.aux.clone();
+
         Ok(post_output)
     }
 
@@ -653,6 +668,7 @@ impl UnifiedPipeline {
                 );
 
                 // Process tile
+                let previous_aux = self.last_aux.clone();
                 let mut params = ProcessParams::new(tile_in_w, tile_in_h, &tile_raw);
                 params.isp_params = Some(
                     self.controller
@@ -663,7 +679,7 @@ impl UnifiedPipeline {
                             height: tile_in_h,
                             format: cam_types::FrameFormat::RawSensor,
                             float_data: None,
-                            aux: None,
+                            aux: previous_aux,
                             timestamp_ns: 0,
                             prep_duration_ns: 0,
                             inference_duration_ns: 0,
@@ -678,6 +694,12 @@ impl UnifiedPipeline {
                 params.output_format = self.config.output_format;
 
                 let mut tile_output = self.engine.process(&params)?;
+
+                // Keep the latest measured statistics for the next
+                // controller call (one frame of lag, as documented).
+                if tile_output.aux.is_some() {
+                    self.last_aux = tile_output.aux.clone();
+                }
 
                 // Apply GPU warp per-tile if enabled
                 #[cfg(feature = "mnn")]

@@ -264,4 +264,162 @@ impl IspFrame {
             external_data: None,
         }
     }
+
+    /// The frame's metadata in the common engine-neutral format.
+    ///
+    /// This is the neural engine's input stage — **stats → metadata**, the
+    /// reverse of the image engine's `metadata → stats`. The engine's
+    /// measured statistics (`aux`) are preferred; when the frame carries
+    /// none (or `stats_measured` is false), a luminance histogram is parsed
+    /// from the pixel buffer so a caller-built frame still yields usable
+    /// metadata.
+    ///
+    /// The histogram is canonicalized to [`FrameMetadata`]'s contract (256
+    /// fractions summing to 1.0; coarse 16-bin readbacks are expanded) and
+    /// the derived fields are filled from it unless the engine measured
+    /// them.
+    ///
+    /// [`FrameMetadata`]: cam_types::frame_metadata::FrameMetadata
+    pub fn metadata(&self) -> cam_types::frame_metadata::FrameMetadata {
+        use cam_types::frame_metadata::FrameMetadata;
+
+        let aux = self.aux.as_ref().filter(|aux| aux.stats_measured);
+        let mut bins = aux
+            .and_then(|aux| aux.histogram.clone())
+            .unwrap_or_default();
+        if bins.is_empty() {
+            bins = luma_histogram_from_pixels(&self.data, self.format);
+        }
+        let mut histogram = cam_engine_common::stats::expand_histogram_to_256(&bins);
+        cam_engine_common::stats::normalize_histogram_counts(&mut histogram);
+
+        let mut metadata = FrameMetadata::from_histogram(histogram);
+        metadata.timestamp_ns = self.timestamp_ns;
+        if let Some(aux) = aux {
+            metadata.cct = aux.cct;
+            metadata.wb_gains = aux.wb_gains;
+            // The measured gains are the best available AWB estimate.
+            metadata.awb_gains = aux.wb_gains;
+        }
+        metadata.derive_missing();
+        metadata
+    }
+}
+
+/// Parse a 256-bin luminance histogram from raw pixel bytes, as counts.
+///
+/// The sampling matches what `NeuralController::extract_metadata` did
+/// inline before the metadata format unification: RAW16 little-endian high
+/// byte for `RawSensor`, one byte per stride step otherwise. An empty
+/// buffer yields all-zero counts — "not measured", which normalization
+/// leaves untouched.
+fn luma_histogram_from_pixels(data: &[u8], format: FrameFormat) -> Vec<f32> {
+    let mut counts = vec![0u32; cam_types::frame_metadata::HISTOGRAM_BINS];
+    if data.is_empty() {
+        return counts.into_iter().map(|count| count as f32).collect();
+    }
+
+    let bytes_per_pixel = match format {
+        FrameFormat::RawSensor => 2,
+        FrameFormat::Raw10 => 1,
+        FrameFormat::Raw12 => 1,
+        _ => 4,
+    };
+
+    let step = bytes_per_pixel.max(1);
+    for i in (0..data.len()).step_by(step) {
+        let val = if bytes_per_pixel == 2 && i + 1 < data.len() {
+            let raw = (data[i] as u16) | ((data[i + 1] as u16) << 8);
+            (raw >> 8) as u8
+        } else {
+            data[i]
+        };
+        counts[val as usize] += 1;
+    }
+
+    counts.into_iter().map(|count| count as f32).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_types::frame_bytes::FrameBytes;
+
+    #[test]
+    fn metadata_prefers_engine_stats_and_expands_coarse_histograms() {
+        let mut aux = IspAuxOutput::default();
+        let mut coarse = vec![0.0f32; 16];
+        coarse[0] = 1.0;
+        aux.histogram = Some(coarse);
+        aux.wb_gains = Some([2.0, 1.0, 0.5]);
+        aux.cct = Some(3_200.0);
+
+        let frame = IspFrame {
+            aux: Some(aux),
+            ..IspFrame::new(4, 4, FrameFormat::RawSensor)
+        };
+        let metadata = frame.metadata();
+
+        assert_eq!(
+            metadata.histogram.len(),
+            cam_types::frame_metadata::HISTOGRAM_BINS
+        );
+        let total: f32 = metadata.histogram.iter().sum();
+        assert!((total - 1.0).abs() < 1e-5, "total={total}");
+        // Coarse bin 0 spreads over fine bins 0..=16, each 1/16.
+        assert!((metadata.histogram[0] - 1.0 / 16.0).abs() < 1e-6);
+        assert_eq!(metadata.wb_gains, Some([2.0, 1.0, 0.5]));
+        assert_eq!(metadata.cct, Some(3_200.0));
+        assert!(metadata.is_measured());
+        // Derived from the measured histogram, not defaulted.
+        assert!(metadata.brightness.unwrap() < 0.1);
+    }
+
+    #[test]
+    fn metadata_falls_back_to_the_pixel_histogram_without_stats() {
+        let mut frame = IspFrame::new(4, 4, FrameFormat::RawSensor);
+        // RAW16 words of 0x8080 -> high byte 128 for every pixel.
+        frame.data = FrameBytes::from(vec![0x80u8; 4 * 4 * 2]);
+        let metadata = frame.metadata();
+
+        assert!(metadata.is_measured());
+        assert!((metadata.brightness.unwrap() - 128.0 / 255.0).abs() < 1e-6);
+        // Nothing was measured but the pixels: no invented wb gains.
+        assert_eq!(metadata.wb_gains, None);
+        // Warm/cool balance is empty -> neutral ratio -> 6000 K.
+        assert_eq!(metadata.cct, Some(6_000.0));
+    }
+
+    #[test]
+    fn metadata_ignores_stats_that_were_not_measured() {
+        let mut aux = IspAuxOutput::default();
+        aux.stats_measured = false;
+        aux.histogram = Some(vec![1.0; 16]);
+        aux.wb_gains = Some([9.0, 9.0, 9.0]);
+
+        let mut frame = IspFrame::new(2, 1, FrameFormat::RawSensor);
+        // Two RAW16 words with high byte 64.
+        frame.data = FrameBytes::from(vec![0x40u8; 4]);
+        frame.aux = Some(aux);
+
+        let metadata = frame.metadata();
+        assert_eq!(metadata.wb_gains, None);
+        assert!((metadata.brightness.unwrap() - 64.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn metadata_of_an_empty_frame_reports_not_measured() {
+        let mut frame = IspFrame::new(2, 2, FrameFormat::RawSensor);
+        // No pixels at all (new() would zero-fill a measurable all-black
+        // histogram).
+        frame.data = FrameBytes::default();
+        let metadata = frame.metadata();
+
+        assert!(!metadata.is_measured());
+        // Derived fields fall back to the neutral defaults.
+        assert_eq!(
+            metadata.brightness,
+            Some(cam_types::frame_metadata::DEFAULT_BRIGHTNESS)
+        );
+    }
 }
