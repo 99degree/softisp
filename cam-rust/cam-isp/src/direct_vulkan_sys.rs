@@ -214,9 +214,9 @@ impl DvStats {
 
     /// Number of CFA samples per plane for a `width`×`height` Bayer frame.
     pub fn plane_samples(width: u32, height: u32) -> [u64; 4] {
-        let even_rows = (height as u64 + 1) / 2;
+        let even_rows = (height as u64).div_ceil(2);
         let odd_rows = height as u64 / 2;
-        let even_cols = (width as u64 + 1) / 2;
+        let even_cols = (width as u64).div_ceil(2);
         let odd_cols = width as u64 / 2;
         [
             even_rows * even_cols,

@@ -231,6 +231,9 @@ mod tests {
 
     fn walk(profile: PipelineProfile) -> DirectVulkanPlan {
         let mut blocks = profile.build_blocks(320, 180, 0);
+        // The app appends the aux (statistics) blocks to the same chain, so
+        // the plan must see them too.
+        blocks.extend(profile.build_aux_blocks(180, 320));
         let head = blocks.remove(0);
         DirectVulkanPlan::from_blocks(head.as_ref(), &blocks)
     }
