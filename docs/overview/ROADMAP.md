@@ -193,16 +193,18 @@
   predates the 2026-12-13/17 display-block changes (skipped for now). Re-enable
   HEAVY after an `onnx-import` regeneration. FUSED (on-device default) matches
   bit-exact.
-- **2026-12-18 (in progress, unverified on device):** the device fell back to
-  the generated model with `runtime graph: argument \`reducemean2_out1\`
+- **2026-12-18 (in progress, device-confirmed):** the device fell back to the
+  generated model with `runtime graph: argument \`reducemean2_out1\`
   (Tensor(TensorType { dtype: F32, rank: 2, static_shape: Some([None, None]) }))
-  has no static shape`. The failure is in the ONNX→burn-IR lowerer
-  (`cam-rust/onnx-ir-burn-ir/src/lower.rs`, reduce keepdims=false): onnx-ir can
-  leave a fully-static ReduceMean output shape dynamic, and the lowerer used to
-  require `static_shape_known()`. Fix: derive the squeezed output shape from the
-  concrete input tensor shape + the normalized reduce axes (same keepdims-then-
-  reshape structure). Build/parity/device confirmation still pending after the
-  server restart interrupted the `cam-burn --features burn-runtime-graph` check.
+  has no static shape`. Fix (landed): `onnx-ir-burn-ir` reduce keepdims=false
+  derives the squeezed output shape from the concrete input tensor shape +
+  normalized reduce axes. After deploying that fix, the next device fallback was
+  `reshape2_out1` (`rank 1, static_shape Some([None])`) from the FUSED stats
+  chain (`reducemean*.reshape([-1])`). Fix (this change): reshape/flatten/resize
+  lowerings now derive output shapes from concrete input shape + static
+  config/constant shape inputs when onnx-ir elides them (rejecting truly-dynamic
+  targets). LITE/MED/FUSED runtime-graph parity passes bit-exact; HEAVY skipped
+  (stale committed reference). Device confirmation pending redeploy.
   **TODO (later improvements):** (1) generalize dynamic-shape tolerance beyond
   the reduce keepdims=false reshape (other ops/lowerings still require a
   static output shape where onnx-ir may elide it; add the same

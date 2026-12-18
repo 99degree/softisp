@@ -292,6 +292,11 @@ impl LoweringContext {
     }
 
     /// Declare a graph input.
+    ///
+    /// Burn IR requires a concrete shape for every tensor. Graph inputs are a
+    /// boundary the model author controls, so dynamic input shapes are a real
+    /// constraint; unlike internal nodes they cannot be derived from other
+    /// concrete tensors here.
     pub(crate) fn declare_input(&mut self, arg: &Argument) -> Result<TensorIr, LowerError> {
         let shape = static_shape(arg)?;
         let dtype = dtype_of(arg)?;

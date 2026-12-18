@@ -10,6 +10,7 @@ use burn_ir::{
 use onnx_ir::ir::{ArgType, Argument, TensorDataExt};
 use onnx_ir::node::padding::PaddingConfig2d;
 use onnx_ir::node::reduce::ReduceConfig;
+use onnx_ir::node::reshape::ReshapeInput;
 use onnx_ir::Node;
 
 use crate::context::{dtype_of, static_shape, LoweringContext};
@@ -42,10 +43,10 @@ impl LoweringContext {
             Node::Clip(n) => self.clip(&n.inputs, &n.outputs[0], &n.config),
             Node::Cast(n) => self.cast(&n.inputs, &n.outputs[0]),
             Node::Concat(n) => self.concat(&n.inputs, &n.outputs[0], n.config.axis),
-            Node::Reshape(n) => self.reshape(&n.inputs, &n.outputs[0]),
+            Node::Reshape(n) => self.reshape(&n.inputs, &n.outputs[0], &n.config),
             Node::Squeeze(n) => self.squeeze(&n.inputs, &n.outputs[0], &n.config.axes),
             Node::Unsqueeze(n) => self.unsqueeze(&n.inputs, &n.outputs[0], &n.config),
-            Node::Flatten(n) => self.reshape(&n.inputs, &n.outputs[0]),
+            Node::Flatten(n) => self.flatten(&n.inputs, &n.outputs[0], n.config.axis),
             Node::Transpose(n) => self.transpose(&n.inputs, &n.outputs[0], &n.config.perm),
             Node::Greater(n) => {
                 self.binary_compare(&n.inputs, &n.outputs[0], NumericOperationIr::Greater)
@@ -453,9 +454,124 @@ impl LoweringContext {
         Ok(())
     }
 
-    fn reshape(&mut self, inputs: &[Argument], output: &Argument) -> Result<(), LowerError> {
+    fn reshape(
+        &mut self,
+        inputs: &[Argument],
+        output: &Argument,
+        config: &onnx_ir::node::reshape::ReshapeConfig,
+    ) -> Result<(), LowerError> {
         let x = self.input("", inputs, 0)?;
-        let shape = static_shape(output)?;
+        let shape = match output.ty.static_shape_known() {
+            Some(shape) => Shape::from(shape),
+            None => {
+                // ONNX's shape inference can leave a reshape output fully dynamic even when
+                // the target shape is a static constant. Resolve -1 (and 0, when the output
+                // rank matches the input rank) against the concrete input shape.
+                let target = match &config.shape {
+                    ReshapeInput::Static(shape) => shape.clone(),
+                    ReshapeInput::Runtime(_) => {
+                        let Some(shape_arg) = inputs.get(1) else {
+                            return Err(LowerError::DynamicShape {
+                                name: output.name.clone(),
+                                ty: format!("{:?}", output.ty),
+                            });
+                        };
+                        match shape_arg.value() {
+                            Some(data) =>
+                            {
+                                #[allow(deprecated)]
+                                data.to_vec::<i64>().map_err(|_| LowerError::Invalid {
+                                    node: output.name.clone(),
+                                    message: "reshape shape is not a static i64 vector".into(),
+                                })?
+                            }
+                            None => {
+                                return Err(LowerError::DynamicShape {
+                                    name: output.name.clone(),
+                                    ty: format!("{:?}", output.ty),
+                                });
+                            }
+                        }
+                    }
+                };
+
+                let mut dims: Vec<Option<usize>> = Vec::with_capacity(target.len());
+                let mut minus_one: Option<usize> = None;
+                for (index, &dim) in target.iter().enumerate() {
+                    match dim {
+                        -1 => {
+                            if minus_one.is_some() {
+                                return Err(LowerError::Invalid {
+                                    node: output.name.clone(),
+                                    message: "reshape shape has more than one -1".into(),
+                                });
+                            }
+                            minus_one = Some(index);
+                            dims.push(None);
+                        }
+                        0 => {
+                            // allowzero=0 semantics (default): copy input dim. Only safe when
+                            // ranks match so the index is unambiguous.
+                            if index < x.shape.rank() && target.len() == x.shape.rank() {
+                                dims.push(Some(x.shape[index]));
+                            } else {
+                                return Err(LowerError::Invalid {
+                                    node: output.name.clone(),
+                                    message: format!(
+                                        "reshape shape has 0 at index {index} but input rank {} does not match target rank {}",
+                                        x.shape.rank(),
+                                        target.len()
+                                    ),
+                                });
+                            }
+                        }
+                        n if n > 0 => dims.push(Some(n as usize)),
+                        n => {
+                            return Err(LowerError::Invalid {
+                                node: output.name.clone(),
+                                message: format!("reshape shape has invalid dimension {n}"),
+                            });
+                        }
+                    }
+                }
+
+                if let Some(index) = minus_one {
+                    let known_product: usize = dims
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != index)
+                        .map(|(_, d)| d.unwrap_or(1))
+                        .product();
+                    let input_product: usize = x.shape.iter().product();
+                    if known_product == 0 || input_product % known_product != 0 {
+                        return Err(LowerError::Invalid {
+                            node: output.name.clone(),
+                            message: format!(
+                                "cannot infer reshape -1: input product {input_product} not divisible by known product {known_product}"
+                            ),
+                        });
+                    }
+                    dims[index] = Some(input_product / known_product);
+                }
+
+                let resolved: Option<Vec<usize>> = dims.into_iter().collect();
+                let resolved = resolved.ok_or_else(|| LowerError::DynamicShape {
+                    name: output.name.clone(),
+                    ty: format!("{:?}", output.ty),
+                })?;
+                let input_product: usize = x.shape.iter().product();
+                let output_product: usize = resolved.iter().product();
+                if input_product != output_product {
+                    return Err(LowerError::Invalid {
+                        node: output.name.clone(),
+                        message: format!(
+                            "reshape element count mismatch: input {input_product} vs output {output_product}"
+                        ),
+                    });
+                }
+                Shape::from(resolved)
+            }
+        };
         self.reshape_into(x, shape, output)
     }
 
@@ -556,6 +672,34 @@ impl LoweringContext {
         self.output(output, &op.out);
         self.push_base(dtype, BaseOperationIr::Reshape(op));
         Ok(())
+    }
+
+    fn flatten(
+        &mut self,
+        inputs: &[Argument],
+        output: &Argument,
+        axis: usize,
+    ) -> Result<(), LowerError> {
+        let x = self.input("", inputs, 0)?;
+        let shape = match output.ty.static_shape_known() {
+            Some(shape) => Shape::from(shape),
+            None => {
+                // ONNX Flatten output is always rank 2: [prod(dims[..axis]), prod(dims[axis..])].
+                if axis > x.shape.rank() {
+                    return Err(LowerError::Invalid {
+                        node: output.name.clone(),
+                        message: format!(
+                            "flatten axis {axis} is out of range for rank {}",
+                            x.shape.rank()
+                        ),
+                    });
+                }
+                let left: usize = x.shape.iter().take(axis).product();
+                let right: usize = x.shape.iter().skip(axis).product();
+                Shape::from(vec![left, right])
+            }
+        };
+        self.reshape_into(x, shape, output)
     }
 
     fn transpose(
@@ -774,17 +918,46 @@ impl LoweringContext {
         output: &Argument,
         config: &onnx_ir::node::resize::ResizeConfig,
     ) -> Result<(), LowerError> {
-        use onnx_ir::node::resize::{CoordinateTransformMode, ResizeMode};
+        use onnx_ir::node::resize::{CoordinateTransformMode, ResizeMode, ResizeSizes};
 
         let x = self.input("", inputs, 0)?;
-        let shape = static_shape(output)?;
-        if shape.rank() != 4 {
+        let (rank, output_size) = match output.ty.static_shape_known() {
+            Some(shape) => {
+                if shape.len() != 4 {
+                    return Err(LowerError::Invalid {
+                        node: output.name.clone(),
+                        message: format!("resize of rank {} is not supported", shape.len()),
+                    });
+                }
+                (4usize, [shape[2], shape[3]])
+            }
+            None => {
+                // ONNX's shape inference can leave resize output dynamic. Recover the spatial
+                // output size from static resize sizes.
+                let sizes = match &config.sizes {
+                    Some(ResizeSizes::Static(sizes)) => sizes.clone(),
+                    _ => {
+                        return Err(LowerError::DynamicShape {
+                            name: output.name.clone(),
+                            ty: format!("{:?}", output.ty),
+                        });
+                    }
+                };
+                if sizes.len() != 4 {
+                    return Err(LowerError::Invalid {
+                        node: output.name.clone(),
+                        message: format!("resize of rank {} is not supported", sizes.len()),
+                    });
+                }
+                (4usize, [sizes[2], sizes[3]])
+            }
+        };
+        if rank != 4 {
             return Err(LowerError::Invalid {
                 node: output.name.clone(),
-                message: format!("resize of rank {} is not supported", shape.rank()),
+                message: format!("resize of rank {rank} is not supported"),
             });
         }
-        let output_size = [shape[2], shape[3]];
         let mode = match config.mode {
             ResizeMode::Nearest => InterpolateModeIr::Nearest,
             ResizeMode::Linear => InterpolateModeIr::Bilinear,
