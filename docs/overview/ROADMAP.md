@@ -2,6 +2,33 @@
 
 > Last updated: 2026-12-18. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-18) — MNN torn image: compositor release-fence contract fix
+
+- Root cause pinned by a read-only review of the Path B presentation path
+  and fixed: the release callback declared the NDK's
+  `ASurfaceTransaction_OnBufferRelease` as 1-argument while the real
+  typedef is `(void*, int release_fence_fd)` — the fence fd was
+  structurally unreachable, the slot was freed before the buffer had
+  actually been released (a `>= 0` fence means "not yet released"), and
+  the fd was never closed. The worker's next GPU write could therefore
+  land in a buffer still being scanned out — the torn-frame artifact —
+  and the fd leak (~1/frame toward the 1024 limit) predicted a silent
+  fall-off to host-copy blit after tens of seconds. Introduced by
+  `2d3b9855`; the tearing itself is inherent to Path B's free-without-
+  fence design (worse before that commit).
+- Fix (`f76144c4`): the callback matches the NDK typedef; the fence is
+  stored under the handoff lock (ordering it before the busy clear the
+  worker waits on); the worker drains it in `wait_free` with a bounded
+  250 ms poll plus close, so the next write happens strictly after the
+  compositor released the buffer; error/fallback callbacks pass -1
+  (already released); slot drop closes a pending fence.
+- Verified: softisp-anw 97 tests, clippy `--all-features -D warnings`
+  clean, `--target aarch64-linux-android` check clean. On-device
+  confirmation pending: with `SOFTISP_VERBOSE` the log now names
+  `buffer released, fence_fd=...` and the drain outcome. Analysis
+  record:
+  [`docs/isp/20261218-mnn-tearing-release-fence.md`](../isp/20261218-mnn-tearing-release-fence.md).
+
 ## Status (2026-12-18) — tract display corruption: diagnostic + on-device CPU-plan A/B switch
 
 - The startup `RgbDownscaleBlock/frame` Resize type-analysis warning is
