@@ -232,12 +232,12 @@ impl BurnPipeline {
             PipelineModel::Lite(model) => {
                 let (calibration, rgb, zone, channel) = model.forward(
                     frame,
-                    runtime.f32::<1>("normalize_block_max_val")?,
-                    runtime.f32::<4>("cfa_block_packed_w")?,
-                    runtime.f32::<1>("cfa_block_packed_b")?,
-                    runtime.f32::<4>("blc_block_blc_vals")?,
-                    runtime.scalar("blc_block_zero")?,
-                    runtime.scalar("blc_block_one")?,
+                    runtime.f32::<4>("isp_unpack32_blc_blc_vals")?,
+                    runtime.f32::<1>("isp_unpack32_blc_max_val")?,
+                    runtime.f32::<4>("isp_unpack32_blc_cfa_w")?,
+                    runtime.f32::<1>("isp_unpack32_blc_cfa_b")?,
+                    runtime.i32::<1>("isp_unpack32_blc_mask")?,
+                    runtime.i32::<1>("isp_unpack32_blc_shifts")?,
                     runtime.f32::<4>("demosaic_block_w")?,
                     runtime.f32::<1>("demosaic_block_b")?,
                     runtime.f32::<4>("ccmblock_ccm_matrix")?,

@@ -1,13 +1,13 @@
 // Generated from committed Burn pipeline models by build.rs.
 // Keep the input/output order in sync with each generated forward().
 pub const PIPELINE_LITE_INPUTS: &[&str] = &[
-    "raw_input_packed_block_frame",
-    "normalize_block_max_val",
-    "cfa_block_packed_w",
-    "cfa_block_packed_b",
-    "blc_block_blc_vals",
-    "blc_block_zero",
-    "blc_block_one",
+    "raw_frame",
+    "isp_unpack32_blc_blc_vals",
+    "isp_unpack32_blc_max_val",
+    "isp_unpack32_blc_cfa_w",
+    "isp_unpack32_blc_cfa_b",
+    "isp_unpack32_blc_mask",
+    "isp_unpack32_blc_shifts",
     "demosaic_block_w",
     "demosaic_block_b",
     "ccmblock_ccm_matrix",
