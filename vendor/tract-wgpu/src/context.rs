@@ -783,13 +783,69 @@ impl WgpuContext {
         self.wrap(inner, false)
     }
 
+    /// Wrap a caller-owned `wgpu::Buffer` without taking ownership of the GPU
+    /// memory. The caller (e.g. cam-tract importing an AHB via a dma-buf fd)
+    /// created and owns the buffer; this wrapper only borrows it for bind-group
+    /// keying, and dropping it does not free the underlying buffer. `pooled` is
+    /// false: external buffers never return to the frame pool. The buffer's id
+    /// is allocated normally, so `bind_group` (which keys on `WgpuBuffer.id`)
+    /// works unchanged.
+    pub fn wrap_external_buffer(&self, inner: wgpu::Buffer) -> WgpuBuffer {
+        let id = self.next_buffer_id();
+        WgpuBuffer {
+            inner: ManuallyDrop::new(inner),
+            id,
+            pooled: false,
+            external: true,
+            _retire: Arc::new(Retire(id)),
+        }
+    }
+
+    /// Wrap a caller-owned, device-resident `wgpu::Buffer` as a device tensor
+    /// so it can be bound as a graph input with no host->device copy. The
+    /// caller (e.g. cam-tract, importing an AHB via a dma-buf fd) owns the
+    /// buffer and its lifetime: this wrapper only borrows it for bind-group
+    /// keying and never frees the underlying GPU memory.
+    ///
+    /// `shape`/`strides` describe the tensor's logical layout in the buffer's
+    /// elements (as with `tensor_to_device`); the caller must already have
+    /// written the data into the buffer (the camera writes straight into the
+    /// AHB memory). `datum_type` must be one the backend has kernels for
+    /// (I32 once the integer kernels are registered).
+    pub fn wrap_external_tensor(
+        &self,
+        buffer: wgpu::Buffer,
+        datum_type: DatumType,
+        shape: &[usize],
+        strides: &[isize],
+    ) -> TractResult<Box<dyn OwnedDeviceTensor>> {
+        ensure!(
+            crate::utils::is_supported_dt(datum_type),
+            "tract-wgpu has no kernel path for external {datum_type:?} tensor",
+        );
+        let buffer = Arc::new(self.wrap_external_buffer(buffer));
+        Ok(Box::new(WgpuTensor {
+            buffer,
+            datum_type,
+            shape: shape.into(),
+            strides: strides.into(),
+            exotic_fact: None,
+        }))
+    }
+
     fn wrap_pooled_storage(&self, inner: wgpu::Buffer) -> WgpuBuffer {
         self.wrap(inner, true)
     }
 
     fn wrap(&self, inner: wgpu::Buffer, pooled: bool) -> WgpuBuffer {
         let id = self.next_buffer_id();
-        WgpuBuffer { inner, id, pooled, _retire: Arc::new(Retire(id)) }
+        WgpuBuffer {
+            inner: ManuallyDrop::new(inner),
+            id,
+            pooled,
+            external: false,
+            _retire: Arc::new(Retire(id)),
+        }
     }
 
     pub fn create_empty_storage(&self, size: u64) -> wgpu::Buffer {
@@ -1782,13 +1838,32 @@ pub enum RepackLayout {
 /// the `wgpu::Buffer` itself would keep every buffer alive in the cache and
 /// leave the pool nothing to hand out.
 pub struct WgpuBuffer {
-    pub inner: wgpu::Buffer,
+    /// The wrapped wgpu buffer. `ManuallyDrop` so that an external (caller
+    /// owned) buffer is not freed when this wrapper drops.
+    pub inner: ManuallyDrop<wgpu::Buffer>,
     pub id: u64,
     /// Whether this buffer came from the frame pool, which hands it to the next
     /// tensor that fits once nothing holds it. Its `id` is stable only while it
     /// lives, so a cache must not key on a pooled buffer.
     pub pooled: bool,
+    /// Whether the underlying `wgpu::Buffer` is owned by the caller (for
+    /// example an AHB imported from a dma-buf fd) and must not be freed when
+    /// this wrapper drops. We only borrow it for bind-group keying.
+    pub external: bool,
     _retire: Arc<Retire>,
+}
+
+impl Drop for WgpuBuffer {
+    fn drop(&mut self) {
+        if self.external {
+            // The caller owns the GPU memory (an externally imported buffer):
+            // forget `inner` so we do not free it. `Retire` still records the
+            // id so bind groups naming this buffer are trimmed.
+            std::mem::forget(ManuallyDrop::take(&mut self.inner));
+        } else {
+            drop(ManuallyDrop::take(&mut self.inner));
+        }
+    }
 }
 
 /// Retires a buffer id when the last clone of its [`WgpuBuffer`] goes.
@@ -1813,6 +1888,6 @@ impl DeviceBuffer for WgpuBuffer {
     fn ptr(&self) -> *const c_void {
         // Opaque identity of the wgpu buffer handle. WebGPU has no device
         // address; launch functions downcast `WgpuBuffer` instead of using this.
-        std::ptr::from_ref(&self.inner) as *const c_void
+        std::ptr::from_ref(&*self.inner) as *const c_void
     }
 }

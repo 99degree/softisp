@@ -69,9 +69,35 @@ Applied:
   output dtype `to`). `all_pipeline_keys` precompiles `cast_i32_f32` on every
   device; dispatch matches `(I32, F32)`.
 
-Planned:
+Applied:
 
-- `feat(tract-wgpu): external-buffer wrap + device-resident input path`
+- `feat(tract-wgpu): external-buffer wrap + device-resident input path` —
+  `WgpuContext::wrap_external_buffer(wgpu::Buffer) -> WgpuBuffer` mirrors
+  `wrap_storage` but is `pooled=false` and marks the buffer `external`; the
+  new `WgpuContext::wrap_external_tensor(buffer, datum_type, shape, strides)`
+  produces a `WgpuTensor { buffer: wrap_external_buffer(...), datum_type,
+  shape, strides, exotic_fact: None }` device-resident input with no
+  `create_storage_buffer`+`queue.write_buffer` host copy.
+  - Retire finding: `Retire::drop` (context.rs:1798) only pushes the buffer id
+    onto `RETIRED_BUFFERS` so `trim_bind_groups` drops cached bind groups
+    naming it; it never calls `destroy_buffer`. The actual GPU-freeing path is
+    `WgpuBuffer.inner` (`wgpu::Buffer`) dropping, so `inner` became
+    `ManuallyDrop<wgpu::Buffer>` and `WgpuBuffer` gained a `Drop` that
+    `forget`s `inner` for external buffers (caller owns the AHB/dma-buf memory)
+    and `drop`s it for owned buffers. No Retire fork was needed.
+  - `bind_group` keys on `WgpuBuffer.id`, allocated by `next_buffer_id` in
+    `wrap`, so external buffers bind exactly like pooled ones.
+  - Injection point: cam-tract (later workstream) creates the `wgpu::Buffer`
+    itself from the AHB's dma-buf fd via raw Vulkan (see `anw/src/wgpu_ahb.rs`
+    for the Adreno-validated import shape), obtains the `WgpuContext`
+    (`wgpu_context()` after init, or downcasting the tract-gpu
+    `DeviceContext`), and calls `wrap_external_tensor(buffer, I32, shape,
+    strides)` to register the packed-INT32 input as a `DeviceTensor::Owned`,
+    bypassing `tensor_to_device`'s host copy. Feeding that `DeviceTensor` as a
+    tract-core model input is the cam-tract side of the boundary.
+
+Planned: none.
+
 
 Each patch is documented in its own commit; this README is updated to describe
 them as they land. Patches are deliberately small so they can be rebased onto a
