@@ -2594,3 +2594,29 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   `wrap_external_tensor`; on-device validation of the WGSL i32 kernels on
   Adreno; golden-checksum expectation when the tract graph switches (split is
   value-identical — golden should hold).
+
+## Zero-copy input architecture — record + landed components (2026-12-19)
+
+- **Architecture record:** `docs/isp/20261219-zero-copy-architecture.md` —
+  the RAW16 packed-INT32 verbatim → GPU split mandate (user directive
+  thread), the binding architecture principles (shared pipeline; profile
+  family; one shared head with packed32 preferred; head-selection flag +
+  `fuse_stages` grouping logic; "16/32 conditions already exist — use them"),
+  the verified `head.rs` ladder map (7 branches), the three audit verdicts
+  (tract-wgpu bitwise design; MNN input path — partially-correct suspicion +
+  landed fix; AHB fd feasibility — CORRECTED: no tract-core fork needed, the
+  exotic-storage passthrough exists), and the engine × profile input-path
+  matrix.
+- **Landed components (verified):** timing split (`025bfe12`), MNN pooled-AHB
+  input fix (`06a8ff0d`), **vendored tract-wgpu** (`067a170c` — `ShaderDtype::I32`,
+  `bitand`/`shiftright` integer kernels, I32→F32 cast,
+  `wrap_external_buffer`/`wrap_external_tensor`; `[patch.crates-io]` per the
+  cubecl-wgpu precedent; integer ops deliberately NOT fusion-eligible),
+  GPU-split block variant (`de5507f7` — `with_gpu_split()`, cam-isp 971/0/6).
+- **In-flight (immature — status lives in `.agent/briefs/20261219-zero-copy-audit.md`
+  until landed+verified):** B2a (tract packed32 head switch via
+  `use_gpu_split_head` + cam-tract verbatim boundary — reported, verification
+  pending), B2b (AHB fd zero-copy input — feasibility verified, implementation
+  items recorded: AHB-handle contract gap, import-path exposure, acquire-fence
+  handling, device validation), B3 (profile unification incl. burn's branch-6
+  host-split path + burn-ir BitwiseAnd/BitShift coverage question).
