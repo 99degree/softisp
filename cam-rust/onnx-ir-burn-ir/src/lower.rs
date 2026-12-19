@@ -983,13 +983,24 @@ impl LoweringContext {
                         });
                     }
                 };
-                if sizes.len() != 4 {
+                // onnx-ir 0.22's extract_sizes_input strips the batch+channel
+                // dims ("ignore the first two items from sizes because they are
+                // the batch and channel dimensions" — onnx-ir-0.22.0/src/node/
+                // resize.rs): ResizeSizes::Static holds the spatial [H, W] pair,
+                // not the full [N, C, H, W] operand. This path was unreachable
+                // until a graph produced a symbolic resize output with static
+                // sizes (the LITE gpu_split head's chain does).
+                if sizes.len() != 2 {
                     return Err(LowerError::Invalid {
                         node: output.name.clone(),
-                        message: format!("resize of rank {} is not supported", sizes.len()),
+                        message: format!(
+                            "static resize sizes must be the spatial [H, W] pair onnx-ir 0.22 produces; got {} values {:?}",
+                            sizes.len(),
+                            sizes
+                        ),
                     });
                 }
-                (4usize, [sizes[2], sizes[3]])
+                (4usize, [sizes[0], sizes[1]])
             }
         };
         if rank != 4 {

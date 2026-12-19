@@ -247,8 +247,16 @@ mod tests {
         b.set_input_source("in/frame");
         let st = String::from_utf8_lossy(&b.nodes()[0]).to_string();
         assert!(st.contains("Resize"), "{st}");
-        // The two empty tensors Resize needs are initializers, not inputs.
-        assert_eq!(b.initializers().len(), 2);
+        // roi + scales (empty) AND sizes (the baked downscale target) are
+        // initializers, not graph inputs: onnx-ir's Resize lowering needs
+        // sizes to carry a constant value (ResizeSizes::Static spatial [H, W])
+        // or the burn lowerer rejects the dynamic output shape.
+        let inits = b.initializers();
+        assert_eq!(inits.len(), 3);
+        assert!(
+            String::from_utf8_lossy(&inits[2]).contains("/sizes"),
+            "third initializer must be the sizes tensor"
+        );
     }
 
     #[test]
