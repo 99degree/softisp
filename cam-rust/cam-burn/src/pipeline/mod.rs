@@ -17,10 +17,10 @@ use burn::tensor::{IntDType, TensorData};
 use cam_engine_common::bayer::{gains_by_plane, planes_to_rgb};
 use cam_isp::blocks::{DisplayBlock, VignettingBlock};
 use cam_isp::contracts::{
-    BlockOpsetMode, ExternalBuffer, IspBlock, IspController, IspError, IspResult, OutputFormat,
-    ProcessParams,
+    BlockOpsetMode, IspBlock, IspController, IspError, IspResult, OutputFormat, ProcessParams,
 };
 use cam_isp::profile::PipelineProfile;
+use cam_types::frame::ExternalBuffer;
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::isp_params::IspParams;
 use cam_types::mmap_buffer::{MmapVec, Pod};

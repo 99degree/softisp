@@ -7,9 +7,10 @@ use std::time::Instant;
 use burn::prelude::Device;
 use cam_engine_common::bayer::gains_by_plane;
 use cam_isp::contracts::{
-    register_engine, BlockOpsetMode, EngineFactory, FramePhaseTimings, IspAuxOutput, IspBlock,
-    IspController, IspEngine, IspError, IspFrame, IspResult, ProcessParams,
+    register_engine, BlockOpsetMode, EngineFactory, IspBlock, IspController, IspEngine, IspError,
+    IspResult, ProcessParams,
 };
+use cam_types::frame::{FramePhaseTimings, IspAuxOutput, IspFrame};
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::runtime_config::Flag;
 use cam_types::FrameFormat;

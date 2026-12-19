@@ -33,9 +33,8 @@ pub use crate::isp_params::{CcmParams, IspParams, ToneParams, WbParams};
 // --- Pipeline / block contract --------------------------------------------
 
 pub use crate::pipeline::GraphComposer;
-pub use crate::pipeline::{
-    BlockOpsetMode, ExternalBuffer, FramePhaseTimings, IspAuxOutput, IspBlock, IspFrame,
-};
+pub use crate::pipeline::{BlockOpsetMode, IspBlock};
+pub use cam_types::frame::{ExternalBuffer, FramePhaseTimings, IspAuxOutput, IspFrame};
 
 // --- Runtime configuration ------------------------------------------------
 
