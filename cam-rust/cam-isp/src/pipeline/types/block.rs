@@ -273,6 +273,15 @@ pub trait IspBlock: Send + std::fmt::Debug {
     fn is_graph_input_placeholder_for(&self) -> bool {
         false
     }
+
+    /// True when this head declares its graph input as verbatim packed INT32
+    /// words `[1,1,H,W/2]` (each int32 = two adjacent RAW16 pixels), as
+    /// opposed to the host-split `[1,2,H,W/2]` even/odd lanes. Engines use
+    /// this to select the verbatim frame_tensor arm (one identical-bytes
+    /// memcpy) instead of the per-pair lane split.
+    fn input_is_verbatim_packed(&self) -> bool {
+        false
+    }
 }
 
 /// Whether a block's ONNX fragment uses custom or primitive ops.

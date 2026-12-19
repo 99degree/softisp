@@ -52,11 +52,24 @@ enum FrameLayout {
     Planar,
     /// `[1, 2, H, W/2]` - packed u16 pairs split into even/odd lanes.
     Packed,
+    /// `[1, 1, H, W/2]` - packed INT32 words verbatim (each int32 = two
+    /// adjacent RAW16 pixels, low 16 bits = even pixel, high 16 bits = odd
+    /// pixel). The GPU splits each word into two int32 lanes; the host does
+    /// one identical-bytes memcpy, no per-sample loop, no lane split.
+    Verbatim,
 }
 
 impl FrameLayout {
     /// The layout the head block declares (see `blocks/raw_input.rs`).
     fn of(head: &dyn IspBlock) -> Self {
+        // The packed32 gpu_split head declares the graph input as verbatim
+        // INT32 words [1,1,H,W/2]; the host copies identical bytes into an
+        // owned I32 tensor. Detect via the block trait (id() alone can't
+        // distinguish it from the host-split isp_unpack32_blc head, which
+        // keeps the Packed [1,2,H,W/2] form).
+        if head.input_is_verbatim_packed() {
+            return Self::Verbatim;
+        }
         match head.id() {
             "raw_input_packed" => Self::Packed,
             // The fused head declares a `[1, 1, H, W/2]` INT32 boundary, but
@@ -1289,6 +1302,30 @@ fn frame_tensor(layout: FrameLayout, datum: DatumType, p: &ProcessParams) -> Isp
             let mut values = even;
             values.extend(odd);
             Tensor::from_shape(&[1, 2, height, width / 2], &values)
+        }
+        // Verbatim packed32 input: reinterpret p.buf as I32 words — ONE
+        // copy_from_slice of IDENTICAL bytes into the owned [1,1,H,W/2]
+        // I32 tensor. No per-sample loop, no lane split, no widening;
+        // the GPU splits each word into two int32 lanes. This identical-
+        //-bytes memcpy is the B2a interim before the fd/mmap zero-copy
+        // path (B2b).
+        (FrameLayout::Verbatim, DatumType::I32) => {
+            let half_w = width / 2;
+            let word_count = half_w * height;
+            let byte_count = word_count * 4;
+            if p.buf.len() < byte_count {
+                return Err(IspError::InvalidInput(format!(
+                    "tract: frame buffer is {} bytes, need {} for {width}x{height} \
+                     packed INT32 [1,1,H,W/2] verbatim input",
+                    p.buf.len(),
+                    byte_count
+                )));
+            }
+            let mut values = vec![0i32; word_count];
+            let value_bytes: &mut [u8] =
+                unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, byte_count) };
+            value_bytes.copy_from_slice(&p.buf[..byte_count]);
+            Tensor::from_shape(&[1, 1, height, half_w], &values)
         }
         (other_layout, other_datum) => {
             return Err(IspError::Onnx(format!(

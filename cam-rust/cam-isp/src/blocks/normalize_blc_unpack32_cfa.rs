@@ -484,6 +484,10 @@ impl IspBlock for NormalizeBlcUnpack32Cfa {
     fn graph_output_name(&self) -> Option<&str> {
         Some(&self.frame_tensor)
     }
+
+    fn input_is_verbatim_packed(&self) -> bool {
+        self.gpu_split
+    }
 }
 
 #[cfg(test)]

@@ -79,9 +79,12 @@ impl Preview {
             PipelineProfile::FUSED
         };
         if tract {
-            // Float graph input: the head widens RAW16 to FLOAT32, the
-            // simplest boundary for a CPU interpreter.
-            profile.force_input16 = true;
+            // Packed32 verbatim boundary: the head is
+            // NormalizeBlcUnpack32Cfa with .with_gpu_split() — graph input is
+            // packed INT32 [1,1,H,W/2] handed over verbatim (one identical-
+            // bytes memcpy), the GPU splits each word into two int32 lanes.
+            // Replaces force_input16 (host F32 widening) for the tract path.
+            profile.use_gpu_split_head = true;
         }
         profile.rotate_mode = ctx.rotate_mode;
 
