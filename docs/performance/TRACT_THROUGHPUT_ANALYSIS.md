@@ -373,3 +373,45 @@ compare rows from the same run, not absolute numbers.
   `am start`-launched app.
 
 
+
+## Device probe results (2026-12-19, rev dac016d3, Adreno 642L)
+
+The §5 probes were run on device after the timing split + B2a packed boundary
+landed. Steady-state phase breakdown (Wgpu plan, tract engine, LITE graph
+2592×1940 sensor → 970×1296 display):
+
+| phase | ms |
+|---|---|
+| media_ndk_capture | 13–29 |
+| prepare (verbatim copy + overrides + dedup) | 11–24 |
+| **inference (plan.run only)** | **422–519** (warmup frames ~1030; early ~510; steady ~430–445) |
+| post (output decode) | 6–16 |
+| present | 12–41 |
+
+**A/B verdict (backlog item #2, now CLOSED): CPU plan ≈ Wgpu plan.** With the
+`softisp-tract-cpu` marker forcing the pure-CPU plan, steady-state inference
+was 422–450 ms — statistically identical to the Wgpu plan's ~430–445 ms. Per
+this doc's own probe logic ("CPU plan ~same time ⇒ cost is host-side/shared"),
+the cost is the GRAPH's intrinsic work (≈50 ops at the 5 Mpx head + 1.25 Mpx
+tail), paid similarly by both executors on this device. Consequences:
+
+1. tract-wgpu's dispatch path is NOT pathological (and the CPU fallback path
+   is not a perf cliff for this graph).
+2. In-tract levers must REDUCE GRAPH WORK (fusion, head resolution, precision)
+   — not tune wgpu dispatch.
+3. The engine-switch lever (backlog #1) stands and is stronger than before:
+   the device registration log confirms `burn_wgpu` (120), `burn_cpu` (120),
+   `tract` (110), `mnn_vulkan_a/b` (99), `CPU` (70) all register on this build;
+   the mnn_vulkan 87–95 ms / burn_wgpu 167–178 ms benches imply 3–5× headroom
+   via fused execution (MNN's FUSED path = one dispatch per fused stage).
+4. The packed-INT32 GPU-split path is device-validated: `display output is
+   smooth` every frame — the vendored WGSL i32 kernels (bitand/shiftright/
+   cast) executed correctly on Adreno (first hardware run).
+
+Probe mechanics for reproducibility: `echo 1 > /sdcard/download/softisp-tract-cpu`
+forces the CPU plan at the next engine build (app restart); remove the marker
+to restore Wgpu. The control intent for stop/restart is
+`am start -a com.softisp.camera.action.CONTROL -n
+com.softisp.camera/com.softisp.camera.ShimActivity --es softisp_cmd stop`
+(the AGENTS.md §1.7 `NativeActivity` component is stale for the current shim
+APK — it is `ShimActivity`).
