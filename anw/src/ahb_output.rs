@@ -167,6 +167,7 @@ pub(crate) struct AhbView {
     map: Arc<AtomicPtr<u8>>,
     ahb: *mut std::ffi::c_void,
     len: usize,
+    capacity: usize,
     busy: Arc<AtomicBool>,
     handoff: Arc<(Mutex<()>, Condvar)>,
     fence: Arc<AtomicI32>,
@@ -184,10 +185,19 @@ impl AhbView {
             map: Arc::clone(&slot.map),
             ahb: slot.ahb as *mut std::ffi::c_void,
             len: slot.display_bytes(),
+            capacity: slot.capacity,
             busy: Arc::clone(&slot.busy),
             handoff: Arc::clone(&slot.handoff),
             fence: Arc::clone(&slot.fence),
         }
+    }
+
+    /// Bytes the GPU may have written: the full tensor capacity, which is what
+    /// the inference device imports the AHB with. The presenter device imports
+    /// the same range so both Vulkan buffers have identical memory
+    /// requirements.
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Bytes the presenter is allowed to read: one BGRA pixel per output pixel.
@@ -553,18 +563,8 @@ impl AhbOutputSlot {
     /// bounded wait, then close — so the caller's `mark_busy` and the next
     /// GPU write happen strictly after the buffer is reusable.
     pub(crate) fn wait_free(&self) {
-        let (lock, cv) = self.handoff.as_ref();
-        let mut guard = lock.lock().unwrap();
         let start = Instant::now();
-        while self.busy.load(Ordering::Acquire) {
-            let (next, _) = cv.wait_timeout(guard, Duration::from_millis(500)).unwrap();
-            guard = next;
-        }
-        let fd = self.fence.swap(-1, Ordering::Acquire);
-        drop(guard);
-        if fd >= 0 {
-            drain_release_fence(fd, self.generation);
-        }
+        while !self.wait_free_timeout(Duration::from_millis(500)) {}
         let waited = start.elapsed();
         if waited >= Duration::from_millis(100) {
             slot_debug(format!(
@@ -572,6 +572,34 @@ impl AhbOutputSlot {
                 self.generation
             ));
         }
+    }
+
+    /// Bounded [`Self::wait_free`]: returns `false` when the presenter still
+    /// owns the slot after `timeout`.
+    ///
+    /// The surface path shares its staging AHB with a presenter that may be
+    /// wedged below wgpu, so it must be able to walk away instead of blocking
+    /// the worker. A pending compositor release fence is drained only once the
+    /// slot really came free; a timeout leaves it for the eventual unbounded
+    /// wait.
+    pub(crate) fn wait_free_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = self.handoff.as_ref();
+        let mut guard = lock.lock().unwrap();
+        while self.busy.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = cv.wait_timeout(guard, deadline - now).unwrap();
+            guard = next;
+        }
+        let fd = self.fence.swap(-1, Ordering::Acquire);
+        drop(guard);
+        if fd >= 0 {
+            drain_release_fence(fd, self.generation);
+        }
+        true
     }
 }
 

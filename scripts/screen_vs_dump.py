@@ -8,7 +8,10 @@ end-to-end check for the presentation path.
 Usage:
   python3 scripts/screen_vs_dump.py DUMP.bin TENSOR_W TENSOR_H SHOT.png ROTATE
 
-DUMP.bin   NCHW f32 display tensor from the `softisp-burn-surface-dump` marker.
+DUMP.bin   Display dump from the `softisp-burn-surface-dump` marker: either
+           the NCHW f32 display tensor (legacy engines) or the packed BGRA
+           staging AHB the surface presenter reads (u32 per pixel, detected
+           by its 4 * W * H byte length).
 TENSOR_W/H tensor size, from `surface pack: ... display WxH` in the app log.
 SHOT.png   full-window screenshot, or `latest` for the newest one on the device.
 ROTATE     rotation mode, from the same `surface pack:` line.
@@ -126,11 +129,21 @@ def main():
     tw, th, rotate = int(tw), int(th), int(rotate)
 
     data = open(dump_path, "rb").read()
-    vals = struct.unpack("<%df" % (len(data) // 4), data)
     n = tw * th
-    if len(vals) != 3 * n:
-        raise SystemExit(f"dump has {len(vals)} floats, expected {3 * n}")
-    planes = [vals[i * n:(i + 1) * n] for i in range(3)]
+    if len(data) == 4 * n:
+        # The surface path dumps the packed BGRA staging AHB: one word per
+        # pixel, B | G<<8 | R<<16 | A<<24.
+        words = struct.unpack("<%dI" % n, data)
+        planes = [
+            [((word >> 16) & 0xFF) / 255.0 for word in words],
+            [((word >> 8) & 0xFF) / 255.0 for word in words],
+            [(word & 0xFF) / 255.0 for word in words],
+        ]
+    else:
+        vals = struct.unpack("<%df" % (len(data) // 4), data)
+        if len(vals) != 3 * n:
+            raise SystemExit(f"dump has {len(vals)} floats, expected {3 * n}")
+        planes = [vals[i * n:(i + 1) * n] for i in range(3)]
 
     if shot_path == "latest":
         shot_path = latest_screenshot()

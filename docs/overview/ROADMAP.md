@@ -22,6 +22,26 @@
   at every CCT) or raising `MAX_OFF_DIAGONAL`; a consumer for the advisory
   `CCM_SPREAD_LIMITED` bit.
 
+## Status (2026-12-19) — presenter device isolation POC (surface path)
+
+- **Landed branch `agent-presenter-isolation`** (`perf(wgpu): isolate surface
+  presentation on its own wgpu device`): the `isp-present` thread now owns a
+  separate `wgpu::Instance`/adapter/`Device`/`Queue`, so a wedged
+  `vkQueuePresentKHR` can only hold its own device lock, never the inference
+  device's `command_indices`. The display tensor is packed into the worker's
+  output AHB on the inference device (bounded 500 ms pack wait, own submission
+  index), imported on the presenter device, copied into the swapchain image,
+  and the AHB is released before the untimed present.
+- Containment is kept: a wedged presenter leaves `IN_FLIGHT` set and retires the
+  surface path; the AHB/CPU present path keeps the preview alive, and the
+  worker never blocks on the presenter (zero-timeout slot acquisition).
+- New doc: [`docs/isp/20261219-presenter-device-isolation.md`](../isp/20261219-presenter-device-isolation.md)
+  (design, sync, residual risks, assumptions).
+- **Verification pending the main agent** (shared target dir): fmt done;
+  `clippy -p softisp-anw --all-features`, `test -p softisp-anw --lib`, then the
+  on-device run with the surface trace to confirm the second AHB import and the
+  second Vulkan instance are accepted.
+
 ## Status (2026-12-19) — camera in-flight cap; post-inference stall pinned to wgpu surface wait
 
 - Landed `ef9a45f2 perf(camera): cap in-flight frames and hand off AHB before stats`.

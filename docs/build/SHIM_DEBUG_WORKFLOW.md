@@ -458,9 +458,9 @@ The hot-loaded core is fixed for the life of the process: a newly deployed
 | Marker | Effect |
 | --- | --- |
 | `softisp-output-ahb-off` | Disable the AHB output window (host/Burn surface paths). |
-| `softisp-burn-surface` | Present Burn frames through a wgpu surface on the window (no AHB). |
+| `softisp-burn-surface` | Present Burn frames through a wgpu surface on the window, on the presenter's own wgpu device (the frame is staged through the output AHB). |
 | `softisp-burn-surface-test` | Replace the frame with a coordinate gradient and run the on-device mapping self-check. |
-| `softisp-burn-surface-dump` | One-shot dump of the display tensor to `/sdcard/download/burn_display_tensor.bin` (delete the file to re-arm). |
+| `softisp-burn-surface-dump` | One-shot dump of the packed BGRA display AHB to `/sdcard/download/burn_display_tensor.bin` (delete the file to re-arm). |
 | `softisp-raw-dump` | One-shot dump of the raw Bayer frame to `/sdcard/download/raw_frame_WxH.bin` (delete to re-arm). |
 | `softisp-frame-dump` | One-shot dump of the presented frame to `/sdcard/download/presented_frame_WxH_KIND.bin` (delete to re-arm). |
 | `softisp-synth-input` | Replace camera pixels with the known `synth_bayer::bayer_maze` pattern, scaled to the sensor range. |
@@ -478,7 +478,7 @@ process inherits them, which `am start` does not do.
 ### 10.2 Comparing the screen with the dumped tensor
 
 `scripts/screen_vs_dump.py` checks the whole presentation path end to end: the
-screenshot (what the compositor shows) against the display tensor (what the
+screenshot (what the compositor shows) against the packed display AHB (what the
 surface shader reads). With a correct downscale, letterbox and rotation they
 agree pixel by pixel up to 8-bit rounding.
 
@@ -497,11 +497,11 @@ agree pixel by pixel up to 8-bit rounding.
    ./shim-debug.sh capture
    ```
 
-   Both write `/sdcard/download/capture_display.bin` (the NCHW f32 display
-   tensor) and `/sdcard/download/capture_surface.bin` (the exact pixels
-   presented to the swapchain, `SSPC` + width + height + RGBA rows) from the
-   *same* frame. `softisp-burn-surface-dump` still dumps only the tensor to
-   `burn_display_tensor.bin` (delete the file to re-arm).
+   Both write `/sdcard/download/capture_display.bin` (the packed BGRA
+   display AHB the presenter reads) and `/sdcard/download/capture_surface.bin`
+   (the exact pixels presented to the swapchain, `SSPC` + width + height + RGBA
+   rows) from the *same* frame. `softisp-burn-surface-dump` still dumps only
+   the packed AHB to `burn_display_tensor.bin` (delete the file to re-arm).
 3. For the compositor path (optional), take a screenshot (power +
    volume-down) while the preview is live; it lands in
    `/sdcard/Pictures/Screenshots/`. To hold exactly the captured frame on

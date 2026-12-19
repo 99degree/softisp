@@ -4,8 +4,8 @@
 //! [`crate::softisp_anw_debug_command`], which arms these counters. Arming is
 //! a countdown rather than a flag so the capture lands on a later frame than
 //! the intent itself (the intent arrives between frames) and each arm yields
-//! exactly one pair of files from the *same* frame: the display tensor and the
-//! exact pixels that were presented to the surface.
+//! exactly one pair of files from the *same* frame: the packed display AHB and
+//! the exact pixels that were presented to the surface.
 //!
 //! The dump paths and the present-claim helpers are gated on `burn-wgpu`:
 //! their only consumers are the surface-present path (`crate::wgpu_present`),
@@ -25,7 +25,7 @@ static FREEZE: AtomicBool = AtomicBool::new(false);
 /// The one frame freeze mode keeps on screen has been presented.
 static FROZEN: AtomicBool = AtomicBool::new(false);
 
-/// Path of the display-tensor dump written by an armed capture.
+/// Path of the display-AHB dump written by an armed capture.
 #[cfg(feature = "burn-wgpu")]
 pub(crate) const DISPLAY_PATH: &str = "/sdcard/download/capture_display.bin";
 /// Path of the presented-surface dump written by an armed capture.

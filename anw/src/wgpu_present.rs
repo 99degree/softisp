@@ -1,4 +1,4 @@
-//! Present Burn's display tensor through a wgpu surface on the app window.
+//! Present Burn's packed display frame through a wgpu surface on the app window.
 //!
 //! The AHB route needs the Vulkan AHB extension enabled on the device (and
 //! Path B needs buffer rotation). A surface avoids both: the presentation
@@ -8,7 +8,11 @@
 //! The surface is created where the `ANativeWindow` lives and is `Send +
 //! Sync`, so the render runs on a dedicated presenter thread: `vkQueuePresentKHR`
 //! has no timeout and can block forever, and a capture worker must never be
-//! stuck behind it.
+//! stuck behind it. The presenter owns its **own** wgpu device: wgpu holds the
+//! device-wide command-index lock across the present, so sharing the inference
+//! device froze the workers' next submits. The display tensor is packed into an
+//! AHB on the inference device (see `wgpu_pack`) and imported here, so the only
+//! data crossing the boundary is that buffer.
 
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
@@ -18,6 +22,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use wgpu::rwh::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
+
+use crate::ahb_output::AhbView;
 
 /// Log each swapchain stage once, when the trace marker exists.
 ///
@@ -41,10 +47,10 @@ fn trace(stage: usize, name: &str) {
 
 /// Bound every GPU wait on the present path.
 ///
-/// cubecl's worker and rectifier threads keep submitting on the same device,
-/// so `wait_indefinitely()` can never observe an idle device and wedges the
-/// camera worker (no `Done` ever reaches the presenter). The timeout keeps the
-/// pipeline alive; it is logged once so a real stall stays visible.
+/// The presenter device is private to this thread, but an acquire or a
+/// configure can still sit in the driver, so no wait is unbounded. The timeout
+/// keeps the presenter (and the swapchain) alive; it is logged once so a real
+/// stall stays visible.
 fn bounded_poll(device: &wgpu::Device) {
     static TIMEOUT_LOGGED: OnceLock<()> = OnceLock::new();
     trace(10, "poll begin");
@@ -112,7 +118,7 @@ struct Dims {
     off_y: f32,
     _pad1: f32,
 };
-@group(0) @binding(0) var<storage, read> rgb: array<f32>;
+@group(0) @binding(0) var<storage, read> bgra: array<u32>;
 @group(0) @binding(1) var<uniform> dims: Dims;
 
 @vertex
@@ -148,18 +154,27 @@ fn source_index(dx: u32, dy: u32, w: u32, h: u32, rotate: u32) -> u32 {
     return sy * w + sx;
 }
 
-/// Bilinear blend of one plane at the four neighbouring source indices.
-fn plane_sample(
-    offset: u32,
+/// One packed BGRA word (written by the AHB pack pass) -> RGB in [0, 1].
+fn unpack(index: u32) -> vec3<f32> {
+    let word = bgra[index];
+    return vec3<f32>(
+        f32((word >> 16u) & 0xFFu),
+        f32((word >> 8u) & 0xFFu),
+        f32(word & 0xFFu),
+    ) / 255.0;
+}
+
+/// Bilinear blend of the four neighbouring packed pixels.
+fn pixel_sample(
     i00: u32,
     i10: u32,
     i01: u32,
     i11: u32,
     tx: f32,
     ty: f32,
-) -> f32 {
-    let top = mix(rgb[offset + i00], rgb[offset + i10], tx);
-    let bottom = mix(rgb[offset + i01], rgb[offset + i11], tx);
+) -> vec3<f32> {
+    let top = mix(unpack(i00), unpack(i10), tx);
+    let bottom = mix(unpack(i01), unpack(i11), tx);
     return mix(top, bottom, ty);
 }
 
@@ -206,32 +221,38 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let i10 = source_index(x1, y0, w, h, dims.rotate);
     let i01 = source_index(x0, y1, w, h, dims.rotate);
     let i11 = source_index(x1, y1, w, h, dims.rotate);
-    let n = w * h;
-    let r = clamp(plane_sample(0u, i00, i10, i01, i11, tx, ty), 0.0, 1.0);
-    let g = clamp(plane_sample(n, i00, i10, i01, i11, tx, ty), 0.0, 1.0);
-    let b = clamp(plane_sample(2u * n, i00, i10, i01, i11, tx, ty), 0.0, 1.0);
-    return vec4<f32>(r, g, b, 1.0);
+    let rgb = clamp(pixel_sample(i00, i10, i01, i11, tx, ty), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(rgb, 1.0);
 }
 "#;
 
-/// A configured swapchain plus the pass that packs the display tensor into it.
+/// A configured swapchain plus the pass that copies the staged AHB into it.
+///
+/// The presenter owns its own wgpu device: `vkQueuePresentKHR` can block
+/// forever on Android's BufferQueue and wgpu holds the device-wide command
+/// index lock across it, so sharing the inference device froze the workers'
+/// next submits. The AHB written by the inference device is the only thing
+/// crossing the boundary.
 pub(crate) struct SurfacePresenter {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     dims: wgpu::Buffer,
+    /// AHB imports on this device, keyed by (AHB address, byte size).
+    imports: Vec<(usize, u64, wgpu::Buffer)>,
 }
 
 impl SurfacePresenter {
-    /// Wrap `window` in a surface and configure it on the Burn device.
-    pub(crate) fn new(
-        instance: &wgpu::Instance,
-        adapter: &wgpu::Adapter,
-        device: &wgpu::Device,
-        window: *mut std::ffi::c_void,
-    ) -> Result<Self, String> {
+    /// Wrap `window` in a surface on a private wgpu device.
+    pub(crate) fn new(window: *mut std::ffi::c_void) -> Result<Self, String> {
         let handle = NonNull::new(window).ok_or("null ANativeWindow")?;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
         let raw_window_handle = RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(handle));
         let raw_display_handle = RawDisplayHandle::Android(AndroidDisplayHandle::new());
         trace(0, "create_surface begin");
@@ -245,8 +266,28 @@ impl SurfacePresenter {
         .map_err(|error| format!("create_surface: {error}"))?;
         trace(1, "create_surface end");
 
+        trace(23, "request_adapter begin");
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .map_err(|error| format!("request_adapter: {error}"))?;
+        trace(24, "request_adapter end");
+        // One line naming the GPU the presenter device is on: the AHB import
+        // only works when it is the same physical device as the inference one.
+        static ADAPTER_LOGGED: OnceLock<()> = OnceLock::new();
+        if ADAPTER_LOGGED.set(()).is_ok() {
+            log::info!("surface presenter adapter: {:?}", adapter.get_info());
+        }
+        trace(25, "request_device begin");
+        // SAFETY: the adapter is a live Vulkan adapter owned by this process.
+        let (device, queue) = unsafe { crate::wgpu_ahb::create_device_with_ahb(&adapter)? };
+        trace(26, "request_device end");
+
         trace(2, "get_capabilities begin");
-        let capabilities = surface.get_capabilities(adapter);
+        let capabilities = surface.get_capabilities(&adapter);
         trace(3, "get_capabilities end");
         // Prefer a non-sRGB format: the ISP output is already
         // display-encoded, and an sRGB target would encode it a second time.
@@ -275,7 +316,7 @@ impl SurfacePresenter {
             view_formats: Vec::new(),
         };
         trace(4, "configure (new) begin");
-        configure_surface(&surface, device, &config)?;
+        configure_surface(&surface, &device, &config)?;
         trace(5, "configure (new) end");
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -346,15 +387,18 @@ impl SurfacePresenter {
         let presenter = Self {
             surface,
             config,
+            device,
+            queue,
             pipeline,
             layout,
             dims,
+            imports: Vec::new(),
         };
         Ok(presenter)
     }
 
     /// (Re)configure the swapchain for the window size.
-    pub(crate) fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+    pub(crate) fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
@@ -364,29 +408,21 @@ impl SurfacePresenter {
         let mut config = self.config.clone();
         config.width = width;
         config.height = height;
-        match configure_surface(&self.surface, device, &config) {
+        match configure_surface(&self.surface, &self.device, &config) {
             Ok(()) => self.config = config,
             Err(error) => log::warn!("surface resize failed: {error}"),
         }
     }
 
-    /// Pack `src[offset..offset + size]` into the next swapchain image.
+    /// Copy the packed AHB into the next swapchain image.
     ///
     /// Returns `Ok(false)` when the surface is not ready (timeout, occluded,
-    /// outdated); the caller keeps the previous frame.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn present(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        src: &wgpu::Buffer,
-        offset: u64,
-        size: u64,
-        width: u32,
-        height: u32,
-        rotate: i32,
-    ) -> Result<bool, String> {
-        if width == 0 || height == 0 {
+    /// outdated); the caller keeps the previous frame. The worker's AHB slot is
+    /// released before `present`, so a wedged `vkQueuePresentKHR` cannot hold
+    /// the staging buffer (or the worker) hostage.
+    fn present(&mut self, job: &PresentJob) -> Result<bool, String> {
+        let mut lease = SlotLease::new(&job.view);
+        if job.width == 0 || job.height == 0 {
             return Err("empty display frame".into());
         }
         // Freeze mode: only the elected worker presents; the rest report the
@@ -395,31 +431,33 @@ impl SurfacePresenter {
         if crate::debug_capture::freeze_armed() && !crate::debug_capture::claim_present() {
             return Ok(true);
         }
-        if !offset.is_multiple_of(device.limits().min_storage_buffer_offset_alignment as u64) {
-            return Err(format!("display tensor offset {offset} is not aligned"));
-        }
-        if offset + size > src.size() || size < width as u64 * height as u64 * 12 {
+        let size = job.width as u64 * job.height as u64 * 4;
+        let src = self.import(job)?;
+        if size > src.size() {
             return Err(format!(
-                "display tensor {offset}+{size} does not hold {width}x{height} RGB"
+                "staged AHB {}B does not hold {}x{} BGRA",
+                src.size(),
+                job.width,
+                job.height
             ));
         }
 
         let mut dims = layout(
             self.config.width as f32,
             self.config.height as f32,
-            width,
-            height,
-            rotate,
+            job.width,
+            job.height,
+            job.rotate,
         );
         dims.test = u32::from(test_requested());
         trace(8, "write dims begin");
-        queue.write_buffer(&self.dims, 0, as_bytes(&dims));
+        self.queue.write_buffer(&self.dims, 0, as_bytes(&dims));
         trace(9, "write dims end");
 
         if dims.test == 1 {
             static VERIFIED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if VERIFIED.set(()).is_ok() {
-                self.verify_layouts(device, queue, dims, src, offset, size);
+                self.verify_layouts(dims, &src, size);
             }
         }
 
@@ -433,7 +471,7 @@ impl SurfacePresenter {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                if configure_surface(&self.surface, device, &self.config).is_err() {
+                if configure_surface(&self.surface, &self.device, &self.config).is_err() {
                     crate::debug_capture::release_present();
                     return Ok(false);
                 }
@@ -459,47 +497,47 @@ impl SurfacePresenter {
         if ACQUIRED_LOGGED.set(()).is_ok() {
             log::info!("surface pack: swapchain image acquired");
         }
-        // With a swapchain image in hand, dump the display tensor and read the
+        // With a swapchain image in hand, dump the packed AHB and read the
         // presented pixels back: both then describe a frame that really is
         // shown. The marker-file dump stays one-shot.
         let capture = crate::debug_capture::take();
         if capture {
             dump_source(
-                device,
-                queue,
-                src,
-                offset,
+                &self.device,
+                &self.queue,
+                &src,
+                0,
                 size,
-                width,
-                height,
+                job.width,
+                job.height,
                 crate::debug_capture::DISPLAY_PATH,
             );
         } else if dump_requested()
             && !std::path::Path::new("/sdcard/download/burn_display_tensor.bin").exists()
         {
             dump_source(
-                device,
-                queue,
-                src,
-                offset,
+                &self.device,
+                &self.queue,
+                &src,
+                0,
                 size,
-                width,
-                height,
+                job.width,
+                job.height,
                 "/sdcard/download/burn_display_tensor.bin",
             );
         }
         let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("surface-pack"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: src,
-                        offset,
+                        buffer: &src,
+                        offset: 0,
                         size: NonZeroU64::new(size),
                     }),
                 },
@@ -516,7 +554,7 @@ impl SurfacePresenter {
                 let padded =
                     (self.config.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
                 Some((
-                    device.create_buffer(&wgpu::BufferDescriptor {
+                    self.device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("surface-capture"),
                         size: padded as u64 * self.config.height as u64,
                         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -531,9 +569,11 @@ impl SurfacePresenter {
         } else {
             None
         };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("surface-pack"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("surface-pack"),
+            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("surface-pack"),
@@ -579,24 +619,32 @@ impl SurfacePresenter {
             );
         }
         trace(15, "submit begin");
-        queue.submit(Some(encoder.finish()));
+        self.queue.submit(Some(encoder.finish()));
         trace(16, "submit end");
-        trace(17, "present begin");
-        queue.present(texture);
-        trace(18, "present end");
-        // The caller drops the source tensor as soon as this returns; wait for
-        // the render so cubecl cannot reuse its buffer mid-read (which showed
-        // as colour corruption and horizontal bands).
-        let wait_t0 = std::time::Instant::now();
-        log::info!("surface pack: submitted, waiting for the GPU");
-        bounded_poll(device);
-        log::info!(
-            "surface pack: presented in {} ms",
-            wait_t0.elapsed().as_millis()
+        // The AHB was written on the inference device and the worker already
+        // waited for that pack. Wait for this device's copy before releasing
+        // the slot: afterwards the AHB may be overwritten without tearing the
+        // surface image. `present` below can block forever, so it runs after
+        // the release.
+        trace(27, "copy wait begin");
+        let copy_t0 = std::time::Instant::now();
+        if !wait_for_copy(&self.device) {
+            // The copy may still be reading the AHB and the device may be
+            // wedged: retire the surface path instead of racing the next pack.
+            FAILED.store(true, Ordering::Release);
+        }
+        trace(28, "copy wait end");
+        lease.release();
+        log::debug!(
+            "surface pack: copy waited {} ms",
+            copy_t0.elapsed().as_millis()
         );
+        trace(17, "present begin");
+        self.queue.present(texture);
+        trace(18, "present end");
         if let Some((buffer, padded)) = capture_target {
             write_surface_capture(
-                device,
+                &self.device,
                 &buffer,
                 padded,
                 self.config.width,
@@ -604,6 +652,39 @@ impl SurfacePresenter {
             );
         }
         Ok(true)
+    }
+
+    /// Import the job's AHB as a buffer on this device, cached per
+    /// (address, size).
+    fn import(&mut self, job: &PresentJob) -> Result<wgpu::Buffer, String> {
+        let ahb = job.view.ahb_ptr() as usize;
+        let size = job.view.capacity() as u64;
+        if let Some((_, _, buffer)) = self
+            .imports
+            .iter()
+            .find(|(entry_ahb, entry_size, _)| *entry_ahb == ahb && *entry_size == size)
+        {
+            return Ok(buffer.clone());
+        }
+        // SAFETY: the AHB is owned by the worker's output slot, which hands it
+        // to this presenter exclusively (the slot stays busy until released),
+        // so it outlives the import.
+        trace(29, "AHB import begin");
+        let buffer = unsafe {
+            crate::wgpu_ahb::import_ahb_buffer(
+                &self.device,
+                ahb as *mut ndk_sys::AHardwareBuffer,
+                size,
+            )
+        }?;
+        trace(30, "AHB import end");
+        // Two workers each keep one slot for the session; a handful of entries
+        // covers a pipeline rebuild without growing without bound.
+        if self.imports.len() >= 4 {
+            self.imports.remove(0);
+        }
+        self.imports.push((ahb, size, buffer.clone()));
+        Ok(buffer)
     }
 
     /// Verify the mapping for the live geometry and for uneven aspect ratios.
@@ -614,15 +695,7 @@ impl SurfacePresenter {
     /// for synthetic display sizes as well: the proof pattern depends only on
     /// the letterbox transform, never on the source tensor, so the real
     /// buffer stays bound for every case.
-    fn verify_layouts(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        live: Dims,
-        src: &wgpu::Buffer,
-        offset: u64,
-        size: u64,
-    ) {
+    fn verify_layouts(&self, live: Dims, src: &wgpu::Buffer, size: u64) {
         let surface_w = self.config.width as f32;
         let surface_h = self.config.height as f32;
         let mut cases = vec![("live", live)];
@@ -638,7 +711,7 @@ impl SurfacePresenter {
         }
         let mut failures = 0;
         for (label, case) in cases {
-            match self.verify(device, queue, &case, src, offset, size) {
+            match self.verify(&case, src, size) {
                 Ok(()) => log::info!("surface mapping verify [{label}]: PASS"),
                 Err(error) => {
                     failures += 1;
@@ -647,7 +720,7 @@ impl SurfacePresenter {
             }
         }
         // Restore the live transform: the present pass that follows reads it.
-        queue.write_buffer(&self.dims, 0, as_bytes(&live));
+        self.queue.write_buffer(&self.dims, 0, as_bytes(&live));
         if failures == 0 {
             log::info!("surface mapping verify: PASS");
         } else {
@@ -658,15 +731,7 @@ impl SurfacePresenter {
     /// Render the proof pattern offscreen and check sampled pixels against the
     /// expected coordinate gradient, so the mapping is verified in the log
     /// without a screenshot.
-    fn verify(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        dims: &Dims,
-        src: &wgpu::Buffer,
-        offset: u64,
-        size: u64,
-    ) -> Result<(), String> {
+    fn verify(&self, dims: &Dims, src: &wgpu::Buffer, size: u64) -> Result<(), String> {
         let width = self.config.width;
         let height = self.config.height;
         let format = self.config.format;
@@ -675,8 +740,8 @@ impl SurfacePresenter {
         // The shader reads the transform from the uniform, not from this
         // argument, so the case being verified has to be uploaded before the
         // pass below is submitted.
-        queue.write_buffer(&self.dims, 0, as_bytes(dims));
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        self.queue.write_buffer(&self.dims, 0, as_bytes(dims));
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("surface-verify"),
             size: wgpu::Extent3d {
                 width,
@@ -691,13 +756,13 @@ impl SurfacePresenter {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("surface-verify"),
             size: padded as u64 * height as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("surface-verify"),
             layout: &self.layout,
             entries: &[
@@ -705,7 +770,7 @@ impl SurfacePresenter {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: src,
-                        offset,
+                        offset: 0,
                         size: NonZeroU64::new(size),
                     }),
                 },
@@ -715,9 +780,11 @@ impl SurfacePresenter {
                 },
             ],
         });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("surface-verify"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("surface-verify"),
+            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("surface-verify"),
@@ -760,14 +827,14 @@ impl SurfacePresenter {
                 depth_or_array_layers: 1,
             },
         );
-        queue.submit(Some(encoder.finish()));
+        self.queue.submit(Some(encoder.finish()));
 
         let slice = readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        bounded_poll(device);
+        bounded_poll(&self.device);
         rx.recv_timeout(Duration::from_secs(5))
             .map_err(|_| "map readback timed out".to_string())?
             .map_err(|error| format!("map readback: {error:?}"))?;
@@ -848,23 +915,25 @@ pub(crate) fn enabled() -> bool {
 
 /// Whether a frame may use the surface path right now.
 ///
-/// The presenter thread may still be reading the previous display tensor, and
-/// staging a new one would let cubecl reuse its buffer under the presenter.
-/// A presenter that never finishes keeps this false for good, which retires
-/// the surface path without touching the camera pipeline.
+/// A presenter that never finishes keeps this false for good, and a presenter
+/// that failed (import, validation) retires it too; either way the AHB present
+/// path takes over without touching the camera pipeline.
 pub(crate) fn ready() -> bool {
-    enabled() && !IN_FLIGHT.load(Ordering::Acquire)
+    enabled() && !FAILED.load(Ordering::Acquire) && !IN_FLIGHT.load(Ordering::Acquire)
 }
 
-/// A display tensor handed to the presenter thread.
+/// Whether the presenter thread owns a job (possibly a wedged one).
+///
+/// The worker uses this to decide whether it may take its staging AHB with the
+/// usual blocking wait: with a job outstanding the slot may be held below
+/// wgpu, so it must use a bounded wait instead.
+pub(crate) fn in_flight() -> bool {
+    IN_FLIGHT.load(Ordering::Acquire)
+}
+
+/// A packed AHB handed to the presenter thread.
 struct PresentJob {
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    src: wgpu::Buffer,
-    offset: u64,
-    size: u64,
+    view: AhbView,
     width: u32,
     height: u32,
     rotate: i32,
@@ -875,20 +944,22 @@ struct PresentJob {
 /// never finish; the flag then stays set and the surface path is retired.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// Set once the presenter failed for a non-transient reason (AHB import,
+/// device loss, validation). Retires the path for the process lifetime.
+static FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Channel to the presenter thread, created on the first job.
 static PRESENTER_TX: OnceLock<SyncSender<PresentJob>> = OnceLock::new();
 
-/// A presenter built while the device was idle, adopted by the presenter
-/// thread on startup.
+/// A presenter built at startup, adopted by the presenter thread.
 static PREWARMED: std::sync::Mutex<Option<SurfacePresenter>> = std::sync::Mutex::new(None);
 
-/// Create and configure the surface before any inference runs.
+/// Create and configure the surface on its own device before any inference.
 ///
-/// `configure_surface` calls `device.poll(Wait)`, which does not honor its
-/// timeout while the inference threads keep the device busy (observed on
-/// device: the poll never returned). Initializing the swapchain while the
-/// device is idle - before the capture workers start - avoids that wait.
-pub(crate) fn prewarm(handles: cam_isp::engine::GpuHandles) {
+/// The presenter no longer shares the inference device, so configuring it is
+/// safe at any time; doing it at startup keeps the first frame from paying the
+/// swapchain setup. The presenter thread adopts it.
+pub(crate) fn prewarm() {
     if !enabled() {
         return;
     }
@@ -896,17 +967,8 @@ pub(crate) fn prewarm(handles: cam_isp::engine::GpuHandles) {
     if window.is_null() {
         return;
     }
-    // SAFETY: the handles point into the wgpu runtime the engine keeps alive
-    // for the whole session.
-    let (instance, adapter, device) = unsafe {
-        (
-            &*(handles.instance as *const wgpu::Instance),
-            &*(handles.adapter as *const wgpu::Adapter),
-            &*(handles.device as *const wgpu::Device),
-        )
-    };
     let started = std::time::Instant::now();
-    match SurfacePresenter::new(instance, adapter, device, window) {
+    match SurfacePresenter::new(window) {
         Ok(presenter) => {
             if let Ok(mut slot) = PREWARMED.lock() {
                 *slot = Some(presenter);
@@ -917,23 +979,12 @@ pub(crate) fn prewarm(handles: cam_isp::engine::GpuHandles) {
     }
 }
 
-/// Hand a display tensor to the presenter thread.
+/// Hand a packed AHB to the presenter thread.
 ///
-/// Returns whether the job was accepted. The caller must not release the
-/// tensor on `true`: the presenter may still be reading it.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn submit(
-    instance: &wgpu::Instance,
-    adapter: &wgpu::Adapter,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    src: &wgpu::Buffer,
-    offset: u64,
-    size: u64,
-    width: u32,
-    height: u32,
-    rotate: i32,
-) -> bool {
+/// Returns whether the job was accepted. On `true` the presenter owns the
+/// AHB slot and releases it once its copy into the swapchain image is done
+/// (or when it fails), so a wedged present cannot hold the worker's slot.
+pub(crate) fn submit(view: AhbView, width: u32, height: u32, rotate: i32) -> bool {
     if !ready() {
         return false;
     }
@@ -952,18 +1003,19 @@ pub(crate) fn submit(
         tx
     });
     let job = PresentJob {
-        instance: instance.clone(),
-        adapter: adapter.clone(),
-        device: device.clone(),
-        queue: queue.clone(),
-        src: src.clone(),
-        offset,
-        size,
+        view,
         width,
         height,
         rotate,
     };
-    if tx.try_send(job).is_err() {
+    if let Err(error) = tx.try_send(job) {
+        // The channel is full (or dead): the job never reaches the presenter,
+        // so the AHB slot must be released here.
+        let job = match error {
+            std::sync::mpsc::TrySendError::Full(job)
+            | std::sync::mpsc::TrySendError::Disconnected(job) => job,
+        };
+        job.view.mark_free();
         IN_FLIGHT.store(false, Ordering::Release);
         return false;
     }
@@ -992,8 +1044,9 @@ fn presenter_loop(rx: Receiver<PresentJob>) {
             log::warn!("surface present failed: {error}");
         }
         trace(22, "presenter job end");
-        // Released only after the tensor was fully consumed. If the present
-        // wedged, this is never reached and the path stays retired.
+        // Released only after the job finished. If `present` wedged, this is
+        // never reached and the surface path stays retired - on its own
+        // device, so inference keeps submitting.
         IN_FLIGHT.store(false, Ordering::Release);
     }
 }
@@ -1003,6 +1056,7 @@ fn present_job(state: &mut PresentState, job: &PresentJob) -> Result<bool, Strin
     if window.is_null() {
         // The activity has no window (yet, or any more): never touch a
         // surface built from a dead one.
+        job.view.mark_free();
         return Ok(false);
     }
     if state.window != window as usize {
@@ -1011,14 +1065,17 @@ fn present_job(state: &mut PresentState, job: &PresentJob) -> Result<bool, Strin
         state.failed = false;
     }
     if state.failed {
+        job.view.mark_free();
         return Ok(false);
     }
     if state.presenter.is_none() {
-        match SurfacePresenter::new(&job.instance, &job.adapter, &job.device, window) {
+        match SurfacePresenter::new(window) {
             Ok(presenter) => state.presenter = Some(presenter),
             Err(error) => {
                 log::warn!("Burn surface presentation unavailable: {error}");
                 state.failed = true;
+                FAILED.store(true, Ordering::Release);
+                job.view.mark_free();
                 return Ok(false);
             }
         }
@@ -1028,7 +1085,7 @@ fn present_job(state: &mut PresentState, job: &PresentJob) -> Result<bool, Strin
     // output size: the shader letterboxes the (possibly rotated) frame into
     // it. Using the frame size here stretched non-matching aspect ratios.
     trace(20, "resize begin");
-    presenter.resize(&job.device, window_width(window), window_height(window));
+    presenter.resize(window_width(window), window_height(window));
     trace(21, "resize end");
     {
         // One line with the geometry the shader works from.
@@ -1050,16 +1107,11 @@ fn present_job(state: &mut PresentState, job: &PresentJob) -> Result<bool, Strin
             );
         }
     }
-    presenter.present(
-        &job.device,
-        &job.queue,
-        &job.src,
-        job.offset,
-        job.size,
-        job.width,
-        job.height,
-        job.rotate,
-    )
+    presenter.present(job).inspect_err(|_| {
+        // A failed present (import, validation, device loss) is not transient:
+        // retire the path so the AHB presenter takes over.
+        FAILED.store(true, Ordering::Release);
+    })
 }
 
 /// Whether the coordinate proof pattern is requested.
@@ -1068,12 +1120,11 @@ fn test_requested() -> bool {
         || std::path::Path::new("/sdcard/download/softisp-burn-surface-test").exists()
 }
 
-/// Configure the surface while other threads keep submitting GPU work.
+/// Configure the surface and retry if a concurrent submission races it.
 ///
-/// wgpu raises a validation panic when the device is not idle; one
-/// `poll(Wait)` cannot guarantee idleness with cubecl's worker and rectifier
-/// threads submitting concurrently, so the configure is retried under a
-/// caught panic.
+/// wgpu raises a validation panic when the device is not idle; the presenter
+/// device is private, but a previous acquire/configure can still be in flight,
+/// so the configure is retried under a caught panic.
 fn configure_surface(
     surface: &wgpu::Surface<'_>,
     device: &wgpu::Device,
@@ -1101,8 +1152,8 @@ fn dump_requested() -> bool {
         || std::path::Path::new("/sdcard/download/softisp-burn-surface-dump").exists()
 }
 
-/// Copy the display tensor to host memory and write it to `path` for offline
-/// analysis.
+/// Copy the packed AHB words to host memory and write them to `path` for
+/// offline analysis (u32 BGRA, one word per pixel).
 #[allow(clippy::too_many_arguments)]
 fn dump_source(
     device: &wgpu::Device,
@@ -1139,8 +1190,8 @@ fn dump_source(
     {
         if let Ok(data) = slice.get_mapped_range() {
             match std::fs::write(path, &*data) {
-                Ok(()) => log::info!("dumped display tensor {width}x{height} ({size}B) to {path}"),
-                Err(error) => log::warn!("display tensor dump failed: {error}"),
+                Ok(()) => log::info!("dumped packed AHB {width}x{height} ({size}B) to {path}"),
+                Err(error) => log::warn!("packed AHB dump failed: {error}"),
             }
             drop(data);
         }
@@ -1217,5 +1268,100 @@ fn as_bytes(dims: &Dims) -> &[u8] {
             (dims as *const Dims).cast::<u8>(),
             std::mem::size_of::<Dims>(),
         )
+    }
+}
+
+/// Drive a wgpu future to completion on the current thread.
+///
+/// wgpu 30's adapter request is async, but the presenter thread has no
+/// executor and this is the only future it ever runs.
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct ThreadWaker(std::thread::Thread);
+
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+/// Wait (bounded) for this device's copy into the swapchain image.
+///
+/// The device is private to the presenter, so there is no inference
+/// contention; a timeout means the GPU is wedged and the frame may be
+/// incomplete. The AHB is released either way to keep the worker alive.
+fn wait_for_copy(device: &wgpu::Device) -> bool {
+    match device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(Duration::from_millis(500)),
+    }) {
+        Ok(_) => true,
+        Err(wgpu::PollError::Timeout) => {
+            log::warn!("surface copy poll timed out; releasing the AHB anyway (frame may tear)");
+            false
+        }
+        Err(error) => {
+            log::warn!("surface copy poll failed: {error}");
+            false
+        }
+    }
+}
+
+/// Releases the worker's staging AHB slot on drop, unless already released.
+///
+/// The presenter releases it explicitly as soon as its copy finished, before
+/// `present` (which can block forever); the drop is the safety net for every
+/// early return.
+struct SlotLease<'a> {
+    view: &'a AhbView,
+    released: bool,
+}
+
+impl<'a> SlotLease<'a> {
+    fn new(view: &'a AhbView) -> Self {
+        Self {
+            view,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.view.mark_free();
+            self.released = true;
+        }
+    }
+}
+
+impl Drop for SlotLease<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_on_drives_a_ready_future() {
+        assert_eq!(block_on(async { 42u32 }), 42);
     }
 }

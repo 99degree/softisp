@@ -278,6 +278,121 @@ pub(crate) unsafe fn import_ahb_buffer(
     Ok(buffer)
 }
 
+/// Create a wgpu device with `VK_ANDROID_external_memory_android_hardware_buffer`
+/// enabled.
+///
+/// wgpu-hal never requests the AHB extension, so `Adapter::request_device`
+/// yields a device where `vkGetAndroidHardwareBufferPropertiesANDROID` is null
+/// and an AHB can only be imported through its dma-buf fd (which the Adreno
+/// driver refuses). The `VkDevice` is created here with wgpu-hal's required
+/// extensions plus the AHB one and handed back through `device_from_raw` /
+/// `create_device_from_hal` - the same recipe `vendor/cubecl-wgpu` uses for the
+/// inference device.
+///
+/// # Safety
+///
+/// `adapter` must be a live Vulkan adapter of this process; all the raw-device
+/// preconditions of [`wgpu::hal::vulkan::Adapter::device_from_raw`] are upheld
+/// by the calls below.
+pub(crate) unsafe fn create_device_with_ahb(
+    adapter: &wgpu::Adapter,
+) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    use ash::vk;
+
+    let Some(hal_adapter) = (unsafe { adapter.as_hal::<hal::api::Vulkan>() }) else {
+        return Err("the surface adapter is not Vulkan".into());
+    };
+    unsafe {
+        let shared = hal_adapter.shared_instance();
+        let raw_instance = shared.raw_instance();
+        let physical = hal_adapter.raw_physical_device();
+        let features = wgpu::Features::empty();
+        let ahb = c"VK_ANDROID_external_memory_android_hardware_buffer";
+        let advertised = raw_instance
+            .enumerate_device_extension_properties(physical)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|extension| extension.extension_name_as_c_str().ok())
+            .any(|name| name == ahb);
+        if !advertised {
+            return Err("the Vulkan driver does not advertise \
+                 VK_ANDROID_external_memory_android_hardware_buffer"
+                .into());
+        }
+        let mut extensions = hal_adapter.required_device_extensions(features);
+        extensions.push(ahb);
+
+        let queue_properties = raw_instance.get_physical_device_queue_family_properties(physical);
+        let Some(family_index) = queue_properties
+            .iter()
+            .position(|properties| properties.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+        else {
+            return Err("no Vulkan queue family supports graphics".into());
+        };
+        let family_index = family_index as u32;
+        let family_info = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family_index)
+            .queue_priorities(&[1.0]);
+        let family_infos = [family_info];
+        let str_pointers: Vec<*const std::ffi::c_char> = extensions
+            .iter()
+            .map(|extension| extension.as_ptr())
+            .collect();
+
+        let mut limits = wgpu::Limits::default();
+        let properties = hal_adapter.physical_device_capabilities().properties();
+        limits.max_immediate_size = properties.limits.max_push_constants_size;
+        let mut phys_features = hal_adapter.physical_device_features(&extensions, features);
+        let pre_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&family_infos)
+            .enabled_extension_names(&str_pointers);
+        let mut create = phys_features.add_to_device_create(pre_info);
+        // Enabling every driver feature at the raw level mirrors the inference
+        // device: wgpu-hal needs some of them internally, while wgpu only
+        // exposes the subset named in the descriptor.
+        let supported = raw_instance.get_physical_device_features(physical);
+        create = create.enabled_features(&supported);
+
+        let vk_device = raw_instance
+            .create_device(physical, &create, None)
+            .map_err(|error| format!("vkCreateDevice: {error}"))?;
+        let vk_device_handle = vk_device.handle();
+        let memory_hints = wgpu::MemoryHints::MemoryUsage;
+        let open = match hal_adapter.device_from_raw(
+            vk_device,
+            None,
+            &extensions,
+            features,
+            &limits,
+            &memory_hints,
+            family_index,
+            0,
+        ) {
+            Ok(open) => open,
+            Err(error) => {
+                ash::Device::load(raw_instance.fp_v1_0(), vk_device_handle).destroy_device(None);
+                return Err(format!("device_from_raw: {error:?}"));
+            }
+        };
+        let descriptor = wgpu::DeviceDescriptor {
+            label: Some("surface-presenter"),
+            required_features: features,
+            required_limits: limits,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints,
+            trace: wgpu::Trace::Off,
+        };
+        let (device, queue) = adapter
+            .create_device_from_hal(open, &descriptor)
+            .map_err(|error| format!("create_device_from_hal: {error}"))?;
+        log::info!(
+            "presenter Vulkan device created with \
+             VK_ANDROID_external_memory_android_hardware_buffer (queue family {family_index})"
+        );
+        Ok((device, queue))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

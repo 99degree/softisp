@@ -353,13 +353,11 @@ impl Preview {
             black_level,
             bayer_pattern,
         };
-        // Configure the swapchain while the device is idle: the surface
-        // configure poll does not honor its timeout once inference runs.
+        // Configure the swapchain at startup: it runs on the presenter's own
+        // device, so inference submissions can never block its configure.
         #[cfg(feature = "burn-wgpu")]
-        if let Some(gpu) = engine_a.as_gpu() {
-            if let Some(handles) = gpu.gpu_handles() {
-                crate::wgpu_present::prewarm(handles);
-            }
+        if engine_a.as_gpu().is_some() {
+            crate::wgpu_present::prewarm();
         }
         let engine_label = engine_a.backend_name();
         let runner =
