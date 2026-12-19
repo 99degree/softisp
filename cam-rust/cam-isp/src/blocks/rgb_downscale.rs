@@ -178,9 +178,17 @@ impl IspBlock for RgbDownscaleBlock {
             return vec![];
         }
         let ns = self.tensor_ns();
+        // `sizes` carries the fixed downscale target `[1, 3, target_h, target_w]` and must be an
+        // initializer (not just a graph input): onnx-ir's Resize lowering resolves `sizes` to
+        // `ResizeSizes::Static` only when the operand has a constant value
+        // (onnx-ir-0.22.0/src/node/resize.rs:261-287), and the burn lowerer requires a static
+        // output shape or static sizes (lower.rs:955-993). `roi`/`scales` are initializers for the
+        // same MNN shape-inference reason; `sizes` has the same requirement.
+        let sizes: [i64; 4] = [1, 3, self.target_h, self.target_w];
         vec![
             Proto::tensor_proto_float(&format!("{}/roi", ns), &[0], &[]),
             Proto::tensor_proto_float(&format!("{}/scales", ns), &[0], &[]),
+            Proto::tensor_proto_int64(&format!("{}/sizes", ns), &sizes),
         ]
     }
 
