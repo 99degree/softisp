@@ -2733,3 +2733,64 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
 ## Status (2026-12-19) — tract-internal perf prep site map
 
 - **New doc:** [`docs/performance/20261219-tract-internal-perf-prep.md`](../performance/20261219-tract-internal-perf-prep.md) — read-only implementation-ready site map for the tract-internal perf backlog (#3 const-fold head Div constants, #4 fuse_elementwise extension across Cast/Reduce/tone-Pow boundaries, #6 decode/staging out of the timed window; sketches #5 F16 tail, #7 GPU output handoff into AHB, #8 fused custom kernels). Ranked table with exact code sites, change shape, expected ms, risk, byte-identity constraints, verification plan, dependencies, and key assumptions. Docs-only, UNVERIFIED; gated by `SOFTISP_VK_TIMING` telemetry (`dispatches=N`, `submit_ms`/`wait_ms`, `upload_bytes`, `prepare_ms`); no Rust code touched.
+## LITE declares the shared packed32 gpu_split head (B2a follow-up) — 2026-12-19
+
+- **Landed:** `agent-lite-packed-flip` — onnx-ir-burn-ir + cam-isp profile
+  + tests + anw + docs. Four commits (`62b2a73e`, `ce267396`, `dfc54a63`,
+  `ab57e91e`), NOT yet central-verified (subagent; burn/device verification
+  outstanding — see assumptions below).
+- **Flip:** `PipelineProfile::LITE.use_gpu_split_head` `false` → `true`
+  (cam-isp/src/profile/mod.rs:334). LITE owns the packed32 head
+  declaration; every other profile const (MED, FUSED, HEAVY, PRO, TEST,
+  UNIFIED, HDR, YUV, WHOLE) and `custom()` stay `false`, so their chains
+  are byte-identical. `head_applies_blc()` docs updated accordingly.
+- **App patch removed:** `anw/src/app/preview.rs` no longer sets
+  `profile.use_gpu_split_head = true` — the const owns the declaration
+  (that is the user's point: all profiles share the same packed32 head,
+  declared once, not patched at runtime).
+- **Prerequisite landed first:** `onnx-ir-burn-ir/src/lower.rs` gained
+  `Node::BitwiseAnd` → `IntOperationIr::BitwiseAnd` and `Node::BitShift`
+  → `IntOperationIr::BitwiseRightShift`/`BitwiseLeftShift` (mapped from
+  the mandatory ONNX `direction` attr) via a new `binary_int` helper
+  pushing `OperationIr::Int`. No burn version bump (burn 0.22.1 already
+  has `DType::I32` + the int shift/bitwise variants). Without these arms,
+  burn's LITE build hard-errors on the gpu_split head (no auto-fallback
+  engine selection). Tests added in `onnx-ir-burn-ir/tests/lower.rs`
+  (`bitwise_and_lowers_to_int_bitwise_and`,
+  `bit_shift_right/left_lowers_to_int_bitwise_*`).
+- **Tests retargeted (coverage preserved, none weakened):**
+  `test_gpu_split_head_defaults_false` (LITE is the exception, true;
+  every other const + custom() false), `test_gpu_split_head_selects_*`
+  (LITE default head isp_unpack32_blc INT32; flag still selects on MED),
+  `test_gpu_split_head_skips_blc_block` (LITE default skips BlcBlock;
+  opt-out restores), `test_gpu_split_head_off_is_byte_identical` (off
+  semantics now per non-LITE const), `tests/test_profile_onnx.rs`
+  `test_lite_pipeline_has_correct_block_order` (LITE starts at
+  isp_unpack32_blc).
+- **cam-tract helper kept:** `cam-tract/src/engine.rs:1620`
+  `profile_blocks` keeps its explicit `use_gpu_split_head = true`
+  (harmless, explicit; generic over LITE and FUSED). No cam-tract change
+  → golden checksum `0x29d5e7f9d85ff925` must NOT move; nothing here
+  touches cam-tract's runtime path or vendor/.
+- **Design record:** `docs/isp/20261219-lite-packed-flip.md`.
+- **Burn-side review (gaps found, not fixed in this subagent's scope —
+  cannot run cargo build/test here; main agent to verify):**
+  - `cam-burn/src/pipeline/kind.rs::frame_input()` returns
+    `"raw_input_packed_block_frame"` for LITE, but the gpu_split head's
+    graph input is `"raw_frame"` → runtime-graph frame binding mismatches
+    (`runtime_graph.rs:958`).
+  - `cam-burn/src/generated/pipeline_meta.rs::PIPELINE_LITE_INPUTS[0]` =
+    `"raw_input_packed_block_frame"` (stale; `Inputs::from_blocks`
+    requires every listed name be declared by the chain, spec.rs:52).
+  - `cam-burn/src/pipeline/exec.rs::frame_tensor()` stages
+    `[1,2,H,W/2]` split planes; gpu_split wants `[1,1,H,W/2]` verbatim
+    (same byte count, reinterpreted).
+  - `burn_engine_processes_raw_frame` does NOT hard-code the old shape.
+  - Generated-model fallback (`pipeline_lite.rs`) is maintenance-only and
+    stale for the new head; needs onnx-import regeneration (out of scope).
+- **Open device assumption:** burn i32 arithmetic-shift + mask correctness
+  on device (Adreno/Vulkan) is untested by the audit; the golden-canary
+  expectation is value-identity with the host-split path.
+- **Verification status:** NOT central-verified. Lower.rs arm + cam-isp
+  changes are compilation-critical; burn binding gaps are assumptions that
+  must be confirmed (or fixed) before this counts as landed.
