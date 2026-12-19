@@ -1322,8 +1322,9 @@ fn frame_tensor(layout: FrameLayout, datum: DatumType, p: &ProcessParams) -> Isp
                 )));
             }
             let mut values = vec![0i32; word_count];
-            let value_bytes: &mut [u8] =
-                unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, byte_count) };
+            let value_bytes: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, byte_count)
+            };
             value_bytes.copy_from_slice(&p.buf[..byte_count]);
             Tensor::from_shape(&[1, 1, height, half_w], &values)
         }
@@ -2389,8 +2390,7 @@ mod tests {
     fn verbatim_frame_tensor_copies_packed_i32_words() {
         let buf: Vec<u8> = (0..8u16).flat_map(|v| v.to_le_bytes()).collect();
         let params = ProcessParams::new(4, 2, &buf);
-        let tensor =
-            frame_tensor(FrameLayout::Verbatim, DatumType::I32, &params).expect("tensor");
+        let tensor = frame_tensor(FrameLayout::Verbatim, DatumType::I32, &params).expect("tensor");
         let tensor: &Tensor = &tensor;
         assert_eq!(tensor.shape().to_vec(), vec![1, 1, 2, 2]);
         assert_eq!(tensor.datum_type(), DatumType::I32);
