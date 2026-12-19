@@ -237,3 +237,23 @@ and the stage trace armed.
   configuring the surface while the device is idle (e.g. at startup, before
   the workers start) or a separate wgpu device for presentation (the audit's
   full-isolation note). The CPU present path remains the working default.
+
+## Option 1: prewarm the swapchain while idle (landed 2c0f5d5b)
+
+`prewarm()` creates and configures the `SurfacePresenter` on the main thread
+before the capture workers start; the presenter thread adopts it.
+
+On-device result (12:58 run): `surface prewarmed in 72 ms`, and the presenter
+then reached `acquiring swapchain image` → `swapchain image acquired` →
+`submit begin/end` → `present begin`, with no `present end`. So prewarming
+fixed the configure poll and the acquire/submit succeed; **`vkQueuePresentKHR`
+is the remaining block**, and because wgpu holds `command_indices.write()`
+across it, the workers' inference submits block on the shared device: the
+preview froze at `frames=1` and the camera session errored ~20 s later.
+
+Option 2 (a separate wgpu device for presentation) would isolate that lock,
+but the display tensor lives on the inference device, so it needs a
+cross-device copy (CPU readback + upload) - which erodes the zero-copy benefit
+and reintroduces a readback poll on the inference device. Recommendation:
+keep the CPU present path; the surface path is not worth further investment
+on this device.
