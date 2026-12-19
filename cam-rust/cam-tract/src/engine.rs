@@ -14,10 +14,10 @@ use std::io::Cursor;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cam_isp::controller::IspController;
-use cam_isp::engine::{IspEngine, ProcessParams};
-use cam_isp::error::{IspError, IspResult};
-use cam_isp::pipeline::{BlockOpsetMode, GraphComposer, IspBlock, IspFrame};
+use cam_isp::contracts::{
+    BlockOpsetMode, GraphComposer, IspBlock, IspController, IspEngine, IspError, IspFrame,
+    IspResult, ProcessParams,
+};
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::FrameFormat;
 use tract_core::internal::SimplePlan;
@@ -297,7 +297,7 @@ impl TractEngine {
         exposure_gain: f32,
     ) -> HashMap<String, Vec<u8>> {
         use cam_engine_common::folding;
-        use cam_isp::tensor_names as names;
+        use cam_types::tensor_names as names;
 
         fn put(
             values: &mut HashMap<String, Vec<u8>>,
@@ -635,7 +635,7 @@ impl TractEngine {
                 }
                 StatsKind::Histogram => {
                     let mut bins = values.to_vec();
-                    cam_isp::stats::normalize_histogram_counts(&mut bins);
+                    cam_types::stats::normalize_histogram_counts(&mut bins);
                     histogram = Some(bins);
                 }
             }
@@ -1367,7 +1367,7 @@ mod tests {
     use super::*;
     use std::sync::MutexGuard;
 
-    use cam_isp::isp_params::IspParams;
+    use cam_types::isp_params::IspParams;
     use cam_types::ToneParams;
 
     /// Serializes the tests that observe the backend-selection environment:
@@ -1442,7 +1442,7 @@ mod tests {
             other => format!("{other:?} {shape}"),
         }
     }
-    use cam_isp::engine::OutputFormat;
+    use cam_isp::contracts::OutputFormat;
     use cam_isp::profile::PipelineProfile;
 
     /// The app's engine-facing profile setup for the tract backend.

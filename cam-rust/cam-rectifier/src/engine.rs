@@ -15,12 +15,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cam_isp::controller::IspController;
-use cam_isp::engine::{EngineCapabilities, IspEngine, ProcessParams};
-use cam_isp::error::{IspError, IspResult};
-use cam_isp::isp_params::IspParams;
+use cam_isp::contracts::{
+    EngineCapabilities, IspBlock, IspController, IspEngine, IspError, IspFrame, IspParams,
+    IspResult, ProcessParams,
+};
 use cam_isp::neural_controller::NeuralController;
-use cam_isp::pipeline::{IspBlock, IspFrame};
 use cam_types::dynamic::{engine_box, EngineBox};
 use cam_types::frame_metadata::FrameMetadata;
 use isp_rectifier::{ISPOptimizedParams, OptimizedInference};

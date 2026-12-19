@@ -167,7 +167,7 @@ fn sanitize(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cam_isp::pipeline::IspFrame;
+    use cam_isp::contracts::IspFrame;
     use cam_types::frame_bytes::FrameBytes;
     use cam_types::FrameFormat;
 

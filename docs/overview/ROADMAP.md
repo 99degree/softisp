@@ -34,6 +34,37 @@
   ("Confirmed root cause and fix"). On-device confirmation pending: rebuild + relaunch;
   the speckle guard should log `display output is smooth` on both plans.
 
+## Status (2026-12-19) — cam-burn / cam-isp decoupling phase 4 landing
+
+- Landed: engine backends re-point all contract imports through
+  `cam_isp::contracts::{…}` instead of direct `cam_isp::*` paths, enforcing
+  the fence that Phase 1 established by import discipline:
+  - `cam-rectifier/src/engine.rs`, `src/types.rs`: `IspBlock`/`IspFrame`/
+    `IspEngine`/`ProcessParams`/`IspError`/`IspResult`/`IspParams`/
+    `EngineCapabilities`/`IspController` now from `cam_isp::contracts`.
+  - `cam-tract/src/engine.rs`: `BlockOpsetMode`/`GraphComposer`/`IspBlock`/
+    `IspFrame`/`IspEngine`/`ProcessParams`/`IspError`/`IspResult` from
+    `cam_isp::contracts`; `cam_isp::tensor_names` → `cam_types::tensor_names`;
+    `cam_isp::stats::normalize_histogram_counts` → `cam_types::stats`;
+    `cam_isp::engine::IspEngine` (ffi) → `cam_isp::contracts::IspEngine`.
+  - `cam_isp::contracts.rs` gained `EngineCapabilities`.
+- Remaining direct `cam_isp::` usage in engine crates is implementation,
+  not contract: concrete blocks (`DisplayBlock`, `VignettingBlock`,
+  `RawInputBlock`, `RotateBlock`), `PipelineProfile`, `ccm_engine`,
+  `guard_awb_gains`, `NeuralController`, `bayer_planes` — these correctly
+  stay on `cam_isp::`.
+- Verified: fmt clean, clippy clean (`-D warnings`) on cam-isp
+  (`--features rectifier`), cam-rectifier, cam-tract, cam-burn,
+  `cargo test -p cam-rectifier --lib` 17/0/0,
+  `cargo test -p cam-tract --lib --no-fail-fast` 25/0/0,
+  `cargo test -p cam-burn --lib --no-fail-fast` 61/0/1,
+  `cargo test -p cam-isp --lib --features rectifier --no-fail-fast` 964/0/6.
+- Decoupling status: Phases 0–4 complete. Only the compose boundary
+  (`IspBlock`/`GraphComposer`/`Proto`) remains behind the contracts fence;
+  Phase 4's fence (import discipline + contracts seam) is the deliverable,
+  with actual removal deferred pending discussion (typed node IR M17 or a
+  discussed new crate — see `BURN_CAM_ISP_DECOUPLING.md` §4).
+
 ## Status (2026-12-19) — cam-burn / cam-isp decoupling phase 3 landing
 
 - Landed: frame types (`IspFrame`, `IspAuxOutput`, `FramePhaseTimings`,
