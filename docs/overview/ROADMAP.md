@@ -28,19 +28,26 @@
   presentation on its own wgpu device`): the `isp-present` thread now owns a
   separate `wgpu::Instance`/adapter/`Device`/`Queue`, so a wedged
   `vkQueuePresentKHR` can only hold its own device lock, never the inference
-  device's `command_indices`. The display tensor is packed into the worker's
-  output AHB on the inference device (bounded 500 ms pack wait, own submission
-  index), imported on the presenter device, copied into the swapchain image,
-  and the AHB is released before the untimed present.
+  device's `command_indices`. On device the presenter device, surface and
+  prewarm all succeed (~290 ms) and frames keep flowing.
+- **Follow-up (branch `agent-presenter-isolation-2`):** the inference device
+  cannot import the staging AHB from `anw` - wgpu is statically linked in both
+  `libsoftisp.so` and `libcam_burn.so`, and `as_hal` compares `TypeId`s that
+  never match across the `.so` boundary (`AHB GPU import unavailable: AHB
+  import needs a Vulkan device`). The surface path now skips that import: the
+  engine writes the packed frame into the AHB CPU window, the worker unlocks
+  it and hands the `AhbView` to the presenter, whose own device imports it and
+  copies it into the swapchain image. `wgpu_pack::pack_bounded`/`PACK_WAIT`
+  are removed; `pack` is unchanged for the non-surface AHB path.
 - Containment is kept: a wedged presenter leaves `IN_FLIGHT` set and retires the
   surface path; the AHB/CPU present path keeps the preview alive, and the
   worker never blocks on the presenter (zero-timeout slot acquisition).
 - New doc: [`docs/isp/20261219-presenter-device-isolation.md`](../isp/20261219-presenter-device-isolation.md)
-  (design, sync, residual risks, assumptions).
+  (design, `.so`-boundary rationale, sync, residual risks, assumptions).
 - **Verification pending the main agent** (shared target dir): fmt done;
   `clippy -p softisp-anw --all-features`, `test -p softisp-anw --lib`, then the
-  on-device run with the surface trace to confirm the second AHB import and the
-  second Vulkan instance are accepted.
+  on-device run with the surface trace to confirm the presenter-device AHB
+  import.
 
 ## Status (2026-12-19) — camera in-flight cap; post-inference stall pinned to wgpu surface wait
 

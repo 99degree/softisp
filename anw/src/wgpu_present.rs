@@ -10,9 +10,10 @@
 //! has no timeout and can block forever, and a capture worker must never be
 //! stuck behind it. The presenter owns its **own** wgpu device: wgpu holds the
 //! device-wide command-index lock across the present, so sharing the inference
-//! device froze the workers' next submits. The display tensor is packed into an
-//! AHB on the inference device (see `wgpu_pack`) and imported here, so the only
-//! data crossing the boundary is that buffer.
+//! device froze the workers' next submits. The engine writes the packed frame
+//! into the output AHB (its CPU window), the presenter imports that AHB on its
+//! own device and copies it into the swapchain image, so the only data crossing
+//! the boundary is the AHB.
 
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
@@ -984,6 +985,8 @@ pub(crate) fn prewarm() {
 /// Returns whether the job was accepted. On `true` the presenter owns the
 /// AHB slot and releases it once its copy into the swapchain image is done
 /// (or when it fails), so a wedged present cannot hold the worker's slot.
+/// `width`/`height` are the final (already rotated) frame geometry and
+/// `rotate` is 0 unless the source is still unrotated.
 pub(crate) fn submit(view: AhbView, width: u32, height: u32, rotate: i32) -> bool {
     if !ready() {
         return false;

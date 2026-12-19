@@ -7,15 +7,6 @@
 //! exactly once by the GPU.
 
 use std::num::NonZeroU64;
-use std::time::Duration;
-
-/// Longest the worker waits for the AHB pack before dropping the frame.
-///
-/// The pack is a short GPU copy on the inference device, but inference keeps
-/// that device busy; a bounded wait keeps a stalled copy from stalling the
-/// worker. On timeout the AHB may still be written, so the caller must drop
-/// the frame instead of presenting it.
-const PACK_WAIT: Duration = Duration::from_millis(500);
 
 /// One BGRA word per pixel: `B | G<<8 | R<<16 | 0xFF<<24`, matching the fused
 /// `isp.display_uint32_bgra` shader and [`crate::ahb_output`]'s consumer.
@@ -136,40 +127,6 @@ impl PackPipeline {
             .poll(wgpu::PollType::wait_indefinitely())
             .map(|_| ())
             .map_err(|error| format!("waiting for the AHB pack: {error}"))
-    }
-
-    /// [`Self::pack`] with a bounded wait ([`PACK_WAIT`]).
-    ///
-    /// The surface path stages through the AHB while inference keeps the same
-    /// device busy. A timeout leaves the pack possibly in flight: the caller
-    /// must drop the frame rather than present the AHB.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pack_bounded(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        src: &wgpu::Buffer,
-        src_offset: u64,
-        src_size: u64,
-        dst: &wgpu::Buffer,
-        width: u32,
-        height: u32,
-    ) -> Result<(), String> {
-        let index = self.submit(device, queue, src, src_offset, src_size, dst, width, height)?;
-        // Wait for this pack only: the device is shared with the other
-        // worker's inference, which must not extend the wait.
-        match device.poll(wgpu::PollType::Wait {
-            submission_index: Some(index),
-            timeout: Some(PACK_WAIT),
-        }) {
-            Ok(_) => Ok(()),
-            Err(wgpu::PollError::Timeout) => Err(format!(
-                "AHB pack did not finish within {}ms; the AHB may still be written, \
-                 dropping the frame",
-                PACK_WAIT.as_millis()
-            )),
-            Err(error) => Err(format!("waiting for the AHB pack: {error}")),
-        }
     }
 
     /// Encode and submit the pack pass without waiting for it.

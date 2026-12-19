@@ -433,8 +433,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // mapping, which does not observe the GPU's writes, so a frame staged
         // into an AHB would present black. Direct Vulkan writes its own AHB
         // and is unaffected.
-        // The surface path stages through the AHB too: the inference device
-        // packs the display tensor into it and the presenter's own device
+        // The surface path stages through the AHB too: the engine writes the
+        // packed frame into its CPU window and the presenter's own device
         // imports it. Keeping the slot allocated when the presenter is wedged
         // also keeps the AHB present path alive.
         let ahb_wanted = ahb_output::output_ahb_enabled()
@@ -702,6 +702,10 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let mut surface_presented = false;
         #[cfg(not(feature = "burn-wgpu"))]
         let surface_presented = false;
+        // The surface presenter took this frame's AHB (filled through the AHB
+        // CPU window); the slot stays busy until the presenter releases it.
+        #[cfg(feature = "burn-wgpu")]
+        let mut surface_handoff = false;
         // The Burn engine wrote this frame into the caller's AHB (GPU pack, or
         // the CPU window fallback), so the presenter must consume the handle -
         // the same signal MNN raises through `external_data`.
@@ -917,6 +921,14 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             let mut gpu_ahb_used = false;
             #[cfg(not(feature = "burn-wgpu"))]
             let gpu_ahb_used = false;
+            // The surface presenter is taking this frame: the AHB is filled
+            // through its CPU window and imported by the presenter's own
+            // device, never by the inference device. The surface shader reads
+            // packed BGRA, so the float debug output stays on the AHB path.
+            #[cfg(feature = "burn-wgpu")]
+            let surface_frame = burn_wgpu_engine.is_some()
+                && crate::wgpu_present::ready()
+                && !config.float_output();
             // A surface presenter job may be wedged below wgpu holding this
             // slot: when one is outstanding, never block the worker behind it
             // (a busy slot means this frame goes through the CPU present
@@ -950,7 +962,13 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         // SAFETY: the handles point into the wgpu runtime the
                         // engine keeps alive for its lifetime.
                         let device = unsafe { &*(handles.device as *const wgpu::Device) };
-                        if !state.gpu_ahb_disabled {
+                        // The inference device must never import the staging
+                        // AHB for the surface path: wgpu lives in both
+                        // libsoftisp.so and libcam_burn.so and `as_hal` cannot
+                        // match across that boundary. The surface path uses the
+                        // AHB CPU window below instead, and the presenter's own
+                        // device imports it for the copy.
+                        if !state.gpu_ahb_disabled && !surface_frame {
                             let (binding, _) = slot.buffers();
                             let key = binding.ptr as usize;
                             if state
@@ -1184,10 +1202,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         Ok(out) => {
                             #[cfg(feature = "burn-wgpu")]
                             if let Some(gpu) = burn_wgpu_engine {
-                                // The surface presenter reads the staged AHB,
-                                // not this tensor, so taking the display here
-                                // is always safe: pack it on the inference
-                                // device and hand the AHB over.
+                                // The engine wrote this frame into the AHB CPU
+                                // window: the presenter can copy it from the
+                                // AHB on its own device, so keep the slot busy
+                                // until it does.
+                                let ahb_host_written = out.external_data.is_some();
                                 if gpu_ahb_used {
                                     if let Some(display) = gpu.take_gpu_display() {
                                         let handles = gpu
@@ -1209,77 +1228,32 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                 display.buffer.buffer as *mut wgpu::Buffer,
                                             )
                                         };
-                                        let target = state.gpu_ahb.as_ref();
-                                        let mut packed = false;
-                                        let mut pack_timed_out = false;
-                                        if crate::wgpu_present::ready() {
-                                            match target.map(|target| {
-                                                target.pack.pack_bounded(
-                                                    device,
-                                                    queue,
-                                                    &src,
-                                                    display.buffer.offset,
-                                                    display.buffer.size,
-                                                    &target.buffer,
-                                                    display.width,
-                                                    display.height,
-                                                )
-                                            }) {
-                                                Some(Ok(())) => {
-                                                    packed = true;
-                                                    if let Some(slot) = state.ahb_slot.as_ref() {
-                                                        surface_presented =
-                                                            crate::wgpu_present::submit(
-                                                                slot.view(),
-                                                                display.width,
-                                                                display.height,
-                                                                display.rotate,
-                                                            );
-                                                    }
-                                                }
-                                                Some(Err(e)) => {
-                                                    // A timed-out pack may still
-                                                    // be writing the AHB: drop
-                                                    // the frame rather than
-                                                    // present torn pixels.
-                                                    pack_timed_out = true;
-                                                    log::warn!(
-                                                        "surface AHB pack failed: {e}"
-                                                    );
-                                                }
-                                                None => log::warn!(
-                                                    "surface AHB target missing; dropping this frame"
+                                        if let Some(target) = state.gpu_ahb.as_ref() {
+                                            match target.pack.pack(
+                                                device,
+                                                queue,
+                                                &src,
+                                                display.buffer.offset,
+                                                display.buffer.size,
+                                                &target.buffer,
+                                                display.width,
+                                                display.height,
+                                            ) {
+                                                Ok(()) => gpu_ahb_written = true,
+                                                Err(e) => log::warn!(
+                                                    "AHB GPU pack failed: {e}; dropping this frame"
                                                 ),
-                                            }
-                                        }
-                                        if packed && !surface_presented {
-                                            // The AHB holds the frame and the
-                                            // surface refused it: present it
-                                            // through the AHB path.
-                                            gpu_ahb_written = true;
-                                        } else if !packed && !pack_timed_out {
-                                            if let Some(target) = target {
-                                                match target.pack.pack(
-                                                    device,
-                                                    queue,
-                                                    &src,
-                                                    display.buffer.offset,
-                                                    display.buffer.size,
-                                                    &target.buffer,
-                                                    display.width,
-                                                    display.height,
-                                                ) {
-                                                    Ok(()) => gpu_ahb_written = true,
-                                                    Err(e) => log::warn!(
-                                                        "AHB GPU pack failed: {e}; dropping this frame"
-                                                    ),
-                                                }
                                             }
                                         }
                                         gpu.drop_gpu_display();
                                     }
                                 }
-                                if ahb_bound && !gpu_ahb_written && !surface_presented {
+                                surface_handoff = ahb_bound
+                                    && cpu_window_open
+                                    && ahb_host_written
+                                    && !config.float_output()
+                                    && crate::wgpu_present::ready();
+                                if ahb_bound && !gpu_ahb_written && !surface_handoff {
                                     if let Some(slot) = state.ahb_slot.as_ref() {
                                         slot.mark_free();
                                     }
@@ -1333,9 +1307,27 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // already unlocked and this is a no-op).
         if cpu_window_open {
             if let Some(slot) = state.ahb_slot.as_ref() {
-                if let Err(e) = slot.view().end_cpu_write() {
-                    log::warn!("AHB unlock before present failed: {e}");
+                match slot.view().end_cpu_write() {
+                    Ok(()) => {
+                        // The packed frame is in the AHB and its CPU window is
+                        // closed: hand it to the surface presenter, whose own
+                        // device imports it and copies it into the swapchain
+                        // image. The engine's CPU decode already applied the
+                        // rotation, so the presenter gets the final geometry.
+                        #[cfg(feature = "burn-wgpu")]
+                        if surface_handoff {
+                            surface_presented =
+                                crate::wgpu_present::submit(slot.view(), width, height, 0);
+                        }
+                    }
+                    Err(e) => log::warn!("AHB unlock before present failed: {e}"),
                 }
+            }
+        }
+        #[cfg(feature = "burn-wgpu")]
+        if surface_handoff && !surface_presented {
+            if let Some(slot) = state.ahb_slot.as_ref() {
+                slot.mark_free();
             }
         }
 
@@ -1364,7 +1356,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             error,
             data,
             presented: surface_presented,
-            ahb: if gpu_pixels_in_ahb {
+            ahb: if gpu_pixels_in_ahb && !surface_presented {
                 state.ahb_slot.as_ref().map(|slot| slot.view())
             } else {
                 None
