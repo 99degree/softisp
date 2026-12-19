@@ -1195,6 +1195,17 @@ fn tract_cpu_forced() -> bool {
     std::path::Path::new("/sdcard/download/softisp-tract-cpu").exists()
 }
 
+/// `SOFTISP_VK_TIMING=1` (or the `/sdcard/download/softisp-vk-timing` marker
+/// on device) enables per-frame submit-vs-wait breakdown logging in the
+/// vendored tract-wgpu queue. No-op for the CPU plan (no wgpu context).
+#[cfg(feature = "wgpu")]
+fn tract_vk_timing() -> bool {
+    if let Ok(value) = std::env::var("SOFTISP_VK_TIMING") {
+        return value != "0";
+    }
+    std::path::Path::new("/sdcard/download/softisp-vk-timing").exists()
+}
+
 /// Translate the typed model to the GPU when a wgpu device is available.
 ///
 /// `WgpuTransform` only translates the ops tract-wgpu covers; everything else
@@ -1212,6 +1223,9 @@ fn apply_backend(model: TypedModel) -> (TypedModel, Backend) {
                     log::warn!("tract: no wgpu device ({error}); running on the CPU");
                 }
                 Ok(_) => {
+                    if tract_vk_timing() {
+                        tract_wgpu::set_queue_timing(true);
+                    }
                     use tract_core::transform::ModelTransform;
                     // The transform consumes the model; keep the CPU plan as
                     // the fallback when it fails halfway.
@@ -2354,6 +2368,23 @@ mod tests {
             matches!(backend, Some(Backend::Wgpu)),
             "tract did not select the wgpu backend: {backend:?}"
         );
+    }
+
+    /// `tract_vk_timing` is driven by `SOFTISP_VK_TIMING` (the marker file is
+    /// device-only, so the hermetic test exercises the env-var branch). The
+    /// GPU-side logging path itself runs only on device.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn vk_timing_follows_env_var() {
+        let prior = std::env::var_os("SOFTISP_VK_TIMING");
+        std::env::set_var("SOFTISP_VK_TIMING", "1");
+        assert!(tract_vk_timing());
+        std::env::set_var("SOFTISP_VK_TIMING", "0");
+        assert!(!tract_vk_timing());
+        match prior {
+            Some(value) => std::env::set_var("SOFTISP_VK_TIMING", value),
+            None => std::env::remove_var("SOFTISP_VK_TIMING"),
+        }
     }
 
     /// The `(Packed, I32)` arm of `frame_tensor` — the form the FUSED head's
