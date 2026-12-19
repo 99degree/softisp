@@ -1,10 +1,11 @@
 # Tail-stats canary — runtime pipeline-integrity check
 
-**Status:** design only. UNVERIFIED — no code was changed, nothing built or
-run; every runtime claim below is an assumption to confirm in implementation
-(§1.10 doc-only worktree, no cargo commands). No ROADMAP entry yet: the design
-is immature; docs graduation and a ROADMAP entry happen when this lands with
-implementation.
+**Status:** design only. Refined 2026-12-19 (§4.1 geometric domain handling for
+rotate/flip/transpose; §6 debug-only / perf-off gating). UNVERIFIED — no code
+was changed, nothing built or run; every runtime claim below is an assumption
+to confirm in implementation (§1.10 doc-only worktree, no cargo commands). No
+ROADMAP entry yet: the design is immature; docs graduation and a ROADMAP entry
+happen when this lands with implementation.
 
 **Date:** 2026-12-19  **Branch:** `agent-stats-canary-design` (origin/master
 33154621)  **Author:** subagent (user idea, verbatim in §2)
@@ -183,8 +184,10 @@ d_luma = |sum(E') − sum(F̂)| / sum(F̂)
 Zone-pattern Pearson correlation ρ between early zone means (WB/CCM-transformed)
 and tail zone means per channel. CCM mixes channels but a per-channel linear
 map preserves the zone-to-zone pattern shape; ρ collapse indicates a spatial
-break (dead demosaic tile, warp misalign, stale tap). Also channel-order/hue
-relationships (e.g. grey scenes keep r≈g≈b after WB) as a sanity check.
+break (dead demosaic tile, warp misalign, stale tap). ρ assumes
+rotation-aligned early/tail grids — see §4.1 for the rotate/flip invariant and
+the normalization requirement. Also channel-order/hue relationships (e.g. grey
+scenes keep r≈g≈b after WB) as a sanity check.
 
 **Recommendation:** (b) primary, (b) alone can't catch a CCM that is wrong
 but self-consistent... actually (b) catches exactly that: expected uses the
@@ -218,6 +221,101 @@ per engine).
 
 Non-fatal: log `isp_canary: WARN/INFO` with metric values, never drop the
 frame (mirror speckle guard engine.rs:1081-1097).
+
+## 4.1 Geometric domain handling (rotate/flip/transpose)
+
+### Trace: where RotateBlock sits vs the two taps
+
+- **Early tap** (`aux_hook_src/out`): `cam-rust/cam-isp/src/profile/chain/core.rs:40-42`,
+  pushed right after `BlcBlock` (:35-36), before LSC (:71-95) and demosaic+CCM
+  (:116-153). Domain: post-BLC, pre-demosaic raw CFA quad. No rotate/flip
+  block exists upstream of it — `RotateBlock` is only referenced in the chain
+  via `push_display` (`display.rs:16`).
+- **Tail tap** (proposed `TailStatsBlock`, §3): `cam-rust/cam-isp/src/profile/chain.rs:111-114`
+  — `push_post_ops` (:113) then `push_display` (:114); the tap sits between
+  them, on the final RGB before the display block.
+- **RotateBlock**: `cam-rust/cam-isp/src/profile/chain/display.rs:13-24` —
+  `push_display` pushes `RotateBlock` first (when `rotate_mode != 0`, :13),
+  then `DisplayBlock` (:26-35). RotateBlock is therefore strictly **after** the
+  tail tap and **inside the DISPLAY stage**. Semantics:
+  `cam-rust/cam-isp/src/profile/mod.rs:71-72` (field doc) and :920
+  (`custom()` param comment): 0=none, 1=rot90, 2=rot180, 3=rot270, 4=hflip,
+  5=vflip; decomposition at `blocks/rotate.rs:64-73` (1 = Transpose+HFlip,
+  2 = HFlip+VFlip, 3 = Transpose+VFlip, 4 = HFlip, 5 = VFlip); modes 1/3 swap
+  H/W (`rotate.rs:57-59`). RotateBlock runs on float RGB `[1,3,H,W]`
+  (`rotate.rs:1-8`), before `DisplayBlock` packs the display format.
+- **Head fusion fallback**: `cam-rust/cam-isp/src/profile/chain/head.rs:47-51`
+  — whole-pipeline fusion (`isp.pipeline`) requires `rotate_mode == 0`;
+  non-zero falls through to the per-stage chain where `push_display` inserts
+  the standalone RotateBlock. Covered by
+  `test_rotate_mode_falls_back_from_whole_pipeline_fusion` at
+  `mod.rs:1367-1373`. All `PipelineProfile` consts set `rotate_mode: 0`
+  (:342, :389, …); non-zero values only come from `custom()` callers (e.g.
+  :1352 in tests).
+
+### Invariant today (explicit — the design previously did not state it)
+
+**Current invariant: both taps are pre-RotateBlock.** The early tap is
+pre-demosaic (`core.rs:40-42`); the tail tap is between post-ops and
+`push_display` (`chain.rs:113`); RotateBlock is the first block pushed inside
+`push_display` (`display.rs:16-22`). So the early zone grid and the tail zone
+grid live in the **same orientation domain today**: zone (r,c) names the same
+sensor pixel in both stat sets, and zone-ρ between them is not confounded by
+geometry. This holds for every profile const (all `rotate_mode: 0`); it can
+only break if a future profile or compose path moves rotation earlier (rotate
+at the head or inside `push_core_stages`) or moves the tail tap below
+RotateBlock.
+
+### Handling requirement when the invariant breaks or is uncertain
+
+The canary must not read a geometry-induced zone-pattern collapse as a
+pipeline break. Three options; **(a) primary + (b) guard, (c) fallback**:
+
+- **(a) Normalize zone grids by `rotate_mode`/flip before ρ** — recommended.
+  The profile knows `rotate_mode` at compose time (`mod.rs:72`), and rotating
+  or flipping a `[rows,cols]` zone grid is a pure index permutation (no
+  resampling, no interpolation error). Bring the tail grid into the early
+  domain (`E = Rot⁻¹(T)`), then compare means/ρ. Cost is O(zones), negligible
+  vs the graph. Applies to zone stats; global channel means are rotation
+  invariant and need no normalization.
+- **(b) Composition-time guard** — log/assert at chain build if the tail tap
+  ever lands on a different side of RotateBlock than the early tap (e.g. a
+  future `push_display` variant placing the tap after rotation), so the canary
+  self-documents the assumption instead of silently comparing misaligned
+  zones. Complements (a).
+- **(c) Rotation-invariant comparison features** — fallback when geometry is
+  unknown at canary time (e.g. an external engine): compare sorted zone-value
+  distributions or per-channel histograms instead of spatial ρ; loses
+  localization but is geometry-agnostic.
+
+**Permutation sketch** (zone grid `[rows][cols]`, row-major `z = r*cols + c`;
+`T` = tail grid, `E` = early grid, `T = Rot(E)`; normalize by applying the
+inverse permutation to `T` — rot90⁻¹=rot270, rot180⁻¹=rot180, rot270⁻¹=rot90,
+flips are self-inverse; e.g. for mode 1, `E[r][c] = T[c][rows-1-r]`):
+
+| rotate_mode | Op (`rotate.rs:64-73`) | Forward: `T[r][c] =` | Out dims |
+|-------------|------------------------|----------------------|----------|
+| 1 rot90 | Transpose + HFlip | `E[rows-1-c][r]` | `[cols][rows]` |
+| 2 rot180 | HFlip + VFlip | `E[rows-1-r][cols-1-c]` | `[rows][cols]` |
+| 3 rot270 | Transpose + VFlip | `E[c][cols-1-r]` | `[cols][rows]` |
+| 4 hflip | HFlip | `E[r][cols-1-c]` | `[rows][cols]` |
+| 5 vflip | VFlip | `E[rows-1-r][c]` | `[rows][cols]` |
+
+Modes 1/3 swap zone-grid dims — reshape before pooling or comparing.
+
+### Demosaic-domain crossing × geometry
+
+Early stats are the 4-plane CFA quad (`ZoneStatsBlock/frame` `[1,4,rows,cols]`,
+pre-demosaic); the tail is 3-plane post-tone RGB (`[1,3,rows,cols]`). Rotation
+acts on both, but differently: on the CFA side each plane's spatial layout
+rotates while plane order stays locked to the bayer pattern; on the RGB side all
+three channels rotate together. Plane order and spatial layout therefore change
+jointly, so the comparison stays valid only in this order: **(1) channel-fold**
+the early CFA planes to `[R,G,B]` per the bayer pattern (already required by the
+§4 WB/CCM math; `channel_means.rs` consumers fold to `[R,G,B]`), **(2)
+geometry-normalize** both grids by `rotate_mode`, then **(3)** compare ratios/ρ.
+Fold and permutation are orthogonal (channel axis vs spatial axes), so folding
+first keeps ρ commensurate across domains.
 
 ## 5. Where the check runs
 
@@ -258,6 +356,33 @@ head.rs ladder at :157, :235):
    only when the flag is on (name-keyed lookup → off engines unaffected).
 4. Plan outputs: +1 (channel means) or +2 (with zones) when on — additive,
    existing indices stable (compose.rs:262-263). "14→15" UNVERIFIED count.
+
+### 6.1 Debug-only / perf-off (canary is a debug tool, not a perf cost)
+
+The canary + `TailStatsBlock` are a **debug tool**: `use_tail_stats` defaults
+to `false` and every profile const sets it false (§6 item 1), so perf and
+measurement runs **must keep it OFF**. With the flag off there is zero graph
+change, zero extra plan outputs, and no canary math — the default pipeline is
+byte-identical, as §6 states. The tail block, its extra outputs, and the
+canary math only exist in the graph when the flag is on.
+
+**Graph gate vs runtime verdict logging — intentional split:**
+
+- **Graph gate (build/compose time):** `PipelineProfile.use_tail_stats`. The
+  tail block is a graph node whose presence changes the plan output count
+  (§6 item 4), so it **cannot** be a pure runtime flag; the decision is made
+  when the graph is composed, not per frame.
+- **Runtime verdict logging:** an env marker such as
+  `SOFTISP_STATS_CANARY` (like `SOFTISP_VERBOSE`), read per frame at the
+  engine call sites (§5), decides whether canary WARN/INFO verdicts are
+  logged. Marker unset → no verdict logging (readback can be skipped too);
+  marker set on a debug build → live per-frame canary output.
+
+**Device convention:** enable the canary only on debug builds / with the
+marker, never in perf runs; device A/B compares tail-stats on vs off across
+the same frame set. The hermetic unit test
+(`cam-engine-common/src/stats/canary.rs`, §7.10) exercises the canary with the
+flag on — test profiles are debug-only and never ship in perf builds.
 
 No change to default pipeline behaviour; byte-identical off.
 
