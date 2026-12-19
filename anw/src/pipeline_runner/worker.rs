@@ -294,6 +294,41 @@ impl Drop for InFlightPermit<'_> {
     }
 }
 
+/// The AHB CPU write window of the current frame.
+///
+/// Closed explicitly before the frame is handed to the presenter; `Drop`
+/// unlocks it on every early exit (`continue`/`break`) too, so a branch that
+/// skips the explicit close cannot leave the buffer locked.
+#[derive(Default)]
+struct CpuWindowGuard {
+    view: Option<crate::ahb_output::AhbView>,
+}
+
+impl CpuWindowGuard {
+    fn is_open(&self) -> bool {
+        self.view.is_some()
+    }
+
+    /// Unlock the window. Idempotent: a second call, or one on a GPU-written
+    /// AHB that was never CPU-locked, is a no-op.
+    fn close(&mut self) -> Result<(), String> {
+        match self.view.take() {
+            Some(view) => view.end_cpu_write(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for CpuWindowGuard {
+    fn drop(&mut self) {
+        if let Some(view) = self.view.take() {
+            if let Err(e) = view.end_cpu_write() {
+                log::warn!("AHB unlock on exit path failed: {e}");
+            }
+        }
+    }
+}
+
 pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) {
     let WorkerShared {
         camera,
@@ -713,8 +748,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let mut burn_ahb_written = false;
         // Whether this frame marked the output AHB slot busy.
         let mut ahb_bound = false;
-        // Whether the AHB CPU window is open (CPU-written frame).
-        let mut cpu_window_open = false;
+        // The AHB CPU window (CPU-written frame), closed explicitly before the
+        // handoff and unlocked by `Drop` on every early exit path.
+        let mut cpu_window = CpuWindowGuard::default();
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
             state.prepared = None;
             (
@@ -1021,7 +1057,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 if !gpu_ahb_used && (mnn.is_some() || burn_active) {
                     match slot.begin_worker_window() {
                         Ok(()) => {
-                            cpu_window_open = true;
+                            cpu_window.view = Some(slot.view());
                             let (binding, buf) = slot.buffers();
                             params.output_buffer = Some(buf);
                             params.output_ahb = Some(binding);
@@ -1249,7 +1285,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                     }
                                 }
                                 surface_handoff = ahb_bound
-                                    && cpu_window_open
+                                    && cpu_window.is_open()
                                     && ahb_host_written
                                     && !config.float_output()
                                     && crate::wgpu_present::ready();
@@ -1305,9 +1341,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // CPU writes are only visible to the compositor after unlock; Path B
         // presents the AHB, so close the window now (a GPU-written AHB is
         // already unlocked and this is a no-op).
-        if cpu_window_open {
+        if cpu_window.is_open() {
             if let Some(slot) = state.ahb_slot.as_ref() {
-                match slot.view().end_cpu_write() {
+                match cpu_window.close() {
                     Ok(()) => {
                         // The packed frame is in the AHB and its CPU window is
                         // closed: hand it to the surface presenter, whose own
