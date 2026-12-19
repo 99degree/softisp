@@ -2,6 +2,38 @@
 
 > Last updated: 2026-12-19. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-19) — tract PackedRgb display corruption: root cause + fix
+
+- Root cause pinned and fixed. The primitive `PackedRgb` display pack shifted the
+  *fractional* float channels by their byte weights and truncated once at the Cast, so
+  the R/G terms' fractional parts (`255·R·65536`, `255·G·256`) bled into the B/G byte
+  slots — per-pixel iid noise on exactly the channels the device showed (R smooth, G/B
+  speckle). The on-device CPU-plan A/B had already refuted the earlier "tract-wgpu
+  kernel / stale device memory" assessment (identical corruption on `plan ready on
+  Cpu`), pointing at the shared graph, not a backend.
+- Fix (`cam-isp/src/blocks/display.rs`): a per-channel `Floor` between `Mul(255)` and
+  `Mul(pack_w)`, quantizing each channel to an integer byte before the shift — matching
+  the fused `isp.display_uint32_bgra` shader and `anw/src/wgpu_pack.rs`. Burn runs the
+  same composed graph through the ir-ir path and `onnx-ir-burn-ir` had no `Node::Floor`
+  arm (it hit `UnsupportedOp`); added the one-arm lowering to `FloatOperationIr::Floor`
+  (Burn IR has the op natively; burn-wgpu executes it — burn's own display packer uses
+  it), so both engines are satisfied.
+- Tests: `lite_packed_rgb_smooth_gradient_stays_smooth` (discriminator) +
+  `lite_packed_rgb_binary_pattern_is_deterministic` (cam-tract); golden re-filled to the
+  corrected bytes (mean ≈ 189.7, was the corrupted ≈ 147 — the old golden had been
+  re-filled while the bug was live, pinning it); `floor_lowers_to_burn_floor`
+  (onnx-ir-burn-ir). Also cleared a pre-existing `needless_range_loop` clippy error in
+  `cam_types::CcmParams::lerp` (committed on master by the decoupling move, blocking the
+  gate; math unchanged).
+- Verified: cam-tract 27/27, cam-isp 964/0/6 (`--features rectifier`, the CI gate),
+  cam-types 57/57, onnx-ir-burn-ir 12/12, dependent sweep (cam-engine-common 46,
+  cam-core, cam-onnx 2, cam-motion 6) all pass; clippy `-D warnings` clean on cam-isp /
+  cam-types / onnx-ir-burn-ir; `cargo fmt --all -- --check` clean.
+- Analysis record:
+  [`docs/isp/20261218-tract-display-corruption.md`](../isp/20261218-tract-display-corruption.md)
+  ("Confirmed root cause and fix"). On-device confirmation pending: rebuild + relaunch;
+  the speckle guard should log `display output is smooth` on both plans.
+
 ## Status (2026-12-19) — cam-burn / cam-isp decoupling phase 3 landing
 
 - Landed: frame types (`IspFrame`, `IspAuxOutput`, `FramePhaseTimings`,

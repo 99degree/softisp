@@ -83,6 +83,11 @@ stats lines are NOT independent evidence of picture health.
 
 ## Root cause (assessment)
 
+> **Superseded (2026-12-19):** the on-device CPU-plan A/B refuted this. The corruption is
+> identical on the pure CPU plan (`plan ready on Cpu`), so it is a graph-level
+> fractional-bleed bug in the primitive PackedRgb pack, not a tract-wgpu kernel bug and not
+> unwritten device memory. See "Confirmed root cause and fix" at the end of this document.
+
 Not the Resize, not the pin (hypotheses a, b, c disproved by construction above). The
 corruption is in the **tract-wgpu backend execution** at device scale: a GPU kernel leaves
 display planes G/B as unwritten/stale device memory while plane R is computed. The exact
@@ -144,3 +149,90 @@ guarded fallback or a tract-wgpu pin/upgrade is the follow-up.
    `C_out != C_in` and strides > 1.
 4. Graduated doc: per §1.1 this brief should move from `.agent/briefs/` to `docs/`
    (e.g. `docs/architecture/`) when the task lands.
+
+---
+
+## Confirmed root cause and fix (2026-12-19 — supersedes the assessment above)
+
+### The wgpu-kernel assessment is refuted
+
+The on-device A/B (marker `/sdcard/download/softisp-tract-cpu`) forced the pure CPU plan
+(`tract: plan ready on Cpu` — tract-wgpu is not involved and no WGSL runs) and produced an
+**identical** corruption signature (ch0/ch1 std ≈ 74, rough ≈ 85 = iid noise; ch2 std ≈ 27,
+rough ≈ 7 = structured). A tract-wgpu kernel bug cannot survive the CPU plan, so the
+corruption lives in the **graph itself**, shared by both backends. "Unwritten device memory"
+was also wrong: a CPU run has no device memory, and the bytes are uniform-random, not stale.
+
+### Root cause: fractional bleed in the primitive PackedRgb pack
+
+`DisplayBlock`'s primitive `PackedRgb` per-pixel branch
+(`cam-rust/cam-isp/src/blocks/display.rs`) packed with:
+
+```
+Mul(255) → Mul(pack_w=[65536,256,1]) → ReduceSum(axes=[1]) → Cast(INT32) → Add(0xFF000000)
+```
+
+It shifts the **fractional** float channels (`255·R`, `255·G`, `255·B` ∈ [0,255]) by their
+byte weights and truncates **once** at the Cast. The R term `255·R·65536` has an integer part
+that is not a multiple of 256, so its low bits bleed into the G and B byte slots, and the G
+term bleeds into B. The tone output varies per pixel, so the bleed varies per pixel and reads
+as iid noise — while the R byte (bits 16–23), into which nothing bleeds, stays a clean ramp.
+That is exactly the device signature (R smooth, G/B speckle).
+
+Hermetic host repro (CPU plan, 320×240): a smooth horizontal gradient — which every channel
+must render as an identical smooth ramp — came out R smooth (rough 2.4) but B/G rough ≈ 52.
+Decoding the packed words against the tone input confirmed the mechanism byte-for-byte: the
+graph computes exactly `floor(255R·65536 + 255G·256 + 255B)`, the R byte tracks the input and
+G/B do not. The golden checksum had been re-filled while this bug was live, so it pinned the
+corrupted bytes (mean ≈ 147) and could not catch it — a golden only pins determinism, not
+correctness.
+
+### The fix: quantize per channel before the weighted sum
+
+`display.rs`: a `Floor` is inserted between `Mul(255)` and `Mul(pack_w)`, so each channel is
+an integer byte before the shift — matching the fused `isp.display_uint32_bgra` shader and
+`anw/src/wgpu_pack.rs` (`clamp(floor(v·255), 0, 255)` per channel, then shift/OR). The tone
+stage clips to [0,1], so `floor(v·255)` is already within [0,255] and no clamp is needed; the
+packed sum maxes at 2^24−1, exactly representable in f32, so the weighted sum and the final
+Cast are exact.
+
+Both engines consume this graph:
+
+- **tract** runs the ONNX graph directly (CPU and tract-wgpu plans); `Floor` is a tract-wgpu
+  element-wise kernel, so the Wgpu plan is unaffected.
+- **burn** runs the same composed graph through the ir-ir path
+  (`onnx-ir` → `onnx-ir-burn-ir` → Burn IR). `onnx-ir-burn-ir` had no `Node::Floor` arm (it
+  fell through to `UnsupportedOp`), which would have broken burn's lowering. Added the
+  one-arm lowering `Node::Floor → FloatOperationIr::Floor` — Burn IR has the op natively and
+  burn-wgpu executes it (burn's own display packer `pack_display_words` relies on it).
+
+### Verification
+
+- `cam-tract`: `lite_packed_rgb_smooth_gradient_stays_smooth` (discriminator: every colour
+  channel of a neutral gradient is smooth and the channels agree) and
+  `lite_packed_rgb_binary_pattern_is_deterministic` (high-contrast determinism + geometry);
+  the golden re-filled to the corrected bytes (mean ≈ 189.7, checksum
+  `0x29d5e7f9d85ff925`); 27/27 lib tests pass, including
+  `lite_profile_uses_wgpu_when_available`, which builds the LITE plan (with the Floor node)
+  on the Adreno tract-wgpu backend.
+- `onnx-ir-burn-ir`: `floor_lowers_to_burn_floor` (Floor lowers to Burn IR's native floor,
+  not `UnsupportedOp`); 12/12 tests pass; clippy `--all-targets -D warnings` clean.
+- `cam-isp`: 941/941 lib tests pass (the added node breaks no graph-composition test);
+  clippy `--lib --features rectifier -D warnings` clean.
+- `cam-types`: cleared a pre-existing `needless_range_loop` clippy error in
+  `CcmParams::lerp` (committed on master by the decoupling move, blocking the gate); 57/57
+  tests pass, lerp math unchanged.
+- Dependent sweep: cam-engine-common 46, cam-core, cam-onnx 2, cam-motion 6 — all pass;
+  `cargo fmt --all -- --check` clean.
+
+### Notes / follow-ups
+
+- The two-pixel pack branch (`can_pack_two_pixels`, opt-in via `.with_pack_rgba(true)`) has
+  the same fractional-bleed class (its Conv shifts fractional taps and Casts once). It is not
+  on the device path (LITE uses the per-pixel branch; every example disables it) and was left
+  as-is; a future fix should floor before that Conv too.
+- `cam-tract` is not in the CI clippy loop (the documented coverage gap), so five
+  pre-existing `--all-targets` warnings remain there (all outside this change); they are not
+  introduced here and not gating.
+- On-device confirmation: rebuild the libs and relaunch; the speckle guard should now log
+  `display output is smooth` and the picture should be clean on both the Wgpu and CPU plans.
