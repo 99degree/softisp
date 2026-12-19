@@ -1494,7 +1494,7 @@ mod tests {
         // while a correct per-Bayer-site extraction keeps the 3-column period
         // visible.
         let buf: Vec<u8> = (0..width as usize * height as usize)
-            .flat_map(|i| (((i % width as usize) % 3 != 0) as u16).to_le_bytes())
+            .flat_map(|i| (!((i % width as usize).is_multiple_of(3)) as u16).to_le_bytes())
             .collect();
         let mut params = ProcessParams::new(width, height, &buf);
         params.sensor_max = 1.0;
@@ -1732,7 +1732,7 @@ mod tests {
         // No BLC in the frame: nothing written, the block defaults stand.
         params.blc_values = None;
         let values = engine.overrides(&params, &[], 1.0);
-        assert!(values.get("ISPBLKBLOCK/BLC_VALS").is_none());
+        assert!(!values.contains_key("ISPBLKBLOCK/BLC_VALS"));
 
         // White level floor + the normalization guard: a non-positive
         // sensor_max must not divide anything — the white level is 1.0 and
@@ -1804,7 +1804,7 @@ mod tests {
         let available = ["BAYERWBBLOCK/BAYER_GAINS", "DemosaicBlock/w"];
         let values = engine.overrides(&params, &available, 1.0);
         assert!(
-            values.get("DemosaicBlock/w").is_none(),
+            !values.contains_key("DemosaicBlock/w"),
             "the demosaic weights must keep their default when WB has its own input"
         );
         assert_eq!(
@@ -1846,7 +1846,7 @@ mod tests {
             [0.0f32; 3]
         );
         // No primitive demosaic write on a fused chain.
-        assert!(values.get("DemosaicBlock/w").is_none());
+        assert!(!values.contains_key("DemosaicBlock/w"));
 
         // Tone stage absent: the same products absorb contrast (·1.3) and
         // the brightness becomes the bias. ½·1.3 is an exact exponent-scaled
@@ -2411,7 +2411,7 @@ mod tests {
         let mut count = 0u64;
         let mut min = u8::MAX;
         let mut max = 0u8;
-        for word in bytes.chunks_exact(4) {
+        for word in bytes.as_chunks::<4>().0 {
             for &byte in &word[..3] {
                 sum += u64::from(byte);
                 count += 1;
