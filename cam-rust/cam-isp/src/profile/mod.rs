@@ -1571,4 +1571,128 @@ mod tests {
         // TEST: zone_stats + calibration
         assert_eq!(aux.len(), 2, "TEST stats: zone_stats + calibration");
     }
+
+    /// Every profile const defaults `use_gpu_split_head` to false: the flag is
+    /// strictly opt-in, and no existing profile (LITE used by burn, FUSED used
+    /// by MNN, ...) changes its head.
+    #[test]
+    fn test_gpu_split_head_defaults_false() {
+        for profile in PipelineProfile::ALL {
+            assert!(
+                !profile.use_gpu_split_head,
+                "{} must default use_gpu_split_head to false",
+                profile.label
+            );
+        }
+        assert!(!PipelineProfile::WHOLE.use_gpu_split_head);
+        assert!(!PipelineProfile::YUV.use_gpu_split_head);
+        assert!(!PipelineProfile::custom(
+            "CUSTOM",
+            PipelineLevel::Pro,
+            "raw",
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            DemosaicQuality::Standard,
+            false,
+            false,
+            false,
+            false,
+            false,
+            0,
+            false,
+            false,
+            false,
+            false,
+            0,
+            0,
+            (0, 0),
+            0.0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            1,
+            1,
+            0,
+            0,
+            0,
+            FuseStages::NONE,
+        ).use_gpu_split_head);
+    }
+
+    /// With `use_gpu_split_head` set on a RAW profile, the head is
+    /// `NormalizeBlcUnpack32Cfa` (id `isp_unpack32_blc`) with gpu_split — the
+    /// packed INT32 `[1,1,H,W/2]` verbatim boundary — not `RawFloatInputBlock`
+    /// or `RawInputPackedBlock`.
+    #[test]
+    fn test_gpu_split_head_selects_gpu_split_head_block() {
+        let mut p = PipelineProfile::LITE;
+        p.use_gpu_split_head = true;
+        let blocks = p.build_blocks(128, 72, 0);
+        assert!(!blocks.is_empty());
+        assert_eq!(
+            blocks[0].id(),
+            "isp_unpack32_blc",
+            "gpu_split head must be NormalizeBlcUnpack32Cfa, got '{}'",
+            blocks[0].id()
+        );
+        // The head declares INT32 input [1,1,H,W/2].
+        assert_eq!(
+            blocks[0].input_elem_type(),
+            6,
+            "gpu_split head input must be INT32"
+        );
+    }
+
+    /// With `use_gpu_split_head` set, the head applies BLC itself, so the core
+    /// stage must not emit a second `BlcBlock` — otherwise BLC is subtracted
+    // twice.
+    #[test]
+    fn test_gpu_split_head_skips_blc_block() {
+        let mut p = PipelineProfile::LITE;
+        p.use_gpu_split_head = true;
+        let blocks = p.build_blocks(128, 72, 0);
+        let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
+        assert!(
+            !ids.iter().any(|id| id.starts_with("blc")),
+            "gpu_split head applies BLC; no BlcBlock may follow: {ids:?}"
+        );
+        // head_applies_blc must agree.
+        assert!(
+            p.head_applies_blc(),
+            "head_applies_blc must be true for gpu_split RAW"
+        );
+    }
+
+    /// With the flag false, every profile's composition is byte-identical to
+    /// before: LITE still starts at raw_input_packed and carries a BlcBlock.
+    #[test]
+    fn test_gpu_split_head_off_is_byte_identical() {
+        let blocks = PipelineProfile::LITE.build_blocks(128, 72, 0);
+        let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
+        assert_eq!(ids.first(), Some(&"raw_input_packed"));
+        assert!(
+            ids.iter().any(|id| id.starts_with("blc")),
+            "without gpu_split, BlcBlock must be present: {ids:?}"
+        );
+        assert!(!PipelineProfile::LITE.head_applies_blc());
+    }
 }

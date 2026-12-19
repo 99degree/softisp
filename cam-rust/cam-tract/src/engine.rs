@@ -1602,7 +1602,7 @@ mod tests {
         height: u32,
     ) -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
         let mut profile = profile;
-        profile.force_input16 = true;
+        profile.use_gpu_split_head = true;
         profile.output_format = OutputFormat::PackedRgb;
         let mut blocks = profile.build_blocks(width, height, 2);
         let head = blocks.remove(0);
@@ -2375,9 +2375,43 @@ mod tests {
         assert_eq!(&values[4..], &[1, 3, 5, 7]);
     }
 
-    /// Genuinely unknown layout/datum combinations must stay rejected — the
-    /// `(Packed, I32)` arm above is the only new acceptance, not a widening of
-    /// the error arm.
+    /// The `(Verbatim, I32)` arm of `frame_tensor` — the form the gpu_split
+    /// head consumes: one `copy_from_slice` of identical bytes into an owned
+    /// `[1, 1, H, W/2]` I32 tensor, no per-sample loop, no lane split.
+    ///
+    /// 4x2 RAW16, values 0..7 row-major: rows are [0,1,2,3] and [4,5,6,7].
+    /// Packed two u16 per int32 word (low = even pixel, high = odd pixel):
+    ///   word0 = 0 | (1<<16) = 65536
+    ///   word1 = 2 | (3<<16) = 196610
+    ///   word2 = 4 | (5<<16) = 327684
+    ///   word3 = 6 | (7<<16) = 458758
+    #[test]
+    fn verbatim_frame_tensor_copies_packed_i32_words() {
+        let buf: Vec<u8> = (0..8u16).flat_map(|v| v.to_le_bytes()).collect();
+        let params = ProcessParams::new(4, 2, &buf);
+        let tensor =
+            frame_tensor(FrameLayout::Verbatim, DatumType::I32, &params).expect("tensor");
+        let tensor: &Tensor = &tensor;
+        assert_eq!(tensor.shape().to_vec(), vec![1, 1, 2, 2]);
+        assert_eq!(tensor.datum_type(), DatumType::I32);
+        let values = tensor.view().as_slice::<i32>().expect("i32 values");
+        assert_eq!(values, &[65536, 196610, 327684, 458758]);
+    }
+
+    /// The verbatim arm rejects a buffer shorter than H*W/2*4 bytes.
+    #[test]
+    fn verbatim_frame_tensor_rejects_short_buffer() {
+        // 4x2 needs 4 words * 4 bytes = 16 bytes; give it only 8.
+        let buf = [0u8; 8];
+        let params = ProcessParams::new(4, 2, &buf);
+        assert!(
+            frame_tensor(FrameLayout::Verbatim, DatumType::I32, &params).is_err(),
+            "short buffer must be rejected"
+        );
+    }
+
+    /// Unknown layout/datum combos stay rejected; `(Verbatim, I32)` is the
+    /// only new acceptance, not a widening of the error arm.
     #[test]
     fn frame_tensor_rejects_unknown_layout_datum_combos() {
         let buf = [0u8; 16];
@@ -2386,6 +2420,8 @@ mod tests {
             (FrameLayout::Planar, DatumType::I32),
             (FrameLayout::Packed, DatumType::F32),
             (FrameLayout::Planar, DatumType::U8),
+            (FrameLayout::Verbatim, DatumType::F32),
+            (FrameLayout::Verbatim, DatumType::I16),
         ] {
             assert!(
                 frame_tensor(layout, datum, &params).is_err(),
@@ -2490,11 +2526,24 @@ mod tests {
     /// 50% ones and the demosaic has real interpolation work on every quad.
     /// The two levels are `0` and `sensor_max` (1023): real RAW16 counts, so
     /// the head's `Div(max_val)` is exercised with the real white level.
+    ///
+    /// Samples are packed two u16 pixels per int32 word (low 16 bits = even
+    /// pixel, high 16 bits = odd pixel), matching the gpu_split head's
+    /// `[1,1,H,W/2]` verbatim input. The split is value-identical:
+    /// `(w & 0xFFFF) as f32 == (u16 as f32)` for 10/12-bit data, so the
+    /// golden checksum should be unchanged by the packed boundary.
     fn golden_raw_frame(width: usize, height: usize) -> Vec<u8> {
-        (0..width * height)
-            .flat_map(|i| {
+        let samples: Vec<u16> = (0..width * height)
+            .map(|i| {
                 let (x, y) = (i % width, i / width);
-                (u16::from((x + 2 * y) % 4 < 2) * 1023).to_le_bytes()
+                u16::from((x + 2 * y) % 4 < 2) * 1023
+            })
+            .collect();
+        samples
+            .chunks_exact(2)
+            .flat_map(|pair| {
+                let word = (pair[0] as u32) | ((pair[1] as u32) << 16);
+                word.to_le_bytes()
             })
             .collect()
     }
