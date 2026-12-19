@@ -154,6 +154,29 @@ impl PipelineProfile {
                             .with_bayer_pattern(bayer_pattern)
                             .with_opset_mode(BlockOpsetMode::MnnIspMin),
                     ));
+                } else if self.use_gpu_split_head {
+                    // Packed32 gpu_split head: graph input is packed INT32
+                    // `[1,1,H,W/2]` handed over verbatim. The block emits
+                    // BitwiseAnd/BitShift/Cast/Div/Concat/Conv/Sub — the GPU
+                    // splits each packed word into two int32 lanes, then
+                    // normalize, BLC and the CFA quad extract — all producing
+                    // `[1,4,H/2,W/2]` F32 identical to the host-split
+                    // primitive form. The block applies BLC itself, so
+                    // `core.rs` must skip the second `BlcBlock`
+                    // (`head_applies_blc`); DemosaicBlock+CcmBlock still run
+                    // for the 4→3 channel mix.
+                    info!(
+                        "  head: NormalizeBlcUnpack32Cfa (gpu_split, packed INT32 \
+                         [1,1,H,W/2] verbatim, Primitive opset)"
+                    );
+                    blocks.push(Box::new(
+                        NormalizeBlcUnpack32Cfa::new()
+                            .with_concrete_dims(concrete_h, full_w)
+                            .with_sensor_max(65535.0)
+                            .with_bayer_pattern(bayer_pattern)
+                            .with_opset_mode(BlockOpsetMode::Primitive)
+                            .with_gpu_split(),
+                    ));
                 } else if self.force_input16 {
                     // One FLOAT32 sample per pixel, widened by the engine from
                     // the u16 sensor buffer before inference. MNN's Vulkan
@@ -209,7 +232,16 @@ impl PipelineProfile {
             }
             _ => {
                 // Default to RAW pipeline for backward compatibility
-                if self.force_input16 {
+                if self.use_gpu_split_head {
+                    blocks.push(Box::new(
+                        NormalizeBlcUnpack32Cfa::new()
+                            .with_concrete_dims(concrete_h, full_w)
+                            .with_sensor_max(65535.0)
+                            .with_bayer_pattern(bayer_pattern)
+                            .with_opset_mode(BlockOpsetMode::Primitive)
+                            .with_gpu_split(),
+                    ));
+                } else if self.force_input16 {
                     blocks.push(Box::new(
                         RawFloatInputBlock::new()
                             .with_concrete_width(full_w)

@@ -127,12 +127,17 @@ pub const ISP_WHITE_LEVEL_LEGACY_PIPELINE: &str = "isp_pipeline/white";
 pub const ISP_WHITE_LEVEL_LEGACY_NORMALIZE: &str = "NormalizeBlock/max_val";
 /// Legacy spelling for the native `UnpackCfaBlock` head.
 pub const ISP_WHITE_LEVEL_LEGACY_UNPACK_CFA: &str = "UnpackCfaBlock/max_val";
+/// Legacy spelling for the packed32 `isp_unpack32_blc` head (gpu_split
+/// and Primitive forms); its `max_val` input is `Div`'d into the frame
+/// by the head, so the per-frame sensor_max must reach it.
+pub const ISP_WHITE_LEVEL_LEGACY_UNPACK32_BLC: &str = "isp_unpack32_blc/max_val";
 /// Canonical-first aliases for white level.
-pub const ISP_WHITE_LEVEL_ALIASES: [&str; 4] = [
+pub const ISP_WHITE_LEVEL_ALIASES: [&str; 5] = [
     ISP_WHITE_LEVEL,
     ISP_WHITE_LEVEL_LEGACY_PIPELINE,
     ISP_WHITE_LEVEL_LEGACY_NORMALIZE,
     ISP_WHITE_LEVEL_LEGACY_UNPACK_CFA,
+    ISP_WHITE_LEVEL_LEGACY_UNPACK32_BLC,
 ];
 
 /// Clip zero bound `[1]` — shared by `BlcBlock`, `ToneBlock`, `AutoContrastBlock`,

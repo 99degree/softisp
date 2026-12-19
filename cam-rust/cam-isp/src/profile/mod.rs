@@ -32,6 +32,16 @@ pub struct PipelineProfile {
     /// backend cannot execute an INT16→FLOAT Cast inside the graph.
     /// Takes precedence over `use_unpack`. Default: false.
     pub force_input16: bool,
+    /// Use the packed32 gpu_split head (`NormalizeBlcUnpack32Cfa` with
+    /// `.with_gpu_split()`, `BlockOpsetMode::Primitive`) as the pipeline
+    /// input head: graph input is packed INT32 `[1,1,H,W/2]` handed over
+    /// verbatim, the GPU splits each word into two int32 lanes
+    /// (BitwiseAnd/BitShift), then Cast/Div/Concat/Conv/Sub produce
+    /// `[1,4,H/2,W/2]` F32 identical to the host-split primitive form.
+    /// Strictly opt-in (default: false); every profile const keeps the
+    /// current head byte-identical when false. Set on the tract path in
+    /// `anw/src/app/preview.rs` alongside `force_input16`.
+    pub use_gpu_split_head: bool,
     /// Enable false color suppression (FCS).
     pub use_fcs: bool,
     /// Enable local contrast enhancement (LDCI).
@@ -317,6 +327,7 @@ impl PipelineProfile {
         input_type: "raw",
         use_unpack: true,
         force_input16: false,
+        use_gpu_split_head: false,
         use_fcs: false,
         use_ldci: false,
         use_ee: false,
@@ -363,6 +374,7 @@ impl PipelineProfile {
         input_type: "raw",
         use_unpack: true,
         force_input16: false,
+        use_gpu_split_head: false,
         use_fcs: false,
         use_ldci: false,
         use_ee: true,
@@ -425,6 +437,7 @@ impl PipelineProfile {
         input_type: "raw",
         use_unpack: true,
         force_input16: false,
+        use_gpu_split_head: false,
         use_fcs: false,
         use_ldci: false,
         use_ee: true,
@@ -521,6 +534,7 @@ impl PipelineProfile {
         // packed pair to split. The head is a plain full-resolution raw plane.
         use_unpack: false,
         force_input16: true,
+        use_gpu_split_head: false,
         // Match FUSED's feature set so the single `isp.pipeline` dispatch has
         // every stage bit enabled via `PipelineStages::PREVIEW` (ALL_STAGES).
         use_fcs: false,
@@ -577,6 +591,7 @@ impl PipelineProfile {
         input_type: "raw",
         use_unpack: true,
         force_input16: false,
+        use_gpu_split_head: false,
         use_fcs: true,
         use_ldci: true,
         use_ee: true,
@@ -623,6 +638,7 @@ impl PipelineProfile {
         input_type: "raw",
         use_unpack: true,
         force_input16: false,
+        use_gpu_split_head: false,
         use_fcs: true,
         use_ldci: true,
         use_ee: true,
@@ -670,6 +686,7 @@ impl PipelineProfile {
         input_type: "raw",
         use_unpack: true,
         force_input16: false,
+        use_gpu_split_head: false,
         use_bad_pixel: false,
         demosaic_quality: DemosaicQuality::Standard,
         use_fcs: false,
@@ -719,6 +736,7 @@ impl PipelineProfile {
         input_type: "raw",
         use_unpack: true,
         force_input16: false,
+        use_gpu_split_head: false,
         use_fcs: false,
         use_ldci: false,
         use_ee: true,
@@ -776,6 +794,7 @@ impl PipelineProfile {
         input_type: "raw",
         use_unpack: true,
         force_input16: false,
+        use_gpu_split_head: false,
         use_fcs: true,
         use_ldci: false,
         use_ee: false,
@@ -831,6 +850,7 @@ impl PipelineProfile {
         input_type: "raw",
         use_unpack: true,
         force_input16: false,
+        use_gpu_split_head: false,
         use_fcs: false,
         use_ldci: false,
         use_ee: true,
@@ -929,6 +949,7 @@ impl PipelineProfile {
             input_type,
             use_unpack,
             force_input16: false,
+            use_gpu_split_head: false,
             use_fcs,
             use_ldci,
             use_ee,
@@ -980,6 +1001,16 @@ impl PipelineProfile {
     /// the same geometry so the chain carries the size it actually produces.
     pub fn declares_rgb_working_size(&self) -> bool {
         self.label == "LITE"
+    }
+
+    /// True when the input head is the packed32 gpu_split head
+    /// (`NormalizeBlcUnpack32Cfa` with `.with_gpu_split()`), which applies
+    /// BLC inside the head, so the core stage must not emit a second
+    /// `BlcBlock`. The head is selected only when `use_gpu_split_head` is
+    /// set on a RAW profile; every profile const defaults to false, so this
+    /// is false for all existing callers unless the tract path opts in.
+    pub fn head_applies_blc(&self) -> bool {
+        self.use_gpu_split_head && self.input_type == "raw"
     }
 
     /// Force the pure 16-bit raw input convention (`[1,1,H,W]` INT16) instead

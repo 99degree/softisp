@@ -18,10 +18,14 @@ impl PipelineProfile {
     ) -> (u32, u32) {
         // The fused head subtracts the black level itself, on the packed
         // samples before the quad split — which is where it belongs. Emitting
-        // the BLC blocks as well would subtract it twice.
+        // the BLC blocks as well would subtract it twice. The packed32
+        // gpu_split head (`NormalizeBlcUnpack32Cfa` with `.with_gpu_split()`)
+        // also applies BLC via its trailing `Sub(cfa, blc_vals)`, so it is
+        // treated the same way.
         let head_did_blc = self
             .fuse_stages
-            .allows(self.opset_mode, self.fuse_stages.unpack_blc_normal_cfa);
+            .allows(self.opset_mode, self.fuse_stages.unpack_blc_normal_cfa)
+            || self.head_applies_blc();
         if head_did_blc {
             info!("  blc: fused into the head (isp.unpack_blc_normal_cfa)");
         } else {
