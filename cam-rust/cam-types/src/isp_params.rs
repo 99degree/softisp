@@ -207,10 +207,8 @@ impl CcmParams {
     }
 
     pub fn lerp(&self, other: &CcmParams, t: f32) -> CcmParams {
-        let mut matrix = [0.0; 9];
-        for i in 0..9 {
-            matrix[i] = self.matrix[i] + (other.matrix[i] - self.matrix[i]) * t;
-        }
+        let matrix =
+            std::array::from_fn(|i| self.matrix[i] + (other.matrix[i] - self.matrix[i]) * t);
         CcmParams { matrix }
     }
 }
