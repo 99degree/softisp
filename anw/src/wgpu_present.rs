@@ -878,6 +878,45 @@ static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// Channel to the presenter thread, created on the first job.
 static PRESENTER_TX: OnceLock<SyncSender<PresentJob>> = OnceLock::new();
 
+/// A presenter built while the device was idle, adopted by the presenter
+/// thread on startup.
+static PREWARMED: std::sync::Mutex<Option<SurfacePresenter>> = std::sync::Mutex::new(None);
+
+/// Create and configure the surface before any inference runs.
+///
+/// `configure_surface` calls `device.poll(Wait)`, which does not honor its
+/// timeout while the inference threads keep the device busy (observed on
+/// device: the poll never returned). Initializing the swapchain while the
+/// device is idle - before the capture workers start - avoids that wait.
+pub(crate) fn prewarm(handles: cam_isp::engine::GpuHandles) {
+    if !enabled() {
+        return;
+    }
+    let window = cam_isp::native_window();
+    if window.is_null() {
+        return;
+    }
+    // SAFETY: the handles point into the wgpu runtime the engine keeps alive
+    // for the whole session.
+    let (instance, adapter, device) = unsafe {
+        (
+            &*(handles.instance as *const wgpu::Instance),
+            &*(handles.adapter as *const wgpu::Adapter),
+            &*(handles.device as *const wgpu::Device),
+        )
+    };
+    let started = std::time::Instant::now();
+    match SurfacePresenter::new(instance, adapter, device, window) {
+        Ok(presenter) => {
+            if let Ok(mut slot) = PREWARMED.lock() {
+                *slot = Some(presenter);
+            }
+            log::info!("surface prewarmed in {} ms", started.elapsed().as_millis());
+        }
+        Err(error) => log::warn!("surface prewarm failed: {error}"),
+    }
+}
+
 /// Hand a display tensor to the presenter thread.
 ///
 /// Returns whether the job was accepted. The caller must not release the
@@ -943,8 +982,8 @@ struct PresentState {
 
 fn presenter_loop(rx: Receiver<PresentJob>) {
     let mut state = PresentState {
-        presenter: None,
-        window: 0,
+        presenter: PREWARMED.lock().ok().and_then(|mut slot| slot.take()),
+        window: cam_isp::native_window() as usize,
         failed: false,
     };
     while let Ok(job) = rx.recv() {

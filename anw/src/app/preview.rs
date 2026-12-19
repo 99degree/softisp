@@ -353,6 +353,14 @@ impl Preview {
             black_level,
             bayer_pattern,
         };
+        // Configure the swapchain while the device is idle: the surface
+        // configure poll does not honor its timeout once inference runs.
+        #[cfg(feature = "burn-wgpu")]
+        if let Some(gpu) = engine_a.as_gpu() {
+            if let Some(handles) = gpu.gpu_handles() {
+                crate::wgpu_present::prewarm(handles);
+            }
+        }
         let engine_label = engine_a.backend_name();
         let runner =
             PipelineRunner::new(session, [engine_a, engine_b], config, Arc::clone(&show_raw));
