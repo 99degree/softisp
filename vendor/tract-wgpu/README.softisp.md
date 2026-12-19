@@ -60,9 +60,17 @@ Applied:
   is arithmetic/sign-extending, so the graph masks after each shift).
   `all_pipeline_keys` precompiles the scalar i32 entry points at context init.
 
+Applied:
+
+- `feat(tract-wgpu): I32-to-F32 cast kernel` — `cast_wgsl(I32)` emits
+  `inp: array<i32> -> outp: array<f32>` with `outp[i] = f32(inp[i])`
+  (WGSL int->float conversion is valid; float->int is not, so F32->I32 stays on
+  CPU: `cast::is_supported_dt` remains F32/F16 and `GpuCast::new` gates on the
+  output dtype `to`). `all_pipeline_keys` precompiles `cast_i32_f32` on every
+  device; dispatch matches `(I32, F32)`.
+
 Planned:
 
-- `feat(tract-wgpu): I32-to-F32 cast kernel`
 - `feat(tract-wgpu): external-buffer wrap + device-resident input path`
 
 Each patch is documented in its own commit; this README is updated to describe

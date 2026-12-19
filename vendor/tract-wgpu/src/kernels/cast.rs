@@ -9,19 +9,25 @@ use crate::utils::{element_offset, get_wgpu_buffer};
 use crate::{register_wgpu_op, with_wgpu_queue};
 
 pub fn all_pipeline_keys(shader_f16: bool) -> Vec<PipelineKey> {
-    if !shader_f16 {
-        return vec![];
+    // I32->F32 needs no f16 feature, so it is always compiled. The f32<->f16
+    // casts need `enable f16` and only exist on f16-capable devices.
+    let mut keys = vec![PipelineKey {
+        module: ModuleKey { kind: ModuleKind::Cast, dtype: ShaderDtype::I32 },
+        entry: EntryPoint::plain("cast_i32_f32"),
+    }];
+    if shader_f16 {
+        keys.extend([
+            PipelineKey {
+                module: ModuleKey { kind: ModuleKind::Cast, dtype: ShaderDtype::F32 },
+                entry: EntryPoint::plain("cast_f32_f16"),
+            },
+            PipelineKey {
+                module: ModuleKey { kind: ModuleKind::Cast, dtype: ShaderDtype::F16 },
+                entry: EntryPoint::plain("cast_f16_f32"),
+            },
+        ]);
     }
-    vec![
-        PipelineKey {
-            module: ModuleKey { kind: ModuleKind::Cast, dtype: ShaderDtype::F32 },
-            entry: EntryPoint::plain("cast_f32_f16"),
-        },
-        PipelineKey {
-            module: ModuleKey { kind: ModuleKind::Cast, dtype: ShaderDtype::F16 },
-            entry: EntryPoint::plain("cast_f16_f32"),
-        },
-    ]
+    keys
 }
 
 pub fn is_supported_dt(dt: DatumType) -> bool {
@@ -39,6 +45,9 @@ pub fn wgpu_cast_dispatch(input: &DeviceTensor, output: &DeviceTensor) -> TractR
             }
             (DatumType::F16, DatumType::F32) => {
                 (ShaderDtype::F16, EntryPoint::plain("cast_f16_f32"))
+            }
+            (DatumType::I32, DatumType::F32) => {
+                (ShaderDtype::I32, EntryPoint::plain("cast_i32_f32"))
             }
             (a, b) if a == b => return Ok(()),
             (a, b) => bail!("tract-wgpu cast {a:?} -> {b:?} not implemented"),
@@ -95,6 +104,22 @@ struct Params {{ off_in: u32, off_out: u32, len: u32, _p: u32 }}
 @group(0) @binding(2) var<uniform> params: Params;
 @compute @workgroup_size({WORKGROUP})
 fn cast_f16_f32(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let i = gid.y * {GRID_LIMIT}u * {WORKGROUP}u + gid.x;
+    if (i >= params.len) {{ return; }}
+    outp[params.off_out + i] = f32(inp[params.off_in + i]);
+}}
+"#
+            )
+        }
+        ShaderDtype::I32 => {
+            format!(
+                r#"
+struct Params {{ off_in: u32, off_out: u32, len: u32, _p: u32 }}
+@group(0) @binding(0) var<storage, read> inp: array<i32>;
+@group(0) @binding(1) var<storage, read_write> outp: array<f32>;
+@group(0) @binding(2) var<uniform> params: Params;
+@compute @workgroup_size({WORKGROUP})
+fn cast_i32_f32(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let i = gid.y * {GRID_LIMIT}u * {WORKGROUP}u + gid.x;
     if (i >= params.len) {{ return; }}
     outp[params.off_out + i] = f32(inp[params.off_in + i]);
