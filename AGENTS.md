@@ -175,10 +175,13 @@ branches under a running build:
   returns, either send it a follow-up or start a new one, so two keep
   running; record each result (brief/ROADMAP) before its slot is reassigned,
   and keep the file sets non-overlapping.
-* **Subagent model selection: `nvidia` first, `kilo` second.** When a task
-  names a model for a subagent, resolve it on the `nvidia` provider first (for
-  Qwen4 35B: `nvidia/qwen/qwen4-35b-a3b`) and only fall back to `kilo`
-  (`kilo/qwen/qwen4-35b-a3b`) when nvidia is unavailable or unauthenticated.
+* **Subagent model selection: default `nvidia/thinkingmachines/inkling-2-mini`;
+  `nvidia` first, `kilo` second.** Unless the user names a different model for
+  a given subagent, launch subagents on `nvidia/thinkingmachines/inkling-2-mini`
+  (variants: minimal/low/medium/high/xhigh/max). When a task names a model,
+  resolve it on the `nvidia` provider first and only fall back to `kilo`
+  (e.g. `kilo/thinkingmachines/inkling-2-mini`) when nvidia is unavailable or
+  unauthenticated.
 * **Behavior-change commits get a parallel logic review; pure refactors
   don't.** A commit that changes semantics (the param-folding opt-in, the
   mmap/decode rewrites) is reviewed by a read-only subagent **in parallel with
