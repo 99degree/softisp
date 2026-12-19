@@ -135,3 +135,32 @@ image acquired`, `copy wait begin/end`, `present begin`. A wedge after
 `present begin` with the workers still handing off frames is the containment
 this POC targets; the first import error (if the second-device import is
 refused) is the recorded blocker.
+
+## SwappyVk present-path comparison (subagent study, 2026-12-19)
+
+Deep dive over `.tmp/gamesdk/games-frame-pacing` against this implementation.
+Verdict per mechanism for wedge containment:
+
+- **Better in ours:** present isolation (Swappy presents on the caller's
+  thread, `SwappyVkGoogleDisplayTiming.cpp:126`; only its fence wait is
+  off-thread, `SwappyVkBase.cpp:363-409`), timeout reaction (Swappy degrades and
+  keeps presenting on an unsignaled semaphore, `:316-321`, `:399-406`; we
+  retire the path), pending-frame cap (Swappy keeps 2, `SwappyVkBase.h:205`;
+  we keep 1 in flight with a capacity-1 channel), backpressure (Swappy blocks
+  in the driver; our `try_send` failure frees the slot and uses the AHB path,
+  `wgpu_present.rs:1011-1021`), swapchain recovery (Swappy assumes one
+  never-recreated swapchain, `SwappyVkGoogleDisplayTiming.h:32-39`; we
+  configure/retry on Outdated/Lost), and teardown (Swappy joins its fence
+  thread after `UINT64_MAX` waits, `SwappyVkBase.cpp:247-257`; we never join a
+  wedged presenter).
+- **Equivalent:** GPU-completion acknowledgement (both bound the GPU wait,
+  neither bounds present) and fence-reuse validation (wgpu owns the swapchain
+  semaphores).
+- **Worse in ours (diagnostics only):** Swappy tracks past-present timing and
+  an EWMA of swap duration (`SwappyVkGoogleDisplayTiming.cpp:167-206`,
+  `SwappyCommon.cpp:485-499`); we only have trace stages. A wedge-age
+  timestamp recorded when `IN_FLIGHT` is set would improve attribution
+  without changing behavior - optional, not required.
+
+No change adopted: none of Swappy's mechanisms improves containment over the
+current design.
