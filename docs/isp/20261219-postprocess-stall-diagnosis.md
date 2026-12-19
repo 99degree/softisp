@@ -151,3 +151,39 @@ Verified with the same central gate as above (97 passed, 0 failed, 1 ignored).
   Swappy itself contains an unbounded fence wait (`SwappyVkBase.cpp:254`)
   with only a configurable timeout. Conclusion: no Swappy port; contain the
   wait in our own presenter instead.
+
+## wgpu-source audit (subagent, 2026-12-19)
+
+Registry paths under `~/.cargo/registry/src/index.crates.io-*/`. All wgpu-core
+locks are plain `parking_lot` (no timeout, no deadlock detection,
+`wgpu-core-30.0.2/src/lock/vanilla.rs:22-97`).
+
+- **Best match: `vkQueuePresentKHR`** (`wgpu-hal-30.0.2/src/vulkan/swapchain/native.rs:615`,
+  called from `wgpu-core-30.0.2/src/present.rs:355-356`). Vulkan has no present
+  timeout by design; on Android it blocks in `queueBuffer` when the compositor
+  stops consuming. Present holds `command_indices.write()` across the driver
+  call, so a wedge there blocks every submitter on the shared device - both
+  camera workers and cubecl's worker/rectifier threads
+  (`wgpu-core-30.0.2/src/device/queue.rs:1600`). It also holds the swapchain
+  write lock (`vulkan/mod.rs:1504`), wedging concurrent acquire/configure.
+- **Second candidate: `vkAcquireNextImageKHR`** (`swapchain/native.rs:472-480`):
+  gets a 1 s timeout on Android 15 (`native.rs:423-426`, `present.rs:176-181`),
+  but Vulkan permits exceeding it and the surrounding presentation/swapchain
+  locks are unbounded.
+- **`bounded_poll` limits only the final `vkWaitSemaphores`/`vkWaitForFences`**
+  (`device/resource.rs:870-880`). It does NOT bound: the `snatchable_lock`
+  read held across the wait (`resource.rs:797`), `FencePool` reads
+  (`resource.rs:892`), `command_indices` reads (`resource.rs:902`), the
+  configure path's internal `maintain(wait_indefinitely)` (`resource.rs:5345`),
+  or `vkDeviceWaitIdle` on swapchain resize (`swapchain/native.rs:386-391`).
+- **Recommended minimal design:** a dedicated presenter thread owning the
+  surface/swapchain, fed by a capacity-1 `SyncSender<PresentJob>`; workers do
+  `try_send` only and never touch the surface mutex or the Vulkan queue for
+  presentation. A health flag retires the path when a job is outstanding too
+  long; the wedged thread is leaked, never joined. Constraints: the job must
+  own the display-tensor keeper (today it lives in the engine slot
+  `cam-burn/src/engine.rs:242` and is overwritten by the next frame), which
+  needs an owning lease on `GpuDisplay` (`cam-isp/src/engine.rs:604-611`);
+  handles are `Clone + Send + Sync`, but `window: *mut c_void` is not Send, so
+  the presenter thread re-reads `cam_isp::native_window()`. Full isolation
+  from inference would additionally need a separate device.
