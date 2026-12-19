@@ -78,14 +78,13 @@ impl Preview {
             log::info!("Camera supports RAW16, using RAW Bayer pipeline (fused isp.* opset)");
             PipelineProfile::FUSED
         };
-        if tract {
-            // Packed32 verbatim boundary: the head is
-            // NormalizeBlcUnpack32Cfa with .with_gpu_split() — graph input is
-            // packed INT32 [1,1,H,W/2] handed over verbatim (one identical-
-            // bytes memcpy), the GPU splits each word into two int32 lanes.
-            // Replaces force_input16 (host F32 widening) for the tract path.
-            profile.use_gpu_split_head = true;
-        }
+        // LITE declares the packed32 gpu_split head
+        // (PipelineProfile::use_gpu_split_head): graph input is packed INT32
+        // [1,1,H,W/2] handed over verbatim, the GPU splits each word into two
+        // int32 lanes (BitwiseAnd/BitShift), then Cast/Div/Concat/Conv/Sub
+        // produce [1,4,H/2,W/2] F32 identical to the host-split primitive
+        // form. Replaces force_input16 (host F32 widening) for the tract path.
+        // The profile const owns the declaration — no runtime patch needed here.
         profile.rotate_mode = ctx.rotate_mode;
 
         // The session used for the capability probe is the one we capture from.
