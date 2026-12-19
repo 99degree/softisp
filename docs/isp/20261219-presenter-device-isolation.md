@@ -1,5 +1,12 @@
 # 2026-12-19 — Isolate surface presentation on its own wgpu device
 
+> **Superseded in part (2026-12-20):** the presenter no longer imports the AHB
+> as a wgpu *buffer* — the display AHB is allocated as an `R8G8B8A8` *image*
+> and imported as a `VkImage` texture (`import_ahb_texture`). The device
+> isolation, synchronization, containment and `.so`-boundary findings below are
+> unchanged; see
+> [`20261220-ahb-display-image.md`](20261220-ahb-display-image.md).
+
 ## Symptom and evidence
 
 With the presenter thread sharing the inference wgpu device, a blocked

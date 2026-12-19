@@ -36,34 +36,21 @@ struct WorkerState<'a> {
 /// One AHB per worker, allocated once the geometry is known and reused for the
 /// session lifetime. Rebinding would leave MNN's imported VkBuffer pointing at
 /// the old buffer, so a size change drops and recreates the slot (and
-/// invalidates any staged prepare).
-fn refresh_output_slot(
-    state: &mut WorkerState<'_>,
-    ahb_wanted: bool,
-    direct_active: bool,
-    mnn_present: bool,
-) {
+/// invalidates any staged prepare). The slot is always an `R8G8B8A8` image AHB
+/// (displayable by SurfaceFlinger, importable as a texture by the presenter),
+/// whatever the present path.
+fn refresh_output_slot(state: &mut WorkerState<'_>, ahb_wanted: bool) {
     if !ahb_wanted {
         state.ahb_slot = None;
         return;
     }
     let Some((w, h)) = state.geometry else { return };
-    #[cfg(not(feature = "direct_vulkan"))]
-    let _ = (direct_active, mnn_present);
     let stale = state
         .ahb_slot
         .as_ref()
         .is_none_or(|s| s.width() != w || s.height() != h);
     if stale {
-        #[cfg(feature = "direct_vulkan")]
-        let created = if direct_active && !mnn_present && crate::ahb_display::available() {
-            AhbOutputSlot::new_graphics(w, h, 0)
-        } else {
-            AhbOutputSlot::new(w, h, 0)
-        };
-        #[cfg(not(feature = "direct_vulkan"))]
-        let created = AhbOutputSlot::new(w, h, 0);
-        match created {
+        match AhbOutputSlot::new(w, h, 0) {
             Ok(slot) => {
                 state.ahb_slot = Some(slot);
                 state.prepared = None;
@@ -491,7 +478,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 }
             );
         }
-        refresh_output_slot(&mut state, ahb_wanted, direct_active, mnn.is_some());
+        refresh_output_slot(&mut state, ahb_wanted);
 
         // MNN caches the imported AHB for a tensor/state.geometry, so the input slot
         // must stay stable until the state.geometry changes. A new slot invalidates
@@ -1005,49 +992,67 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         // AHB CPU window below instead, and the presenter's own
                         // device imports it for the copy.
                         if !state.gpu_ahb_disabled && !surface_frame {
-                            let (binding, _) = slot.buffers();
-                            let key = binding.ptr as usize;
-                            if state
-                                .gpu_ahb
-                                .as_ref()
-                                .is_none_or(|target| target.ahb != key)
-                            {
-                                match unsafe {
-                                    crate::wgpu_ahb::import_ahb_buffer(
-                                        device,
-                                        binding.ptr as *mut ndk_sys::AHardwareBuffer,
-                                        binding.len as u64,
-                                    )
-                                } {
-                                    Ok(buffer) => {
-                                        state.gpu_ahb = Some(GpuAhbTarget {
-                                            ahb: key,
-                                            buffer,
-                                            pack: crate::wgpu_pack::PackPipeline::new(device),
-                                        });
-                                        log::info!("worker {worker}: Burn output AHB GPU pack on");
-                                    }
-                                    Err(e) => {
-                                        state.gpu_ahb_disabled = true;
-                                        state.gpu_ahb = None;
-                                        log::warn!(
-                                            "AHB GPU import unavailable: {e}; using the CPU output window"
-                                        );
+                            if slot.is_image() {
+                                // The display AHB is allocated as an R8G8B8A8
+                                // image: the presenter imports it as a texture on
+                                // its own device, and SurfaceFlinger needs a
+                                // displayable buffer. The storage-buffer pack
+                                // below needs a data-buffer/BLOB AHB with
+                                // GPU_DATA_BUFFER usage, which the display slot
+                                // no longer carries — gate it here (the log fires
+                                // once: this sets the disable flag) and keep the
+                                // CPU output window below.
+                                log::info!(
+                                    "worker {worker}: display AHB is an RGBA image; GPU storage-buffer pack unavailable, using the CPU output window"
+                                );
+                                state.gpu_ahb_disabled = true;
+                            } else {
+                                let (binding, _) = slot.buffers();
+                                let key = binding.ptr as usize;
+                                if state
+                                    .gpu_ahb
+                                    .as_ref()
+                                    .is_none_or(|target| target.ahb != key)
+                                {
+                                    match unsafe {
+                                        crate::wgpu_ahb::import_ahb_buffer(
+                                            device,
+                                            binding.ptr as *mut ndk_sys::AHardwareBuffer,
+                                            binding.len as u64,
+                                        )
+                                    } {
+                                        Ok(buffer) => {
+                                            state.gpu_ahb = Some(GpuAhbTarget {
+                                                ahb: key,
+                                                buffer,
+                                                pack: crate::wgpu_pack::PackPipeline::new(device),
+                                            });
+                                            log::info!(
+                                                "worker {worker}: Burn output AHB GPU pack on"
+                                            );
+                                        }
+                                        Err(e) => {
+                                            state.gpu_ahb_disabled = true;
+                                            state.gpu_ahb = None;
+                                            log::warn!(
+                                                "AHB GPU import unavailable: {e}; using the CPU output window"
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                            if state.gpu_ahb.is_some() {
-                                match slot.begin_gpu_window() {
-                                    Ok(()) => {
-                                        let (binding, _) = slot.buffers();
-                                        params.output_ahb = Some(binding);
-                                        gpu_ahb_used = true;
-                                    }
-                                    Err(e) => {
-                                        log::warn!(
-                                            "AHB output GPU window failed: {e}; using host copy"
-                                        );
-                                        state.prepared = None;
+                                if state.gpu_ahb.is_some() {
+                                    match slot.begin_gpu_window() {
+                                        Ok(()) => {
+                                            let (binding, _) = slot.buffers();
+                                            params.output_ahb = Some(binding);
+                                            gpu_ahb_used = true;
+                                        }
+                                        Err(e) => {
+                                            log::warn!(
+                                                "AHB output GPU window failed: {e}; using host copy"
+                                            );
+                                            state.prepared = None;
+                                        }
                                     }
                                 }
                             }

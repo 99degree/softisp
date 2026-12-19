@@ -2,10 +2,27 @@
 //!
 //! The display path used to pay a `buf_bytes.to_vec()` copy of the whole
 //! display tensor (~33 MB at 4K) on every frame. A slot here is an
-//! `AHardwareBuffer` that MNN's Vulkan backend imports as the session output
-//! tensor's device memory, so the fused display shader writes straight into
-//! the buffer the presenter reads. There is no device→host copy and no host
-//! allocation on the visible path.
+//! `AHardwareBuffer` that the presenter (or, on the direct path, MNN's Vulkan
+//! backend) imports, so display pixels land straight in the buffer the
+//! presenter reads. There is no device→host copy and no host allocation on the
+//! visible path.
+//!
+//! The slot is allocated as an **image** AHB —
+//! `AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM` at the frame's real width/height —
+//! not as a BLOB. A BLOB (`width = capacity, height = 1`) is not displayable:
+//! handing one to SurfaceFlinger via `ASurfaceTransaction` makes it build an
+//! ExternalTexture of (capacity*4, 1), which exceeds the 16384 render-target
+//! limit and ANRs the app (see `docs/build/PRESENT_TRIALS.md` and
+//! `docs/isp/20261220-ahb-display-image.md`). The image shape is what the
+//! presenter imports as a `VkImage` texture on its own device, and what
+//! SurfaceFlinger can display on the AHB-present fallback.
+//!
+//! The CPU read/write usage is kept: the engine's CPU-window decode fills the
+//! slot through the CPU mapping (the surface data path writes through it).
+//! `GPU_FRAMEBUFFER | GPU_SAMPLED_IMAGE` lets the presenter import the same
+//! memory as an image. `GPU_DATA_BUFFER` is deliberately absent — the GPU
+//! storage-buffer pack path needs it, and that path is gated off for image
+//! slots (the worker logs the gate once).
 //!
 //! MNN's fork has no public API to allocate an AHB or export one from a
 //! tensor: `TensorUtils::getSharedMem` lives in `source/core` (not `include/MNN`)
@@ -22,8 +39,8 @@
 //! One slot is bound per worker and reused for every frame. Swapping AHBs
 //! between frames would be silent corruption: MNN's Vulkan backend imports the
 //! AHB in `onAcquire`, which runs only while the output tensor has no backing
-//! memory. Each worker owns one generously sized slot for its session lifetime;
-//! the other worker has its own, so the two engines never contend.
+//! memory. Each worker owns one slot sized for its frame for its session
+//! lifetime; the other worker has its own, so the two engines never contend.
 
 use std::ffi::c_int;
 use std::ffi::c_void;
@@ -122,6 +139,12 @@ pub(crate) fn force_host_output() {
 
 /// Whether the output AHB should be allocated from the CPU/system heap
 /// (no GPU usage). Opt-in experiment: the `ahb_cpu_heap` runtime flag.
+///
+/// On an image slot this drops `GPU_FRAMEBUFFER | GPU_SAMPLED_IMAGE`, so the
+/// allocation lands on the CPU heap and the presenter's texture import fails
+/// cleanly: the surface path retires and the preview falls back to the CPU
+/// blit / AHB present. (The original Turnip dma-buf motivation predates the
+/// image shape; an image import over dma-buf is not wired up.)
 fn cpu_heap_requested() -> bool {
     crate::runtime_config::AHB_CPU_HEAP.enabled()
 }
@@ -168,6 +191,8 @@ pub(crate) struct AhbView {
     ahb: *mut std::ffi::c_void,
     len: usize,
     capacity: usize,
+    width: u32,
+    height: u32,
     busy: Arc<AtomicBool>,
     handoff: Arc<(Mutex<()>, Condvar)>,
     fence: Arc<AtomicI32>,
@@ -186,18 +211,30 @@ impl AhbView {
             ahb: slot.ahb as *mut std::ffi::c_void,
             len: slot.display_bytes(),
             capacity: slot.capacity,
+            width: slot.width,
+            height: slot.height,
             busy: Arc::clone(&slot.busy),
             handoff: Arc::clone(&slot.handoff),
             fence: Arc::clone(&slot.fence),
         }
     }
 
-    /// Bytes the GPU may have written: the full tensor capacity, which is what
-    /// the inference device imports the AHB with. The presenter device imports
-    /// the same range so both Vulkan buffers have identical memory
-    /// requirements.
+    /// Bytes the AHB holds: the full image extent (`width * height * 4`). The
+    /// presenter imports the AHB as a `VkImage` of exactly this extent on its
+    /// own device.
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// The AHB's allocated width/height in pixels — the extent any image
+    /// import must use (it is the allocation shape, not the frame geometry the
+    /// engine happened to decode).
+    pub(crate) fn image_width(&self) -> u32 {
+        self.width
+    }
+
+    pub(crate) fn image_height(&self) -> u32 {
+        self.height
     }
 
     /// Bytes the presenter is allowed to read: one BGRA pixel per output pixel.
@@ -315,8 +352,9 @@ extern "C" fn buffer_released(context: *mut std::ffi::c_void, release_fence_fd: 
 
 /// One CPU-mapped AHB bound to a worker's output tensor.
 ///
-/// The buffer is sized generously once ("make it large") and never swapped:
-/// MNN imports it in `onAcquire` at session resize. It stays mapped for its
+/// The buffer is allocated once as an `R8G8B8A8_UNORM` image at the frame's
+/// real geometry and never swapped: MNN imports it in `onAcquire` at session
+/// resize, and the presenter caches its image import. It stays mapped for its
 /// whole lifetime so the pointer handed to MNN and to the presenter is stable.
 pub(crate) struct AhbOutputSlot {
     ahb: *mut sys::AHardwareBuffer,
@@ -330,7 +368,6 @@ pub(crate) struct AhbOutputSlot {
     /// Pending compositor release fence fd (`-1` when none). Owned by the
     /// slot; stored by the release callback, drained by [`Self::wait_free`].
     fence: Arc<AtomicI32>,
-    graphics: bool,
 }
 
 // The NDK handles are owned by this struct and only touched on the worker that
@@ -345,7 +382,6 @@ impl std::fmt::Debug for AhbOutputSlot {
             .field("height", &self.height)
             .field("capacity", &self.capacity)
             .field("generation", &self.generation)
-            .field("graphics", &self.graphics)
             .finish_non_exhaustive()
     }
 }
@@ -371,75 +407,50 @@ fn relock_cpu_window(
     Ok(())
 }
 
-fn slot_capacity_bytes(width: u32, height: u32) -> usize {
-    // `H*W*16` is already the worst case (four 32-bit channels per pixel), so
-    // page-aligning it is enough slack. Rounding up to the next power of two
-    // on top doubled a 1.3 Mpx slot from 77 MiB to 128 MiB, per worker, and
-    // two workers dominate the process RSS. The presentation window only ever
-    // reads `H*W*4`; the rest is the tensor bound.
+/// Bytes an `R8G8B8A8_UNORM` image AHB holds: one byte quad per pixel at the
+/// frame's real geometry. No BLOB-era tensor slack — the presenter imports a
+/// `VkImage` of exactly this extent.
+fn image_capacity_bytes(width: u32, height: u32) -> usize {
     (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4)
-        .saturating_mul(16)
-        .next_multiple_of(4096)
-        .max(4096)
 }
 
 impl AhbOutputSlot {
-    /// Allocate and map one slot large enough for the fused graph's worst-case
-    /// `H*W*16` output, rounded up to a power of two. MNN fits VkBuffers to the
-    /// tensor and re-acquires them on resize; an AHB cannot be reallocated in
-    /// place, so the binding is deliberately oversized and never swapped.
+    /// Allocate and map one display slot: an `R8G8B8A8_UNORM` image AHB at the
+    /// frame's real width/height (one byte quad per pixel). MNN fits VkBuffers
+    /// to the tensor and re-acquires them on resize; an AHB cannot be
+    /// reallocated in place, so the binding is never swapped. The image shape
+    /// is what makes the AHB displayable (SurfaceFlinger) and importable as a
+    /// `VkImage` texture (the presenter); see the module docs.
     pub(crate) fn new(width: u32, height: u32, generation: u64) -> Result<Self, String> {
-        Self::allocate(width, height, generation, false)
+        Self::allocate(width, height, generation)
     }
 
-    /// A graphics-format slot for the direct Vulkan path. SurfaceFlinger can
-    /// take a hardware overlay instead of the slow BLOB software path, and the
-    /// GPU still imports the AHB as a linear storage buffer on this device.
-    #[cfg(feature = "direct_vulkan")]
-    pub(crate) fn new_graphics(width: u32, height: u32, generation: u64) -> Result<Self, String> {
-        Self::allocate(width, height, generation, true)
-    }
-
-    fn allocate(width: u32, height: u32, generation: u64, graphics: bool) -> Result<Self, String> {
-        let capacity = if graphics {
-            (width as usize)
-                .saturating_mul(height as usize)
-                .saturating_mul(4)
-        } else {
-            slot_capacity_bytes(width, height)
-        };
+    fn allocate(width: u32, height: u32, generation: u64) -> Result<Self, String> {
+        let capacity = image_capacity_bytes(width, height);
         if capacity == 0 || capacity > u32::MAX as usize {
             return Err(format!("invalid AHB output capacity {capacity}"));
         }
 
         let mut desc: sys::AHardwareBuffer_Desc = unsafe { std::mem::zeroed() };
         desc.layers = 1;
-        desc.format = if graphics {
-            sys::AHardwareBuffer_Format::AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM.0
-        } else {
-            sys::AHardwareBuffer_Format::AHARDWAREBUFFER_FORMAT_BLOB.0
-        };
-        if graphics {
-            desc.width = width;
-            desc.height = height;
-            desc.usage = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0
-                | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN.0
-                | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER.0;
-        } else {
-            desc.width = capacity as u32;
-            desc.height = 1;
-            let mut usage = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0
-                | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN.0;
-            // Experiment: a system-heap allocation (no GPU usage) may be
-            // importable as external memory by Turnip, where the GPU heap is
-            // not. Opt in with a marker file or env var.
-            if !cpu_heap_requested() {
-                usage |= sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER.0;
-            }
-            desc.usage = usage;
+        desc.format = sys::AHardwareBuffer_Format::AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM.0;
+        desc.width = width;
+        desc.height = height;
+        // CPU read/write keeps the engine's CPU-window decode working (the
+        // surface data path writes through the mapping). GPU_FRAMEBUFFER lets
+        // the direct/MNN path import the AHB for GPU writes; GPU_SAMPLED_IMAGE
+        // lets the presenter import it as a sampled texture on its own device.
+        // GPU_DATA_BUFFER is deliberately absent: the storage-buffer pack path
+        // needs it and is gated off for image slots (see worker.rs).
+        let mut usage = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0
+            | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN.0;
+        if !cpu_heap_requested() {
+            usage |= sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER.0
+                | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE.0;
         }
+        desc.usage = usage;
 
         let mut ahb: *mut sys::AHardwareBuffer = null_mut();
         let rc = unsafe { sys::AHardwareBuffer_allocate(&desc, &mut ahb) };
@@ -466,7 +477,7 @@ impl AhbOutputSlot {
         }
 
         slot_debug(format!(
-            "allocated {width}x{height} slot generation={generation} capacity={capacity}B"
+            "allocated {width}x{height} R8G8B8A8 image slot generation={generation} capacity={capacity}B"
         ));
         Ok(Self {
             ahb,
@@ -478,8 +489,17 @@ impl AhbOutputSlot {
             busy: Arc::new(AtomicBool::new(false)),
             handoff: Arc::new((Mutex::new(()), Condvar::new())),
             fence: Arc::new(AtomicI32::new(-1)),
-            graphics,
         })
+    }
+
+    /// Whether this slot is an `R8G8B8A8` image AHB — always true for the
+    /// display slot now. The GPU storage-buffer pack path
+    /// (`crate::wgpu_ahb::import_ahb_buffer`) needs a data-buffer/BLOB AHB
+    /// with `GPU_DATA_BUFFER` usage, which the display allocation no longer
+    /// carries; the worker gates that path on this flag and keeps the CPU
+    /// output window.
+    pub(crate) fn is_image(&self) -> bool {
+        true
     }
 
     fn display_bytes(&self) -> usize {
@@ -680,11 +700,13 @@ mod tests {
     }
 
     #[test]
-    fn display_bytes_fit_capacity() {
-        let width = 1920usize;
-        let height = 1080usize;
-        let capacity = slot_capacity_bytes(width as u32, height as u32);
-        assert!(capacity >= width * height * 16);
+    fn image_slot_capacity_is_one_byte_quad_per_pixel() {
+        // The display slot is an R8G8B8A8 image: capacity is exactly
+        // width*height*4 — no BLOB-era tensor slack. A larger capacity would
+        // make the presenter import an image extent the AHB does not have.
+        assert_eq!(image_capacity_bytes(1920, 1080), 1920 * 1080 * 4);
+        assert_eq!(image_capacity_bytes(1, 1), 4);
+        assert_eq!(image_capacity_bytes(0, 100), 0);
     }
 
     #[test]

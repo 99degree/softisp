@@ -1,21 +1,21 @@
-//! Present Burn's packed display frame through a wgpu surface on the app window.
+//! Present Burn's display frame through a wgpu surface on the app window.
 //!
 //! The AHB route needs the Vulkan AHB extension enabled on the device (and
 //! Path B needs buffer rotation). A surface avoids both: the presentation
-//! engine owns the swapchain images and we render the packed frame straight
-//! into the image it hands us, so the compositor reads what the GPU wrote.
+//! engine owns the swapchain images and we render the frame straight into the
+//! image it hands us, so the compositor reads what the GPU wrote.
 //!
 //! The surface is created where the `ANativeWindow` lives and is `Send +
 //! Sync`, so the render runs on a dedicated presenter thread: `vkQueuePresentKHR`
 //! has no timeout and can block forever, and a capture worker must never be
 //! stuck behind it. The presenter owns its **own** wgpu device: wgpu holds the
 //! device-wide command-index lock across the present, so sharing the inference
-//! device froze the workers' next submits. The engine writes the packed frame
-//! into the output AHB (its CPU window), the presenter imports that AHB on its
-//! own device and copies it into the swapchain image, so the only data crossing
-//! the boundary is the AHB.
+//! device froze the workers' next submits. The engine writes the frame into
+//! the output AHB (its CPU window), the presenter imports that AHB on its own
+//! device as a `VkImage` texture (the AHB is an `R8G8B8A8` image allocation,
+//! see [`crate::ahb_output`]) and renders it into the swapchain image with
+//! letterbox + rotation, so the only data crossing the boundary is the AHB.
 
-use std::num::NonZeroU64;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -119,8 +119,9 @@ struct Dims {
     off_y: f32,
     _pad1: f32,
 };
-@group(0) @binding(0) var<storage, read> bgra: array<u32>;
-@group(0) @binding(1) var<uniform> dims: Dims;
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+@group(0) @binding(2) var<uniform> dims: Dims;
 
 @vertex
 fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -130,53 +131,33 @@ fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(x, y, 0.0, 1.0);
 }
 
-/// Destination pixel (dx, dy) in the rotated frame -> source pixel index.
-fn source_index(dx: u32, dy: u32, w: u32, h: u32, rotate: u32) -> u32 {
-    var sx = dx;
-    var sy = dy;
+/// Destination pixel centre (fx, fy) in the rotated frame -> source UV in the
+/// imported AHB image. Same axis permutations as the packed-u32 path this
+/// shader replaced: 1 and 3 transpose, 2/4/5 flip axes. The rotation is a
+/// multiple of 90°, so sampling after the permutation equals sampling before
+/// it; the linear sampler supplies the bilinear blend.
+fn source_uv(fx: f32, fy: f32, w: u32, h: u32, rotate: u32) -> vec2<f32> {
+    var sx = fx;
+    var sy = fy;
     if (rotate == 1u) {
         // transpose then H-flip: dst(y,x) = src(H-1-x, y)
-        sy = h - 1u - dx;
-        sx = dy;
+        sy = f32(h) - 1.0 - fx;
+        sx = fy;
     } else if (rotate == 2u) {
-        sx = w - 1u - dx;
-        sy = h - 1u - dy;
+        sx = f32(w) - 1.0 - fx;
+        sy = f32(h) - 1.0 - fy;
     } else if (rotate == 3u) {
         // transpose then V-flip: dst(y,x) = src(x, W-1-y)
-        sy = dx;
-        sx = w - 1u - dy;
+        sy = fx;
+        sx = f32(w) - 1.0 - fy;
     } else if (rotate == 4u) {
-        sx = w - 1u - dx;
-        sy = dy;
+        sx = f32(w) - 1.0 - fx;
+        sy = fy;
     } else if (rotate == 5u) {
-        sx = dx;
-        sy = h - 1u - dy;
+        sx = fx;
+        sy = f32(h) - 1.0 - fy;
     }
-    return sy * w + sx;
-}
-
-/// One packed BGRA word (written by the AHB pack pass) -> RGB in [0, 1].
-fn unpack(index: u32) -> vec3<f32> {
-    let word = bgra[index];
-    return vec3<f32>(
-        f32((word >> 16u) & 0xFFu),
-        f32((word >> 8u) & 0xFFu),
-        f32(word & 0xFFu),
-    ) / 255.0;
-}
-
-/// Bilinear blend of the four neighbouring packed pixels.
-fn pixel_sample(
-    i00: u32,
-    i10: u32,
-    i01: u32,
-    i11: u32,
-    tx: f32,
-    ty: f32,
-) -> vec3<f32> {
-    let top = mix(unpack(i00), unpack(i10), tx);
-    let bottom = mix(unpack(i01), unpack(i11), tx);
-    return mix(top, bottom, ty);
+    return vec2<f32>(sx + 0.5, sy + 0.5) / vec2<f32>(f32(w), f32(h));
 }
 
 @fragment
@@ -206,24 +187,21 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             1.0,
         );
     }
-    // Bilinear in destination space. The rotation is a multiple of 90°, so
-    // blending before the axis permutation equals blending after it. Pixel
-    // centres map at (p + 0.5) / scale - 0.5, so an unscaled present is an
-    // exact copy and a scaled one is smooth instead of nearest-neighbour.
+    // Bilinear via the sampler. Pixel centres map at (p + 0.5) / scale - 0.5,
+    // clamped to the frame, so an unscaled present is an exact copy and a
+    // scaled one is smooth instead of nearest-neighbour.
     let fx = clamp((p.x + 0.5) / dims.scale - 0.5, 0.0, f32(dst_w) - 1.0);
     let fy = clamp((p.y + 0.5) / dims.scale - 0.5, 0.0, f32(dst_h) - 1.0);
-    let x0 = u32(floor(fx));
-    let y0 = u32(floor(fy));
-    let x1 = min(x0 + 1u, dst_w - 1u);
-    let y1 = min(y0 + 1u, dst_h - 1u);
-    let tx = fx - f32(x0);
-    let ty = fy - f32(y0);
-    let i00 = source_index(x0, y0, w, h, dims.rotate);
-    let i10 = source_index(x1, y0, w, h, dims.rotate);
-    let i01 = source_index(x0, y1, w, h, dims.rotate);
-    let i11 = source_index(x1, y1, w, h, dims.rotate);
-    let rgb = clamp(pixel_sample(i00, i10, i01, i11, tx, ty), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(rgb, 1.0);
+    let uv = source_uv(fx, fy, w, h, dims.rotate);
+    let c = textureSample(src_tex, src_samp, uv);
+    // TODO(ahb-image-followup): the display pack (OutputFormat::PackedRgb)
+    // stores little-endian BGRA words — bytes B,G,R,A — while the AHB image
+    // format is R8G8B8A8_UNORM — bytes R,G,B,A — so the sample arrives
+    // R/B-swapped. Swap here until the display pack emits RGBA natively
+    // (the AHB-present fallback cannot swap: SurfaceFlinger reads the AHB
+    // directly). See docs/isp/20261220-ahb-display-image.md.
+    let rgb = vec3<f32>(c.b, c.g, c.r);
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "#;
 
@@ -242,8 +220,12 @@ pub(crate) struct SurfacePresenter {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     dims: wgpu::Buffer,
-    /// AHB imports on this device, keyed by (AHB address, byte size).
-    imports: Vec<(usize, u64, wgpu::Buffer)>,
+    /// Linear/clamp sampler for the imported AHB image: the shader computes
+    /// source UVs itself, the sampler only supplies the bilinear blend.
+    sampler: wgpu::Sampler,
+    /// AHB texture imports on this device, keyed by (AHB address, width,
+    /// height) — the image extent the AHB was allocated with.
+    imports: Vec<(usize, u32, u32, wgpu::Texture)>,
 }
 
 impl SurfacePresenter {
@@ -330,15 +312,21 @@ impl SurfacePresenter {
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -385,6 +373,14 @@ impl SurfacePresenter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("surface-pack-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let presenter = Self {
             surface,
             config,
@@ -393,6 +389,7 @@ impl SurfacePresenter {
             pipeline,
             layout,
             dims,
+            sampler,
             imports: Vec::new(),
         };
         Ok(presenter)
@@ -415,7 +412,8 @@ impl SurfacePresenter {
         }
     }
 
-    /// Copy the packed AHB into the next swapchain image.
+    /// Render the AHB image into the next swapchain image (letterbox + the
+    /// rotation the engine did not apply).
     ///
     /// Returns `Ok(false)` when the surface is not ready (timeout, occluded,
     /// outdated); the caller keeps the previous frame. The worker's AHB slot is
@@ -434,12 +432,13 @@ impl SurfacePresenter {
         }
         let size = job.width as u64 * job.height as u64 * 4;
         let src = self.import(job)?;
-        if size > src.size() {
+        // The imported image has the AHB's allocated extent; the frame must
+        // fit inside it (the engine writes the final geometry there).
+        let capacity = job.view.capacity() as u64;
+        if size > capacity {
             return Err(format!(
-                "staged AHB {}B does not hold {}x{} BGRA",
-                src.size(),
-                job.width,
-                job.height
+                "staged AHB {}B does not hold {}x{} pixels",
+                capacity, job.width, job.height
             ));
         }
 
@@ -458,7 +457,7 @@ impl SurfacePresenter {
         if dims.test == 1 {
             static VERIFIED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if VERIFIED.set(()).is_ok() {
-                self.verify_layouts(dims, &src, size);
+                self.verify_layouts(dims, &src);
             }
         }
 
@@ -498,7 +497,7 @@ impl SurfacePresenter {
         if ACQUIRED_LOGGED.set(()).is_ok() {
             log::info!("surface pack: swapchain image acquired");
         }
-        // With a swapchain image in hand, dump the packed AHB and read the
+        // With a swapchain image in hand, dump the AHB image and read the
         // presented pixels back: both then describe a frame that really is
         // shown. The marker-file dump stays one-shot.
         let capture = crate::debug_capture::take();
@@ -507,8 +506,6 @@ impl SurfacePresenter {
                 &self.device,
                 &self.queue,
                 &src,
-                0,
-                size,
                 job.width,
                 job.height,
                 crate::debug_capture::DISPLAY_PATH,
@@ -520,8 +517,6 @@ impl SurfacePresenter {
                 &self.device,
                 &self.queue,
                 &src,
-                0,
-                size,
                 job.width,
                 job.height,
                 "/sdcard/download/burn_display_tensor.bin",
@@ -530,20 +525,23 @@ impl SurfacePresenter {
         let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        // The imported AHB image is sampled through its own view; the swapchain
+        // view stays the render target. Both live until after the submit below.
+        let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("surface-pack"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &src,
-                        offset: 0,
-                        size: NonZeroU64::new(size),
-                    }),
+                    resource: wgpu::BindingResource::TextureView(&src_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
                     resource: self.dims.as_entire_binding(),
                 },
             ],
@@ -659,27 +657,32 @@ impl SurfacePresenter {
         Ok(true)
     }
 
-    /// Import the job's AHB as a buffer on this device, cached per
-    /// (address, size).
-    fn import(&mut self, job: &PresentJob) -> Result<wgpu::Buffer, String> {
+    /// Import the job's AHB as a texture on this device, cached per
+    /// (address, width, height) — the image extent the AHB was allocated with.
+    fn import(&mut self, job: &PresentJob) -> Result<wgpu::Texture, String> {
         let ahb = job.view.ahb_ptr() as usize;
-        let size = job.view.capacity() as u64;
-        if let Some((_, _, buffer)) = self
-            .imports
-            .iter()
-            .find(|(entry_ahb, entry_size, _)| *entry_ahb == ahb && *entry_size == size)
+        let width = job.view.image_width();
+        let height = job.view.image_height();
+        if let Some((_, _, _, texture)) =
+            self.imports
+                .iter()
+                .find(|(entry_ahb, entry_w, entry_h, _)| {
+                    *entry_ahb == ahb && *entry_w == width && *entry_h == height
+                })
         {
-            return Ok(buffer.clone());
+            return Ok(texture.clone());
         }
         // SAFETY: the AHB is owned by the worker's output slot, which hands it
         // to this presenter exclusively (the slot stays busy until released),
         // so it outlives the import.
         trace(29, "AHB import begin");
-        let buffer = unsafe {
-            crate::wgpu_ahb::import_ahb_buffer(
+        let texture = unsafe {
+            crate::wgpu_ahb::import_ahb_texture(
                 &self.device,
                 ahb as *mut ndk_sys::AHardwareBuffer,
-                size,
+                width,
+                height,
+                wgpu::TextureFormat::Rgba8Unorm,
             )
         }?;
         trace(30, "AHB import end");
@@ -688,8 +691,8 @@ impl SurfacePresenter {
         if self.imports.len() >= 4 {
             self.imports.remove(0);
         }
-        self.imports.push((ahb, size, buffer.clone()));
-        Ok(buffer)
+        self.imports.push((ahb, width, height, texture.clone()));
+        Ok(texture)
     }
 
     /// Verify the mapping for the live geometry and for uneven aspect ratios.
@@ -699,8 +702,8 @@ impl SurfacePresenter {
     /// that transposes it) must pillarbox instead, so the same GPU check runs
     /// for synthetic display sizes as well: the proof pattern depends only on
     /// the letterbox transform, never on the source tensor, so the real
-    /// buffer stays bound for every case.
-    fn verify_layouts(&self, live: Dims, src: &wgpu::Buffer, size: u64) {
+    /// imported image stays bound for every case.
+    fn verify_layouts(&self, live: Dims, src: &wgpu::Texture) {
         let surface_w = self.config.width as f32;
         let surface_h = self.config.height as f32;
         let mut cases = vec![("live", live)];
@@ -716,7 +719,7 @@ impl SurfacePresenter {
         }
         let mut failures = 0;
         for (label, case) in cases {
-            match self.verify(&case, src, size) {
+            match self.verify(&case, src) {
                 Ok(()) => log::info!("surface mapping verify [{label}]: PASS"),
                 Err(error) => {
                     failures += 1;
@@ -736,7 +739,7 @@ impl SurfacePresenter {
     /// Render the proof pattern offscreen and check sampled pixels against the
     /// expected coordinate gradient, so the mapping is verified in the log
     /// without a screenshot.
-    fn verify(&self, dims: &Dims, src: &wgpu::Buffer, size: u64) -> Result<(), String> {
+    fn verify(&self, dims: &Dims, src: &wgpu::Texture) -> Result<(), String> {
         let width = self.config.width;
         let height = self.config.height;
         let format = self.config.format;
@@ -767,20 +770,23 @@ impl SurfacePresenter {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        // The proof pattern never samples the source, but the bind group must
+        // still be valid: bind the imported AHB image and the sampler.
+        let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("surface-verify"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: src,
-                        offset: 0,
-                        size: NonZeroU64::new(size),
-                    }),
+                    resource: wgpu::BindingResource::TextureView(&src_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
                     resource: self.dims.as_entire_binding(),
                 },
             ],
@@ -1168,29 +1174,51 @@ fn dump_requested() -> bool {
         || std::path::Path::new("/sdcard/download/softisp-burn-surface-dump").exists()
 }
 
-/// Copy the packed AHB words to host memory and write them to `path` for
-/// offline analysis (u32 BGRA, one word per pixel).
-#[allow(clippy::too_many_arguments)]
+/// Copy the AHB image to host memory and write it to `path` for offline
+/// analysis. The copy reads the raw texel bytes, so the file holds exactly the
+/// bytes the engine wrote into the AHB (one packed word per pixel) — the same
+/// layout the buffer import used to dump. Rows are de-padded from the copy's
+/// row pitch, which wgpu requires to be 256-byte aligned.
 fn dump_source(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    src: &wgpu::Buffer,
-    offset: u64,
-    size: u64,
+    src: &wgpu::Texture,
     width: u32,
     height: u32,
     path: &str,
 ) {
+    let size = width as u64 * height as u64 * 4;
+    let padded = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("surface-dump"),
-        size,
+        size: padded as u64 * height as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("surface-dump"),
     });
-    encoder.copy_buffer_to_buffer(src, offset, &staging, 0, size);
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: src,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
     queue.submit(Some(encoder.finish()));
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1205,9 +1233,15 @@ fn dump_source(
         .is_some()
     {
         if let Ok(data) = slice.get_mapped_range() {
-            match std::fs::write(path, &*data) {
-                Ok(()) => log::info!("dumped packed AHB {width}x{height} ({size}B) to {path}"),
-                Err(error) => log::warn!("packed AHB dump failed: {error}"),
+            let row = width as usize * 4;
+            let mut out = Vec::with_capacity(size as usize);
+            for y in 0..height as usize {
+                let start = y * padded as usize;
+                out.extend_from_slice(&data[start..start + row]);
+            }
+            match std::fs::write(path, &out) {
+                Ok(()) => log::info!("dumped AHB image {width}x{height} ({size}B) to {path}"),
+                Err(error) => log::warn!("AHB image dump failed: {error}"),
             }
             drop(data);
         }

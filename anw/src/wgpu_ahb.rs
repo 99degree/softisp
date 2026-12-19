@@ -1,9 +1,16 @@
-//! Import an Android `AHardwareBuffer` as a wgpu buffer.
+//! Import an Android `AHardwareBuffer` as a wgpu buffer or texture.
 //!
 //! The presenter hands the output AHB to SurfaceFlinger, while Burn computes
 //! the display frame on the GPU. Importing the AHB as a Vulkan buffer lets the
 //! GPU write the frame straight into the buffer the presenter reads, instead
 //! of reading it back to the host first.
+//!
+//! The display AHB is allocated as an `R8G8B8A8_UNORM` *image* (see
+//! `crate::ahb_output`), so the surface presenter imports it with
+//! `import_ahb_texture` — a `VkImage` over the same external memory, sampled
+//! by the present shader. `import_ahb_buffer` remains for the camera input
+//! AHBs (RAW16 data buffers); the output storage-buffer pack path is gated off
+//! for image slots.
 //!
 //! Requires `VK_ANDROID_external_memory_android_hardware_buffer`, which the
 //! vendored `cubecl-wgpu` patch enables on devices that support it.
@@ -276,6 +283,206 @@ pub(crate) unsafe fn import_ahb_buffer(
         },
     );
     Ok(buffer)
+}
+
+/// Import `ahb` as a sampled wgpu texture on `device`.
+///
+/// The AHB must be an image-shaped allocation (`R8G8B8A8_UNORM` at real
+/// width/height, as [`crate::ahb_output`] allocates the display slots) with
+/// `GPU_SAMPLED_IMAGE` usage. A `VkImage` is created over the AHB's external
+/// memory (`VkExternalMemoryImageCreateInfo` +
+/// `VkImportAndroidHardwareBufferInfoANDROID` + dedicated allocate), bound,
+/// and wrapped through `wgpu-hal`'s `texture_from_raw` with
+/// `TextureMemory::Dedicated`: wgpu-hal destroys the image and frees the
+/// imported `VkDeviceMemory` when the returned texture is dropped, while the
+/// `AHardwareBuffer` itself stays owned by the caller's slot.
+///
+/// Only the AHB Vulkan extension is wired up. A driver without it (Mesa
+/// Turnip has dma-buf, not AHB) gets an error and the caller retires the
+/// surface path to the CPU blit; an image import over a dma-buf fd is not
+/// implemented here.
+///
+/// # Safety
+/// `ahb` must stay valid for as long as the returned texture, and `device`
+/// must be the Vulkan device that owns it.
+pub(crate) unsafe fn import_ahb_texture(
+    device: &wgpu::Device,
+    ahb: *mut sys::AHardwareBuffer,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> Result<wgpu::Texture, String> {
+    use ash::vk;
+
+    if ahb.is_null() || width == 0 || height == 0 {
+        return Err("AHB texture import needs a buffer and a non-zero extent".into());
+    }
+    // The AHB is allocated as R8G8B8A8_UNORM; any other wgpu format would
+    // need a different AHB format (and there is no BGRA AHB format to map
+    // onto), so refuse anything else instead of importing mismatched memory.
+    let vk_format = match format {
+        wgpu::TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        other => {
+            return Err(format!(
+                "AHB texture import supports Rgba8Unorm, got {other:?}"
+            ));
+        }
+    };
+    let hal_device = device
+        .as_hal::<hal::api::Vulkan>()
+        .ok_or("AHB texture import needs a Vulkan device")?;
+    let raw_device = hal_device.raw_device();
+    let raw_physical = hal_device.raw_physical_device();
+    let raw_instance = hal_device.shared_instance().raw_instance();
+    // Same entry-point check as `import_ahb_buffer`: on a driver without the
+    // extension the loader functions are null and calling them would panic.
+    let get_proc = |name: &std::ffi::CStr| unsafe {
+        raw_instance.get_device_proc_addr(raw_device.handle(), name.as_ptr())
+    };
+    if get_proc(c"vkGetAndroidHardwareBufferPropertiesANDROID").is_none()
+        || get_proc(c"vkGetMemoryAndroidHardwareBufferANDROID").is_none()
+    {
+        return Err(
+            "VK_ANDROID_external_memory_android_hardware_buffer is not enabled on this \
+             Vulkan device; the image import has no dma-buf fallback"
+                .into(),
+        );
+    }
+    let ahb_loader = ash::android::external_memory_android_hardware_buffer::Device::new(
+        raw_instance,
+        raw_device,
+    );
+
+    let mut props = vk::AndroidHardwareBufferPropertiesANDROID::default();
+    ahb_loader
+        .get_android_hardware_buffer_properties(ahb as *const vk::AHardwareBuffer, &mut props)
+        .map_err(|error| format!("vkGetAndroidHardwareBufferPropertiesANDROID: {error:?}"))?;
+
+    // Sampled by the present shader, color-attachable for the proof-pattern
+    // verify path, transferable for the one-shot display dump. Initial layout
+    // UNDEFINED: the contents belong to the engine's CPU/GPU writes, not to
+    // this device; the first wgpu barrier establishes the sampling layout.
+    let mut external = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+    let create = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk_format)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(
+            vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+        )
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .push_next(&mut external);
+    let raw_image = match raw_device.create_image(&create, None) {
+        Ok(image) => image,
+        Err(error) => return Err(format!("vkCreateImage(AHB): {error:?}")),
+    };
+
+    let requirements = raw_device.get_image_memory_requirements(raw_image);
+    let compatible = requirements.memory_type_bits & props.memory_type_bits;
+    if compatible == 0 {
+        raw_device.destroy_image(raw_image, None);
+        return Err(format!(
+            "no memory type for AHB: image needs {:#x}, AHB offers {:#x}",
+            requirements.memory_type_bits, props.memory_type_bits
+        ));
+    }
+    let memory_props = raw_instance.get_physical_device_memory_properties(raw_physical);
+    let mut type_index = None;
+    for index in 0..memory_props.memory_type_count {
+        if compatible & (1 << index) == 0 {
+            continue;
+        }
+        let flags = memory_props.memory_types[index as usize].property_flags;
+        if type_index.is_none() || flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            type_index = Some(index);
+        }
+    }
+    let Some(type_index) = type_index else {
+        raw_device.destroy_image(raw_image, None);
+        return Err("no device-local memory type for the AHB image".into());
+    };
+
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(raw_image);
+    let mut import = vk::ImportAndroidHardwareBufferInfoANDROID::default()
+        .buffer(ahb as *mut vk::AHardwareBuffer);
+    let allocate = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(type_index)
+        .push_next(&mut import)
+        .push_next(&mut dedicated);
+    let memory = match raw_device.allocate_memory(&allocate, None) {
+        Ok(memory) => memory,
+        Err(error) => {
+            raw_device.destroy_image(raw_image, None);
+            return Err(format!("vkAllocateMemory(AHB image): {error:?}"));
+        }
+    };
+    if let Err(error) = raw_device.bind_image_memory(raw_image, memory, 0) {
+        raw_device.free_memory(memory, None);
+        raw_device.destroy_image(raw_image, None);
+        return Err(format!("vkBindImageMemory(AHB): {error:?}"));
+    }
+
+    // `texture_from_raw` with `TextureMemory::Dedicated` and no drop callback:
+    // wgpu-hal takes ownership of the image and the imported memory and frees
+    // both when the texture is dropped (the AHB handle itself stays with the
+    // slot). The hal descriptor only feeds the format/copy extent into the
+    // wrap; the usage flag names the intended state (sampled).
+    let hal_texture = hal_device.texture_from_raw(
+        raw_image,
+        &hal::TextureDescriptor {
+            label: Some("ahb-display"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUses::RESOURCE,
+            memory_flags: hal::MemoryFlags::empty(),
+            view_formats: Vec::new(),
+        },
+        None,
+        hal::vulkan::TextureMemory::Dedicated(memory),
+    );
+    // UNINITIALIZED: the image contents are the engine's writes, not this
+    // device's; the first use emits the UNDEFINED -> sampled barrier.
+    let texture = device.create_texture_from_hal::<hal::api::Vulkan>(
+        hal_texture,
+        &wgpu::TextureDescriptor {
+            label: Some("ahb-display"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            // COPY_SRC feeds the one-shot display dump's texture-to-buffer
+            // copy; TEXTURE_BINDING is the present shader's sample.
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        },
+        wgpu::TextureUses::UNINITIALIZED,
+    );
+    Ok(texture)
 }
 
 /// Create a wgpu device with `VK_ANDROID_external_memory_android_hardware_buffer`

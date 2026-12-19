@@ -1,6 +1,37 @@
 # Project Roadmap & Outstanding Work
 
-> Last updated: 2026-12-19. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+> Last updated: 2026-12-20. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
+
+## Status (2026-12-20) — display AHB is an RGBA image, imported as a texture
+
+- **Branch `agent-ahb-image`** (`perf(ahb): allocate the display AHB as an
+  RGBA image and import it as a texture`): the display slot is now
+  `AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM` at real width/height (capacity
+  `w*h*4`), not a BLOB — a BLOB handed to SurfaceFlinger built an
+  ExternalTexture of (capacity*4, 1) over the 16384 limit and ANR'd the app
+  (root cause in `docs/build/PRESENT_TRIALS.md`). Usage keeps
+  `CPU_READ|CPU_WRITE` (the engine's CPU-window decode still fills the slot)
+  and adds `GPU_FRAMEBUFFER|GPU_SAMPLED_IMAGE`; `GPU_DATA_BUFFER` is gone.
+- The presenter imports the AHB as a `VkImage` texture on its own device
+  (`wgpu_ahb::import_ahb_texture`, wrapped via wgpu-hal's public
+  `texture_from_raw` + `TextureMemory::Dedicated`) and the WGSL samples it
+  (`texture_2d<f32>` + linear sampler; letterbox/rotation math kept). The
+  packed-u32 storage-buffer shader is removed; the dump still writes the same
+  packed words (texture-to-buffer copy, de-padded).
+- Channel order: the display pack still emits BGRA words, so the shader swaps
+  R/B with a `TODO(ahb-image-followup)`; the follow-up is switching to the
+  existing RGBA-native `OutputFormat::Rgba` arrangement. Path B
+  (`ahb_display`) is displayable now but shows R/B-swapped colours until then
+  (SurfaceFlinger reads the AHB directly — no shader to swizzle).
+- The GPU storage-buffer pack path is gated on `slot.is_image()` with a
+  one-shot log (it needs `GPU_DATA_BUFFER`); the CPU output window path is
+  unchanged. Containment kept: `IN_FLIGHT`, `SlotLease` release before
+  present, bounded polls, trace stages, `FAILED` retirement.
+- New doc: [`docs/isp/20261220-ahb-display-image.md`](../isp/20261220-ahb-display-image.md)
+  (design, wgpu-hal 30.0.2 API verification, assumptions, blockers).
+- **Verification pending the main agent** (shared target dir): fmt done;
+  `clippy -p softisp-anw --all-features`, `test -p softisp-anw --lib`, then
+  the on-device run (surface trace; Path B fallback must no longer ANR).
 
 ## Status (2026-12-19) — CCM/AWB warning storm fixed at the root
 
