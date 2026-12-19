@@ -2412,3 +2412,53 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   MLP rectifier on the CPU backend concurrently with the GPU pipeline,
   with one frame of latency (ties into the metadata n-m TODO). Keep the
   rectifier cadence as the cheap fallback until that is measured.
+
+## Status (2026-12-19) — tract-wgpu throughput audit + ranked backlog
+
+- **New doc:** [`docs/performance/TRACT_THROUGHPUT_ANALYSIS.md`](../performance/TRACT_THROUGHPUT_ANALYSIS.md) — a
+  read-only audit + ranked backlog of why tract-wgpu takes ~500–600 ms/frame
+  at 970×1296 LITE on Adreno 642L (3–6× slower than burn_vulkan 167–178 ms
+  @1080p and mnn_vulkan 87–95 ms). No production code changed; verification
+  pending the main agent.
+- **Root cause (code-read only, UNVERIFIED at runtime):** not attributable
+  from code alone for the running LITE config. `PipelineProfile::LITE`
+  (`cam-isp/src/profile/mod.rs:313`: "raw → norm → CFA → BLC → WB → demosaic
+  → CCM → tone → display") sets `use_warp: false` (:329) along with
+  `use_ee`/`use_bilateral`/`use_sharpen`/`use_lsc` false, and the warp block
+  is only emitted when `use_warp` is true (`profile/chain/tone.rs:8`); the
+  other `GridSample` emitter (ChromaticAberration) is OptProfile/High-tier
+  only and off at 970×1296 (`is_fhd` false). **`GridSample` appears in no
+  node of the running LITE graph**, and every LITE op is wgpu-covered, so the
+  graph should run GPU-only with no mid-graph sync. Code reading cannot
+  attribute the 490–575 ms to any specific op — device probes (§5) are
+  required. The GridSample fallback is a *conditional* concern for
+  warp/CA-enabled profiles only. The 490–575 ms `mnn_inference` phase is
+  tract's `plan.run()` (the field is misnamed MNN; it is NOT MNN).
+- **Per-frame input cost:** `infer()` rebuilds all 24 inputs via
+  `tensor_from_bytes` + `frame_tensor` (fresh Vec allocs/copies, no dedup, no
+  scratch pool), and `frame_from_output`'s per-pixel BGRA loop (~5 MB alloc)
+  is inside the timed window.
+- **Downscale is NOT the bottleneck:** the `RgbDownscaleBlock`/Resize warning
+  is benign (identity passthrough at these sizes); the 2592×1940→1296×970
+  halving is the GPU demosaic Conv.
+- **Engine selection:** Burn priority 120 > tract 110 > MNN 99 > CPU 70;
+  tract wins `auto` when Burn isn't registered/buildable, or via the
+  `/sdcard/download/softisp-engine` marker file. Switching engines is the
+  single biggest lever (burn_wgpu ~167–178 ms or mnn_vulkan ~87–95 ms).
+- **Ranked backlog:** (1) switch engine via marker file — biggest (switches
+  engine/graph path so the full graph runs on GPU; not "removes GridSample"
+  since LITE has none), (2) NEW diagnostic — run §5 device probes
+  (`softisp-tract-cpu` A/B + `SOFTISP_VERBOSE`) before any tract-internal work
+  to isolate GPU vs host-side cost, (3) per-input last-value dedup +
+  scratch pool, (4) move `frame_from_output` decode out of the timed window /
+  GPU-pack it, (5) cache `overrides()` HashMap, (6) NEW candidate lever —
+  `frame_tensor` converts the whole RAW16 buffer at sensor resolution inside
+  the timed window (worker.rs:662 passes sensor dims; engine.rs:1146),
+  expected-Δ UNVERIFIED, (7) add wgpu `GridSample` translation or avoid it —
+  conditional last item, only if tract is kept AND a warp/CA-enabled profile
+  is used; NOT applicable to LITE. Downscale deliberately excluded (benign).
+- **Verification:** docs-only change; `grep -c '<<<<<<<\|>>>>>>>' ROADMAP.md`
+  must print 0. No Rust touched, so no `cargo` gate. Device probes: swap the
+  `softisp-engine` marker to `burn`/`mnn`/`tract` and compare the
+  `mnn_inference` column; `softisp-tract-cpu=1` for the tract CPU A/B.
+
