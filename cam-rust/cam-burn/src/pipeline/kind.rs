@@ -51,6 +51,10 @@ impl PipelineKind {
             Self::Med | Self::Heavy => "raw_input_packed_block_frame",
         }
     }
+    // TODO(engine-seams): burn's frame_input() now returns "raw_frame" for LITE (post-flip binding
+    // fix) and frame_input_verbatim()=true; frame_tensor (exec.rs:716) still stages [1,2,H,W/2]
+    // with a CPU lane split — confirm exec.rs adds a verbatim I32 arm so burn can run LITE after
+    // the flip. See docs/isp/20261219-engine-profile-matrix.md
 
     /// True when the frame input is the packed INT32 `[1,1,H,W/2]` verbatim
     /// boundary (LITE's gpu_split head: one i32 word holds two adjacent u16

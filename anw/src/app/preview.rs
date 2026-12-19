@@ -85,6 +85,10 @@ impl Preview {
         // produce [1,4,H/2,W/2] F32 identical to the host-split primitive
         // form. Replaces force_input16 (host F32 widening) for the tract path.
         // The profile const owns the declaration — no runtime patch needed here.
+        // TODO(engine-seams): use_gpu_split_head is set by the LITE profile const for all graph
+        // engines (profile/mod.rs:334), no longer patched per engine here; the tract path still
+        // builds LITE explicitly. Extend to mnn (and any other graph engine) before mnn can run
+        // LITE post-flip; cpu ignores the flag (no graph). See docs/isp/20261219-engine-profile-matrix.md
         profile.rotate_mode = ctx.rotate_mode;
 
         // The session used for the capability probe is the one we capture from.

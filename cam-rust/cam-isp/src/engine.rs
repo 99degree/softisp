@@ -777,6 +777,11 @@ pub fn select_engine_with(caps: EngineCapabilities) -> Option<Box<dyn IspEngine>
     }
     None
 }
+// TODO(engine-seams): engine selection is priority-ordered (burn 120 > tract 110 > mnn 99 > cpu 70)
+// via engine_loader::candidate_names and select_engine_by_name; the softisp-engine marker file
+// forces a name (anw/src/app/engine_select.rs:14-29). Confirm the selected engine can build the
+// LITE chain (use_gpu_split_head) before switching, since a failed build falls through to the next
+// priority. See docs/isp/20261219-engine-profile-matrix.md
 
 /// Select a specific engine by name or ``"auto"`` for best available.
 ///

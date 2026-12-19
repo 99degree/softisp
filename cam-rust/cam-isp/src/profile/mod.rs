@@ -332,6 +332,10 @@ impl PipelineProfile {
         use_unpack: true,
         force_input16: false,
         use_gpu_split_head: true,
+        // TODO(engine-seams): LITE declares use_gpu_split_head=true (packed32 gpu_split head).
+        // MNN/cpu/burn do not read this flag; before selecting mnn for LITE, confirm MNN Vulkan
+        // accepts BitwiseAnd/BitShift on INT32 (UNKNOWN — device test required) and that burn's
+        // frame_tensor has a verbatim I32 arm for [1,1,H,W/2]. See docs/isp/20261219-engine-profile-matrix.md
         use_fcs: false,
         use_ldci: false,
         use_ee: false,

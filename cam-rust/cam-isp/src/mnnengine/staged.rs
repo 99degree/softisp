@@ -702,6 +702,10 @@ impl MnnEngine {
                 (input_ptr, code, bits, "raw_zero_copy")
             }
         };
+        // TODO(engine-seams): RawInt passes the INT32 frame buffer verbatim (shape [1,1,H,W/2]
+        // when model_input_type==(0,32), staged.rs:125-126). If MNN accepts the gpu_split head's
+        // integer ops, RawInt is the mnn binding for LITE post-flip; no engine-side lane split
+        // needed. See docs/isp/20261219-engine-profile-matrix.md
         let input_shape = &meta.shape;
         debug!(
             "pipeline stage=write_input buf={}B -> mode={:?} shape=[1,{},{},{}]",

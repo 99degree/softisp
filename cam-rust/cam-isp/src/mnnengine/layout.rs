@@ -100,6 +100,10 @@ pub(super) enum InputMode {
     /// width the graph declared (INT16 or INT32).
     RawInt,
 }
+// TODO(engine-seams): MNN Vulkan int-op coverage for the gpu_split head (BitwiseAnd/BitShift on
+// INT32) is UNKNOWN from code; code assumes MNN Vulkan cannot run integer elementwise ops
+// (unpack.rs:7-10, mnnengine/mod.rs:220-222). Settle with a device run of LITE+use_gpu_split_head
+// through mnn before selecting mnn. See docs/isp/20261219-engine-profile-matrix.md
 impl MnnEngine {
     #[cfg(any(feature = "mnn", test))]
     pub(super) fn derive_output_layout(
