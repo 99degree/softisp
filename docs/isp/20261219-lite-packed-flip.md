@@ -160,3 +160,49 @@ expectation is value-identity with the host-split path.
 - `ce267396` feat(isp): LITE declares the shared packed32 gpu_split head
 - `dfc54a63` test(isp): retarget gpu_split head tests to LITE-default-on
 - `ab57e91e` refactor(anw): remove redundant use_gpu_split_head runtime patch
+
+## Runtime binding fixes (burn bindings, agent-lite-packed-flip)
+
+The profile flip only moved the declaration; the burn runtime bindings still
+assumed the old host-split head. Five fixes, all in `cam-burn/` and `anw/`
+(none in `cam-isp/`, `onnx-ir-burn-ir/`, or `generated/`):
+
+1. `cam-burn/src/pipeline/kind.rs::frame_input()` — LITE now returns `"raw_frame"`
+   (the gpu_split head's `input_source` default), same as FUSED; MED/HEAVY keep
+   `"raw_input_packed_block_frame"`. `runtime_graph.rs:958` and `spec.rs:48,98`
+   consume `kind.frame_input()` and need no change.
+
+2. `cam-burn/src/pipeline/mod.rs` + `exec.rs` — `BurnPipeline` records whether
+   its head is the gpu_split packed32 boundary (`frame_input_verbatim`, true
+   only for LITE) and exposes it as `pub fn frame_input_verbatim(&self) -> bool`.
+   `begin_gpu_input` stages the persistent GPU-input tensor as `[1,1,H,W/2]`
+   INT32 for LITE (one i32 word holds two adjacent u16 pixels, same byte count
+   as the RAW16 source) vs `[1,2,H,W/2]` for MED/HEAVY/FUSED; `frame_tensor`
+   reinterprets the raw packed u16 LE bytes as i32 row-major for LITE (no
+   de-interleave) and keeps the even/odd split otherwise. The GPU-input fast
+   path returns the same tensor, so host and GPU paths agree per head.
+   MED/HEAVY/FUSED are byte-identical.
+
+3. `anw/src/wgpu_input.rs` — new `VerbatimPipeline` (WGSL pass copying each RAW16
+   row straight into the input tensor as i32 row words) plus `check_verbatim_copy`
+   validation, mirroring `DeinterleavePipeline`/`check_deinterleave`. A
+   `GpuInputFill` enum selects Deinterleave vs Verbatim through one `fill`
+   entry point; tests cover the verbatim accept/reject matrix in the same style.
+
+4. `anw/src/pipeline_runner/worker.rs` — `gpu_input` is now `Option<GpuInputFill>`;
+   the variant is chosen at first use from the buffer size `begin_gpu_input`
+   stages (LITE equals width*height*2 bytes, the split heads width*height*4
+   bytes). No `cam-isp` `GpuEngine` trait change is needed, and anw keeps
+   linking only the engine trait object.
+
+5. Regeneration handoff — `cam-burn/src/generated/pipeline_meta.rs`
+   (`PIPELINE_LITE_INPUTS[0]`) and `pipeline_lite.rs` are stale for the new head
+   and are rewritten by the main agent's `cargo check -p cam-burn --features
+   onnx-import` (build.rs regenerates them from the live LITE chain). This
+   subagent does not touch `generated/`; the 10 `build_pipeline(Lite)` spec
+   validation tests pass only after that regeneration.
+
+Assumptions (untested on device): verbatim staging byte layout = raw u16 LE
+pairs reinterpreted as i32 row-major; `begin_gpu_input`'s `resource.size` is
+the exact tensor byte count so LITE is distinguishable by size; burn i32
+arithmetic-shift + mask correctness on device matches the host-split path.

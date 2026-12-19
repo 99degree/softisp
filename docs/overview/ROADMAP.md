@@ -2773,21 +2773,38 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   → golden checksum `0x29d5e7f9d85ff925` must NOT move; nothing here
   touches cam-tract's runtime path or vendor/.
 - **Design record:** `docs/isp/20261219-lite-packed-flip.md`.
-- **Burn-side review (gaps found, not fixed in this subagent's scope —
-  cannot run cargo build/test here; main agent to verify):**
-  - `cam-burn/src/pipeline/kind.rs::frame_input()` returns
-    `"raw_input_packed_block_frame"` for LITE, but the gpu_split head's
-    graph input is `"raw_frame"` → runtime-graph frame binding mismatches
-    (`runtime_graph.rs:958`).
-  - `cam-burn/src/generated/pipeline_meta.rs::PIPELINE_LITE_INPUTS[0]` =
-    `"raw_input_packed_block_frame"` (stale; `Inputs::from_blocks`
-    requires every listed name be declared by the chain, spec.rs:52).
-  - `cam-burn/src/pipeline/exec.rs::frame_tensor()` stages
-    `[1,2,H,W/2]` split planes; gpu_split wants `[1,1,H,W/2]` verbatim
-    (same byte count, reinterpreted).
-  - `burn_engine_processes_raw_frame` does NOT hard-code the old shape.
-  - Generated-model fallback (`pipeline_lite.rs`) is maintenance-only and
-    stale for the new head; needs onnx-import regeneration (out of scope).
+- **Burn-side binding fixes (agent-lite-packed-flip; UNVERIFIED, central
+  verification owns cargo build/test/fmt):**
+  - `cam-burn/src/pipeline/kind.rs::frame_input()` now returns `"raw_frame"` for
+    LITE (and FUSED); MED/HEAVY keep `"raw_input_packed_block_frame"`.
+  - `cam-burn/src/pipeline/mod.rs` + `exec.rs`: `BurnPipeline` records
+    `frame_input_verbatim` (true only for LITE) and exposes
+    `pub fn frame_input_verbatim(&self) -> bool`. `begin_gpu_input` stages
+    `[1,1,H,W/2]` INT32 for LITE vs `[1,2,H,W/2]` for the split heads;
+    `frame_tensor` reinterprets the raw packed u16 LE bytes as i32 row-major
+    for LITE (no de-interleave) and keeps the even/odd split otherwise.
+    MED/HEAVY/FUSED are byte-identical. New public API:
+    `BurnPipeline::frame_input_verbatim`.
+  - `anw/src/wgpu_input.rs`: new `VerbatimPipeline` (packed32 row copy) plus
+    `check_verbatim_copy` validation and tests; `GpuInputFill` enum selects
+    Deinterleave vs Verbatim through one `fill` entry point.
+  - `anw/src/pipeline_runner/worker.rs`: `gpu_input` is now
+    `Option<GpuInputFill>`; the variant is chosen at first use from the buffer
+    size `begin_gpu_input` stages (LITE equals width*height*2 bytes, the split
+    heads width*height*4 bytes). No `cam-isp` `GpuEngine` trait change; anw
+    keeps linking only the engine trait object.
+- **Pending regeneration (main agent):**
+  `cam-burn/src/generated/pipeline_meta.rs::PIPELINE_LITE_INPUTS[0]` still says
+  `"raw_input_packed_block_frame"` (stale; `Inputs::from_blocks` requires every
+  listed name be declared by the chain, spec.rs:52). `cargo check -p cam-burn
+  --features onnx-import` rewrites `pipeline_meta.rs` and `pipeline_lite.rs`
+  from the live LITE chain; this subagent does not touch `generated/`. The
+  10 `build_pipeline(Lite)` spec validation tests pass only after that
+  regeneration.
+- `burn_engine_processes_raw_frame` does NOT hard-code the old shape (feeds
+  raw bytes); no change needed.
+- Generated-model fallback (`pipeline_lite.rs`) is maintenance-only and stale
+  for the new head; needs onnx-import regeneration (out of scope).
 - **Open device assumption:** burn i32 arithmetic-shift + mask correctness
   on device (Adreno/Vulkan) is untested by the audit; the golden-canary
   expectation is value-identity with the host-split path.
