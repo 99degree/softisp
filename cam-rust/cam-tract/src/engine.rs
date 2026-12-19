@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cam_isp::contracts::{
     BlockOpsetMode, GraphComposer, IspBlock, IspController, IspEngine, IspError, IspFrame,
@@ -510,7 +511,7 @@ impl TractEngine {
     fn prepare_inputs(
         &self,
         p: &ProcessParams,
-        runtime: &Runtime,
+        runtime: &mut Runtime,
         lsc_strength: f32,
         exposure_gain: f32,
     ) -> IspResult<TVec<TValue>> {
@@ -529,8 +530,8 @@ impl TractEngine {
             .param_tensor_cache
             .lock()
             .map_err(|_| IspError::Config("tract param cache mutex poisoned".into()))?;
-        for input in &runtime.inputs {
-            let tensor = match &input.param {
+        for input in &mut runtime.inputs {
+            let tensor = match &mut input.param {
                 None => frame_tensor(runtime.layout, runtime.frame_datum, p)?,
                 Some(param) => {
                     let datum = param.datum;
@@ -578,13 +579,11 @@ impl TractEngine {
             .map_err(|e| IspError::Onnx(format!("tract run: {e:?}")))
     }
 
-    /// Feed one frame through the plan and return every output, plus the
-    /// index of the display tensor.
-    ///
-    /// The full window (overrides + input construction + `plan.run()`) is
-    /// timed as one block for backwards compatibility; callers that need the
-    /// prepare/inference split should use [`prepare_inputs`] + [`run_plan`]
-    /// directly.
+    /// Feed one frame through the plan in one call: prepare the inputs and
+    /// run the plan, returning every output plus the display index. Test
+    /// convenience — production `process()` calls [`prepare_inputs`] +
+    /// [`run_plan`] directly so it can time each phase.
+    #[cfg(test)]
     fn infer(&self, p: &ProcessParams) -> IspResult<(TVec<TValue>, usize)> {
         // Read the controller before taking the runtime lock: the LSC
         // strength (and the legacy gain maps derived from it) and the
