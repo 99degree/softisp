@@ -2,6 +2,24 @@
 
 > Last updated: 2026-12-19. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-19) — burn engine perf optimization plan
+
+- **New doc:** [`docs/performance/BURN_PERF_OPT_PLAN.md`](../performance/BURN_PERF_OPT_PLAN.md) — a
+  read-only audit + ranked backlog of the burn engine (burn_vulkan / burn-wgpu) performance gap
+  vs mnn_vulkan (167–178 ms vs 87–95 ms per 1920×1080 LITE frame, ~1.85×; 5.5–7 s cold first frame).
+  Covers: current state (cited from the ROADMAP burn_vulkan item and
+  `docs/isp/20261210-burn-vulkan-vs-mnn.md`), phase attribution (upload ~14, enqueue ~12, decode
+  stats ~77, frame ~20, rectifier predict ~52 at stride 1 / ~26 at stride 2), a 12-item ranked
+  backlog (GPU display pack / compositor handoff, background rectifier + cadence, stats cadence,
+  u8 quantize, JIT/PipelineCache, opt-level measurement at APK settings, host scratch pool, CPU
+  blit removal, sync fd ordering, zeroing audit, input zero-copy, wgpu-surface presenter),
+  burn-specific vs shared levers, exact verification commands, and risks (opt-0 test profile
+  inflating host columns, DCE regression / warp grid/LUT must not be made constant, fp16 range
+  guard, rectifier stride default stays 1, no fence-wait by Vulkan).
+- **Verification pending the main agent** — docs-only change, no Rust code touched; main agent
+  runs the plan's §5 gate (fmt/clippy/tests, cam-burn check, doc tests, `perf_critical_path`
+  probe with `PERF_FRAMES=40 --features mnn`, `bench_engine_backends`) before landing.
+
 ## Status (2026-12-19) — tract PackedRgb display corruption: root cause + fix
 
 - Root cause pinned and fixed. The primitive `PackedRgb` display pack shifted the
