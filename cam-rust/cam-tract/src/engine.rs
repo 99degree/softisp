@@ -244,6 +244,13 @@ pub struct TractEngine {
     /// [`display_channel_stats`]). The probe scans the first frames' display
     /// bytes once each, so the hot path pays for at most that many scans.
     speckle_probe: AtomicU32,
+    /// Last-value dedup cache for parameter tensors: input name → (last bytes,
+    /// last tensor). When a parameter's bytes are unchanged from the previous
+    /// frame, the cached tensor is cloned instead of rebuilding from bytes via
+    /// `tensor_from_bytes`. Mirrors the MNN `set_extra_inputs` dedup pattern
+    /// (`docs/isp/20261126-upload-dedup-critical-path.md`); always on because
+    /// tract's overrides are pure functions of controller state + params.
+    param_tensor_cache: Mutex<HashMap<String, (Vec<u8>, TValue)>>,
 }
 
 impl Default for TractEngine {
@@ -261,6 +268,7 @@ impl TractEngine {
             normalizes_at_input: true,
             stats_enabled: true,
             speckle_probe: AtomicU32::new(0),
+            param_tensor_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -517,6 +525,10 @@ impl TractEngine {
             .collect();
         let overrides = self.overrides(p, &available, exposure_gain);
         let mut values: TVec<TValue> = TVec::new();
+        let mut cache = self
+            .param_tensor_cache
+            .lock()
+            .map_err(|_| IspError::Config("tract param cache mutex poisoned".into()))?;
         for input in &runtime.inputs {
             let tensor = match &input.param {
                 None => frame_tensor(runtime.layout, runtime.frame_datum, p)?,
@@ -536,12 +548,23 @@ impl TractEngine {
                             .get(&input.name)
                             .map(|v| v.as_slice())
                             .unwrap_or(&param.bytes);
-                        tensor_from_bytes(datum, &dims, bytes)?
+                        // Last-value dedup: skip the per-chunk from_le_bytes +
+                        // collect + from_shape when the bytes are unchanged.
+                        if let Some((cached_bytes, cached_tensor)) = cache.get(&input.name) {
+                            if cached_bytes == bytes {
+                                values.push(cached_tensor.clone());
+                                continue;
+                            }
+                        }
+                        let tensor = tensor_from_bytes(datum, &dims, bytes)?;
+                        cache.insert(input.name.clone(), (bytes.to_vec(), tensor.clone().into()));
+                        tensor
                     }
                 }
             };
             values.push(tensor.into());
         }
+        drop(cache);
         Ok(values)
     }
 
@@ -1222,24 +1245,39 @@ fn frame_tensor(layout: FrameLayout, datum: DatumType, p: &ProcessParams) -> Isp
             samples * 2
         )));
     }
-    let raw: Vec<u16> = p
-        .buf
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .collect();
 
     let tensor = match (layout, datum) {
         (FrameLayout::Planar, DatumType::F32) => {
+            let raw: Vec<u16> = p
+                .buf
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
             let values: Vec<f32> = raw.iter().map(|&s| s as f32).collect();
             Tensor::from_shape(&[1, 1, height, width], &values)
         }
+        // INT16 frame input: single memcpy of the RAW16 bytes. u16 and i16
+        // share the same little-endian layout, so no per-sample cast loop is
+        // needed — the graph head widens INT16→FLOAT32 on the GPU.
         (FrameLayout::Planar, DatumType::I16) => {
-            let values: Vec<i16> = raw.iter().map(|&s| s as i16).collect();
+            let byte_count = samples * 2;
+            let mut values = vec![0i16; samples];
+            let value_bytes: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, byte_count)
+            };
+            value_bytes.copy_from_slice(&p.buf[..byte_count]);
             Tensor::from_shape(&[1, 1, height, width], &values)
         }
         (FrameLayout::Packed, DatumType::I32) => {
+            let raw: Vec<u16> = p
+                .buf
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
             let (even, odd) = split_lanes(&raw, width, height);
             let mut values = even;
             values.extend(odd);
