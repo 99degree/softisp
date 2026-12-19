@@ -28,6 +28,32 @@
   `/sdcard/download/softisp-burn-surface-off` was abandoned: the installed shim
   APK could not be relaunched from the shell. App lifecycle is user-owned
   (AGENTS.md §1.7); no force-stop/clear was attempted.
+- On-device confirmation of the bounded poll: the `surface pack: format …` line
+  now appears (it never did before), but the workers still wedge before
+  `surface pack: submitted` — inside the Vulkan swapchain (`get_current_texture`
+  or `queue.present`), where a poll timeout cannot reach. With the surface path
+  disabled by marker, the CPU present path runs the full pipeline: ~4.3 fps at
+  1600×1200 with two workers (`present` 46–50 ms per frame), `pending=0`, frames
+  continuously delivered.
+- Landed `b2f289ed fix(wgpu): retire the surface path when a presenter wedges,
+  bracket the acquire`: the presenter mutex is taken with a 1500 ms deadline and
+  a process-wide flag retires the surface path on timeout, so one wedged worker
+  cannot stop the other from handing off frames. On-device it logged
+  `surface presenter busy for >1500ms; retiring the surface path` and worker 1
+  continued; the reorder queue still held seq 0 from the wedged worker 0
+  (`pending=1 frames=0`), and the in-flight cap throttled capture as designed
+  (`capture throttled (in_flight=1, queued=1, cap=2)`).
+- Landed `102d29c6 chore(wgpu): marker-gated stage trace for the swapchain
+  present path` (enabled by `/sdcard/download/softisp-surface-trace`): one-shot
+  `surface trace:` lines around create_surface, capabilities, configure, poll,
+  process-create, resize, dims upload, acquire, submit and present name the
+  exact blocking call in the next test.
+- Debug lifecycle: `am start` was refused after a stopped run because the stop
+  intent blocked joining a wedged worker before `Activity.finish()` ran.
+  Landed `0ced69f1 fix(shim): finish the activity first and bound the
+  stop-intent cancellation` — finish() first, then cancel on a helper thread
+  with a 5 s bound, then exit. Verified: fmt, host clippy and
+  `cargo check -p softisp-shim --target aarch64-linux-android`.
 
 ## Status (2026-12-19) — burn engine perf optimization plan
 
