@@ -52,7 +52,9 @@ pub use crate::context::{
     set_queue_timing, take_dispatch_labels, try_wgpu_context, wgpu_context, wgpu_context_async,
     wgpu_context_created, with_wgpu_queue,
 };
-pub use crate::coverage::{UncoveredOp, ensure_wgpu_coverage, mid_graph_readbacks, uncovered_ops};
+pub use crate::coverage::{
+    UncoveredOp, ensure_wgpu_coverage, mid_graph_readbacks, non_glue_op_count, uncovered_ops,
+};
 pub use crate::jspi::{hybrid_fallback_available, jspi_in_browser};
 pub use crate::kernels::ingest::{
     Normalization, tensor_from_nv12, tensor_from_rgb565, tensor_from_rgba8, tensor_to_texture,
@@ -129,6 +131,7 @@ impl Runtime for WgpuRuntime {
         model = model.into_optimized()?;
         if hybrid_fallback_available() {
             let bad = uncovered_ops(&model)?;
+            let total = non_glue_op_count(&model)?;
             if !bad.is_empty() {
                 let list = bad
                     .iter()
@@ -138,6 +141,19 @@ impl Runtime for WgpuRuntime {
                 log::warn!(
                     "tract-wgpu hybrid fallback: running on CPU for {list}. \
                      Covered ops stay on GPU."
+                );
+            } else {
+                log::info!("tract-wgpu: full GPU coverage — 0 ops on CPU ({total} ops checked)");
+            }
+            let readbacks = mid_graph_readbacks(&model)?;
+            if !readbacks.is_empty() {
+                let list = readbacks
+                    .iter()
+                    .map(|u| format!("{} (node {:?})", u.op, u.node))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                log::warn!(
+                    "tract-wgpu mid-graph readbacks: {list} — CPU work the GPU path still pays."
                 );
             }
         } else {

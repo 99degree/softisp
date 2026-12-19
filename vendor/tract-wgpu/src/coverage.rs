@@ -41,6 +41,21 @@ pub fn uncovered_ops(model: &TypedModel) -> TractResult<Vec<UncoveredOp>> {
     Ok(out)
 }
 
+/// Total non-glue ops in eval order (Source/Const/DeviceSync skipped): the ops the
+/// coverage check examines. Used to report how many ops were checked when coverage is
+/// full.
+pub fn non_glue_op_count(model: &TypedModel) -> TractResult<usize> {
+    let mut n = 0;
+    for id in model.eval_order()? {
+        let node = &model.nodes()[id];
+        if is_glue(node) {
+            continue;
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// Nodes that read a tensor brought back from the device, in eval order: each needs a
 /// readback before the model is done. Nodes on the CPU fed from the host alone, such as a
 /// prologue over the model's inputs, are not among them.

@@ -8,7 +8,7 @@ use tract_gpu::tensor::{DeviceTensor, DeviceTensorExt, IntoDevice};
 use crate::kernels::copy::wgpu_copy_nd_dispatch;
 use crate::kernels::element_wise::wgpu_element_wise_dispatch;
 use crate::test_utils::{close, f16_vs_f32, fill, gpu_vs_cpu, transformed};
-use crate::{WgpuTransform, with_wgpu_queue};
+use crate::{WgpuTransform, mid_graph_readbacks, non_glue_op_count, with_wgpu_queue};
 
 #[test]
 fn upload_download_roundtrip() -> TractResult<()> {
@@ -88,6 +88,35 @@ fn coverage_rejects_pow_const_by_name() -> TractResult<()> {
     let msg = format!("{err:?}");
     ensure!(msg.contains("PowConst"), "error should name PowConst, got {msg}");
     ensure!(msg.contains("x_pow"), "error should name the node, got {msg}");
+    Ok(())
+}
+
+/// `non_glue_op_count` skips Source/Const/DeviceSync glue and counts the ops the
+/// coverage check actually examines.
+#[test]
+fn non_glue_op_count_skips_glue() -> TractResult<()> {
+    let mut model = TypedModel::default();
+    let x = model.add_source("x", f32::fact([2, 4]))?;
+    let two = model.add_const("two", tensor2(&[[2.0f32]]))?;
+    let y = model.wire_node("mul", mul(), &[x, two])?[0];
+    model.select_output_outlets(&[y])?;
+    WgpuTransform.transform(&mut model)?;
+    model = model.into_optimized()?;
+    ensure!(non_glue_op_count(&model)? == 1, "only the mul is non-glue");
+    Ok(())
+}
+
+/// A fully-covered model has no mid-graph readbacks.
+#[test]
+fn mid_graph_readbacks_empty_for_covered_model() -> TractResult<()> {
+    let mut model = TypedModel::default();
+    let x = model.add_source("x", f32::fact([2, 4]))?;
+    let two = model.add_const("two", tensor2(&[[2.0f32]]))?;
+    let y = model.wire_node("mul", mul(), &[x, two])?[0];
+    model.select_output_outlets(&[y])?;
+    WgpuTransform.transform(&mut model)?;
+    model = model.into_optimized()?;
+    ensure!(mid_graph_readbacks(&model)?.is_empty(), "no ToHost readbacks expected");
     Ok(())
 }
 

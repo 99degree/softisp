@@ -63,6 +63,17 @@ std::thread_local! {
     static TIMING_WAIT_NS: RefCell<u64> = const { RefCell::new(0) };
     /// Dispatches recorded since the last flush.
     static TIMING_DISPATCHES: RefCell<u64> = const { RefCell::new(0) };
+    /// Host→device upload bytes since the last flush. Only accumulated while
+    /// `QUEUE_TIMING` is on.
+    static TIMING_UPLOAD_BYTES: RefCell<u64> = const { RefCell::new(0) };
+    /// Host→device uploads since the last flush.
+    static TIMING_UPLOAD_COUNT: RefCell<u64> = const { RefCell::new(0) };
+    /// Device→host readback bytes since the last flush.
+    static TIMING_READBACK_BYTES: RefCell<u64> = const { RefCell::new(0) };
+    /// Device→host readbacks since the last flush.
+    static TIMING_READBACK_COUNT: RefCell<u64> = const { RefCell::new(0) };
+    /// CPU↔GPU sync points (blocking `poll_wait`) since the last flush.
+    static TIMING_SYNC_POINTS: RefCell<u64> = const { RefCell::new(0) };
 }
 
 /// Log one frame's breakdown and reset the accumulators. Called from `flush`
@@ -71,14 +82,26 @@ fn timing_log_frame() {
     let submit_ms = TIMING_SUBMIT_NS.with(|c| *c.borrow() as f64 / 1_000_000.0);
     let wait_ms = TIMING_WAIT_NS.with(|c| *c.borrow() as f64 / 1_000_000.0);
     let dispatches = TIMING_DISPATCHES.with(|c| *c.borrow());
+    let upload_bytes = TIMING_UPLOAD_BYTES.with(|c| *c.borrow());
+    let upload_count = TIMING_UPLOAD_COUNT.with(|c| *c.borrow());
+    let readback_bytes = TIMING_READBACK_BYTES.with(|c| *c.borrow());
+    let readback_count = TIMING_READBACK_COUNT.with(|c| *c.borrow());
+    let sync_points = TIMING_SYNC_POINTS.with(|c| *c.borrow());
     log::info!(
         "tract-wgpu timing: submit_ms={submit_ms:.3} wait_ms={wait_ms:.3} \
-         dispatches={dispatches} total_ms={:.3}",
+         dispatches={dispatches} total_ms={:.3} upload_bytes={upload_bytes} \
+         upload_count={upload_count} readback_bytes={readback_bytes} \
+         readback_count={readback_count} sync_points={sync_points}",
         submit_ms + wait_ms
     );
     TIMING_SUBMIT_NS.with(|c| *c.borrow_mut() = 0);
     TIMING_WAIT_NS.with(|c| *c.borrow_mut() = 0);
     TIMING_DISPATCHES.with(|c| *c.borrow_mut() = 0);
+    TIMING_UPLOAD_BYTES.with(|c| *c.borrow_mut() = 0);
+    TIMING_UPLOAD_COUNT.with(|c| *c.borrow_mut() = 0);
+    TIMING_READBACK_BYTES.with(|c| *c.borrow_mut() = 0);
+    TIMING_READBACK_COUNT.with(|c| *c.borrow_mut() = 0);
+    TIMING_SYNC_POINTS.with(|c| *c.borrow_mut() = 0);
 }
 
 /// Labels recorded since the previous take.
@@ -975,6 +998,9 @@ impl WgpuContext {
     fn poll_wait(&self) -> TractResult<()> {
         // PollType::Wait is a no-op on web — the browser pumps GPU work.
         // Never rely on it to complete mapAsync there.
+        if QUEUE_TIMING.load(Ordering::Relaxed) {
+            TIMING_SYNC_POINTS.with(|c| *c.borrow_mut() += 1);
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = self.inner.device.poll(wgpu::PollType::Poll);
@@ -1453,6 +1479,10 @@ impl WgpuQueue {
     pub fn count_upload(&self, bytes: u64) -> TractResult<()> {
         self.frame_bytes.set(self.frame_bytes.get() + bytes);
         self.upload_pending.set(true);
+        if QUEUE_TIMING.load(Ordering::Relaxed) {
+            TIMING_UPLOAD_BYTES.with(|c| *c.borrow_mut() += bytes);
+            TIMING_UPLOAD_COUNT.with(|c| *c.borrow_mut() += 1);
+        }
         if self.submit_past_budget() {
             self.context.poll_wait()?;
         }
@@ -1801,6 +1831,10 @@ impl WgpuQueue {
             if len == 0 {
                 return Ok(vec![]);
             }
+            if QUEUE_TIMING.load(Ordering::Relaxed) {
+                TIMING_READBACK_BYTES.with(|c| *c.borrow_mut() += len);
+                TIMING_READBACK_COUNT.with(|c| *c.borrow_mut() += 1);
+            }
             let copy_len = len.next_multiple_of(4);
             self.copy_to_staging(buffer, offset, copy_len)?;
             let staging = self.staging.borrow();
@@ -1834,6 +1868,10 @@ impl WgpuQueue {
             self.flush()?;
             if len == 0 {
                 return Ok(vec![]);
+            }
+            if QUEUE_TIMING.load(Ordering::Relaxed) {
+                TIMING_READBACK_BYTES.with(|c| *c.borrow_mut() += len);
+                TIMING_READBACK_COUNT.with(|c| *c.borrow_mut() += 1);
             }
             let copy_len = len.next_multiple_of(4);
             self.copy_to_staging(buffer, offset, copy_len)?;

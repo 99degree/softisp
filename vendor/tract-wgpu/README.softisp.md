@@ -103,6 +103,19 @@ Applied:
     bypassing `tensor_to_device`'s host copy. Feeding that `DeviceTensor` as a
     tract-core model input is the cam-tract side of the boundary.
 
+- `feat(tract-wgpu): cpu-op and per-frame host-work logging` — build-time positive
+  coverage confirmation (`tract-wgpu: full GPU coverage — 0 ops on CPU (N ops checked)`
+  via `non_glue_op_count`) and a mid-graph readback warn (`tract-wgpu mid-graph
+  readbacks: ... — CPU work the GPU path still pays`) in `WgpuRuntime::prepare`.
+  Per-frame, gated on the `QUEUE_TIMING` knob (zero overhead when off), `flush` logs
+  `tract-wgpu timing: submit_ms=.. wait_ms=.. dispatches=.. total_ms=.. upload_bytes=..
+  upload_count=.. readback_bytes=.. readback_count=.. sync_points=..`, with upload
+  bytes/count from `tensor_to_device`/`create_storage_buffer`/`write_buffer`,
+  readback bytes/count from `to_host`/`download`/`download_async`, and sync points
+  from blocking `poll_wait` (`context.rs`, `lib.rs`, `coverage.rs`).
+  Sync-point counting here covers `poll_wait` boundaries; per-op `DeviceSync`
+  ToHost/ToDevice execution counting needs a tract-core hook outside this vendor.
+
 ### Central-verification fixes (2026-12-19, main agent)
 
 The patches above arrived UNVERIFIED (subagent may not compile). The main
