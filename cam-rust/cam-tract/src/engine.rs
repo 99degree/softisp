@@ -1105,10 +1105,15 @@ impl IspEngine for TractEngine {
         // output flush plus small stats readbacks, plus separate display
         // queue-flush readbacks whose blocking wait is a sync point NOT
         // attributed in wait_ms. The user's directive: mid-inference readback
-        // should not be necessary — optimize by deferring the readback,
-        // consuming stats on-device, or handing the output off via GPU/AHB
-        // instead of a host readback. Optimization is intentionally NOT
-        // implemented here; see docs/performance/20261219-tract-internal-perf-prep.md
+        // should not be necessary — optimize, BUT the two readbacks carry
+        // opposite timing requirements (user note, 2026-12-19): the frame
+        // output (display) readback is important and time-critical — never
+        // defer it; keep it on the fast path, e.g. hand it off via GPU/AHB
+        // instead of a host readback. The stats readback is NOT time-critical
+        // — deferring/pipelining it is safe (the 3A loop tolerates latency),
+        // which removes its per-frame blocking sync point. Optimization is
+        // intentionally NOT implemented here; see
+        // docs/performance/20261219-tract-internal-perf-prep.md
         // (gating metric: readback_bytes/readback_count/sync_points) and the
         // blocking readback hook at vendor/tract-wgpu/src/context.rs download().
         // Feed the 3A controller from this frame's stats outputs, after the
