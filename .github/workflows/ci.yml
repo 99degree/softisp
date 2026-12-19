@@ -67,6 +67,11 @@ jobs:
             fi
             echo ""
           done
+          # cam-tract's clippy warnings live in #[cfg(test)] code, which a
+          # --lib-only invocation does not compile; gate the test target too.
+          echo "=== clippy lib+tests: cam-tract ==="
+          cargo clippy -p cam-tract --jobs $CARGO_BUILD_JOBS --lib --tests -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
+          echo ""
           if [ "$ERRORS" -ne 0 ]; then
             echo "❌ $ERRORS crate(s) failed clippy"
             exit 1
@@ -294,7 +299,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android cam-rectifier; do
+          for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android cam-rectifier cam-tract; do
             echo "=== test: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --lib --no-fail-fast 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
@@ -515,7 +520,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android cam-rectifier; do
+          for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android cam-rectifier cam-tract; do
             echo "=== test: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --lib --no-fail-fast 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
