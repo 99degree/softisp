@@ -2,6 +2,26 @@
 
 > Last updated: 2026-12-19. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-19) — CCM/AWB warning storm fixed at the root
+
+- Landed `c6d2643d fix(isp): separate CCT mean state, drop no-op feasibility
+  scale, calm CCM logs`, implementing fixes 1-4 from
+  [`docs/isp/20261219-ccm-warn-storm.md`](../isp/20261219-ccm-warn-storm.md):
+  `set_onnx_awb_gains` / `update_from_hardware` now smooth `awb_gains`, leaving
+  `avg_*` as pure channel means (the 2000 K CCT pin is gone); the CCT reset is
+  sticky across the same call's re-estimation; the no-op AWB-feasibility row
+  scale is deleted and the routine spread trim reports the advisory
+  `CCM_SPREAD_LIMITED` instead of `CCM_DIAGONAL_EXTREME`; `CcmGuard` logs WARN
+  only for a genuine identity fallback (throttled 1/s) and debug for routine
+  trims, only when the matrix changed. `CCM_AWB_UNFEASIBLE` was removed.
+- Verified: fmt clean, clippy `-D warnings` on cam-isp (`--features
+  rectifier`), `cam-isp` 976 passed / 0 failed / 6 ignored, `cargo check -p
+  cam-burn --features wgpu,burn-runtime-graph`, `cargo check -p softisp-anw
+  --all-targets`.
+- Left out deliberately: refitting the quadratic CCM (spread > the 0.55 limit
+  at every CCT) or raising `MAX_OFF_DIAGONAL`; a consumer for the advisory
+  `CCM_SPREAD_LIMITED` bit.
+
 ## Status (2026-12-19) — camera in-flight cap; post-inference stall pinned to wgpu surface wait
 
 - Landed `ef9a45f2 perf(camera): cap in-flight frames and hand off AHB before stats`.
