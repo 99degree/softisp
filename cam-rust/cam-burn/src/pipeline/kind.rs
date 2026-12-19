@@ -52,6 +52,13 @@ impl PipelineKind {
         }
     }
 
+    /// True when the frame input is the packed INT32 `[1,1,H,W/2]` verbatim
+    /// boundary (LITE's gpu_split head: one i32 word holds two adjacent u16
+    /// pixels) rather than the host-split `[1,2,H,W/2]` even/odd planes.
+    pub(crate) fn frame_input_verbatim(self) -> bool {
+        self == Self::Lite
+    }
+
     #[cfg(any(test, feature = "burn-runtime-graph"))]
     pub(crate) fn outputs(self) -> &'static [&'static str] {
         match self {

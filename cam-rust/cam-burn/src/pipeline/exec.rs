@@ -69,6 +69,7 @@ impl BurnPipeline {
                         inputs,
                         model: PipelineModel::Runtime(program),
                         rotate_mode,
+                        frame_input_verbatim: kind.frame_input_verbatim(),
                         quantize_on_gpu,
                         stats_rx: Mutex::new(stats_rx),
                         stats_tx,
@@ -136,6 +137,7 @@ impl BurnPipeline {
             inputs,
             model,
             rotate_mode,
+            frame_input_verbatim: kind.frame_input_verbatim(),
             quantize_on_gpu,
             stats_rx: Mutex::new(stats_rx),
             stats_tx,
@@ -537,10 +539,13 @@ impl BurnPipeline {
 
     /// Stage the next input on the GPU and return the wgpu buffer to fill.
     ///
-    /// The returned buffer belongs to a persistent `[1, 2, H, W/2]` i32 tensor
-    /// that the next [`Self::run`] uses as its frame input instead of reading
-    /// `ProcessParams::input_buffer`. The caller writes the de-interleaved
-    /// Bayer planes into it with a compute pass before calling `run`.
+    /// The returned buffer belongs to a persistent i32 tensor that the next
+    /// [`Self::run`] uses as its frame input instead of reading
+    /// `ProcessParams::input_buffer`. LITE's gpu_split head stages the packed
+    /// INT32 `[1, 1, H, W/2]` verbatim (one i32 word holds two adjacent u16
+    /// pixels, same byte count as the RAW16 source); MED/HEAVY/FUSED keep the
+    /// host-split `[1, 2, H, W/2]` even/odd planes. The caller fills it with a
+    /// compute pass before calling `run`.
     #[cfg(feature = "wgpu")]
     pub(crate) fn begin_gpu_input(
         &self,
@@ -560,10 +565,17 @@ impl BurnPipeline {
             .as_ref()
             .is_some_and(|input| input.width == width && input.height == height);
         if !matches {
-            let tensor = Tensor::<4, Int>::zeros(
-                [1, 2, height as usize, (width / 2) as usize],
-                &self.device,
-            );
+            let shape = if self.frame_input_verbatim() {
+                // LITE's gpu_split head: `[1, 1, H, W/2]` INT32 verbatim. One
+                // i32 word holds two adjacent u16 pixels; same byte count as
+                // the RAW16 source, no split.
+                [1, 1, height as usize, (width / 2) as usize]
+            } else {
+                // MED/HEAVY/FUSED: `[1, 2, H, W/2]` INT32, plane 0 = even
+                // columns, plane 1 = odd columns.
+                [1, 2, height as usize, (width / 2) as usize]
+            };
+            let tensor = Tensor::<4, Int>::zeros(shape, &self.device);
             // Materialise the allocation now: a fill left queued behind the
             // caller's pass would run after it and overwrite the frame.
             let _ = tensor.clone().into_data();
@@ -590,6 +602,14 @@ impl BurnPipeline {
     #[cfg(feature = "wgpu")]
     pub(crate) fn cancel_gpu_input(&self) {
         self.gpu_input_pending.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether this pipeline's frame input is the packed INT32 `[1,1,H,W/2]`
+    /// verbatim boundary (LITE's gpu_split head) rather than the host-split
+    /// `[1,2,H,W/2]` even/odd planes. The anw worker uses it to pick the
+    /// GPU-input fill (verbatim row copy vs. de-interleave).
+    pub fn frame_input_verbatim(&self) -> bool {
+        self.frame_input_verbatim
     }
 
     pub(super) fn context(
@@ -761,31 +781,57 @@ impl BurnPipeline {
 
         let half_width = width / 2;
         let plane = height * half_width;
-        let mut planes = MmapVec::<i32>::zeroed(plane * 2).map_err(|error| {
-            IspError::Memory(format!("Burn frame staging mmap failed: {error}"))
-        })?;
-        {
-            let (even, odd) = planes.as_mut_slice().split_at_mut(plane);
-            for y in 0..height {
-                let row = &bytes[y * row_bytes..y * row_bytes + width * 2];
-                for (x, pixel) in row.as_chunks::<2>().0.iter().enumerate() {
-                    let value = i32::from(u16::from_le_bytes(*pixel));
-                    let index = y * half_width + x / 2;
-                    if x % 2 == 0 {
-                        even[index] = value;
-                    } else {
-                        odd[index] = value;
+        // LITE's gpu_split head stages the packed INT32 `[1, 1, H, W/2]`
+        // verbatim: each i32 word already holds two adjacent u16 pixels
+        // little-endian, so the raw bytes are reinterpreted as i32 row-major
+        // — same byte count as the RAW16 source, no even/odd split, no
+        // widening pass. MED/HEAVY/FUSED keep the host-split `[1, 2, H, W/2]`
+        // even/odd planes. The shape must agree with the persistent GPU-input
+        // tensor staged by `begin_gpu_input` (same `frame_input_verbatim`
+        // branch).
+        let (planes, shape) = if self.frame_input_verbatim() {
+            let mut planes = MmapVec::<i32>::zeroed(plane).map_err(|error| {
+                IspError::Memory(format!("Burn frame staging mmap failed: {error}"))
+            })?;
+            {
+                let dst = planes.as_mut_slice();
+                for y in 0..height {
+                    let row = &bytes[y * row_bytes..y * row_bytes + width * 2];
+                    let index = y * half_width;
+                    for (x, word) in row.as_chunks::<4>().0.iter().enumerate() {
+                        dst[index + x] = i32::from_le_bytes(*word);
                     }
                 }
             }
-        }
+            (planes, [1, 1, height, half_width])
+        } else {
+            let mut planes = MmapVec::<i32>::zeroed(plane * 2).map_err(|error| {
+                IspError::Memory(format!("Burn frame staging mmap failed: {error}"))
+            })?;
+            {
+                let (even, odd) = planes.as_mut_slice().split_at_mut(plane);
+                for y in 0..height {
+                    let row = &bytes[y * row_bytes..y * row_bytes + width * 2];
+                    for (x, pixel) in row.as_chunks::<2>().0.iter().enumerate() {
+                        let value = i32::from(u16::from_le_bytes(*pixel));
+                        let index = y * half_width + x / 2;
+                        if x % 2 == 0 {
+                            even[index] = value;
+                        } else {
+                            odd[index] = value;
+                        }
+                    }
+                }
+            }
+            (planes, [1, 2, height, half_width])
+        };
         let shared = burn::tensor::Bytes::from_shared(
             planes.into_bytes(),
             burn::tensor::AllocationProperty::Other,
         );
         let data = TensorData::try_from_bytes(
             shared,
-            [1, 2, height, half_width],
+            shape,
             burn::tensor::DType::I32,
         )
         .map_err(|error| {
