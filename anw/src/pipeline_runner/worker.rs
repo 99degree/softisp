@@ -2,6 +2,7 @@
 //! `pipeline_runner.rs`.
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Loop-carried state of one pipeline worker.
 struct WorkerState<'a> {
@@ -281,6 +282,18 @@ fn capture_one(
     CaptureOutcome::Frame(with_synth_input(frame, config))
 }
 
+/// RAII permit for one in-flight frame. Decremented on drop so every exit path
+/// (including early `continue`/`break` after a frame was captured) releases it.
+struct InFlightPermit<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for InFlightPermit<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: WorkerShared) {
     let WorkerShared {
         camera,
@@ -288,9 +301,13 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         seq,
         show_raw,
         ahb_present,
+        in_flight,
+        queued,
         config,
         tx,
     } = shared;
+    let in_flight_cap = 2usize;
+    let mut throttled_skips: u64 = 0;
     #[cfg(feature = "mnn")]
     let mnn = engine.as_any().downcast_ref::<MnnEngine>();
     // The MNN engine is a trait object from libcam_mnn.so when the feature is
@@ -394,6 +411,23 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             thread::sleep(Duration::from_millis(100));
             continue;
         }
+        // Backpressure: do not pull a new camera frame while the pipeline
+        // already has its cap in flight or the presenter queue is non-empty.
+        // This keeps the AImageReader from exhausting its MAX_IMAGES buffers,
+        // which wedges the RAW stream.
+        let queued_len = queued.load(Ordering::Acquire);
+        if in_flight.load(Ordering::Acquire) >= in_flight_cap || queued_len > 0 {
+            throttled_skips += 1;
+            if throttled_skips == 1 || throttled_skips.is_multiple_of(100) {
+                log::warn!(
+                    "worker {worker}: capture throttled (in_flight={}, queued={}, cap={in_flight_cap}, skips={throttled_skips})",
+                    in_flight.load(Ordering::Relaxed),
+                    queued_len
+                );
+            }
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
         // The AHB output only pays off when the presenter hands the buffer to
         // the compositor (Path B). A CPU blit reads the AHB through its CPU
         // mapping, which does not observe the GPU's writes, so a frame staged
@@ -493,6 +527,13 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             CaptureOutcome::Frame(frame) => frame,
             CaptureOutcome::Retry => continue,
             CaptureOutcome::Stop => break,
+        };
+        // Count this frame as in-flight only after a successful capture. The
+        // permit drops on every subsequent path (including continue/break) so the
+        // counter never leaks.
+        in_flight.fetch_add(1, Ordering::AcqRel);
+        let _inflight = InFlightPermit {
+            counter: &in_flight,
         };
         // The three worker phases must be exclusive or the log's "frame took"
         // sums the same milliseconds two or three times: capture used to
@@ -598,7 +639,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 height: frame.height,
                 kind: FrameKind::Bgra,
             };
-            if tx.send(done).is_err() || stop.load(Ordering::Acquire) {
+            queued.fetch_add(1, Ordering::AcqRel);
+            if tx.send(done).is_err() {
+                queued.fetch_sub(1, Ordering::AcqRel);
+                break;
+            }
+            if stop.load(Ordering::Acquire) {
                 break;
             }
             continue;
@@ -956,8 +1002,10 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             height: out.height,
                             kind,
                         };
+                        queued.fetch_add(1, Ordering::AcqRel);
                         let ok = tx.send(done).is_ok();
                         if !ok {
+                            queued.fetch_sub(1, Ordering::AcqRel);
                             if let Some(slot) = state.ahb_slot.as_ref() {
                                 slot.mark_free();
                             }
@@ -988,7 +1036,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             height: frame.height,
                             kind: FrameKind::Bgra,
                         };
+                        queued.fetch_add(1, Ordering::AcqRel);
                         let ok = tx.send(done).is_ok();
+                        if !ok {
+                            queued.fetch_sub(1, Ordering::AcqRel);
+                        }
                         if !ok || stop.load(Ordering::Acquire) {
                             break;
                         }
@@ -1055,11 +1107,13 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         height: out.height,
                         kind,
                     };
+                    queued.fetch_add(1, Ordering::AcqRel);
                     let ok = tx.send(done).is_ok();
                     if let Some(mnn) = mnn {
                         let _ = mnn.finish(pending);
                     }
                     if !ok {
+                        queued.fetch_sub(1, Ordering::AcqRel);
                         if let Some(slot) = state.ahb_slot.as_ref() {
                             slot.mark_free();
                         }
@@ -1194,7 +1248,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             }
         };
         // Inference is done: release the camera AHB before the frame is handed
-        // to the presenter.
+        // to the presenter. Keep post-inference work minimal here so the AHB is
+        // returned to the camera/reader as early as possible (backpressure).
         drop(input_lock);
 
         // CPU writes are only visible to the compositor after unlock; Path B
@@ -1242,7 +1297,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             height,
             kind,
         };
-        if tx.send(done).is_err() || stop.load(Ordering::Acquire) {
+        queued.fetch_add(1, Ordering::AcqRel);
+        if tx.send(done).is_err() {
+            queued.fetch_sub(1, Ordering::AcqRel);
+            break;
+        }
+        if stop.load(Ordering::Acquire) {
             break;
         }
     }

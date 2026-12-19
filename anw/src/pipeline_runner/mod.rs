@@ -18,7 +18,7 @@ mod worker;
 use ahb::*;
 use ahb_format::*;
 use reorder::*;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -105,6 +105,9 @@ pub(crate) struct PipelineRunner {
     handle: PipelineHandle,
     show_raw: Arc<AtomicBool>,
     ahb_present: Arc<AtomicBool>,
+    /// Frames sent by workers but not yet consumed by poll(). Used as
+    /// backpressure so workers stop acquiring when the presenter is behind.
+    queued: Arc<AtomicUsize>,
     rx: Receiver<Done>,
     workers: Vec<JoinHandle<()>>,
     pending: ReorderQueue,
@@ -122,6 +125,11 @@ struct WorkerShared {
     /// the pixels and it is not coherent with the GPU's writes, so workers
     /// must return host copies instead.
     ahb_present: Arc<AtomicBool>,
+    /// Frames captured but not yet handed to the presenter. Bounded to keep the
+    /// camera's AImageReader queue from filling up when the pipeline stalls.
+    in_flight: Arc<AtomicUsize>,
+    /// Frames sent to the presenter but not yet polled. Used as backpressure.
+    queued: Arc<AtomicUsize>,
     config: PipelineConfig,
     tx: Sender<Done>,
 }
@@ -134,6 +142,8 @@ impl WorkerShared {
             seq: Arc::clone(&self.seq),
             show_raw: Arc::clone(&self.show_raw),
             ahb_present: Arc::clone(&self.ahb_present),
+            in_flight: Arc::clone(&self.in_flight),
+            queued: Arc::clone(&self.queued),
             config: self.config,
             tx: self.tx.clone(),
         }
@@ -185,6 +195,8 @@ impl PipelineRunner {
             seq,
             show_raw: Arc::clone(&show_raw),
             ahb_present: Arc::clone(&ahb_present),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            queued: Arc::new(AtomicUsize::new(0)),
             config,
             tx,
         };
@@ -206,6 +218,7 @@ impl PipelineRunner {
             handle,
             show_raw,
             ahb_present,
+            queued: Arc::clone(&shared.queued),
             rx,
             workers,
             pending: ReorderQueue::new(),
@@ -257,8 +270,12 @@ impl PipelineRunner {
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
-        while self.rx.try_recv().is_ok() {}
+        while self.rx.try_recv().is_ok() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        // Pending frames were already dequeued from `queued` accounting.
         self.pending.clear();
+        self.queued.store(0, Ordering::Release);
         *self.camera.lock().unwrap() = None;
     }
 
@@ -278,6 +295,9 @@ impl PipelineRunner {
             self.pending.push(done);
         }
         let done = self.pending.pop();
+        if done.is_some() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
         if let Some(frame) = done.as_ref() {
             if worker::frame_dump_requested() {
                 worker::dump_presented_frame(frame);
