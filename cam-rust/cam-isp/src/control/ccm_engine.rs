@@ -54,8 +54,11 @@ const CCM_QUADRATIC: [f32; 27] = [
 
 /// Clamp feedback flags.
 pub const CCM_R_OUT_NEGATIVE: i32 = 0x01;
-pub const CCM_AWB_UNFEASIBLE: i32 = 0x02;
 pub const CCM_DIAGONAL_EXTREME: i32 = 0x04;
+/// Advisory: the cross-channel spread was trimmed. The quadratic fit exceeds
+/// [`MAX_OFF_DIAGONAL`] at every CCT, so this fires routinely and must not
+/// drive the AWB clamp reaction.
+pub const CCM_SPREAD_LIMITED: i32 = 0x08;
 
 // ── Factory helpers ──
 
@@ -210,12 +213,13 @@ fn clamp_shape(m: &mut [f32; 9]) -> (bool, bool) {
 }
 
 /// Normalize row `r` to sum to one, falling back to the identity row when the
-/// sum is unusable. Returns `true` when the row changed.
+/// sum is unusable. Returns `true` when the row changed, and sets
+/// `hard_fallback` when the row had to be replaced outright.
 ///
 /// Unlike the first-pass normalization this never skips a row: a diagonal-only
 /// `[0, 0.5, 0]` left behind by the clamps is exactly the case that must be
 /// repaired to `[0, 1, 0]`.
-fn normalize_row(m: &mut [f32; 9], r: usize) -> bool {
+fn normalize_row(m: &mut [f32; 9], r: usize, hard_fallback: &mut bool) -> bool {
     let base = r * 3;
     let row_sum: f32 = m[base..base + 3].iter().sum();
     if row_sum.is_finite() && (row_sum - 1.0).abs() <= 0.0001 {
@@ -231,7 +235,28 @@ fn normalize_row(m: &mut [f32; 9], r: usize) -> bool {
         m[base + 1] = 0.0;
         m[base + 2] = 0.0;
         m[base + r] = 1.0;
+        *hard_fallback = true;
     }
+    true
+}
+
+/// One-line-per-second throttle for the hard-fallback warning.
+///
+/// A fallback repeats every frame while a matrix stays broken, and the
+/// sanitizer has no frame timestamp, so the clock is process-relative.
+fn fallback_warn_due() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 1_000 {
+        return false;
+    }
+    LAST_MS.store(now, Ordering::Relaxed);
     true
 }
 
@@ -242,8 +267,6 @@ fn normalize_row(m: &mut [f32; 9], r: usize) -> bool {
 /// 2. R-B < 0 and B-R < 0 (no purple cross-contamination).
 /// 3. All off-diagonals ∈ `[-1.0, 0]` (no positive cross-talk).
 /// 4. Main diagonal ∈ `[0.5, 3.0]` (reasonable gain range).
-/// 5. AWB feasibility: for sensor gray `[0.46, 1.0, 0.60]`,
-///    required R_gain, B_gain ∈ `[0.5, 3.0]` (no AWB clamp saturation).
 ///
 /// @param matrix 3×3 row-major CCM (modified in place)
 /// @param cct    CCT hint for diagnostics (default 5500)
@@ -259,6 +282,7 @@ pub fn sanitize_ccm(
 ) {
     let orig = *matrix;
     let mut clamped = false;
+    let mut hard_fallback = false;
 
     // Clone the option references into local booleans so we don't need
     // to destructure flags/cct_ref multiple times (they can't be moved).
@@ -295,6 +319,7 @@ pub fn sanitize_ccm(
         if !matrix[i].is_finite() {
             matrix[i] = if i == 0 || i == 4 || i == 8 { 1.0 } else { 0.0 };
             clamped = true;
+            hard_fallback = true;
         }
     }
 
@@ -329,6 +354,7 @@ pub fn sanitize_ccm(
                 matrix[base + 2] = 0.0;
                 matrix[base + r] = 1.0;
                 clamped = true;
+                hard_fallback = true;
             }
         }
     }
@@ -361,8 +387,9 @@ pub fn sanitize_ccm(
     // other channels, which is the case that clips and shifts hue.
     if limit_off_diagonal(matrix, MAX_OFF_DIAGONAL) {
         clamped = true;
-        or_flag!(CCM_DIAGONAL_EXTREME);
-        set_cct!();
+        // Advisory only: the fit exceeds the limit at every CCT, so this is
+        // a routine trim, not evidence that the CCT estimate is broken.
+        or_flag!(CCM_SPREAD_LIMITED);
     }
 
     // ── 6. Re-normalize after clamping ──
@@ -372,78 +399,32 @@ pub fn sanitize_ccm(
     // sane, identity-fall-back when it is not, and never skip a row — the
     // row-sum-1 invariant is what keeps neutral input neutral.
     for r in 0..3 {
-        normalize_row(matrix, r);
+        normalize_row(matrix, r, &mut hard_fallback);
     }
 
-    // ── 6. AWB feasibility: sensor gray → check required gains ──
+    // ── 7. Sensor-gray output check ──
     let r_out = matrix[0] * SENSOR_GRAY_R + matrix[1] * SENSOR_GRAY_G + matrix[2] * SENSOR_GRAY_B;
     let g_out = matrix[3] * SENSOR_GRAY_R + matrix[4] * SENSOR_GRAY_G + matrix[5] * SENSOR_GRAY_B;
     let b_out = matrix[6] * SENSOR_GRAY_R + matrix[7] * SENSOR_GRAY_G + matrix[8] * SENSOR_GRAY_B;
 
-    // Flag: R output for sensor gray is negative → CCT estimate is fundamentally wrong
+    // Flag: R output for sensor gray is negative → CCT estimate is fundamentally wrong.
+    // The old AWB-feasibility "fix" scaled the R/B row and then renormalized
+    // it, which cancels (the gain is a ratio of the row against itself), so it
+    // changed nothing while raising a misleading flag and WARN. The resulting
+    // gains are reported in the guard log instead of being rewritten here.
     if r_out < 0.001 {
         or_flag!(CCM_R_OUT_NEGATIVE);
         set_cct!();
     }
 
-    // Scale R row so R_gain = g_out / r_out ≈ 2.0 (midpoint of feasible range)
-    let mut awb_unfeasible = false;
-    if r_out > 0.001 {
-        let r_gain = g_out / r_out;
-        if !(0.5..=3.0).contains(&r_gain) {
-            let scale = (g_out * 0.5) / r_out; // yields R_gain = 2.0
-            if scale.is_finite() {
-                for c in 0..3 {
-                    matrix[c] *= scale;
-                }
-                normalize_row(matrix, 0);
-            }
-            clamped = true;
-            awb_unfeasible = true;
-        }
-    }
-
-    // Scale B row so B_gain = g_out / b_out ≈ 2.0
-    if b_out > 0.001 {
-        let b_gain = g_out / b_out;
-        if !(0.5..=3.0).contains(&b_gain) {
-            let scale = (g_out * 0.5) / b_out;
-            if scale.is_finite() {
-                for c in 0..3 {
-                    matrix[6 + c] *= scale;
-                }
-                normalize_row(matrix, 2);
-            }
-            clamped = true;
-            awb_unfeasible = true;
-        }
-    }
-    if awb_unfeasible {
-        or_flag!(CCM_AWB_UNFEASIBLE);
-        set_cct!();
-        // The feasibility scale multiplies a whole row, so it can push the
-        // off-diagonals past MAX_OFF_DIAGONAL (or flip them positive when the
-        // gain is negative) and leave the row sum != 1. Re-apply the shape
-        // guards so this step can never emit an out-of-family matrix.
-        let (shape_changed, diagonal_extreme) = clamp_shape(matrix);
-        if shape_changed {
-            clamped = true;
-        }
-        if diagonal_extreme {
-            or_flag!(CCM_DIAGONAL_EXTREME);
-            set_cct!();
-        }
-        if limit_off_diagonal(matrix, MAX_OFF_DIAGONAL) {
-            clamped = true;
-            or_flag!(CCM_DIAGONAL_EXTREME);
-            set_cct!();
-        }
-        for r in 0..3 {
-            normalize_row(matrix, r);
-        }
-    }
-
-    if clamped {
+    // Routine trims (spread limiter, row normalization) run every frame on
+    // the quadratic fit, so they log at debug and only when the matrix
+    // actually changed. A hard fallback (a row or entry replaced by a
+    // neutral value) is a genuine rejection, but it repeats every frame
+    // while the matrix stays broken, so its WARN is limited to one line per
+    // second.
+    let warn = hard_fallback && fallback_warn_due();
+    if warn || (!hard_fallback && clamped && *matrix != orig) {
         let fixed_r_out =
             matrix[0] * SENSOR_GRAY_R + matrix[1] * SENSOR_GRAY_G + matrix[2] * SENSOR_GRAY_B;
         let fixed_g_out =
@@ -462,7 +443,7 @@ pub fn sanitize_ccm(
         };
         let src_rg = if r_out > 0.0 { g_out / r_out } else { 0.0 };
         let src_bg = if b_out > 0.0 { g_out / b_out } else { 0.0 };
-        log::warn!(
+        let msg = format!(
             "CcmGuard {} CCT={}\n  IN:  [{:+.4},{:+.4},{:+.4}]  OUT: [{:+.4},{:+.4},{:+.4}]\n  IN:  [{:+.4},{:+.4},{:+.4}]  OUT: [{:+.4},{:+.4},{:+.4}]\n  IN:  [{:+.4},{:+.4},{:+.4}]  OUT: [{:+.4},{:+.4},{:+.4}]\n  R_gain: {:.2}->{:.2}  B_gain: {:.2}->{:.2}",
             tag, cct,
             orig[0], orig[1], orig[2], matrix[0], matrix[1], matrix[2],
@@ -470,6 +451,11 @@ pub fn sanitize_ccm(
             orig[6], orig[7], orig[8], matrix[6], matrix[7], matrix[8],
             src_rg, fixed_rg, src_bg, fixed_bg,
         );
+        if warn {
+            log::warn!("{msg}");
+        } else {
+            log::debug!("{msg}");
+        }
     }
 
     // Write back flag values
@@ -590,24 +576,28 @@ mod tests {
     fn test_sanitize_preserves_and_ors_existing_flags() {
         // Flags accumulate across frames until the AWB reaction consumes
         // them: a clean matrix must leave pending bits untouched.
-        let mut flags = CCM_AWB_UNFEASIBLE;
+        let mut flags = CCM_SPREAD_LIMITED;
         let mut cct_ref = 4000;
         let mut ccm = identity_ccm();
         sanitize_ccm(&mut ccm, 5500, "test", Some(&mut flags), Some(&mut cct_ref));
         assert_eq!(
-            flags, CCM_AWB_UNFEASIBLE,
+            flags, CCM_SPREAD_LIMITED,
             "clean matrix must keep pending flags"
         );
         assert_eq!(cct_ref, 4000, "clean matrix must not move the CCT ref");
 
-        // A clamping matrix ORs its own bit in and records its CCT.
+        // A clamping matrix ORs its own bits in and records its CCT.
         let mut ccm = [
             3.5, -1.5, -1.0, //
             0.0, 1.0, 0.0, //
             0.0, 0.0, 1.0,
         ];
         sanitize_ccm(&mut ccm, 6000, "test", Some(&mut flags), Some(&mut cct_ref));
-        assert_eq!(flags, CCM_AWB_UNFEASIBLE | CCM_DIAGONAL_EXTREME);
+        assert_eq!(
+            flags,
+            CCM_DIAGONAL_EXTREME | CCM_SPREAD_LIMITED,
+            "diagonal clamp and advisory spread trim both report"
+        );
         assert_eq!(cct_ref, 6000);
     }
 
@@ -634,33 +624,19 @@ mod tests {
     }
 
     #[test]
-    fn test_sanitize_awb_feasibility() {
-        // A CCM with R-R extreme and strong positive R-G that requires AWB fixup
-        // After R-R clamped to 3.0, R-G=1.0 is clamped to 0, then R row = [3.0, 0, 0]
-        // But after row normalization (diagonal-only detected, skip), r_out = 3.0*0.46 = 1.38
-        // r_gain = 1.0/1.38 = 0.72 — still in range.
-        // Use a different matrix where G row also affects: make G-R > 0 so G row doesn't
-        // produce neutral output, making AWB gains unfeasible.
-        // Actually, let's use a matrix where r_out is huge and g_out is small.
+    fn test_sanitize_leaves_infeasible_gain_row_in_family() {
+        // The R row drives sensor gray to 0.163 while green stays at 1.0, so
+        // R_gain is ~6, outside the nominal [0.5, 3.0] AWB range. The old
+        // fixup scaled the row and renormalized it, which cancels; the
+        // sanitizer must keep the matrix in the shape family without
+        // pretending to repair the gain.
         let mut ccm = [
             3.0, -2.0, 0.0, // R row: off-diag = -2.0, one-diag = 3.0
             0.0, 1.0, 0.0, // G row: identity
             0.0, 0.0, 1.0, // B row: identity
         ];
-        let mut flags = 0i32;
-        // R row sum = 3.0 - 2.0 + 0 = 1.0. Normalize: (3/1, -2/1, 0/1) = (3.0, -2.0, 0.0)
-        // r_out = 3.0*0.46 + (-2.0)*1.0 + 0*0.60 = 1.38 - 2.0 = -0.62 < 0.001
-        // This should trigger R_OUT_NEGATIVE
-        sanitize_ccm(&mut ccm, 4000, "awb_test", Some(&mut flags), None);
-        // Should have set AWB_UNFEASIBLE flag (r_gain would be > 3.0)
-        assert!(
-            flags & CCM_AWB_UNFEASIBLE != 0,
-            "AWB_UNFEASIBLE should be set (flags=0x{:x})",
-            flags
-        );
-        // R row should now give non-negative output for sensor gray
-        let r_out = ccm[0] * SENSOR_GRAY_R + ccm[1] * SENSOR_GRAY_G + ccm[2] * SENSOR_GRAY_B;
-        assert!(r_out >= 0.0, "R output should be non-negative: {}", r_out);
+        sanitize_ccm(&mut ccm, 4000, "awb_test", None, None);
+        assert_neutral_and_bounded(&ccm, "awb feasibility");
     }
 
     /// Every row of a sanitized matrix must sum to 1 and stay bounded —

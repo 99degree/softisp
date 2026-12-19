@@ -303,12 +303,16 @@ impl IspController {
     // ── ControllerApi ONNX override methods ──
 
     /// Apply ONNX AWB gains with EMA smoothing and B-gain CCT capping.
+    ///
+    /// `awb_gains` is the smoothed gain state. The `avg_*` fields are scene
+    /// channel means feeding CCT estimation, so writing gains into them
+    /// mixed units and pinned the estimate to the 2000 K floor
+    /// (`docs/isp/20261219-ccm-warn-storm.md`).
     pub fn set_onnx_awb_gains(&mut self, gains: &[f32; 3], alpha: f32) {
         let target = guard_awb_gains(gains, self.estimated_cct.unwrap_or(5000));
-        // Use the same smoothed fields (avg_r/avg_b serve as smoothed state)
-        self.avg_r += (target[0] - self.avg_r) * alpha;
-        self.avg_b += (target[2] - self.avg_b) * alpha;
-        self.awb_gains = [self.avg_r, 1.0, self.avg_b];
+        self.awb_gains[0] += (target[0] - self.awb_gains[0]) * alpha;
+        self.awb_gains[1] = 1.0;
+        self.awb_gains[2] += (target[2] - self.awb_gains[2]) * alpha;
     }
 
     /// Apply ONNX gamma override with EMA.
@@ -387,9 +391,9 @@ impl IspController {
             let r_g = awb[0].clamp(0.1, 5.0);
             let b_g = awb[3].clamp(0.1, 5.0);
             let alpha = self.smoothing_alpha;
-            self.avg_r += (r_g - self.avg_r) * alpha;
-            self.avg_b += (b_g - self.avg_b) * alpha;
-            self.awb_gains = [self.avg_r, 1.0, self.avg_b];
+            self.awb_gains[0] += (r_g - self.awb_gains[0]) * alpha;
+            self.awb_gains[2] += (b_g - self.awb_gains[2]) * alpha;
+            self.awb_gains[1] = 1.0;
         }
         if let Some(ccm) = hw_ccm {
             // Use Camera2 CCM directly (bypasses A·x + C model)

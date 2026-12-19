@@ -67,9 +67,10 @@ impl IspController {
         let b = channel_means[2].max(min_rgb);
 
         // Handle clamp feedback: if CCM was broken at previous CCT, reset.
-        // Only the shape/negative-output bits feed the reset: AWB_UNFEASIBLE
-        // is advisory (the sanitizer already rescales the row) and is set by
-        // the neutral 5500 K matrix itself, so reacting to it would pin CCT.
+        // Only the shape/negative-output bits feed the reset: SPREAD_LIMITED
+        // is advisory (the quadratic fit exceeds the spread limit at every
+        // CCT), so reacting to it would pin CCT.
+        let mut cct_reset = false;
         let clamp_flags = self.clamp_flags();
         if clamp_flags & (ccm_engine::CCM_R_OUT_NEGATIVE | ccm_engine::CCM_DIAGONAL_EXTREME) != 0 {
             log::warn!(
@@ -79,6 +80,7 @@ impl IspController {
             );
             self.estimated_cct = Some(5500);
             self.clamp_flags = 0;
+            cct_reset = true;
         }
 
         // Scene change tracking
@@ -126,16 +128,16 @@ impl IspController {
             self.awb_gains[2] = self.awb_gains[0] / min_rb_ratio;
         }
 
-        // Update CCT estimate
+        // Update CCT estimate. A reset above must survive this call: the
+        // estimate it replaces is the one that produced the broken CCM, so
+        // re-deriving it here from the same averages would undo the reset.
         let scene_luminance = 0.299 * r + 0.587 * g + 0.114 * b;
-        if scene_luminance >= self.cct_lum_threshold {
+        if !cct_reset && scene_luminance >= self.cct_lum_threshold {
             let avg_rg = self.avg_r / self.avg_g;
             let avg_bg = self.avg_b / self.avg_g;
             self.estimated_cct = Some(Self::estimate_cct(avg_rg, avg_bg));
-        } else {
-            if self.estimated_cct.is_none() {
-                self.estimated_cct = Some(3000);
-            }
+        } else if self.estimated_cct.is_none() {
+            self.estimated_cct = Some(3000);
         }
 
         // CCT-based AWB prior (first 20 frames)
@@ -283,6 +285,20 @@ mod tests {
         ctrl.update_channel_stats(&DARK);
 
         assert_eq!(ctrl.estimated_cct, Some(3000));
+    }
+
+    #[test]
+    fn awb_clamp_reset_survives_reestimation() {
+        let mut ctrl = IspController::new();
+        ctrl.estimated_cct = Some(3000);
+        ctrl.clamp_flags = CCM_R_OUT_NEGATIVE;
+        ctrl.clamp_cct_ref = 3000;
+
+        // Bright neutral means would re-estimate ~5200 K if the reset were
+        // not sticky; the reset must win for this call.
+        ctrl.update_channel_stats(&[0.5, 0.5, 0.5]);
+
+        assert_eq!(ctrl.estimated_cct, Some(5500));
     }
 }
 
