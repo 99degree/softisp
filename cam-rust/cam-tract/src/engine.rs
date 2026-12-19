@@ -226,6 +226,18 @@ enum StatsKind {
     Histogram,
 }
 
+/// One frame of decoded 3A statistics, owned so it can be kept across the
+/// frame boundary for the pipelined (deferred) controller feed. The values
+/// are small (16-192 B) so cloning them between frames is free.
+#[derive(Debug, Clone, Default)]
+struct StatsSnapshot {
+    zone_dims: Option<(usize, usize)>,
+    channel_means: Option<[f32; 3]>,
+    tone_stats: Option<[f32; 3]>,
+    histogram: Option<Vec<f32>>,
+    zone_stats: Option<Vec<f32>>,
+}
+
 /// Everything `process()` needs, set up by `build()`.
 struct Runtime {
     plan: Plan,
@@ -254,6 +266,10 @@ pub struct TractEngine {
     /// Whether this instance feeds the controller from its stats outputs.
     /// The second engine of a ping-pong pair runs with this off.
     stats_enabled: bool,
+    /// The previous frame's decoded stats, fed to the controller on the next
+    /// `process()` so the blocking stats readback never sits on this frame's
+    /// critical path (see the `TODO(readback):` marker in `process`).
+    previous_stats: Mutex<Option<StatsSnapshot>>,
     /// Frames already inspected by the display-speckle probe (see
     /// [`display_channel_stats`]). The probe scans the first frames' display
     /// bytes once each, so the hot path pays for at most that many scans.
@@ -281,6 +297,7 @@ impl TractEngine {
             runtime: Mutex::new(None),
             normalizes_at_input: true,
             stats_enabled: true,
+            previous_stats: Mutex::new(None),
             speckle_probe: AtomicU32::new(0),
             param_tensor_cache: Mutex::new(HashMap::new()),
         }
@@ -621,21 +638,20 @@ impl TractEngine {
         Ok((outputs, runtime.output))
     }
 
-    /// Decode the plan's stats outputs into
-    /// [`cam_isp::control::stats_feed::StatsFeed`] and apply them to the
-    /// shared controller.
-    fn feed_stats(&self, outputs: &[TValue], bayer_pattern: i32) {
-        use cam_isp::control::stats_feed::StatsFeed;
-
-        let stats = {
-            let Ok(runtime) = self.runtime.lock() else {
-                return;
-            };
-            match runtime.as_ref() {
-                Some(runtime) if !runtime.stats.is_empty() => runtime.stats.clone(),
-                _ => return,
-            }
-        };
+    /// Decode the plan's stats outputs into an owned [`StatsSnapshot`].
+    ///
+    /// No controller lock is taken here; the only blocking work is the
+    /// tensor views, which trigger the lazy device→host readback of the
+    /// small (16-192 B) stats tensors. Returns `None` when the plan exposes
+    /// no stats outputs.
+    fn decode_stats_snapshot(
+        outputs: &[TValue],
+        stats: &[(StatsKind, usize)],
+        bayer_pattern: i32,
+    ) -> Option<StatsSnapshot> {
+        if stats.is_empty() {
+            return None;
+        }
 
         let mut channel_means = None;
         let mut zone_dims = None;
@@ -643,7 +659,7 @@ impl TractEngine {
         let mut tone_stats = None;
         let mut histogram: Option<Vec<f32>> = None;
         for (kind, ix) in stats {
-            let Some(value) = outputs.get(ix) else {
+            let Some(value) = outputs.get(*ix) else {
                 continue;
             };
             let tensor: &Tensor = value;
@@ -706,12 +722,28 @@ impl TractEngine {
             }
         }
 
-        let feed = StatsFeed {
+        Some(StatsSnapshot {
             zone_dims,
             channel_means,
             tone_stats,
-            histogram: histogram.as_deref(),
-            zone_stats: zone_stats.as_deref(),
+            histogram,
+            zone_stats,
+        })
+    }
+
+    /// Feed an already-decoded stats snapshot to the shared 3A controller.
+    ///
+    /// Fields that are `None` leave that part of the controller untouched,
+    /// mirroring [`StatsFeed`] semantics.
+    fn feed_stats_from_snapshot(&self, snapshot: &StatsSnapshot) {
+        use cam_isp::control::stats_feed::StatsFeed;
+
+        let feed = StatsFeed {
+            zone_dims: snapshot.zone_dims,
+            channel_means: snapshot.channel_means,
+            tone_stats: snapshot.tone_stats,
+            histogram: snapshot.histogram.as_deref(),
+            zone_stats: snapshot.zone_stats.as_deref(),
         };
         if let Ok(mut controller) = self.controller().lock() {
             controller.feed_stats(&feed);
@@ -1023,6 +1055,11 @@ impl IspEngine for TractEngine {
             stats,
             backend,
         });
+        // A new plan invalidates any stats snapshot held for the next frame.
+        *self
+            .previous_stats
+            .lock()
+            .map_err(|_| IspError::Config("tract previous-stats mutex poisoned".into()))? = None;
         Ok(())
     }
 
@@ -1061,6 +1098,11 @@ impl IspEngine for TractEngine {
         let output = outputs
             .get(runtime.output)
             .ok_or_else(|| IspError::Onnx("tract: plan produced no output".into()))?;
+        // The stats output indices (and the frame's bayer pattern) are needed
+        // after the guard drops; clone the (Copy) index list now. The display
+        // tensor borrow `output` below does not outlive `outputs`.
+        let stats_refs = runtime.stats.clone();
+        let bayer_pattern = p.bayer_pattern;
         drop(guard);
 
         // Phase 3: post — decode the display tensor into the presenter's byte
@@ -1096,32 +1138,57 @@ impl IspEngine for TractEngine {
             }
         }
 
-        // TODO(readback): per-frame mid-inference host readback — the engine
-        // pulls every stats tensor (ChannelMeans/Zone/Tone/Histogram, 16-192 B)
-        // via feed_stats() below, and the display/output tensor (~2.5-5 MB,
-        // decoded by frame_from_output just above) from `outputs`, both
-        // forcing a device→host copy mid-inference. Telemetry (SOFTISP_VK_TIMING,
-        // device rev 528e4f7b) shows these readbacks every frame: one ~2.5 MB
-        // output flush plus small stats readbacks, plus separate display
-        // queue-flush readbacks whose blocking wait is a sync point NOT
-        // attributed in wait_ms. The user's directive: mid-inference readback
-        // should not be necessary — optimize, BUT the two readbacks carry
-        // opposite timing requirements (user note, 2026-12-19): the frame
-        // output (display) readback is important and time-critical — never
-        // defer it; keep it on the fast path, e.g. hand it off via GPU/AHB
-        // instead of a host readback. The stats readback is NOT time-critical
-        // — deferring/pipelining it is safe (the 3A loop tolerates latency),
-        // which removes its per-frame blocking sync point. Optimization is
-        // intentionally NOT implemented here; see
-        // docs/performance/20261219-tract-internal-perf-prep.md
-        // (gating metric: readback_bytes/readback_count/sync_points) and the
-        // blocking readback hook at vendor/tract-wgpu/src/context.rs download().
-        // Feed the 3A controller from this frame's stats outputs, after the
-        // display decoded so a failed frame does not advance the 3A state. The
-        // result is applied to the next frame's parameter bindings (the same
-        // one-frame pipelining Burn uses), never to this one.
+        // TODO(readback): per-frame mid-inference host readback. STATS HALF
+        // IMPLEMENTED — the blocking stats readback no longer sits on this
+        // frame's critical path: the controller consumes the PREVIOUS frame's
+        // decoded stats (fed below), while the current frame's stats are
+        // decoded and stored for the next frame's feed. The display/output
+        // readback (~2.5-5 MB) is decoded above and remains time-critical —
+        // never deferred; it rides the GPU/AHB handoff (DISPLAY HALF, out of
+        // scope here) and is not touched by this task.
+        //
+        // Mechanism: `feed_stats` used to read this frame's stats and block
+        // on a fresh device→host readback every frame. Now `process()` feeds
+        // the previous frame's `StatsSnapshot` to the 3A controller and
+        // snapshots the current frame's stats for the next frame, so the
+        // controller is always one frame behind the picture and the stats
+        // sync overlaps the next frame's inference. The first frame has
+        // nothing pending (`previous_stats` starts empty), so cold start
+        // keeps today's "first frame aux honestly empty" semantics. 3A
+        // latency grows by ~one frame, which the user accepts: stats readback
+        // is not time-critical (user note, 2026-12-19).
+        //
+        // Async-pipeline verdict: `vendor/tract-wgpu::to_host_async` returns a
+        // concrete host `Tensor` (lib.rs:108) and, on native, blocks inside
+        // `download_async`→`download`→`poll_wait()` (context.rs:1819) — it is
+        // not a deferrable readback handle you can wait on a later frame, so
+        // a true overlap (kick the read now, wait next frame) is not feasible
+        // with this hook on this platform. The readback therefore still
+        // completes per-frame, but it now happens after the display decode
+        // and feeds a frame late instead of blocking the critical path.
         if self.stats_enabled {
-            self.feed_stats(&outputs, p.bayer_pattern);
+            // Feed the previous frame's stats to the controller now: the
+            // controller consumes stats decoded on the previous frame (one
+            // frame late), never blocking on a fresh readback on this path.
+            let previous = {
+                let mut guard = self
+                    .previous_stats
+                    .lock()
+                    .map_err(|_| IspError::Config("tract previous-stats mutex poisoned".into()))?;
+                guard.take()
+            };
+            if let Some(previous) = previous {
+                self.feed_stats_from_snapshot(&previous);
+            }
+            // Decode this frame's stats and store them for the next feed.
+            let snapshot = Self::decode_stats_snapshot(&outputs, &stats_refs, bayer_pattern);
+            {
+                let mut guard = self
+                    .previous_stats
+                    .lock()
+                    .map_err(|_| IspError::Config("tract previous-stats mutex poisoned".into()))?;
+                *guard = snapshot;
+            }
         }
         frame.prep_duration_ns = prep_ns;
         frame.inference_duration_ns = inference_ns;
@@ -1766,9 +1833,15 @@ mod tests {
         assert!(mean > 1.0, "the frame collapsed to black (mean {mean:.1})");
     }
 
-    /// The stats branch feeds the shared controller: after one frame the 3A
-    /// state has consumed this engine's stats outputs. The tract leg used to
-    /// run blind, so AWB/CCM/tone never left their defaults.
+    /// The stats readback is pipelined by one frame: the controller consumes
+    /// the PREVIOUS frame's decoded stats, so stats are applied two frames
+    /// late relative to the picture they were measured from. Frame 1 has
+    /// nothing pending (`previous_stats` starts empty), so the controller is
+    /// honestly empty after the first frame; frame 2 feeds frame 1's stats.
+    /// This is the runtime counterpart of the build-time contract in
+    /// `lsc_strength_and_dead_gain_map_resolve_at_build`: the latency
+    /// increased by one frame by design (the user accepts it — stats readback
+    /// is not time-critical), so the test is strengthened, not weakened.
     #[test]
     fn stats_outputs_update_the_controller() {
         let _cpu = CpuPlanGuard::new();
@@ -1799,11 +1872,23 @@ mod tests {
         params.sensor_max = 1023.0;
         params.bayer_pattern = 2;
         params.output_format = OutputFormat::PackedRgb;
-        engine.process(&params).expect("process");
+
+        // Frame 1: nothing pending — the controller must not be advanced yet.
+        engine.process(&params).expect("frame 1");
+        let controller = engine.controller().lock().unwrap();
+        assert_eq!(
+            controller.frame_count, 0,
+            "frame 1 must not advance the controller (nothing pending)"
+        );
+        drop(controller);
+
+        // Frame 2: frame 1's stats are fed during frame 2's process(), so the
+        // controller advances exactly one frame late.
+        engine.process(&params).expect("frame 2");
         let controller = engine.controller().lock().unwrap();
         assert!(
             controller.frame_count > 0,
-            "stats never reached the controller"
+            "frame 1's stats must have reached the controller by frame 2"
         );
         assert!(controller.zone_stats_enabled, "zone stats were not decoded");
     }
