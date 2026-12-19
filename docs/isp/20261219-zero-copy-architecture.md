@@ -121,6 +121,21 @@ burn-ir lowering BitwiseAnd/BitShift — `onnx-ir-burn-ir` coverage question).
    `AhbBinding.fences.acquire` today (MNN doesn't; wgpu_ahb.rs doesn't) —
    CORRECTNESS item for the implementing workstream; (d) on-device validation
    (Adreno ICD ext presence, wgpu 30 `create_buffer_from_hal` path).
+4. **Input-side approach priority (user directive, 2026-12-20)**: "the ahb
+   from camera, can use ahb api to get a mmaped addr* that fed to tract engine
+   as frame input if tract engine not support ahb. it is only need to assure
+   wgpu/vulkan can import it. if wgpu/vulkan support ahb directly it is fine.
+   if not, this way as last resort." → precedence for feeding the camera AHB
+   into tract as the frame input: **(1) preferred — wgpu/vulkan imports the
+   AHB directly** (the engine consumes the AHB buffer as-is); **(2) last
+   resort — AHB API → mmap'd addr (ptr)** wrapped as a GPU buffer and fed to
+   tract through the exotic-storage passthrough (item 3,
+   `wrap_external_tensor`) as a raw INT32 tensor — **conditional on assuring
+   wgpu/vulkan can import the mmap'd buffer**. Either way the 10 MB/frame host
+   upload (telemetry, rev 528e4f7b) disappears: the GPU reads the AHB/mmap'd
+   memory directly, no host memcpy. Tract does not natively support AHB, so
+   the mmap'd-addr last resort is the concrete near-term path unless direct
+   wgpu/vulkan AHB import is verified present on the Adreno ICD.
 
 ## In-flight workstream status
 
