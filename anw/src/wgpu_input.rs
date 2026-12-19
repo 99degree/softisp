@@ -410,28 +410,10 @@ impl GpuInputFill {
     ) -> Result<(), String> {
         match self {
             Self::Deinterleave(pass) => pass.deinterleave(
-                device,
-                queue,
-                src,
-                src_size,
-                dst,
-                dst_offset,
-                dst_size,
-                width,
-                height,
-                row_stride,
+                device, queue, src, src_size, dst, dst_offset, dst_size, width, height, row_stride,
             ),
             Self::Verbatim(pass) => pass.verbatim_copy(
-                device,
-                queue,
-                src,
-                src_size,
-                dst,
-                dst_offset,
-                dst_size,
-                width,
-                height,
-                row_stride,
+                device, queue, src, src_size, dst, dst_offset, dst_size, width, height, row_stride,
             ),
         }
     }
@@ -473,13 +455,17 @@ fn check_deinterleave(
             "input tensor offset {dst_offset} is not {alignment}-aligned"
         ));
     }
+    // The de-interleave layout is EXACT: [1,2,H,W/2] i32 = W*H*4 bytes.
+    // A mismatch means the selected fill variant does not match the staged
+    // tensor's head (or a cached variant outlived its geometry) — fail loudly
+    // instead of writing a partial layout that would leave a plane stale.
     let needed_dst = width as u64 * height as u64 * 4;
     let end = dst_offset
         .checked_add(dst_size)
         .ok_or_else(|| format!("input tensor range {dst_offset}+{dst_size} overflows"))?;
-    if dst_size < needed_dst || end > dst_capacity {
+    if dst_size != needed_dst || end > dst_capacity {
         return Err(format!(
-            "input tensor range {dst_offset}+{dst_size} of {dst_capacity} cannot hold {needed_dst}"
+            "input tensor {dst_size} bytes does not match the de-interleave layout {needed_dst} (range {dst_offset}+{dst_size} of {dst_capacity})"
         ));
     }
     Ok(())
@@ -523,14 +509,17 @@ fn check_verbatim_copy(
             "input tensor offset {dst_offset} is not {alignment}-aligned"
         ));
     }
-    // One i32 per two pixels: W/2 i32 per row, H rows.
+    // The verbatim layout is EXACT: [1,1,H,W/2] i32 = W*H*2 bytes (one i32
+    // word per two pixels). A split-head tensor ([1,2,H,W/2] = W*H*4) must
+    // NOT pass here: a verbatim fill on it writes only half the buffer and
+    // leaves the odd plane stale — silent wrong lanes. Fail loudly instead.
     let needed_dst = (width as u64 / 2) * height as u64 * 4;
     let end = dst_offset
         .checked_add(dst_size)
         .ok_or_else(|| format!("input tensor range {dst_offset}+{dst_size} overflows"))?;
-    if dst_size < needed_dst || end > dst_capacity {
+    if dst_size != needed_dst || end > dst_capacity {
         return Err(format!(
-            "input tensor range {dst_offset}+{dst_size} of {dst_capacity} cannot hold {needed_dst}"
+            "input tensor {dst_size} bytes does not match the verbatim packed32 layout {needed_dst} (range {dst_offset}+{dst_size} of {dst_capacity})"
         ));
     }
     Ok(())
@@ -613,5 +602,21 @@ mod tests {
         // 4x2 pixels need 4 i32 = 16 bytes of destination.
         assert!(check_verbatim_copy(4, 2, 8, 16, 16, 0, 15, 16, ALIGN).is_err());
         assert!(check_verbatim_copy(4, 2, 8, 16, 16, 0, 16, 15, ALIGN).is_err());
+    }
+
+    #[test]
+    fn rejects_a_split_sized_destination_for_verbatim() {
+        // The silent-misfire case: a split-head tensor ([1,2,H,W/2] = 4x2*4
+        // = 32 bytes) must NOT satisfy the verbatim layout (16 bytes) — the
+        // old at-least check passed it and wrote only half the buffer.
+        assert!(check_verbatim_copy(4, 2, 8, 16, 16, 0, 32, 32, ALIGN).is_err());
+    }
+
+    #[test]
+    fn rejects_a_verbatim_sized_destination_for_deinterleave() {
+        // Regression coverage for the reverse direction: a verbatim-sized
+        // (16-byte) destination must not satisfy the de-interleave layout
+        // (32 bytes) either.
+        assert!(check_deinterleave(4, 2, 8, 16, 16, 0, 16, 16, ALIGN).is_err());
     }
 }

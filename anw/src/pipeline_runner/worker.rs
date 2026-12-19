@@ -782,8 +782,20 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                     // two planes ([1,2,H,W/2] = width*height*4
                                                     // bytes). cam-burn sizes the buffer per head,
                                                     // so its size tells us which fill to run.
-                                                    let verbatim =
-                                                        dst_size == (frame.width as u64) * (frame.height as u64) * 2;
+                                                    // TODO(engine-seams): size is a proxy for the
+                                                    // head kind — the fill checks enforce the exact
+                                                    // layout (anw/src/wgpu_input.rs), so a mismatch
+                                                    // fails loudly, but a future head that is
+                                                    // exactly width*height*2 bytes without being
+                                                    // verbatim-packed32 would still be misdetected.
+                                                    // The robust fix is an explicit kind tag riding
+                                                    // the buffer across the dlopen boundary
+                                                    // (begin_gpu_input knows the kind; WgpuTensorBuffer
+                                                    // would need a layout field on both sides).
+                                                    let verbatim = dst_size
+                                                        == (frame.width as u64)
+                                                            * (frame.height as u64)
+                                                            * 2;
                                                     // SAFETY: cam-burn handed
                                                     // over one boxed buffer
                                                     // clone; reclaim it once.
