@@ -1,6 +1,10 @@
 # Tract-internal perf backlog — implementation-ready site map
 
-Status: **read-only, docs-only, UNVERIFIED**. No production code changed; no `cargo build/check/test/clippy` run (AGENTS.md §1.10 — subagent may not verify; main agent verifies at landing). Every line below is derived from code reading only; anything not confirmed by reading is marked UNVERIFIED. Gating numbers (`dispatches=N`, `submit_ms`, `wait_ms`, `upload_bytes`) are pending the `SOFTISP_VK_TIMING` telemetry (commits 83c0ff92/be2793c0) landing on device soon; these numbers re-rank the items.
+Status: **landed + device-verified 2026-12-19**. The `SOFTISP_VK_TIMING`
+telemetry (commits 83c0ff92/be2793c0) ran on device (rev 528e4f7b, tract +
+SOFTISP_VK_TIMING, 54-56 frames); gating numbers (`dispatches=N`,
+`submit_ms`, `wait_ms`, `upload_bytes`, `readback_bytes`, `readback_count`,
+`sync_points`) now re-rank the items below.
 
 Source docs read first: `docs/performance/TRACT_THROUGHPUT_ANALYSIS.md` + `docs/performance/TRACT_PERF_OPTIMIZATION_ANALYSIS.md` (both 2026-12-19, this worktree).
 

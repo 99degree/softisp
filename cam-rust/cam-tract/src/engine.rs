@@ -1096,6 +1096,21 @@ impl IspEngine for TractEngine {
             }
         }
 
+        // TODO(readback): per-frame mid-inference host readback — the engine
+        // pulls every stats tensor (ChannelMeans/Zone/Tone/Histogram, 16-192 B)
+        // via feed_stats() below, and the display/output tensor (~2.5-5 MB,
+        // decoded by frame_from_output just above) from `outputs`, both
+        // forcing a device→host copy mid-inference. Telemetry (SOFTISP_VK_TIMING,
+        // device rev 528e4f7b) shows these readbacks every frame: one ~2.5 MB
+        // output flush plus small stats readbacks, plus separate display
+        // queue-flush readbacks whose blocking wait is a sync point NOT
+        // attributed in wait_ms. The user's directive: mid-inference readback
+        // should not be necessary — optimize by deferring the readback,
+        // consuming stats on-device, or handing the output off via GPU/AHB
+        // instead of a host readback. Optimization is intentionally NOT
+        // implemented here; see docs/performance/20261219-tract-internal-perf-prep.md
+        // (gating metric: readback_bytes/readback_count/sync_points) and the
+        // blocking readback hook at vendor/tract-wgpu/src/context.rs download().
         // Feed the 3A controller from this frame's stats outputs, after the
         // display decoded so a failed frame does not advance the 3A state. The
         // result is applied to the next frame's parameter bindings (the same

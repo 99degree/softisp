@@ -1832,6 +1832,13 @@ impl WgpuQueue {
                 return Ok(vec![]);
             }
             if QUEUE_TIMING.load(Ordering::Relaxed) {
+                // Cross-reference: this per-frame device→host readback is
+                // triggered by the cam-tract engine's consumption of plan
+                // outputs (stats tensors for the 3A controller + the
+                // display/output tensor) — see the `TODO(readback):` marker in
+                // cam-rust/cam-tract/src/engine.rs process(). The blocking
+                // poll_wait() below is the sync point the telemetry flags as
+                // NOT attributed in wait_ms.
                 TIMING_READBACK_BYTES.with(|c| *c.borrow_mut() += len);
                 TIMING_READBACK_COUNT.with(|c| *c.borrow_mut() += 1);
             }
@@ -1870,6 +1877,13 @@ impl WgpuQueue {
                 return Ok(vec![]);
             }
             if QUEUE_TIMING.load(Ordering::Relaxed) {
+                // Cross-reference: this per-frame device→host readback is
+                // triggered by the cam-tract engine's consumption of plan
+                // outputs (stats tensors for the 3A controller + the
+                // display/output tensor) — see the `TODO(readback):` marker in
+                // cam-rust/cam-tract/src/engine.rs process(). The blocking
+                // poll_wait() below is the sync point the telemetry flags as
+                // NOT attributed in wait_ms.
                 TIMING_READBACK_BYTES.with(|c| *c.borrow_mut() += len);
                 TIMING_READBACK_COUNT.with(|c| *c.borrow_mut() += 1);
             }

@@ -116,6 +116,15 @@ Applied:
   Sync-point counting here covers `poll_wait` boundaries; per-op `DeviceSync`
   ToHost/ToDevice execution counting needs a tract-core hook outside this vendor.
 
+### Telemetry keep-note (softisp directive, 2026-12-19)
+
+The timing/coverage/host-work telemetry above (per-frame `tract-wgpu timing:`
+submit/wait/dispatches/upload/readback/sync accounting, the build-time
+`full GPU coverage` line, and the mid-graph readback warn) is INTENTIONAL
+infrastructure, not debug leftovers. KEEP it: it is useful for the burn engine
+tests too, and it gates the tract-internal perf backlog re-ranking. Do not
+strip it in a future cleanup.
+
 ### Central-verification fixes (2026-12-19, main agent)
 
 The patches above arrived UNVERIFIED (subagent may not compile). The main
