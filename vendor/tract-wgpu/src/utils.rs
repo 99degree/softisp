@@ -7,11 +7,12 @@ use crate::context::WgpuBuffer;
 ///
 /// `DeviceTensor::is_supported_dt` is wider — it covers everything a device
 /// tensor can hold, which suits the backends whose kernels are generated per
-/// type. Every WGSL kernel here is f32 or f16, so a node carrying anything else
-/// has to stay on the CPU: taking it and failing at dispatch is worse than not
-/// taking it.
+/// type. F32/F16 have the full element-wise/binary/cast kernel set; I32 has
+/// the integer bitand/shiftright binary kernels and the I32->F32 cast, enough
+/// for the packed-INT32 input split. Anything else stays on the CPU: taking it
+/// and failing at dispatch is worse than not taking it.
 pub fn is_supported_dt(dt: DatumType) -> bool {
-    matches!(dt, DatumType::F32 | DatumType::F16)
+    matches!(dt, DatumType::F32 | DatumType::F16 | DatumType::I32)
 }
 
 /// Whether a generic kernel can take this input. Packed weights stay off this

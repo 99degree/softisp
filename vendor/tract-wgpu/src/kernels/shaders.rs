@@ -184,6 +184,7 @@ impl LayoutKind {
 pub enum ShaderDtype {
     F32,
     F16,
+    I32,
 }
 
 impl ShaderDtype {
@@ -191,6 +192,7 @@ impl ShaderDtype {
         match dt {
             DatumType::F32 => Ok(Self::F32),
             DatumType::F16 => Ok(Self::F16),
+            DatumType::I32 => Ok(Self::I32),
             _ => bail!("tract-wgpu Phase 1 kernel has no WGSL path for {dt:?}"),
         }
     }
@@ -199,6 +201,7 @@ impl ShaderDtype {
         match self {
             Self::F32 => "f32",
             Self::F16 => "f16",
+            Self::I32 => "i32",
         }
     }
 
