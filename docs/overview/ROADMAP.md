@@ -2646,3 +2646,38 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   items recorded: AHB-handle contract gap, import-path exposure, acquire-fence
   handling, device validation), B3 (profile unification incl. burn's branch-6
   host-split path + burn-ir BitwiseAnd/BitShift coverage question).
+## Tract packed32 gpu_split head + cam-tract verbatim boundary (B2a) — 2026-12-19
+
+- **Landed:** `agent-tract-packed-boundary` — cam-isp + cam-tract + anw.
+  Four commits (`02230c6a`, `777d540a`, `739f0a24`, `24a61254`).
+- **Gating:** new `PipelineProfile.use_gpu_split_head` field (default `false`,
+  every profile const byte-identical). Set on the tract path in
+  `anw/src/app/preview.rs` alongside (replacing) `force_input16`. Shared
+  machinery, not a LITE hack — generalizes to other profiles.
+- **Head switch:** `NormalizeBlcUnpack32Cfa::new().with_gpu_split()`
+  + `BlockOpsetMode::Primitive` → graph input packed INT32 `[1,1,H,W/2]`
+  verbatim; GPU splits via BitwiseAnd/BitShift/Cast/Div/Concat/Conv/Sub;
+  output `[1,4,H/2,W/2]` F32 unchanged. Mirrored the FUSED head's
+  double-application guard: `head_applies_blc()` lets core.rs skip the second
+  `BlcBlock` while DemosaicBlock+CcmBlock still run.
+- **max_val wiring:** added `isp_unpack32_blc/max_val` to
+  `ISP_WHITE_LEVEL_ALIASES` so per-frame `sensor_max` reaches the head.
+- **cam-tract boundary:** new `FrameLayout::Verbatim` variant detected via
+  `IspBlock::input_is_verbatim_packed()` trait hook. `frame_tensor` verbatim
+  arm: one `copy_from_slice` of identical bytes into owned `[1,1,H,W/2]`
+  I32 tensor, with H*W/2*4 validation. `frame_datum = I32` via
+  `head.input_elem_type()`. `/mask`+`/shifts` are build-time initializers,
+  not runtime plan inputs.
+- **Golden canary:** `lite_profile_fixed_input_matches_the_golden_checksum`
+  (`0x29d5e7f9d85ff925`) — input rebuilt as packed u16 pairs per int32 word;
+  split is value-identical (`(w & 0xFFFF) as f32 == (u16 as f32)`), golden
+  expected to HELD. Stop rule: if it MOVES, do not update the constant —
+  report the delta.
+- **Tests:** cam-tract verbatim frame_tensor tests (word construction, length
+  validation, reject list) + golden update; cam-isp chain-composition tests
+  (default-off byte-identical, flag-on head selection, BlcBlock skip).
+- **UNVERIFIED:** no cargo build/check/test/clippy in this worktree (§1.10);
+  main agent verifies. All behavior claims are assumptions until then.
+- **Design record:** `docs/isp/20261219-tract-packed-boundary.md`.
+- **Out of scope:** `input_ahb` consumption / `wrap_external_tensor`
+  zero-copy (B2b, separate task).
