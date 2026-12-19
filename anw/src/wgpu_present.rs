@@ -10,8 +10,35 @@
 
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use wgpu::rwh::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
+
+/// Bound every GPU wait on the present path.
+///
+/// cubecl's worker and rectifier threads keep submitting on the same device,
+/// so `wait_indefinitely()` can never observe an idle device and wedges the
+/// camera worker (no `Done` ever reaches the presenter). The timeout keeps the
+/// pipeline alive; it is logged once so a real stall stays visible.
+fn bounded_poll(device: &wgpu::Device) {
+    static TIMEOUT_LOGGED: OnceLock<()> = OnceLock::new();
+    let result = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(Duration::from_millis(500)),
+    });
+    match result {
+        Ok(_) => {}
+        Err(wgpu::PollError::Timeout) => {
+            if TIMEOUT_LOGGED.set(()).is_ok() {
+                log::warn!(
+                    "surface GPU poll timed out after 500ms; continuing with the next frame"
+                );
+            }
+        }
+        Err(error) => log::warn!("surface GPU poll failed: {error}"),
+    }
+}
 
 /// Uniform: display size plus the letterbox transform computed on the host.
 #[repr(C)]
@@ -514,9 +541,7 @@ impl SurfacePresenter {
         // as colour corruption and horizontal bands).
         let wait_t0 = std::time::Instant::now();
         log::info!("surface pack: submitted, waiting for the GPU");
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("waiting for the surface pass: {error}"))?;
+        bounded_poll(device);
         log::info!(
             "surface pack: presented in {} ms",
             wait_t0.elapsed().as_millis()
@@ -694,9 +719,9 @@ impl SurfacePresenter {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .map_err(|_| "map channel closed".to_string())?
+        bounded_poll(device);
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "map readback timed out".to_string())?
             .map_err(|error| format!("map readback: {error:?}"))?;
         let data = slice
             .get_mapped_range()
@@ -876,7 +901,7 @@ fn configure_surface(
     config: &wgpu::SurfaceConfiguration,
 ) -> Result<(), String> {
     for attempt in 0..5 {
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        bounded_poll(device);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             surface.configure(device, config);
         }));
@@ -923,8 +948,13 @@ fn dump_source(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    if rx.recv().ok().and_then(|result| result.ok()).is_some() {
+    bounded_poll(device);
+    if rx
+        .recv_timeout(Duration::from_secs(5))
+        .ok()
+        .and_then(|result| result.ok())
+        .is_some()
+    {
         if let Ok(data) = slice.get_mapped_range() {
             match std::fs::write(path, &*data) {
                 Ok(()) => log::info!("dumped display tensor {width}x{height} ({size}B) to {path}"),
@@ -955,8 +985,13 @@ fn write_surface_capture(
     });
     // The map request itself is processed by a poll: the copy already
     // completed, but the callback is only delivered on the next device tick.
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    if rx.recv().ok().and_then(|result| result.ok()).is_none() {
+    bounded_poll(device);
+    if rx
+        .recv_timeout(Duration::from_secs(5))
+        .ok()
+        .and_then(|result| result.ok())
+        .is_none()
+    {
         log::warn!("surface capture map failed");
         buffer.unmap();
         return;

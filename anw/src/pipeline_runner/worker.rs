@@ -1296,6 +1296,13 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             queued.fetch_sub(1, Ordering::AcqRel);
             break;
         }
+        if state.frames_captured == 1 || state.frames_captured.is_multiple_of(100) {
+            log::info!(
+                "worker {worker}: frame {s} handed off (queued={}, in_flight={})",
+                queued.load(Ordering::Relaxed),
+                in_flight.load(Ordering::Relaxed)
+            );
+        }
         if stop.load(Ordering::Acquire) {
             break;
         }
