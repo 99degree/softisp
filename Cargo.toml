@@ -27,13 +27,17 @@ members = [
     "android-shim-app",
     "cli",
 ]
-# Vendored only for a small local patch (AHB device extension); not a member.
-exclude = ["vendor/cubecl-wgpu"]
+# Vendored only for small local patches; not workspace members.
+exclude = ["vendor/cubecl-wgpu", "vendor/tract-wgpu"]
 
 # Local cubecl-wgpu patch: enable VK_ANDROID_external_memory_android_hardware_buffer
 # on Vulkan devices that support it. See vendor/cubecl-wgpu/README.softisp.md.
+# Local tract-wgpu patches: I32 shader dtype, integer bitand/shiftright + cast
+# kernels, external-buffer (AHB zero-copy) support. See
+# vendor/tract-wgpu/README.softisp.md.
 [patch.crates-io]
 cubecl-wgpu = { path = "vendor/cubecl-wgpu" }
+tract-wgpu = { path = "vendor/tract-wgpu" }
 
 
 [workspace.dependencies]
