@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use tract_core::tract_linalg::block_quant::BlockQuantStorage;
 
@@ -37,14 +38,47 @@ const UNIFORM_BYTES: u64 = UNIFORM_ALIGN * UNIFORM_SLOTS;
 const WORKGROUP: u32 = 64;
 
 static DISPATCH_CAPTURE: AtomicBool = AtomicBool::new(false);
+/// Per-frame submit-vs-wait timing. Off by default; one bool check per frame,
+/// byte-identical execution when off.
+static QUEUE_TIMING: AtomicBool = AtomicBool::new(false);
 
-std::thread_local! {
-    static DISPATCH_LABELS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+/// Enable/disable per-frame submit/wait breakdown logging (opt-in, off by
+/// default). Reaches `submit_frame`/`poll_wait` through the same static-flag
+/// pattern as [`set_dispatch_capture`].
+pub fn set_queue_timing(on: bool) {
+    QUEUE_TIMING.store(on, Ordering::Relaxed);
 }
 
 /// Record kernel labels passed to [`WgpuQueue::dispatch_grid`]. Off by default.
 pub fn set_dispatch_capture(on: bool) {
     DISPATCH_CAPTURE.store(on, Ordering::Relaxed);
+}
+
+std::thread_local! {
+    static DISPATCH_LABELS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    /// Nanoseconds spent in command recording + `queue.submit` since the last
+    /// flush (frame boundary). Only accumulated while `QUEUE_TIMING` is on.
+    static TIMING_SUBMIT_NS: RefCell<u64> = const { RefCell::new(0) };
+    /// Nanoseconds spent in `poll_wait` (GPU completion) since the last flush.
+    static TIMING_WAIT_NS: RefCell<u64> = const { RefCell::new(0) };
+    /// Dispatches recorded since the last flush.
+    static TIMING_DISPATCHES: RefCell<u64> = const { RefCell::new(0) };
+}
+
+/// Log one frame's breakdown and reset the accumulators. Called from `flush`
+/// only when `QUEUE_TIMING` is on.
+fn timing_log_frame() {
+    let submit_ms = TIMING_SUBMIT_NS.with(|c| *c.borrow() as f64 / 1_000_000.0);
+    let wait_ms = TIMING_WAIT_NS.with(|c| *c.borrow() as f64 / 1_000_000.0);
+    let dispatches = TIMING_DISPATCHES.with(|c| *c.borrow());
+    log::info!(
+        "tract-wgpu timing: submit_ms={submit_ms:.3} wait_ms={wait_ms:.3} \
+         dispatches={dispatches} total_ms={:.3}",
+        submit_ms + wait_ms
+    );
+    TIMING_SUBMIT_NS.with(|c| *c.borrow_mut() = 0);
+    TIMING_WAIT_NS.with(|c| *c.borrow_mut() = 0);
+    TIMING_DISPATCHES.with(|c| *c.borrow_mut() = 0);
 }
 
 /// Labels recorded since the previous take.
@@ -1528,6 +1562,9 @@ impl WgpuQueue {
             dynamic_offset,
             groups,
         });
+        if QUEUE_TIMING.load(Ordering::Relaxed) {
+            TIMING_DISPATCHES.with(|c| *c.borrow_mut() += 1);
+        }
         self.submit_past_budget();
         Ok(())
     }
@@ -1655,6 +1692,11 @@ impl WgpuQueue {
     /// earlier ones are done with it, and the uniform writes that follow land after them too.
     /// A frame that recorded nothing still submits the uploads written since the last one.
     fn submit_frame(&self) {
+        let start = if QUEUE_TIMING.load(Ordering::Relaxed) {
+            Some(Instant::now())
+        } else {
+            None
+        };
         self.upload_uniforms();
         self.drain_pending();
         if let Some(encoder) = self.encoder.replace(None) {
@@ -1662,6 +1704,9 @@ impl WgpuQueue {
             self.frames_submitted.set(self.frames_submitted.get() + 1);
         } else if self.upload_pending.get() {
             self.context.queue().submit([]);
+        }
+        if let Some(start) = start {
+            TIMING_SUBMIT_NS.with(|c| *c.borrow_mut() += start.elapsed().as_nanos() as u64);
         }
         self.upload_pending.set(false);
         self.retained.borrow_mut().clear();
@@ -1681,8 +1726,19 @@ impl WgpuQueue {
     pub fn flush(&self) -> TractResult<()> {
         self.submit_frame();
         self.partition_sets.borrow_mut().retain(|_, (plan, _)| plan.strong_count() > 0);
+        let wait = if QUEUE_TIMING.load(Ordering::Relaxed) {
+            Some(Instant::now())
+        } else {
+            None
+        };
         self.context.poll_wait()?;
+        if let Some(start) = wait {
+            TIMING_WAIT_NS.with(|c| *c.borrow_mut() += start.elapsed().as_nanos() as u64);
+        }
         self.context.trim_bind_groups();
+        if QUEUE_TIMING.load(Ordering::Relaxed) {
+            timing_log_frame();
+        }
         Ok(())
     }
 

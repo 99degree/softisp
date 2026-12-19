@@ -71,6 +71,13 @@ Applied:
 
 Applied:
 
+- `perf(tract-wgpu): debug submit-vs-wait timing knob` — `set_queue_timing(bool)`
+  plus a one-bool-per-frame check that, when on, logs `tract-wgpu timing:
+  submit_ms=.. wait_ms=.. dispatches=.. total_ms=..` at each frame boundary
+  (`WgpuQueue::flush`). Off by default: no `Instant`, no log, no reordering of
+  submit/wait, so execution is byte-identical to upstream. Re-exported from
+  `lib.rs`; reached by cam-tract via `SOFTISP_VK_TIMING`.
+
 - `feat(tract-wgpu): external-buffer wrap + device-resident input path` —
   `WgpuContext::wrap_external_buffer(wgpu::Buffer) -> WgpuBuffer` mirrors
   `wrap_storage` but is `pooled=false` and marks the buffer `external`; the
