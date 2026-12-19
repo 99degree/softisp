@@ -24,7 +24,7 @@ struct WorkerState<'a> {
     #[cfg(feature = "burn-wgpu")]
     gpu_ahb_disabled: bool,
     #[cfg(feature = "burn-wgpu")]
-    gpu_input: Option<crate::wgpu_input::DeinterleavePipeline>,
+    gpu_input: Option<crate::wgpu_input::GpuInputFill>,
     #[cfg(feature = "burn-wgpu")]
     gpu_input_disabled: bool,
     #[cfg(feature = "burn-wgpu")]
@@ -776,6 +776,14 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                 Some(dst) => {
                                                     let (dst_offset, dst_size) =
                                                         (dst.offset, dst.size);
+                                                    // LITE's gpu_split head stages the packed INT32
+                                                    // input verbatim ([1,1,H,W/2] = width*height*2
+                                                    // bytes); MED/HEAVY/FUSED de-interleave into
+                                                    // two planes ([1,2,H,W/2] = width*height*4
+                                                    // bytes). cam-burn sizes the buffer per head,
+                                                    // so its size tells us which fill to run.
+                                                    let verbatim =
+                                                        dst_size == (frame.width as u64) * (frame.height as u64) * 2;
                                                     // SAFETY: cam-burn handed
                                                     // over one boxed buffer
                                                     // clone; reclaim it once.
@@ -786,11 +794,21 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                     };
                                                     let pass =
                                                         state.gpu_input.get_or_insert_with(|| {
-                                                            crate::wgpu_input::DeinterleavePipeline::new(
-                                                                device,
-                                                            )
+                                                            if verbatim {
+                                                                crate::wgpu_input::GpuInputFill::Verbatim(
+                                                                    crate::wgpu_input::VerbatimPipeline::new(
+                                                                        device,
+                                                                    ),
+                                                                )
+                                                            } else {
+                                                                crate::wgpu_input::GpuInputFill::Deinterleave(
+                                                                    crate::wgpu_input::DeinterleavePipeline::new(
+                                                                        device,
+                                                                    ),
+                                                                )
+                                                            }
                                                         });
-                                                    match pass.deinterleave(
+                                                    match pass.fill(
                                                         device,
                                                         queue,
                                                         &buffer,
