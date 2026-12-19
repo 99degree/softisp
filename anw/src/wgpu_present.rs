@@ -389,6 +389,12 @@ impl SurfacePresenter {
             }
         }
 
+        // One-shot brackets: the swapchain acquire can block in the driver,
+        // and without these the log cannot tell it apart from the encode.
+        static ACQUIRE_LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if ACQUIRE_LOGGED.set(()).is_ok() {
+            log::info!("surface pack: acquiring swapchain image");
+        }
         let texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
@@ -415,6 +421,10 @@ impl SurfacePresenter {
                 return Err(format!("surface not ready: {status:?}"));
             }
         };
+        static ACQUIRED_LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if ACQUIRED_LOGGED.set(()).is_ok() {
+            log::info!("surface pack: swapchain image acquired");
+        }
         // With a swapchain image in hand, dump the display tensor and read the
         // presented pixels back: both then describe a frame that really is
         // shown. The marker-file dump stays one-shot.
@@ -836,7 +846,33 @@ pub(crate) fn present(
             failed: false,
         })
     });
-    let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+    // A presenter wedged inside the swapchain (an unbounded Vulkan acquire or
+    // present) holds this mutex forever. Never let that take the whole camera
+    // pipeline down with it: bound the wait, then retire the surface path and
+    // keep presenting through the CPU/AHB path.
+    static WEDGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WEDGED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let mut state = {
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        loop {
+            match state.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(poison)) => break poison.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        WEDGED.store(true, std::sync::atomic::Ordering::Relaxed);
+                        log::warn!(
+                            "surface presenter busy for >1500ms; retiring the surface path, frames continue via the CPU present path"
+                        );
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    };
     let window = cam_isp::native_window();
     if window.is_null() {
         // The activity has no window (yet, or any more): never touch a
