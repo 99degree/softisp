@@ -1145,12 +1145,23 @@ impl IspEngine for TractEngine {
         // display decode (off the picture's critical path) and stored for the
         // next frame's feed. The display/output readback (~2.5-5 MB) is
         // decoded above and remains time-critical — never deferred.
-        // TODO(user directive, 2026-12-20): check whether the tract output
-        // tensor is AHB-backed and make it AHB-based at best — today
-        // `frame_from_output` decodes the display tensor into a host
-        // `Vec<u8>` (NOT AHB-backed). It must cooperate with the presenter
-        // logic for the screen-display code (user is syncing this soon); the
-        // DISPLAY HALF is intentionally not implemented here.
+        // TODO(user directive, 2026-12-20): make the tract output tensor
+        // AHB-backed at best — anw allocates the output AHB once as an RGBA
+        // image (VkImage, `AhbOutputSlot::new_graphics`, NOT the BLOB that
+        // ANRs SurfaceFlinger), mmaps/imports it and feeds it to tract as the
+        // output tensor so the GPU writes the display straight into it — no
+        // per-frame host readback, no alloc per frame. Per-frame lifecycle:
+        // mark the slot busy → hand the AHB to tract → the GPU writes into it
+        // (CPU window closed first via `begin_gpu_window`) → the presenter
+        // releases → mark the slot free. `AHardwareBuffer_lock`/`unlock`
+        // gates CPU access only; the GPU write does not need the CPU lock held,
+        // so lock/hand/unlock is the slot busy/free protocol, not a GPU gate.
+        // The slot is freed only on pipeline destroy (`AhbOutputSlot::Drop`):
+        // a pooled, persistent output buffer. `frame_from_output` (engine.rs:
+        // 1490) still decodes to a host `Vec<u8>` today; it must cooperate
+        // with the presenter logic (user syncing soon); the DISPLAY HALF is
+        // intentionally not implemented here. The display/output readback
+        // (~2.5-5 MB) decoded above remains time-critical — never deferred.
         //
         // Mechanism: `feed_stats` used to read this frame's stats and block
         // on a fresh device→host readback every frame. Now `process()` feeds
