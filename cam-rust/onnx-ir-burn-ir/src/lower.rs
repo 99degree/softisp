@@ -2,12 +2,13 @@ use burn_backend::{DType, Shape};
 use burn_ir::{
     ActivationOperationIr, AvgPool2dOpIr, BaseOperationIr, BinaryOpIr, BoolOperationIr, CastOpIr,
     CatOpIr, Conv2dOpIr, Conv2dOptionsIr, DimOpIr, FloatOperationIr, GridSample2dOpIr,
-    GridSampleOptionsIr, GridSamplePaddingModeIr, InterpolateModeIr, InterpolateOpIr,
-    InterpolateOptionsIr, MaskWhereOpIr, MatmulOpIr, MaxPool2dOpIr, ModuleOperationIr,
-    NumericOperationIr, OperationIr, PermuteOpIr, ReduceDimOpIr, ScalarIr, ScalarOpIr, ShapeOpIr,
-    TensorIr, TensorStatus, UnaryOpIr,
+    GridSampleOptionsIr, GridSamplePaddingModeIr, IntOperationIr, InterpolateModeIr,
+    InterpolateOpIr, InterpolateOptionsIr, MaskWhereOpIr, MatmulOpIr, MaxPool2dOpIr,
+    ModuleOperationIr, NumericOperationIr, OperationIr, PermuteOpIr, ReduceDimOpIr, ScalarIr,
+    ScalarOpIr, ShapeOpIr, TensorIr, TensorStatus, UnaryOpIr,
 };
 use onnx_ir::ir::{ArgType, Argument, TensorDataExt};
+use onnx_ir::node::bitshift::Direction;
 use onnx_ir::node::padding::PaddingConfig2d;
 use onnx_ir::node::reduce::ReduceConfig;
 use onnx_ir::node::reshape::ReshapeInput;
@@ -70,6 +71,19 @@ impl LoweringContext {
             Node::And(n) => self.logical_and(&n.inputs, &n.outputs[0]),
             Node::Or(n) => self.binary_bool(&n.inputs, &n.outputs[0], BoolOperationIr::Or),
             Node::Xor(n) => self.binary_bool(&n.inputs, &n.outputs[0], BoolOperationIr::Xor),
+            Node::BitwiseAnd(n) => {
+                self.binary_int(&n.inputs, &n.outputs[0], IntOperationIr::BitwiseAnd)
+            }
+            Node::BitShift(n) => {
+                // ONNX `direction` is mandatory ("RIGHT"/"LEFT"); it is parsed into the closed
+                // `Direction` enum at graph build, so there is no unknown direction here — the
+                // match maps the resolved value to the matching burn int shift variant.
+                let variant = match n.config.direction {
+                    Direction::Right => IntOperationIr::BitwiseRightShift,
+                    Direction::Left => IntOperationIr::BitwiseLeftShift,
+                };
+                self.binary_int(&n.inputs, &n.outputs[0], variant)
+            }
             Node::Not(n) => self.unary_bool(&n.inputs, &n.outputs[0]),
             Node::ReduceMean(n) => self.reduce(
                 &n.inputs,
@@ -131,6 +145,26 @@ impl LoweringContext {
         let dtype = op.out.dtype;
         self.output(output, &op.out);
         self.push_numeric(dtype, variant(op));
+        Ok(())
+    }
+
+    /// Element-wise bitwise/shift op on INT tensors: ONNX `BitwiseAnd` and `BitShift`
+    /// lower to burn IR's `IntOperationIr`. Mirrors `binary_numeric`, but pushes
+    /// `OperationIr::Int(...)` — no separate `DType` tag, unlike `NumericInt`, because
+    /// the dtype rides on `BinaryOpIr.out` (inferred from the operands by
+    /// `BinaryOpIr::create`). Operands are rank-aligned by `binary_operands`, so an
+    /// INT32 scalar mask/shift broadcasts against the packed plane.
+    fn binary_int(
+        &mut self,
+        inputs: &[Argument],
+        output: &Argument,
+        variant: fn(BinaryOpIr) -> IntOperationIr,
+    ) -> Result<(), LowerError> {
+        let (lhs, rhs) = self.binary_operands(inputs)?;
+        let id = self.next_id();
+        let op = BinaryOpIr::create(lhs, rhs, || id);
+        self.output(output, &op.out);
+        self.push(OperationIr::Int(variant(op)));
         Ok(())
     }
 

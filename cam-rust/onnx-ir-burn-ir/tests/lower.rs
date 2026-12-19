@@ -1,10 +1,12 @@
 use burn_backend::Shape;
 use burn_ir::{
-    ActivationOperationIr, BaseOperationIr, FloatOperationIr, NumericOperationIr, OperationIr,
-    TensorStatus,
+    ActivationOperationIr, BaseOperationIr, FloatOperationIr, IntOperationIr, NumericOperationIr,
+    OperationIr, TensorStatus,
 };
 use onnx_ir::ir::{ArgType, Argument, DType, OnnxGraph, TensorType};
 use onnx_ir::node::arithmetic::{AddNode, MulNode};
+use onnx_ir::node::bitshift::{BitShiftConfig, BitShiftNode, Direction};
+use onnx_ir::node::bitwiseand::BitwiseAndNode;
 use onnx_ir::node::cast::{CastConfig, CastNode};
 use onnx_ir::node::concat::{ConcatConfig, ConcatNode};
 use onnx_ir::node::erf::ErfNode;
@@ -296,6 +298,83 @@ fn floor_lowers_to_burn_floor() {
         lowered.graph.operations[0],
         OperationIr::Float(DType::F32, FloatOperationIr::Floor(_))
     ));
+}
+
+#[test]
+fn bitwise_and_lowers_to_int_bitwise_and() {
+    // The gpu_split head's even lane: `input & 0xFFFF`, both INT32.
+    let x = tensor_arg("x", &[1, 1, 2, 2], DType::I32);
+    let mask = tensor_arg("mask", &[1], DType::I32);
+    let out = tensor_arg("out", &[1, 1, 2, 2], DType::I32);
+    let node = Node::BitwiseAnd(BitwiseAndNode {
+        name: "bitwise_and".into(),
+        inputs: vec![x.clone(), mask.clone()],
+        outputs: vec![out.clone()],
+    });
+    let graph = graph(vec![node], vec![x, mask], vec![out]);
+
+    let lowered = lower(&graph).expect("BitwiseAnd must lower, not UnsupportedOp");
+    assert_eq!(lowered.graph.operations.len(), 1);
+    match &lowered.graph.operations[0] {
+        OperationIr::Int(IntOperationIr::BitwiseAnd(op)) => {
+            assert_eq!(op.out.dtype, DType::I32);
+            assert_eq!(op.out.shape, Shape::new([1, 1, 2, 2]));
+        }
+        other => panic!("unexpected operation {other:?}"),
+    }
+}
+
+#[test]
+fn bit_shift_right_lowers_to_int_bitwise_right_shift() {
+    // The gpu_split head's odd lane: `input >> 16` (arithmetic; mask strips sign ext).
+    let x = tensor_arg("x", &[1, 1, 2, 2], DType::I32);
+    let shifts = tensor_arg("shifts", &[1], DType::I32);
+    let out = tensor_arg("out", &[1, 1, 2, 2], DType::I32);
+    let node = Node::BitShift(BitShiftNode {
+        name: "bit_shift".into(),
+        inputs: vec![x.clone(), shifts.clone()],
+        outputs: vec![out.clone()],
+        config: BitShiftConfig {
+            direction: Direction::Right,
+        },
+    });
+    let graph = graph(vec![node], vec![x, shifts], vec![out]);
+
+    let lowered = lower(&graph).expect("BitShift(RIGHT) must lower, not UnsupportedOp");
+    assert_eq!(lowered.graph.operations.len(), 1);
+    match &lowered.graph.operations[0] {
+        OperationIr::Int(IntOperationIr::BitwiseRightShift(op)) => {
+            assert_eq!(op.out.dtype, DType::I32);
+            assert_eq!(op.out.shape, Shape::new([1, 1, 2, 2]));
+        }
+        other => panic!("unexpected operation {other:?}"),
+    }
+}
+
+#[test]
+fn bit_shift_left_lowers_to_int_bitwise_left_shift() {
+    let x = tensor_arg("x", &[1, 1, 2, 2], DType::I32);
+    let shifts = tensor_arg("shifts", &[1], DType::I32);
+    let out = tensor_arg("out", &[1, 1, 2, 2], DType::I32);
+    let node = Node::BitShift(BitShiftNode {
+        name: "bit_shift".into(),
+        inputs: vec![x.clone(), shifts.clone()],
+        outputs: vec![out.clone()],
+        config: BitShiftConfig {
+            direction: Direction::Left,
+        },
+    });
+    let graph = graph(vec![node], vec![x, shifts], vec![out]);
+
+    let lowered = lower(&graph).expect("BitShift(LEFT) must lower, not UnsupportedOp");
+    assert_eq!(lowered.graph.operations.len(), 1);
+    match &lowered.graph.operations[0] {
+        OperationIr::Int(IntOperationIr::BitwiseLeftShift(op)) => {
+            assert_eq!(op.out.dtype, DType::I32);
+            assert_eq!(op.out.shape, Shape::new([1, 1, 2, 2]));
+        }
+        other => panic!("unexpected operation {other:?}"),
+    }
 }
 
 #[test]
