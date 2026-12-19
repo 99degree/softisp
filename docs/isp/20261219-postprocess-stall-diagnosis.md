@@ -75,9 +75,37 @@ flowing`:
 
 Verified: `cargo fmt --all -- --check`, `cargo clippy -p softisp-anw --lib
 --no-deps -- -D warnings`, `cargo check -p softisp-anw --all-targets`,
-`cargo test -p softisp-anw --lib` (97 passed, 0 failed, 1 ignored). On-device
-confirmation pending rebuild, reload and a fresh log.
+`cargo test -p softisp-anw --lib` (97 passed, 0 failed, 1 ignored).
 
-Verification is central (worktree subagents never build): `cargo fmt`,
-`cargo clippy -p softisp-anw --lib --no-deps -- -D warnings`,
-`cargo check -p softisp-anw --all-targets`, and `cargo test -p softisp-anw --lib`.
+## On-device result of the bounded poll (2026-12-19 09:20 run)
+
+The first wedge is gone: `surface pack: format Rgba8Unorm, window 1080x2298,
+display 800x600, rotate 1, test 0, copy_src true` now appears (it never did
+before), so `configure_surface()` no longer blocks. The workers still wedge
+immediately after it and before `surface pack: submitted, waiting for the
+GPU`, and `frame {seq} handed off` never appears. Between those two lines the
+only blocking driver calls are `surface.get_current_texture()` (Vulkan
+acquire) and `queue.present()`; `queue.write_buffer`/the render encode are
+CPU-side. So the remaining wedge is inside the swapchain, not in
+`device.poll`.
+
+`am start` cannot relaunch the shim APK after a run (`Activity not started`;
+no new process), so runtime experiments need a user-side relaunch
+(AGENTS.md §1.7). The `/sdcard/download/softisp-burn-surface-off` marker is
+in place to test the CPU/AHB present path on the next launch.
+
+## Fix 2 (landed)
+
+Commit `b2f289ed fix(wgpu): retire the surface path when a presenter wedges,
+bracket the acquire`:
+
+- The presenter mutex is now acquired with a 1500 ms deadline (`try_lock`
+  loop). On timeout a process-wide `WEDGED` flag retires the surface path
+  permanently; the frame is reported as not-surface-presented, so `Done`
+  still flows to the preview through the CPU/AHB path. One wounded worker can
+  no longer take the whole pipeline down.
+- One-shot `surface pack: acquiring swapchain image` / `swapchain image
+  acquired` lines bracket the acquire, so the next log pinpoints exactly
+  which call blocks.
+
+Verified with the same central gate as above (97 passed, 0 failed, 1 ignored).
