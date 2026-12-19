@@ -215,3 +215,25 @@ architecture but offers no present-level solution.
 - Its swapchain assumption is explicit - one swapchain per device, never
   recreated (`include/swappy/swappyVk.h:93-94`) - so there is no recovery
   logic we could copy for OUT_OF_DATE/LOST.
+
+## On-device result of the presenter thread (2026-12-19 12:20 run)
+
+Landed `491878a3 perf(wgpu): present on a dedicated thread so the swapchain
+cannot stall capture` and ran it on the device with the surface path enabled
+and the stage trace armed.
+
+- The presenter thread ran `create_surface` (3 ms), `get_capabilities`
+  (16 ms), then `configure: poll begin` → `poll begin` and **never returned** -
+  `device.poll(Wait { timeout: 500 ms })` does not honor its timeout while
+  inference runs concurrently, exactly as the source audit predicted (it
+  blocks before the timed wait, on locks held by the inference submission
+  path).
+- Containment worked: `IN_FLIGHT` stayed set, the surface path retired, and
+  the capture workers kept producing - `render_once #1000 pending=0
+  frames=50`, no errors, worker `present` time 0.0 ms (the present cost left
+  the capture path entirely).
+- Conclusion: on this device the wgpu surface path cannot even initialize
+  while inference is running. Getting GPU present would require either
+  configuring the surface while the device is idle (e.g. at startup, before
+  the workers start) or a separate wgpu device for presentation (the audit's
+  full-isolation note). The CPU present path remains the working default.
