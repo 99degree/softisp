@@ -92,13 +92,13 @@ fn test_pro_profile_onnx() {
 fn test_lite_pipeline_has_correct_block_order() {
     let blocks = PipelineProfile::LITE.build_blocks(8, 2, 0);
     let names: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
-    // These profiles build the *primitive* chain: `build_blocks(8, 2, 0)` takes
-    // the opset from the argument, so the head is the unpack group and demosaic and
-    // CCM are separate blocks. Assert the stages rather than their spelling — the
-    // fused profiles spell the same stages differently.
+    // LITE declares the packed32 gpu_split head, so the chain starts at the
+    // NormalizeBlcUnpack32Cfa head (id `isp_unpack32_blc`), not the legacy
+    // raw_input_packed block. The rest of the primitive chain (demosaic,
+    // CCM, tone, display) is unchanged.
     assert!(
-        names[0].starts_with("raw_input"),
-        "LITE should start at the sensor, got '{}'",
+        names[0] == "isp_unpack32_blc",
+        "LITE should start at the gpu_split head, got '{}'",
         names[0]
     );
     assert!(

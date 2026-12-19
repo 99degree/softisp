@@ -1577,15 +1577,27 @@ mod tests {
         assert_eq!(aux.len(), 2, "TEST stats: zone_stats + calibration");
     }
 
-    /// Every profile const defaults `use_gpu_split_head` to false: the flag is
-    /// strictly opt-in, and no existing profile (LITE used by burn, FUSED used
-    /// by MNN, ...) changes its head.
+    /// LITE is the exception: it declares the shared packed32 gpu_split
+    /// head (`use_gpu_split_head: true`). Every other profile const, WHOLE,
+    /// YUV and `custom()` keep the flag false, so their chains stay
+    /// byte-identical to before.
     #[test]
     fn test_gpu_split_head_defaults_false() {
-        for profile in PipelineProfile::ALL {
+        assert!(
+            PipelineProfile::LITE.use_gpu_split_head,
+            "LITE must declare use_gpu_split_head true (the packed32 head)"
+        );
+        for profile in [
+            PipelineProfile::MED,
+            PipelineProfile::HEAVY,
+            PipelineProfile::PRO,
+            PipelineProfile::TEST,
+            PipelineProfile::UNIFIED,
+            PipelineProfile::HDR,
+        ] {
             assert!(
                 !profile.use_gpu_split_head,
-                "{} must default use_gpu_split_head to false",
+                "{} must keep use_gpu_split_head false",
                 profile.label
             );
         }
@@ -1641,20 +1653,21 @@ mod tests {
         );
     }
 
-    /// With `use_gpu_split_head` set on a RAW profile, the head is
-    /// `NormalizeBlcUnpack32Cfa` (id `isp_unpack32_blc`) with gpu_split — the
-    /// packed INT32 `[1,1,H,W/2]` verbatim boundary — not `RawFloatInputBlock`
-    /// or `RawInputPackedBlock`.
+    /// LITE declares the packed32 gpu_split head, so its default composition
+    /// already starts at `NormalizeBlcUnpack32Cfa` (id `isp_unpack32_blc`)
+    /// with the packed INT32 `[1,1,H,W/2]` verbatim boundary — no runtime
+    /// patch needed. Setting the flag on another RAW profile selects the
+    /// same head.
     #[test]
     fn test_gpu_split_head_selects_gpu_split_head_block() {
-        let mut p = PipelineProfile::LITE;
-        p.use_gpu_split_head = true;
-        let blocks = p.build_blocks(128, 72, 0);
+        // LITE: the const owns the declaration.
+        let lite = PipelineProfile::LITE;
+        let blocks = lite.build_blocks(128, 72, 0);
         assert!(!blocks.is_empty());
         assert_eq!(
             blocks[0].id(),
             "isp_unpack32_blc",
-            "gpu_split head must be NormalizeBlcUnpack32Cfa, got '{}'",
+            "LITE's declared head must be NormalizeBlcUnpack32Cfa, got '{}'",
             blocks[0].id()
         );
         // The head declares INT32 input [1,1,H,W/2].
@@ -1663,39 +1676,87 @@ mod tests {
             6,
             "gpu_split head input must be INT32"
         );
+        // The flag still selects the gpu_split head on any RAW profile that opts in.
+        let mut med = PipelineProfile::MED;
+        med.use_gpu_split_head = true;
+        let blocks = med.build_blocks(128, 72, 0);
+        assert_eq!(
+            blocks[0].id(),
+            "isp_unpack32_blc",
+            "gpu_split head must be NormalizeBlcUnpack32Cfa, got '{}'",
+            blocks[0].id()
+        );
     }
 
-    /// With `use_gpu_split_head` set, the head applies BLC itself, so the core
-    /// stage must not emit a second `BlcBlock` (BLC would otherwise be
-    /// subtracted twice).
+    /// LITE's gpu_split head applies BLC itself, so the core stage must not
+    /// emit a second `BlcBlock` (BLC would otherwise be subtracted twice).
+    /// Opting back out restores the host-split head with its BlcBlock.
     #[test]
     fn test_gpu_split_head_skips_blc_block() {
-        let mut p = PipelineProfile::LITE;
-        p.use_gpu_split_head = true;
-        let blocks = p.build_blocks(128, 72, 0);
-        let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
+        let lite = PipelineProfile::LITE;
+        assert!(
+            lite.head_applies_blc(),
+            "head_applies_blc must be true for gpu_split RAW"
+        );
+        let ids: Vec<&str> = lite
+            .build_blocks(128, 72, 0)
+            .iter()
+            .map(|b| b.id())
+            .collect();
         assert!(
             !ids.iter().any(|id| id.starts_with("blc")),
             "gpu_split head applies BLC; no BlcBlock may follow: {ids:?}"
         );
-        // head_applies_blc must agree.
-        assert!(
-            p.head_applies_blc(),
-            "head_applies_blc must be true for gpu_split RAW"
-        );
-    }
-
-    /// With the flag false, every profile's composition is byte-identical to
-    /// before: LITE still starts at raw_input_packed and carries a BlcBlock.
-    #[test]
-    fn test_gpu_split_head_off_is_byte_identical() {
-        let blocks = PipelineProfile::LITE.build_blocks(128, 72, 0);
-        let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
-        assert_eq!(ids.first(), Some(&"raw_input_packed"));
+        // Opting out restores the BlcBlock.
+        let mut opt_out = PipelineProfile::LITE;
+        opt_out.use_gpu_split_head = false;
+        let ids: Vec<&str> = opt_out
+            .build_blocks(128, 72, 0)
+            .iter()
+            .map(|b| b.id())
+            .collect();
         assert!(
             ids.iter().any(|id| id.starts_with("blc")),
             "without gpu_split, BlcBlock must be present: {ids:?}"
         );
-        assert!(!PipelineProfile::LITE.head_applies_blc());
+        assert!(!opt_out.head_applies_blc());
+    }
+
+    /// With the flag false, every non-LITE profile's composition is
+    /// byte-identical to before: starts at raw_input_packed and carries a
+    /// BlcBlock. LITE is the exception (declares the gpu_split head on;
+    /// covered by test_gpu_split_head_selects_gpu_split_head_block).
+    #[test]
+    fn test_gpu_split_head_off_is_byte_identical() {
+        for profile in [
+            PipelineProfile::MED,
+            PipelineProfile::HEAVY,
+            PipelineProfile::PRO,
+            PipelineProfile::TEST,
+            PipelineProfile::UNIFIED,
+            PipelineProfile::HDR,
+            PipelineProfile::YUV,
+            PipelineProfile::WHOLE,
+        ] {
+            let blocks = profile.build_blocks(128, 72, 0);
+            let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
+            assert_eq!(
+                ids.first(),
+                Some(&"raw_input_packed"),
+                "{} must keep the legacy packed head, got '{}'",
+                profile.label,
+                blocks.first().map(|b| b.id().as_str()).unwrap_or("<none>")
+            );
+            assert!(
+                ids.iter().any(|id| id.starts_with("blc")),
+                "{} without gpu_split must keep the BlcBlock: {ids:?}",
+                profile.label
+            );
+            assert!(
+                !profile.head_applies_blc(),
+                "{} head_applies_blc must be false",
+                profile.label
+            );
+        }
     }
 }
