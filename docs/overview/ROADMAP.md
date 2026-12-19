@@ -2462,3 +2462,45 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   `softisp-engine` marker to `burn`/`mnn`/`tract` and compare the
   `mnn_inference` column; `softisp-tract-cpu=1` for the tract CPU A/B.
 
+### Tract hotpath refactor (2026-12-19) — IN PROGRESS
+
+- **User request**: split prepare/inference/post timing so `inference_duration_ns`
+  measures only `plan.run()`; pipeline parameter prepare ahead of the capture
+  buffer (previous-frame 3A metadata + current frame data); zero CPU
+  preprocessing — feed RAW16 capture buffer directly as tensor input, no
+  per-sample CPU conversion loops, no CPU u16→f32 widening, no per-pixel CPU
+  decode (graph head widens on GPU).
+- **Phase 1 — timing split (COMMITTED de5cedf3)**: `cam-tract/src/engine.rs`
+  refactored `infer()` into `prepare_inputs()` (overrides + input tensor
+  construction) and `run_plan()` (`plan.run()` only); `process()` times each
+  phase and sets `IspFrame.prep_duration_ns` / `inference_duration_ns`
+  / `post_duration_ns` / `total_duration_ns`. New `post_duration_ns` field on
+  `cam_types::IspFrame` with defaults at all ~20 construction sites. `anw`
+  `Done` fields (`t_mnn_prepare_ns` / `_inference_ns` / `_output_ns`, kept for
+  compatibility) now carry prepare / inference / post; preview log prints
+  `prepare X / inference Y / post Z`.
+- **Phase 2 — zero-CPU-preprocess (COMMITTED edd06b3a, tract-local only)**:
+  `param_tensor_cache` last-value dedup skips `tensor_from_bytes` when
+  override bytes are unchanged (mirrors MNN `set_extra_inputs` dedup,
+  `docs/isp/20261126-upload-dedup-critical-path.md` `20dbcfe1`). `frame_tensor`
+  I16 arm does a single memcpy of RAW16 bytes (`copy_from_slice`) instead of a
+  per-sample `u16::from_le_bytes` + `map` loop; the `raw` Vec<u16> is only
+  computed for F32/Packed paths that need it.
+- **BLOCKED — graph contract change (STOP per §1.10)**: LITE graph with
+  `force_input16` declares **F32** `[1,1,H,W]` via `RawFloatInputBlock`
+  (`cam-isp/src/profile/chain/head.rs:157-175`) with **no GPU Cast** at the
+  head (`UnpackCfaBlock(NativeFloat)` expects F32 directly). Full
+  zero-CPU-preprocess requires switching the head to `RawInput16Block` (I16)
+  + a Cast I16→F32 node in cam-isp, which ripples to cam-burn/MNN engines
+  (shared graph contract). STOP at design; analysis in
+  `docs/isp/20261219-tract-hotpath-refactor.md`.
+- **Phase 3 — prepare pipelining (DESIGN ONLY)**: requires a tract-side API to
+  accept pre-built parameter tensors or a prepare/run split on `IspEngine`/
+  `TractEngine`. The trait already has `process_with_metadata()` but takes
+  `FrameMetadata`, not pre-built tensors; adding a trait method ripples to all
+  engines. STOP at design + assumptions, report before implementing.
+- **Phase 4 — GPU output pack (DESIGN ONLY)**: replace `frame_from_output()`
+  per-pixel BGRA CPU loop with GPU pack. Depends on Phases 1-3 being clean;
+  may need shared-contract change.
+- **Design record:** `docs/isp/20261219-tract-hotpath-refactor.md` (UNVERIFIED —
+  subagent may not run cargo build/check/test/clippy per §1.10).
