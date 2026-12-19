@@ -38,9 +38,13 @@ pub struct PipelineProfile {
     /// verbatim, the GPU splits each word into two int32 lanes
     /// (BitwiseAnd/BitShift), then Cast/Div/Concat/Conv/Sub produce
     /// `[1,4,H/2,W/2]` F32 identical to the host-split primitive form.
-    /// Strictly opt-in (default: false); every profile const keeps the
-    /// current head byte-identical when false. Set on the tract path in
-    /// `anw/src/app/preview.rs` alongside `force_input16`.
+    ///
+    /// All profiles share the same packed32 head, so this is declared on
+    /// the profile const rather than patched at runtime: LITE owns the
+    /// declaration (`use_gpu_split_head: true`) and every other profile
+    /// const keeps the current head byte-identical with `false`. The
+    /// burn-ir lowering arms for BitwiseAnd/BitShift landed first
+    /// (62b2a73e) so burn's LITE build does not hard-error on the head.
     pub use_gpu_split_head: bool,
     /// Enable false color suppression (FCS).
     pub use_fcs: bool,
@@ -327,7 +331,7 @@ impl PipelineProfile {
         input_type: "raw",
         use_unpack: true,
         force_input16: false,
-        use_gpu_split_head: false,
+        use_gpu_split_head: true,
         use_fcs: false,
         use_ldci: false,
         use_ee: false,
@@ -1007,8 +1011,9 @@ impl PipelineProfile {
     /// (`NormalizeBlcUnpack32Cfa` with `.with_gpu_split()`), which applies
     /// BLC inside the head, so the core stage must not emit a second
     /// `BlcBlock`. The head is selected only when `use_gpu_split_head` is
-    /// set on a RAW profile; every profile const defaults to false, so this
-    /// is false for all existing callers unless the tract path opts in.
+    /// set on a RAW profile: LITE declares it (`true`, the shared packed32
+    /// head), every other profile const keeps `false`, and the tract path
+    /// no longer patches it at runtime (the const owns the declaration).
     pub fn head_applies_blc(&self) -> bool {
         self.use_gpu_split_head && self.input_type == "raw"
     }
