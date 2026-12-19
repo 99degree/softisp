@@ -175,12 +175,14 @@ branches under a running build:
   returns, either send it a follow-up or start a new one, so two keep
   running; record each result (brief/ROADMAP) before its slot is reassigned,
   and keep the file sets non-overlapping.
-* **Subagent model selection: default `nvidia/thinkingmachines/inkling-2-mini`;
-  `nvidia` first, `kilo` second.** Unless the user names a different model for
-  a given subagent, launch subagents on `nvidia/thinkingmachines/inkling-2-mini`
-  (variants: minimal/low/medium/high/xhigh/max). When a task names a model,
-  resolve it on the `nvidia` provider first and only fall back to `kilo`
-  (e.g. `kilo/thinkingmachines/inkling-2-mini`) when nvidia is unavailable or
+* **Subagent model selection: default
+  `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`; `nvidia` first, `kilo`
+  second.** Unless the user names a different model for a given subagent,
+  launch subagents on Nemotron 3.5 Super VL 120B A12B
+  (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`, variants: none/thinking;
+  a vision-language model, beta status). When a task names a model, resolve
+  it on the `nvidia` provider first and only fall back to `kilo`
+  (`kilo/nvidia/nemotron-3.5-super-vl`) when nvidia is unavailable or
   unauthenticated.
 * **Behavior-change commits get a parallel logic review; pure refactors
   don't.** A commit that changes semantics (the param-folding opt-in, the
