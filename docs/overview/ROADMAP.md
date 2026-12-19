@@ -2,6 +2,25 @@
 
 > Last updated: 2026-12-19. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-19) — cam-burn / cam-isp decoupling phase 3 landing
+
+- Landed: frame types (`IspFrame`, `IspAuxOutput`, `FramePhaseTimings`,
+  `ExternalBuffer`) moved down to `cam_types::frame`, and the stats math
+  (`normalize_histogram_counts`, `expand_histogram_to_256`) moved down to
+  `cam_types::stats`. Each crate keeps a `pub use` re-export-up shim so
+  `cam_isp::pipeline::IspFrame` etc. and `cam_engine_common::stats::*`
+  continue to work.
+- cam-burn re-pointed its contract imports to the `cam_types::` paths directly
+  (`engine.rs`, `pipeline/mod.rs`).
+- Verified: fmt clean, clippy clean (`-D warnings`) on cam-types,
+  cam-engine-common, cam-isp (`--features rectifier`), cam-burn,
+  `cargo test -p cam-types --lib` 57/0/0, `cargo test -p cam-burn --lib
+  --no-fail-fast` 61/0/1,
+  `cargo test -p cam-isp --lib --features rectifier --no-fail-fast` 964/0/6.
+- Next: Phase 4 — fence the block graph / compose boundary
+  (`IspBlock`/`GraphComposer`/`Proto`) behind contracts + M1 edge test; actual
+  removal deferred pending discussion (typed node IR or a new crate).
+
 ## Status (2026-12-19) — cam-burn / cam-isp decoupling phase 2 landing
 
 - Landed `0ae83e29` + `aebb51fb`: moved leaf contract items down from cam-isp into
