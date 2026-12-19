@@ -15,6 +15,26 @@ use std::time::Duration;
 
 use wgpu::rwh::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 
+/// Log each swapchain stage once, when the trace marker exists.
+///
+/// The present path can block below wgpu (driver acquire/present, device
+/// lock), where a poll timeout cannot help: the last logged stage names the
+/// call that wedged. One-shot per stage, so a normal run costs one stat per
+/// stage at most and stays silent without the marker.
+fn trace(stage: usize, name: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::path::Path::new("/sdcard/download/softisp-surface-trace").exists())
+    {
+        return;
+    }
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let bit = 1u64 << stage;
+    if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        log::info!("surface trace: {name}");
+    }
+}
+
 /// Bound every GPU wait on the present path.
 ///
 /// cubecl's worker and rectifier threads keep submitting on the same device,
@@ -23,10 +43,12 @@ use wgpu::rwh::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, 
 /// pipeline alive; it is logged once so a real stall stays visible.
 fn bounded_poll(device: &wgpu::Device) {
     static TIMEOUT_LOGGED: OnceLock<()> = OnceLock::new();
+    trace(10, "poll begin");
     let result = device.poll(wgpu::PollType::Wait {
         submission_index: None,
         timeout: Some(Duration::from_millis(500)),
     });
+    trace(11, "poll end");
     match result {
         Ok(_) => {}
         Err(wgpu::PollError::Timeout) => {
@@ -208,6 +230,7 @@ impl SurfacePresenter {
         let handle = NonNull::new(window).ok_or("null ANativeWindow")?;
         let raw_window_handle = RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(handle));
         let raw_display_handle = RawDisplayHandle::Android(AndroidDisplayHandle::new());
+        trace(0, "create_surface begin");
         // SAFETY: the caller keeps the window alive for the surface's lifetime.
         let surface = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -216,8 +239,11 @@ impl SurfacePresenter {
             })
         }
         .map_err(|error| format!("create_surface: {error}"))?;
+        trace(1, "create_surface end");
 
+        trace(2, "get_capabilities begin");
         let capabilities = surface.get_capabilities(adapter);
+        trace(3, "get_capabilities end");
         // Prefer a non-sRGB format: the ISP output is already
         // display-encoded, and an sRGB target would encode it a second time.
         let format = capabilities
@@ -244,7 +270,9 @@ impl SurfacePresenter {
             alpha_mode: capabilities.alpha_modes[0],
             view_formats: Vec::new(),
         };
+        trace(4, "configure (new) begin");
         configure_surface(&surface, device, &config)?;
+        trace(5, "configure (new) end");
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("surface-pack"),
@@ -380,7 +408,9 @@ impl SurfacePresenter {
             rotate,
         );
         dims.test = u32::from(test_requested());
+        trace(8, "write dims begin");
         queue.write_buffer(&self.dims, 0, as_bytes(&dims));
+        trace(9, "write dims end");
 
         if dims.test == 1 {
             static VERIFIED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -544,8 +574,12 @@ impl SurfacePresenter {
                 },
             );
         }
+        trace(15, "submit begin");
         queue.submit(Some(encoder.finish()));
+        trace(16, "submit end");
+        trace(17, "present begin");
         queue.present(texture);
+        trace(18, "present end");
         // The caller drops the source tensor as soon as this returns; wait for
         // the render so cubecl cannot reuse its buffer mid-read (which showed
         // as colour corruption and horizontal bands).
@@ -873,6 +907,7 @@ pub(crate) fn present(
             }
         }
     };
+    trace(19, "presenter lock acquired");
     let window = cam_isp::native_window();
     if window.is_null() {
         // The activity has no window (yet, or any more): never touch a
@@ -901,7 +936,9 @@ pub(crate) fn present(
     // Configure the swapchain at the window's real extent, not the ISP
     // output size: the shader letterboxes the (possibly rotated) frame into
     // it. Using the frame size here stretched non-matching aspect ratios.
+    trace(20, "resize begin");
     presenter.resize(device, window_width(window), window_height(window));
+    trace(21, "resize end");
     {
         // One line with the geometry the shader works from.
         static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -937,10 +974,13 @@ fn configure_surface(
     config: &wgpu::SurfaceConfiguration,
 ) -> Result<(), String> {
     for attempt in 0..5 {
+        trace(12, "configure: poll begin");
         bounded_poll(device);
+        trace(13, "configure: poll end");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             surface.configure(device, config);
         }));
+        trace(14, "configure: configure end");
         if result.is_ok() {
             return Ok(());
         }
