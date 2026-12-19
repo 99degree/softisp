@@ -994,6 +994,14 @@ impl IspEngine for TractEngine {
             .runtime
             .lock()
             .map_err(|_| IspError::Config("tract runtime mutex poisoned".into()))?;
+        // A rebuild can change the input shapes/datasets; drop any parameter
+        // tensors cached against the previous plan so dedup cannot push a
+        // stale-shaped tensor into the new plan. Lock order matches
+        // `prepare_inputs` (runtime guard held, then cache).
+        self.param_tensor_cache
+            .lock()
+            .map(|mut cache| cache.clear())
+            .map_err(|_| IspError::Config("tract param cache mutex poisoned".into()))?;
         *runtime = Some(Runtime {
             plan,
             inputs,
