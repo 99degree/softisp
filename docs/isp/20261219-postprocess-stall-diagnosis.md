@@ -187,3 +187,31 @@ locks are plain `parking_lot` (no timeout, no deadlock detection,
   handles are `Clone + Send + Sync`, but `window: *mut c_void` is not Send, so
   the presenter thread re-reads `cam_isp::native_window()`. Full isolation
   from inference would additionally need a separate device.
+- **Implementation note (adopted):** the keeper does not need an owning lease
+  across the `.so` boundary. Gate *staging* on `ready() = enabled &&
+  !IN_FLIGHT`: while a job is in flight no worker stages another display
+  tensor, so the engine slot is only overwritten after the presenter finished
+  reading. A wedged job leaves `IN_FLIGHT` set forever, which retires the
+  surface path automatically and leaks exactly one keeper in its slot.
+
+## SwappyVk study for our swapchain case (subagent, 2026-12-19)
+
+Source: `.tmp/gamesdk/games-frame-pacing`. Verdict: Swappy validates the
+architecture but offers no present-level solution.
+
+- It only wraps `vkQueuePresentKHR`, never acquires, never recreates a
+  swapchain, never waits for the presentation engine; the present itself is a
+  bare untimed call (`SwappyVkGoogleDisplayTiming.cpp:126`).
+- BORROW-worthy: the timed fence wait runs on a helper thread with no lock
+  held across it (`SwappyVkBase.cpp:382-407`, default 50 ms,
+  `SwappyCommon.h:320`); a timeout logs once and degrades; slot reuse is
+  guarded by a real `vkGetFenceStatus` (`SwappyVkBase.cpp:316-321`).
+- Anti-pattern to avoid: its teardown waits `UINT64_MAX` on every fence
+  (`SwappyVkBase.cpp:247-257`) - we never join the presenter thread.
+- Optional detectors it suggests: EWMA of present duration
+  (`SwappyCommon.cpp:485-499`), pending-ack accumulation
+  (`SwappyVkGoogleDisplayTiming.cpp:195-206`), and distinguishing a drained
+  GPU (fence signaled) from a stalled BufferQueue during a hung present.
+- Its swapchain assumption is explicit - one swapchain per device, never
+  recreated (`include/swappy/swappyVk.h:93-94`) - so there is no recovery
+  logic we could copy for OUT_OF_DATE/LOST.
