@@ -314,8 +314,17 @@ fn bitwise_and_lowers_to_int_bitwise_and() {
     let graph = graph(vec![node], vec![x, mask], vec![out]);
 
     let lowered = lower(&graph).expect("BitwiseAnd must lower, not UnsupportedOp");
-    assert_eq!(lowered.graph.operations.len(), 1);
+    // The [1]-shaped scalar mask is rank-aligned to [1,1,1,1] (a Reshape op)
+    // before the bitwise op — the same path the real head's INT32 scalar
+    // consts take against the packed plane.
+    assert_eq!(lowered.graph.operations.len(), 2);
     match &lowered.graph.operations[0] {
+        OperationIr::BaseInt(BaseOperationIr::Reshape(op)) => {
+            assert_eq!(op.out.shape, Shape::new([1, 1, 1, 1]));
+        }
+        other => panic!("unexpected rank-alignment operation {other:?}"),
+    }
+    match &lowered.graph.operations[1] {
         OperationIr::Int(IntOperationIr::BitwiseAnd(op)) => {
             assert_eq!(op.out.dtype, DType::I32);
             assert_eq!(op.out.shape, Shape::new([1, 1, 2, 2]));
@@ -341,8 +350,15 @@ fn bit_shift_right_lowers_to_int_bitwise_right_shift() {
     let graph = graph(vec![node], vec![x, shifts], vec![out]);
 
     let lowered = lower(&graph).expect("BitShift(RIGHT) must lower, not UnsupportedOp");
-    assert_eq!(lowered.graph.operations.len(), 1);
+    // Rank-aligns the [1]-shaped shift scalar first (Reshape), then shifts.
+    assert_eq!(lowered.graph.operations.len(), 2);
     match &lowered.graph.operations[0] {
+        OperationIr::BaseInt(BaseOperationIr::Reshape(op)) => {
+            assert_eq!(op.out.shape, Shape::new([1, 1, 1, 1]));
+        }
+        other => panic!("unexpected rank-alignment operation {other:?}"),
+    }
+    match &lowered.graph.operations[1] {
         OperationIr::Int(IntOperationIr::BitwiseRightShift(op)) => {
             assert_eq!(op.out.dtype, DType::I32);
             assert_eq!(op.out.shape, Shape::new([1, 1, 2, 2]));
@@ -367,8 +383,15 @@ fn bit_shift_left_lowers_to_int_bitwise_left_shift() {
     let graph = graph(vec![node], vec![x, shifts], vec![out]);
 
     let lowered = lower(&graph).expect("BitShift(LEFT) must lower, not UnsupportedOp");
-    assert_eq!(lowered.graph.operations.len(), 1);
+    // Rank-aligns the [1]-shaped shift scalar first (Reshape), then shifts.
+    assert_eq!(lowered.graph.operations.len(), 2);
     match &lowered.graph.operations[0] {
+        OperationIr::BaseInt(BaseOperationIr::Reshape(op)) => {
+            assert_eq!(op.out.shape, Shape::new([1, 1, 1, 1]));
+        }
+        other => panic!("unexpected rank-alignment operation {other:?}"),
+    }
+    match &lowered.graph.operations[1] {
         OperationIr::Int(IntOperationIr::BitwiseLeftShift(op)) => {
             assert_eq!(op.out.dtype, DType::I32);
             assert_eq!(op.out.shape, Shape::new([1, 1, 2, 2]));
