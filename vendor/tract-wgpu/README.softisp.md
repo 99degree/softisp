@@ -44,11 +44,24 @@ except for the small patches applied in the commits that follow this one.
 
 ## Patches
 
-This commit is the pristine vendor: no kernel changes, build equivalent to the
-registry crate. Patches are applied in later commits:
+Applied:
 
-- `feat(tract-wgpu): I32 shader dtype + support gates`
-- `feat(tract-wgpu): integer bitand/shiftright binary kernels`
+- `feat(tract-wgpu): I32 shader dtype + support gates` — `ShaderDtype::I32`
+  (`from_datum`, `wgsl`/`suffix` `"i32"`) plus `DatumType::I32` admitted to
+  `utils::is_supported_dt`, un-gating `try_make_wgpu_op` for I32 inputs and
+  `translate_const` for I32 constants. Every other consumer keeps its own
+  F32/F16-only check, so no existing op is retargeted to an I32 kernel it does
+  not have.
+- `feat(tract-wgpu): integer bitand/shiftright binary kernels` — `bitand` and
+  `shiftright` join `BINARY_OPS` for name matching but carry their own
+  `INT_BINARY_OPS` list (i32 only, scalar width) so the f32/f16 WGSL module is
+  unchanged (`&`/`>>` are invalid on f32). `op_bitand(a,b) = a & b`;
+  `op_shiftright(a,b) = a >> u32(b)` (WGSL `>>` needs a `u32` count; on i32 it
+  is arithmetic/sign-extending, so the graph masks after each shift).
+  `all_pipeline_keys` precompiles the scalar i32 entry points at context init.
+
+Planned:
+
 - `feat(tract-wgpu): I32-to-F32 cast kernel`
 - `feat(tract-wgpu): external-buffer wrap + device-resident input path`
 

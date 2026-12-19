@@ -5,15 +5,25 @@ use tract_gpu::tensor::DeviceTensor;
 use crate::kernels::shaders::{
     AT8, EntryPoint, GRID_LIMIT, LayoutKind, ModuleKey, ModuleKind, PipelineKey, ShaderDtype,
     WORKGROUP, Width, binary_ops_vec4_wgsl, binary_ops_wgsl, broadcast_strides, dtypes, op_in_set,
-    pack_u32s, pad8_u32, preamble,
+    pack_u32s, pad8_u32, preamble, integer_binary_ops_wgsl,
 };
 use crate::utils::{element_offset, get_wgpu_buffer};
 use crate::{register_wgpu_op, with_wgpu_queue};
 
+/// Float binary ops (WGSL `op_*` bodies and entry points for f32/f16).
+/// Kept separate from the integer ops because WGSL bitwise/shift are invalid
+/// on f32/f16, and the float `pow` is invalid on i32.
+pub const FLOAT_BINARY_OPS: &[&str] = &["mul", "add", "div", "sub", "pow", "min", "max"];
+/// Integer binary ops (i32 WGSL path only, scalar width).
+pub const INT_BINARY_OPS: &[&str] = &["bitand", "shiftright"];
+/// Every binary op name the backend matches: used by `op_in_set` to resolve an
+/// op's name to its entry point, and by `is_supported` for membership.
+pub const BINARY_OPS: &[&str] = &["mul", "add", "div", "sub", "pow", "min", "max", "bitand", "shiftright"];
+
 pub fn all_pipeline_keys(shader_f16: bool) -> Vec<PipelineKey> {
     let mut keys = Vec::new();
     for dt in dtypes(shader_f16) {
-        for name in BINARY_OPS {
+        for name in FLOAT_BINARY_OPS {
             for width in [Width::Scalar, Width::Vec4, Width::Vec4Splat] {
                 keys.push(PipelineKey {
                     module: ModuleKey { kind: ModuleKind::Binary, dtype: *dt },
@@ -21,6 +31,14 @@ pub fn all_pipeline_keys(shader_f16: bool) -> Vec<PipelineKey> {
                 });
             }
         }
+    }
+    // I32: only the integer ops, scalar width. `pow`/float ops have no i32
+    // WGSL path, and vec4 i32 is not needed by the packed-int split graph.
+    for name in INT_BINARY_OPS {
+        keys.push(PipelineKey {
+            module: ModuleKey { kind: ModuleKind::Binary, dtype: ShaderDtype::I32 },
+            entry: EntryPoint::wide(name, Width::Scalar, ShaderDtype::I32),
+        });
     }
     keys
 }
@@ -49,7 +67,10 @@ fn width_for(lhs: &DeviceTensor, rhs: &DeviceTensor, output: &DeviceTensor) -> W
 
 pub fn is_supported(mini_op: &dyn BinMiniOp, dt: DatumType) -> bool {
     let name = mini_op.name().to_lowercase();
-    BINARY_OPS.contains(&name.as_str()) && matches!(dt, DatumType::F32 | DatumType::F16)
+    match name.as_str() {
+        "bitand" | "shiftright" => matches!(dt, DatumType::I32),
+        _ => FLOAT_BINARY_OPS.contains(&name.as_str()) && matches!(dt, DatumType::F32 | DatumType::F16),
+    }
 }
 
 pub fn wgpu_bin_op_dispatch(
@@ -66,7 +87,9 @@ pub fn wgpu_bin_op_dispatch(
         let dt = ShaderDtype::from_datum(lhs.datum_type())?;
         let name = op_in_set(BINARY_OPS, mini_op.name())
             .with_context(|| format!("tract-wgpu has no binary kernel for {}", mini_op.name()))?;
-        let width = width_for(lhs, rhs, output);
+        // I32 kernels are scalar only: the WGSL module has no vec4 i32 entry
+        // points, and `u32(b)` shift counts are per-element anyway.
+        let width = if dt == ShaderDtype::I32 { Width::Scalar } else { width_for(lhs, rhs, output) };
         let key = PipelineKey {
             module: ModuleKey { kind: ModuleKind::Binary, dtype: dt },
             entry: EntryPoint::wide(name, width, dt),
@@ -122,7 +145,14 @@ register_wgpu_op!(tract_pulse_opl::ops::DeconvDelay, |source, node, op| {
 pub(crate) fn binary_wgsl(dt: ShaderDtype) -> String {
     let t = dt.wgsl();
     let suf = dt.suffix();
-    let lib = binary_ops_wgsl(t);
+    let names: &[&str] = match dt {
+        ShaderDtype::I32 => INT_BINARY_OPS,
+        _ => FLOAT_BINARY_OPS,
+    };
+    let lib = match dt {
+        ShaderDtype::I32 => integer_binary_ops_wgsl(t),
+        _ => binary_ops_wgsl(t),
+    };
     let mut s = preamble(dt);
     s.push_str(&format!(
         r#"
@@ -171,7 +201,7 @@ fn gather_idx(linear: u32, is_lhs: bool) -> u32 {{
 
 {lib}"#
     ));
-    for name in BINARY_OPS {
+    for name in names {
         s.push_str(&format!(
             r#"
 @compute @workgroup_size({WORKGROUP})
@@ -185,7 +215,9 @@ fn {name}_{suf}(@builtin(global_invocation_id) gid: vec3<u32>) {{
 "#
         ));
     }
-    s.push_str(&binary_vec4_entries(t, suf));
+    if !matches!(dt, ShaderDtype::I32) {
+        s.push_str(&binary_vec4_entries(t, suf, names));
+    }
     s
 }
 
@@ -193,7 +225,7 @@ fn {name}_{suf}(@builtin(global_invocation_id) gid: vec3<u32>) {{
 /// with the output; `_v4s` is a right operand that broadcasts over the last
 /// axis, so one value covers the four a thread handles. Anything else gathers
 /// per element and gains nothing from a wider thread.
-fn binary_vec4_entries(t: &str, suf: &str) -> String {
+fn binary_vec4_entries(t: &str, suf: &str, names: &[&str]) -> String {
     let mut s = String::new();
     s.push_str(&format!(
         r#"
@@ -217,7 +249,7 @@ fn store4(i: u32, v: vec4<{t}>) {{
 "#
     ));
     s.push_str(&binary_ops_vec4_wgsl(t));
-    for name in BINARY_OPS {
+    for name in names {
         s.push_str(&format!(
             r#"
 @compute @workgroup_size({WORKGROUP})

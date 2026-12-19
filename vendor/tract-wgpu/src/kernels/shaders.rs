@@ -11,7 +11,7 @@
 
 use tract_core::internal::*;
 
-use crate::kernels::bin_ops::{BINARY_OPS, binary_wgsl};
+use crate::kernels::bin_ops::{BINARY_OPS, FLOAT_BINARY_OPS, binary_wgsl};
 use crate::kernels::cast::cast_wgsl;
 use crate::kernels::conv::conv_wgsl;
 use crate::kernels::copy::{copy_wgsl, transpose_wgsl};
@@ -396,7 +396,7 @@ pub(crate) fn unary_ops_vec4_wgsl(t: &str) -> String {
 
 pub(crate) fn binary_ops_vec4_wgsl(t: &str) -> String {
     let mut s = String::new();
-    for name in BINARY_OPS {
+    for name in FLOAT_BINARY_OPS {
         s.push_str(&format!(
             "fn op_{name}_v(a: vec4<{t}>, b: vec4<{t}>) -> vec4<{t}> {{ return vec4<{t}>(op_{name}(a.x, b.x), op_{name}(a.y, b.y), op_{name}(a.z, b.z), op_{name}(a.w, b.w)); }}\n"
         ));
@@ -481,6 +481,18 @@ fn op_div(a: {t}, b: {t}) -> {t} {{ return a / b; }}
 fn op_min(a: {t}, b: {t}) -> {t} {{ return min(a, b); }}
 fn op_max(a: {t}, b: {t}) -> {t} {{ return max(a, b); }}
 fn op_pow(a: {t}, b: {t}) -> {t} {{ return {t}(pow(f32(a), f32(b))); }}
+"#
+    )
+}
+
+/// Integer binary `op_*` a kernel may call: only `bitand` and `shiftright`,
+/// only for i32. WGSL `>>` takes a `u32` shift count, so the i32 operand is
+/// converted with `u32(b)`; on i32 `>>` is arithmetic (sign-extending), so the
+/// graph masks after each shift to isolate a pixel.
+pub(crate) fn integer_binary_ops_wgsl(t: &str) -> String {
+    format!(
+        r#"fn op_bitand(a: {t}, b: {t}) -> {t} {{ return a & b; }}
+fn op_shiftright(a: {t}, b: {t}) -> {t} {{ return a >> u32(b); }}
 "#
     )
 }
