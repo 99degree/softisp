@@ -2,8 +2,9 @@
 
 Date: 2026-12-19
 Worktree: `agent-tract-packed-boundary`, base `origin/master` de5507f7
-Status: IMPLEMENTED, UNVERIFIED (no cargo build/check/test/clippy in this
-worktree per §1.10 — main agent verifies).
+Status: IMPLEMENTED and VERIFIED (2026-12-19 central verification — see the
+Verification record below). The subagent's original UNVERIFIED status is
+superseded.
 
 ## Scope
 
@@ -153,9 +154,48 @@ cam-isp (`profile/mod.rs`, `#[cfg(test)]`):
    stats, smooth_gradient, binary_pattern, packed_frame_tensor, etc.) pass
    with the gpu_split head because the output tensor is identical — UNVERIFIED.
 
-## Commit hashes
+## Verification record (central verification, 2026-12-19)
 
-- `02230c6a` feat(isp): add use_gpu_split_head profile field and packed32 head switch
-- `777d540a` feat(tract): verbatim packed32 frame boundary on the gpu_split head
-- `739f0a24` test(tract): verbatim packed boundary tests + golden update
-- `24a61254` chore: apply rustfmt to B2a changesets
+Gates (all run by the main agent in this worktree):
+- cam-isp `--features rectifier`: **975/0/6** (971 + the 4 new head tests).
+- cam-tract `--lib`: **29/29** — **golden checksum HELD**
+  (`0x29d5e7f9d85ff925`): the packed-INT32 GPU-split path is
+  value-identical to the old F32-head path, confirming the split semantics
+  end-to-end at the CPU-plan level. (The GPU-kernel path — vendored
+  tract-wgpu WGSL i32 — remains device-validation territory, B2b/device pass.)
+- cam-types: 57/57. cam-burn `--lib`: **61/0/1** — burn's LITE chains
+  byte-identical (the `use_gpu_split_head=false` default claim verified by
+  burn's own suite).
+- anw: `check --all-features` clean; `clippy --all-features --no-deps
+  -D warnings`: 0. clippy: cam-isp 0, cam-tract `--lib --tests` 0, cam-types
+  0. `cargo fmt --all -- --check`: clean.
+- Ladder-hook criterion (user directive): MET — the head switch is an
+  `else if self.use_gpu_split_head` branch inside the existing `head.rs`
+  ladder (before `force_input16`), the `input_is_verbatim_packed()` trait
+  hook is additive with a `false` default, cabi.rs is an additive ABI field,
+  and the golden constant was verified untouched by diff.
+
+Findings fixed during verification:
+1. **Golden canary caught a latent bug** (9 test failures): the gpu_split
+   `/mask`+`/shifts` `extra_input_defaults` were encoded as serialized
+   TensorProtos (31 bytes) instead of raw LE data — `ParamSpec.bytes` feeds
+   `pin_one` (datum+dims+bytes → tensor), so the pin shape check failed
+   ("dims [1], 31 bytes"). Latent since the gpu_split variant landed
+   (`de5507f7`) — its tests asserted byte windows, never a tract parse.
+   Fixed in `5506c2c6` (raw LE + test strengthened to assert exact default
+   bytes).
+2. Two draft defects (`3dddf221`): the new test called the 39-positional-arg
+   `PipelineProfile::custom` with 48 args (E0061); `golden_raw_frame` used
+   `chunks_exact(2)` (clippy `chunks_exact_to_as_chunks` — the CI gate covers
+   cam-tract `--lib --tests`).
+
+## Commit hashes (post-rebase onto f5f3d481)
+
+- `71002b9f` feat(isp): add use_gpu_split_head profile field and packed32 head switch
+- `46618185` feat(tract): verbatim packed32 frame boundary on the gpu_split head
+- `5c16579c` test(tract): verbatim packed boundary tests + golden input rebuild
+- `601948a7` chore: apply rustfmt to B2a changesets
+- `fd23fe13` chore: fix doc comment wording in gpu_split head test
+- `cf080fd0` docs(isp): B2a design record + ROADMAP block
+- `5506c2c6` fix(isp): raw-LE INT32 defaults for gpu_split mask/shifts (canary catch)
+- `3dddf221` fix(isp,tract): verification fixes — custom() arg count, as_chunks clippy

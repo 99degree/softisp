@@ -2649,7 +2649,8 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
 ## Tract packed32 gpu_split head + cam-tract verbatim boundary (B2a) — 2026-12-19
 
 - **Landed:** `agent-tract-packed-boundary` — cam-isp + cam-tract + anw.
-  Four commits (`02230c6a`, `777d540a`, `739f0a24`, `24a61254`).
+  Eight commits post-rebase (`71002b9f`, `46618185`, `5c16579c`, `601948a7`,
+  `fd23fe13`, `cf080fd0`, `5506c2c6`, `3dddf221`), central-verified.
 - **Gating:** new `PipelineProfile.use_gpu_split_head` field (default `false`,
   every profile const byte-identical). Set on the tract path in
   `anw/src/app/preview.rs` alongside (replacing) `force_input16`. Shared
@@ -2668,16 +2669,21 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   I32 tensor, with H*W/2*4 validation. `frame_datum = I32` via
   `head.input_elem_type()`. `/mask`+`/shifts` are build-time initializers,
   not runtime plan inputs.
-- **Golden canary:** `lite_profile_fixed_input_matches_the_golden_checksum`
-  (`0x29d5e7f9d85ff925`) — input rebuilt as packed u16 pairs per int32 word;
-  split is value-identical (`(w & 0xFFFF) as f32 == (u16 as f32)`), golden
-  expected to HELD. Stop rule: if it MOVES, do not update the constant —
-  report the delta.
+- **Golden canary RESULT: HELD** — `0x29d5e7f9d85ff925` unchanged and passing
+  with the packed input rebuilt as u16 pairs per int32 word: the GPU-split
+  path is value-identical to the old F32-head path. The canary caught a
+  latent bug during verification: `/mask`+`/shifts` `extra_input_defaults`
+  were serialized TensorProtos (31 bytes) instead of raw LE data → tract pin
+  shape failure ("dims [1], 31 bytes", 9 failures); fixed (`5506c2c6`, test
+  now asserts exact default bytes). Latent since `de5507f7`.
 - **Tests:** cam-tract verbatim frame_tensor tests (word construction, length
-  validation, reject list) + golden update; cam-isp chain-composition tests
-  (default-off byte-identical, flag-on head selection, BlcBlock skip).
-- **UNVERIFIED:** no cargo build/check/test/clippy in this worktree (§1.10);
-  main agent verifies. All behavior claims are assumptions until then.
+  validation, reject list) + golden input rebuild; cam-isp chain-composition
+  tests (default-off byte-identical, flag-on head selection, BlcBlock skip).
+- **VERIFIED (central, 2026-12-19):** cam-isp rectifier 975/0/6; cam-tract
+  29/29 golden HELD; cam-types 57/57; cam-burn 61/0/1 (LITE byte-identical);
+  anw check+clippy clean; clippy cam-isp/cam-tract/cam-types 0; fmt clean.
+  Ladder-hook criterion MET (`else if self.use_gpu_split_head` branch in the
+  existing ladder; additive trait hook; golden constant untouched).
 - **Design record:** `docs/isp/20261219-tract-packed-boundary.md`.
 - **Out of scope:** `input_ahb` consumption / `wrap_external_tensor`
   zero-copy (B2b, separate task).
