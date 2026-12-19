@@ -2540,7 +2540,9 @@ mod tests {
             })
             .collect();
         samples
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|pair| {
                 let word = (pair[0] as u32) | ((pair[1] as u32) << 16);
                 word.to_le_bytes()

@@ -1586,55 +1586,50 @@ mod tests {
         }
         assert!(!PipelineProfile::WHOLE.use_gpu_split_head);
         assert!(!PipelineProfile::YUV.use_gpu_split_head);
+        // `custom()` takes 39 positional args and hardcodes
+        // `use_gpu_split_head: false` in its body — a custom profile can
+        // never opt in through this constructor (only the profile consts /
+        // field assignment can), which is exactly what this asserts.
         assert!(
             !PipelineProfile::custom(
                 "CUSTOM",
                 PipelineLevel::Pro,
                 "raw",
-                true,
-                false,
-                false,
-                false,
-                false,
-                false,
+                true,  // use_unpack
+                false, // use_fcs
+                false, // use_ldci
+                false, // use_ee
+                false, // use_bad_pixel
                 DemosaicQuality::Standard,
-                false,
-                false,
-                false,
-                false,
-                false,
-                0,
-                false,
-                false,
-                false,
-                false,
-                0,
-                0,
-                (0, 0),
-                0.0,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                1,
-                1,
-                0,
-                0,
-                0,
+                false,  // use_local_contrast
+                false,  // use_unsharp
+                false,  // use_lsc
+                false,  // use_warp
+                false,  // use_hdr
+                0,      // rotate_mode: none
+                false,  // use_zone_stats
+                false,  // use_channel_means
+                false,  // use_tone_stats
+                false,  // use_histogram
+                0,      // stats_downscale_max
+                0,      // pipeline_downscale_target
+                (0, 0), // post_ccm_downscale
+                0.0,    // eis_margin
+                false,  // use_bilateral
+                false,  // use_saturation
+                false,  // use_vignetting
+                false,  // use_colorspace
+                false,  // use_gamma
+                false,  // use_sharpen
+                false,  // use_wavelet_denoise
+                false,  // use_auto_contrast
+                false,  // use_normalize
+                false,  // normalize_at_display
+                false,  // use_tiled_rendering
+                1,      // tile_count_x
+                1,      // tile_count_y
+                0,      // tile_overlap
+                0,      // opset_mode: Primitive
                 FuseStages::NONE,
             )
             .use_gpu_split_head
