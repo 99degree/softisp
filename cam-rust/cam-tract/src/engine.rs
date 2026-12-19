@@ -2317,6 +2317,10 @@ mod tests {
     /// first verification run (aarch64 + tract 0.23.11) and re-filled when
     /// `pin_until_typed` stopped pinning image parameters (only geometry is
     /// pinned now, so the CCM/tone/white-level bindings reach the plan).
+    /// Re-filled again for the PackedRgb pack fix: the per-channel `Floor`
+    /// before the weighted sum removed the fractional-bleed corruption that
+    /// had been pinned here (noisy B/G bytes, mean ~147), so the display now
+    /// carries the true quantized tone values (mean ~189.7).
     /// Device- and version-pinned by construction: a tract bump or a
     /// CPU-feature change may legitimately re-fail it — that is the intended
     /// re-validation. P2h step 5
@@ -2325,7 +2329,7 @@ mod tests {
     /// fold-math drift into a failing golden instead of a silent output
     /// change. See the test's range derivation for what this chain's plan
     /// actually applies.
-    const GOLDEN_CHECKSUM: u64 = 0xf5b0_10a0_986b_b425;
+    const GOLDEN_CHECKSUM: u64 = 0x29d5_e7f9_d85f_f925;
 
     /// The fixed RAW16 frame: diagonal two-value stripes `((x + 2y) % 4 < 2)`.
     ///
@@ -2477,14 +2481,18 @@ mod tests {
         // intended bindings: LITE carries a geometry Resize, so tract's type
         // analysis fails; `pin_until_typed` pins only the geometry input(s)
         // needed for shapes, so the image parameters stay live. Observed with
-        // those bindings: mean ~147, min ~66, max 255 (the tone stage is now
-        // applied, unlike the pre-selective-pin baseline of mean 127.5 and
-        // min 0). Step 5 must not assume tone/WB are policed on this chain;
-        // the checksum pins whatever bindings survive.
+        // those bindings after the PackedRgb per-channel-floor pack fix:
+        // mean ~189.7, min 65, max 255. The pre-fix pack averaged ~147 only
+        // because its noisy B/G bytes (the fractional-bleed corruption) dragged
+        // the mean toward the middle of the range; the fix restores the true
+        // quantized tone values. This stripe input's tone G plane is
+        // near-constant, which lifts the corrected mean above the old band.
+        // Step 5 must not assume tone/WB are policed on this chain; the
+        // checksum pins whatever bindings survive.
         let (mean, min, max) = color_byte_summary(&first.data);
         eprintln!("golden run: checksum {checksum:#018x} mean {mean:.2} min {min} max {max}");
         assert!(
-            (80.0..=180.0).contains(&mean),
+            (170.0..=210.0).contains(&mean),
             "mean display byte {mean:.2} outside the expected band"
         );
         assert!(
@@ -2541,6 +2549,135 @@ mod tests {
             !noise_stats[3].is_speckle(),
             "the constant alpha channel must stay silent: {:?}",
             noise_stats[3]
+        );
+    }
+
+    /// Discriminator for the device chroma-speckle corruption (the
+    /// `tract: display output carries per-pixel noise` WARN): a smooth RAW
+    /// gradient through the LITE PackedRgb plan must stay smooth on every
+    /// colour channel.
+    ///
+    /// The primitive PackedRgb pack used to shift the *fractional* float
+    /// channels by their byte weights and truncate once at the Cast, so the R
+    /// and G terms' fractional parts (v*255*65536, v*255*256) bled into the
+    /// lower bytes — per-pixel noise on exactly the channels the device showed
+    /// (R smooth, G/B speckle). A correct plan floors each channel to an
+    /// integer byte before shifting (matching `anw/src/wgpu_pack.rs` and the
+    /// fused `isp.display_uint32_bgra` shader), which keeps every channel a
+    /// smooth ramp and the channels mutually consistent on a neutral input.
+    ///
+    /// Hermetic: CPU plan forced by [`CpuPlanGuard`], explicit golden-style
+    /// parameters, no 3A feedback. The Wgpu plan carries the same graph; it is
+    /// covered by `lite_profile_uses_wgpu_when_available` (build) and the
+    /// on-device picture.
+    #[test]
+    fn lite_packed_rgb_smooth_gradient_stays_smooth() {
+        let _cpu = CpuPlanGuard::new();
+
+        let (width, height) = (320u32, 240u32);
+        let (head, blocks) = profile_blocks(PipelineProfile::LITE, width, height);
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        engine.set_stats_enabled(false);
+        engine.build(head, blocks, None, 21).expect("plan");
+        let backend = engine.runtime.lock().unwrap().as_ref().map(|r| r.backend);
+        assert_eq!(
+            backend,
+            Some(Backend::Cpu),
+            "the discriminator must run on the forced CPU plan, got {backend:?}"
+        );
+
+        // Smooth horizontal gradient over the full golden scale (0..1023):
+        // every colour channel of a correct plan is a monotonic ramp after
+        // gamma, with a neighbour delta far below its spread.
+        let buf: Vec<u8> = (0..width as usize * height as usize)
+            .flat_map(|i| {
+                let x = i % width as usize;
+                ((1023 * x / (width as usize - 1)) as u16).to_le_bytes()
+            })
+            .collect();
+        let params = golden_params(&buf, width, height);
+
+        let first = engine.process(&params).expect("first frame");
+        let second = engine.process(&params).expect("second frame");
+        assert_eq!(
+            first.data, second.data,
+            "the same engine produced different bytes for the same input"
+        );
+
+        let stats = display_channel_stats(&first.data);
+        eprintln!("smooth-gradient channel stats: {stats:#?}");
+        for (channel, stat) in stats.iter().enumerate().take(3) {
+            assert!(
+                stat.std > 20.0,
+                "channel {channel} is dead (std {:.1}): the plan emitted a near-constant frame",
+                stat.std
+            );
+            assert!(
+                stat.rough / stat.std < 0.5,
+                "channel {channel} is not smooth (mean {:.1} std {:.1} rough {:.1}): \
+                 the device chroma-speckle signature",
+                stat.mean,
+                stat.std,
+                stat.rough
+            );
+        }
+        // Neutral gradient + unit WB gains + row-sum-1 CCM: the three colour
+        // channels must stay close; a layout or channel-order bug breaks it.
+        let means = [stats[0].mean, stats[1].mean, stats[2].mean];
+        let spread = means.iter().fold(f64::MIN, |a, m| a.max(*m))
+            - means.iter().fold(f64::MAX, |a, m| a.min(*m));
+        assert!(
+            spread < 12.0,
+            "colour channels disagree on a neutral gradient (means {means:?}, spread {spread:.1})"
+        );
+    }
+
+    /// Characterization of the LITE PackedRgb plan on the high-contrast
+    /// period-3 pattern: pins determinism, the packed-word geometry and a
+    /// non-black display. NOT a smoothness test — a binary pattern
+    /// legitimately produces mixed values through demosaic interpolation and
+    /// a rough ≈ std profile, so the speckle guard does not apply here.
+    #[test]
+    fn lite_packed_rgb_binary_pattern_is_deterministic() {
+        let _cpu = CpuPlanGuard::new();
+
+        let (width, height) = (320u32, 240u32);
+        let (head, blocks) = profile_blocks(PipelineProfile::LITE, width, height);
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        engine.set_stats_enabled(false);
+        engine.build(head, blocks, None, 21).expect("plan");
+
+        let buf: Vec<u8> = (0..width as usize * height as usize)
+            .flat_map(|i| {
+                let on = !(i % width as usize).is_multiple_of(3);
+                (on as u16).to_le_bytes()
+            })
+            .collect();
+        let params = golden_params(&buf, width, height);
+
+        let frame = engine.process(&params).expect("process");
+        let again = engine.process(&params).expect("second process");
+        assert_eq!(
+            frame.data, again.data,
+            "the same engine produced different bytes for the same input"
+        );
+        // The CFA/demosaic pair halves both edges; the per-pixel pack path
+        // emits one BGRA word per display pixel.
+        assert_eq!(
+            (frame.width, frame.height),
+            (width / 2, height / 2),
+            "display geometry"
+        );
+        assert_eq!(
+            frame.data.len(),
+            4 * (width / 2 * height / 2) as usize,
+            "one BGRA word per pixel"
+        );
+        assert!(
+            frame.data.iter().any(|&byte| byte != 0),
+            "display frame should not be all black"
         );
     }
 }

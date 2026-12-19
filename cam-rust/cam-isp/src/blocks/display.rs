@@ -581,11 +581,24 @@ impl IspBlock for DisplayBlock {
                     }
                 } else {
                     // Per-pixel pack, matching the fused shader's ARGB8888
-                    // word: Mul(255) -> Mul(weights [65536,256,1]) ->
-                    // ReduceSum -> Cast(INT32) -> Add(0xFF000000).
+                    // word: Mul(255) -> Floor -> Mul(weights [65536,256,1])
+                    // -> ReduceSum -> Cast(INT32) -> Add(0xFF000000).
                     // Output: [1,1,H,W] INT32, little-endian bytes B,G,R,A.
+                    //
+                    // The Floor quantizes each channel to an integer byte
+                    // *before* the weighted sum, exactly as the fused
+                    // `isp.display_uint32_bgra` shader and `anw/src/wgpu_pack.rs`
+                    // do (`floor(v*255)` per channel). Shifting the fractional
+                    // floats and truncating once at the Cast instead lets the R
+                    // and G terms' fractional parts (v*255*65536, v*255*256)
+                    // bleed into the lower bytes: the R fraction is not a
+                    // multiple of 256, so it corrupts G and B per pixel — the
+                    // device chroma-speckle corruption (R smooth, G/B noise).
+                    // The tone stage clips to [0,1], so floor(v*255) is already
+                    // within [0,255] and no clamp is needed.
                     let scale_255 = format!("{}/scale_255", ns);
                     let scaled = format!("{}/scaled", ns);
+                    let floored = format!("{}/floored", ns);
                     let pack_w = format!("{}/pack_w", ns);
                     let wweighted = format!("{}/wweighted", ns);
                     let rsum = format!("{}/rsum", ns);
@@ -593,7 +606,8 @@ impl IspBlock for DisplayBlock {
                     let alpha = format!("{}/alpha", ns);
                     let packed = format!("{}/packed", ns);
                     nodes.push(Proto::node("Mul", &[&prev, &scale_255], &[&scaled], &[]));
-                    nodes.push(Proto::node("Mul", &[&scaled, &pack_w], &[&wweighted], &[]));
+                    nodes.push(Proto::node("Floor", &[&scaled], &[&floored], &[]));
+                    nodes.push(Proto::node("Mul", &[&floored, &pack_w], &[&wweighted], &[]));
                     // Since opset 13 `axes` is an *input*, not an attribute.
                     // MNN tolerates the attribute, but a spec-following
                     // runtime ignores it and reduces over every axis - which

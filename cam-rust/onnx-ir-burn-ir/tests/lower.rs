@@ -1,6 +1,7 @@
 use burn_backend::Shape;
 use burn_ir::{
-    ActivationOperationIr, BaseOperationIr, NumericOperationIr, OperationIr, TensorStatus,
+    ActivationOperationIr, BaseOperationIr, FloatOperationIr, NumericOperationIr, OperationIr,
+    TensorStatus,
 };
 use onnx_ir::ir::{ArgType, Argument, DType, OnnxGraph, TensorType};
 use onnx_ir::node::arithmetic::{AddNode, MulNode};
@@ -8,6 +9,7 @@ use onnx_ir::node::cast::{CastConfig, CastNode};
 use onnx_ir::node::concat::{ConcatConfig, ConcatNode};
 use onnx_ir::node::erf::ErfNode;
 use onnx_ir::node::flatten::{FlattenConfig, FlattenNode};
+use onnx_ir::node::floor::FloorNode;
 use onnx_ir::node::identity::IdentityNode;
 use onnx_ir::node::reduce::{ReduceAxes, ReduceConfig, ReduceMeanNode};
 use onnx_ir::node::softmax::{SoftmaxConfig, SoftmaxNode};
@@ -270,6 +272,30 @@ fn unsupported_operator_is_an_error_not_a_silent_skip() {
         Err(onnx_ir_burn_ir::LowerError::UnsupportedOp { op, .. }) => assert_eq!(op, "Erf"),
         other => panic!("expected UnsupportedOp, got {other:?}"),
     }
+}
+
+/// The primitive DisplayBlock PackedRgb pack floors each channel to an integer
+/// byte before the weighted sum (the fractional-bleed corruption fix). Burn
+/// runs the same composed graph through the ir-ir path, so `Floor` must lower
+/// to Burn IR's native floor instead of hitting `UnsupportedOp` like `Erf`
+/// above. burn-wgpu executes it at runtime (burn's own display packer relies
+/// on it).
+#[test]
+fn floor_lowers_to_burn_floor() {
+    let x = tensor_arg("x", &[2, 2], DType::F32);
+    let y = tensor_arg("y", &[2, 2], DType::F32);
+    let node = Node::Floor(FloorNode {
+        name: "floor".into(),
+        inputs: vec![x.clone()],
+        outputs: vec![y.clone()],
+    });
+    let graph = graph(vec![node], vec![x], vec![y]);
+
+    let lowered = lower(&graph).expect("floor must lower, not UnsupportedOp");
+    assert!(matches!(
+        lowered.graph.operations[0],
+        OperationIr::Float(DType::F32, FloatOperationIr::Floor(_))
+    ));
 }
 
 #[test]

@@ -30,6 +30,12 @@ impl LoweringContext {
             Node::Sqrt(n) => self.unary_float(&n.inputs, &n.outputs[0], FloatOperationIr::Sqrt),
             Node::Exp(n) => self.unary_float(&n.inputs, &n.outputs[0], FloatOperationIr::Exp),
             Node::Log(n) => self.unary_float(&n.inputs, &n.outputs[0], FloatOperationIr::Log),
+            // ONNX Floor lowers to Burn IR's native floor (the wgpu backend
+            // executes it — burn's own display packer relies on it). Needed by
+            // the primitive DisplayBlock PackedRgb pack, which floors each
+            // channel to an integer byte before the weighted sum; without this
+            // arm the composed graph hit UnsupportedOp on the ir-ir path.
+            Node::Floor(n) => self.unary_float(&n.inputs, &n.outputs[0], FloatOperationIr::Floor),
             Node::Reciprocal(n) => {
                 self.unary_float(&n.inputs, &n.outputs[0], FloatOperationIr::Recip)
             }
