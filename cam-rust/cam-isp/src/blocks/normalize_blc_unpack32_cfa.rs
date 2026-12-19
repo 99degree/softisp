@@ -418,17 +418,18 @@ impl IspBlock for NormalizeBlcUnpack32Cfa {
                 [0.0f32; 4].iter().flat_map(|v| v.to_ne_bytes()).collect(),
             ));
         }
-        // GPU-split constants: 0xFFFF mask and shift amount 16 as INT32
-        // scalar tensors (broadcast against the packed plane).
+        // GPU-split constants: 0xFFFF mask and shift amount 16, as raw
+        // little-endian INT32 data (one element each, declared dims [1]).
+        // `extra_input_defaults` feeds `ParamSpec.bytes`, which `pin_one`
+        // turns into a tensor from datum+dims+bytes — the SAME raw-data
+        // convention as blc_vals/max_val/cfa_w above. A serialized
+        // TensorProto here (what `tensor_proto_int32_scalar` produces —
+        // correct for `initializers()`, wrong for defaults) fails the pin
+        // shape check: "Shape product must be equal to data length
+        // (dims [1], 31 bytes)".
         if self.gpu_split {
-            defaults.push((
-                format!("{ns}/mask"),
-                Proto::tensor_proto_int32_scalar(&format!("{ns}/mask"), 0xFFFF),
-            ));
-            defaults.push((
-                format!("{ns}/shifts"),
-                Proto::tensor_proto_int32_scalar(&format!("{ns}/shifts"), 16),
-            ));
+            defaults.push((format!("{ns}/mask"), 0xFFFFi32.to_le_bytes().to_vec()));
+            defaults.push((format!("{ns}/shifts"), 16i32.to_le_bytes().to_vec()));
         }
         defaults
     }
@@ -641,9 +642,23 @@ mod tests {
         assert_eq!(shifts.1, 6);
         assert_eq!(shifts.2, vec![1]);
         let defaults = b.extra_input_defaults();
-        let def_names: Vec<&str> = defaults.iter().map(|(n, _)| n.as_str()).collect();
-        assert!(def_names.iter().any(|n| n.ends_with("/mask")));
-        assert!(def_names.iter().any(|n| n.ends_with("/shifts")));
+        let mask_default = defaults
+            .iter()
+            .find(|(n, _)| n.ends_with("/mask"))
+            .expect("mask default")
+            .1
+            .clone();
+        let shifts_default = defaults
+            .iter()
+            .find(|(n, _)| n.ends_with("/shifts"))
+            .expect("shifts default")
+            .1
+            .clone();
+        // Raw LE INT32 data (the ParamSpec/pin_one convention), NOT a
+        // serialized TensorProto: 4 bytes each, matching the declared
+        // dims [1] x elem-type 6.
+        assert_eq!(mask_default, 0xFFFFi32.to_le_bytes());
+        assert_eq!(shifts_default, 16i32.to_le_bytes());
     }
 
     #[test]
