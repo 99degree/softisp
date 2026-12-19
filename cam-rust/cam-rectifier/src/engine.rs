@@ -124,6 +124,25 @@ impl RectifierEngine {
         let isp_params = state.smooth(&optimized);
         drop(state);
 
+        // Re-sanitize the CCM with the controller's clamp flags so the AWB
+        // clamp feedback (clamp_flags/clamp_cct_ref) flows back into the
+        // shared 3A controller — the neural path previously passed
+        // flags=None here, silently dropping clamp feedback.
+        let mut isp_params = isp_params;
+        {
+            let ctrl = self.controller.lock().unwrap_or_else(|p| p.into_inner());
+            let cct = ctrl.estimated_cct.unwrap_or(5500);
+            let mut clamp_flags = ctrl.clamp_flags();
+            let mut clamp_cct_ref = ctrl.clamp_cct_ref();
+            cam_isp::ccm_engine::sanitize_ccm(
+                &mut isp_params.ccm.matrix,
+                cct,
+                "rectifier",
+                Some(&mut clamp_flags),
+                Some(&mut clamp_cct_ref),
+            );
+        }
+
         // Coefficients only: no pixels and no aux output.
         let mut frame = IspFrame::new_external(0, 0, cam_types::FrameFormat::RawSensor);
         frame.params = isp_params;

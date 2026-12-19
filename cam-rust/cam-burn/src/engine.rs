@@ -545,23 +545,26 @@ impl BurnEngine {
         predicted: &RectifierOutput,
         isp_params: &'a cam_types::isp_params::IspParams,
     ) -> ProcessParams<'a> {
-        let (controller_ccm, controller_awb, controller_tone, controller_scene) = self
+        let mut controller = self
             .controller
             .lock()
-            .map(|controller| {
-                (
-                    controller.get_ccm(),
-                    controller.get_awb_gains(),
-                    controller.get_tone_params(),
-                    controller.scene_change,
-                )
-            })
-            .unwrap_or((
-                [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-                [1.0; 3],
-                cam_types::ToneParams::default(),
-                0.0,
-            ));
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Apply EMA smoothing to neural predictions so rapid frame-to-frame
+        // changes are limited (same running-contract EMA as the ONNX path's
+        // set_onnx_awb_gains). WB and CCM come straight from the model with no
+        // smoothing otherwise; tone contrast/brightness/gamma already come
+        // from the controller's parametric tone which is smoothed elsewhere.
+        let ctrl: &mut cam_isp::controller::IspController = &mut controller;
+        ctrl.set_onnx_awb_gains(&predicted.wb, 0.3);
+        ctrl.set_onnx_ccm(&predicted.ccm, 0.3);
+
+        let (controller_ccm, controller_awb, controller_tone, controller_scene) = (
+            controller.get_ccm(),
+            controller.get_awb_gains(),
+            controller.get_tone_params(),
+            controller.scene_change,
+        );
 
         let mut tuned_isp = predicted.to_isp_params(isp_params);
         // The bypass switch feeds the controller branch below, which replaces

@@ -341,6 +341,41 @@ impl IspController {
         }
     }
 
+    /// Apply neural CCM matrix with EMA smoothing into `smoothed_ccm`, then
+    /// sanitize through `ccm_engine::sanitize_ccm` so clamp flags feed the
+    /// AWB clamp reaction on the next stats update.
+    ///
+    /// Mirrors `update_channel_stats`'s CCM EMA path so burn's neural
+    /// predictions are temporally smoothed like the ONNX path's outputs.
+    pub fn set_onnx_ccm(&mut self, ccm: &[f32; 9], alpha: f32) {
+        if !self.ccm_initialized {
+            self.smoothed_ccm = *ccm;
+            self.ccm_initialized = true;
+        } else {
+            for i in 0..9 {
+                self.smoothed_ccm[i] += (ccm[i] - self.smoothed_ccm[i]) * alpha;
+            }
+        }
+        let cct = self.estimated_cct.unwrap_or(5500);
+        self.ccm_matrix = self.smoothed_ccm;
+        ccm_engine::sanitize_ccm(
+            &mut self.ccm_matrix,
+            cct,
+            "burn",
+            Some(&mut self.clamp_flags),
+            Some(&mut self.clamp_cct_ref),
+        );
+        self.smoothed_ccm = self.ccm_matrix;
+    }
+
+    /// Apply neural tone params with EMA smoothing into `tone_*`.
+    pub fn set_onnx_tone(&mut self, contrast: f32, brightness: f32, gamma: f32, alpha: f32) {
+        self.tone_contrast += (contrast - self.tone_contrast) * alpha;
+        self.tone_brightness += (brightness - self.tone_brightness) * alpha;
+        self.tone_gamma += (gamma - self.tone_gamma) * alpha;
+        self.tone_gamma = self.tone_gamma.clamp(0.5, 4.0);
+    }
+
     /// Update from hardware ISP parameters (Camera2 HAL).
     pub fn update_from_hardware(
         &mut self,
