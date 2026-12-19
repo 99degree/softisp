@@ -145,6 +145,12 @@ When several independent TODOs must progress at once, or subagents work in
 parallel with the main checkout, use git worktrees instead of switching
 branches under a running build:
 
+* **Always delegate task work to subagents (user directive, 2026-12-19).**
+  The main agent acts as orchestrator and verifier, not implementer: every
+  implementation, analysis, or review task is handed to a subagent working
+  in its own worktree under the §1.10 constraints below. The main agent
+  edits directly only to fix verification findings (e.g. type errors in a
+  subagent's draft, fmt nits) and for git/worktree/landing operations.
 * **Fetch before branching; base on `origin/master`.** `git fetch origin`
   first, then create every worktree from the latest **`origin/master`**
   remote-tracking ref — never the local `master` branch, never a stale local
