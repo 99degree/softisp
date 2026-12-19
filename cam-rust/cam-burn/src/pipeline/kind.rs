@@ -41,11 +41,14 @@ impl PipelineKind {
         }
     }
 
+    /// The graph input name the frame binds to. LITE's gpu_split head is the
+    /// packed INT32 `[1,1,H,W/2]` verbatim boundary declared `"raw_frame"` (the
+    /// head block's `input_source` default), same as FUSED; MED/HEAVY keep the
+    /// host-split head `"raw_input_packed_block_frame"`.
     pub(crate) fn frame_input(self) -> &'static str {
-        if self == Self::Fused {
-            "raw_frame"
-        } else {
-            "raw_input_packed_block_frame"
+        match self {
+            Self::Lite | Self::Fused => "raw_frame",
+            Self::Med | Self::Heavy => "raw_input_packed_block_frame",
         }
     }
 
