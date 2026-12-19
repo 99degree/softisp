@@ -2568,3 +2568,29 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   upload); `camera AHB is RAW16; MNN input stays on host upload` still fires
   once (camera AHB not bound directly) but no longer invalidates the pooled
   slot.
+
+## GPU-split primitive variant for unpack32 (2026-12-19) — LANDED
+
+- **Landed:** `agent-isp-gpu-split` — cam-isp only
+  (`blocks/normalize_blc_unpack32_cfa.rs`). `NormalizeBlcUnpack32Cfa` gains an
+  additive `.with_gpu_split()` variant (constructor flag; no enum ripple;
+  Primitive/FUSED modes byte-identical): graph input packed INT32
+  `[1,1,H,W/2]` (verbatim RAW16 view, channels=1), split ON GPU via
+  `BitwiseAnd(0xFFFF)` / `BitShift(16, RIGHT)`+`BitwiseAnd` (sign-correct:
+  odd lane masked after the arithmetic shift), `Cast`×2 → `Div`×2 →
+  `Concat(axis=1)` → shared 2x1 CFA `Conv` → `Sub(BLC)`; output
+  `[1,4,H/2,W/2]` F32 unchanged for the downstream chain.
+- **Why:** the zero-copy mandate — the tract input must be the capture buffer
+  verbatim as packed int32 with the GPU doing the split (user-confirmed shape
+  `[1,1,H,W/2]`). The vendored tract-wgpu (landed 067a170c) provides the
+  `bitand`/`shiftright`/I32→F32-cast kernels that execute these nodes.
+- **Verified:** cam-isp `--features rectifier` 971/0/6 (5 new gpu_split
+  tests), clippy `-D warnings` clean, fmt clean. Central verification fixed
+  two byte-window type errors in the subagent's test draft (mixed-size
+  byte-string array; `windows(10)` vs 9-byte `b"BitwiseAnd"`).
+- **Design record:** `docs/isp/20261219-gpu-split-variant.md`.
+- **Follow-up (WS-B2):** tract head switch + cam-tract packed boundary
+  (`frame_datum` I32, verbatim `frame_tensor`) + `input_ahb` consumption via
+  `wrap_external_tensor`; on-device validation of the WGSL i32 kernels on
+  Adreno; golden-checksum expectation when the tract graph switches (split is
+  value-identical — golden should hold).
