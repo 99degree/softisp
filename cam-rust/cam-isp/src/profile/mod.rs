@@ -1129,9 +1129,10 @@ mod tests {
         // are elided (see `GraphComposer::elide_noops`), so asserting a length
         // would pin an emission detail instead of the pipeline.
         assert!(!blocks.is_empty(), "LITE built no blocks");
-        assert!(
-            blocks[0].id().starts_with("raw_input"),
-            "LITE must start at the sensor, got '{}'",
+        assert_eq!(
+            blocks[0].id(),
+            "isp_unpack32_blc",
+            "LITE's sensor stage is the gpu_split packed32 head, got '{}'",
             blocks[0].id()
         );
         assert_eq!(
@@ -1265,9 +1266,16 @@ mod tests {
                         "{} built nothing for {w}x{h} pattern {pattern}",
                         profile.label
                     );
+                    // LITE's sensor stage is the gpu_split packed32 head; HEAVY
+                    // keeps the legacy raw_input_packed head.
+                    let head_ok = if profile.label == "LITE" {
+                        blocks[0].id() == "isp_unpack32_blc"
+                    } else {
+                        blocks[0].id().starts_with("raw_input")
+                    };
                     assert!(
-                        blocks[0].id().starts_with("raw_input"),
-                        "{} must start at the sensor for {w}x{h} pattern {pattern}, got '{}'",
+                        head_ok,
+                        "{} must start at its sensor head for {w}x{h} pattern {pattern}, got '{}'",
                         profile.label,
                         blocks[0].id()
                     );
@@ -1698,11 +1706,8 @@ mod tests {
             lite.head_applies_blc(),
             "head_applies_blc must be true for gpu_split RAW"
         );
-        let ids: Vec<&str> = lite
-            .build_blocks(128, 72, 0)
-            .iter()
-            .map(|b| b.id())
-            .collect();
+        let blocks = lite.build_blocks(128, 72, 0);
+        let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
         assert!(
             !ids.iter().any(|id| id.starts_with("blc")),
             "gpu_split head applies BLC; no BlcBlock may follow: {ids:?}"
@@ -1710,11 +1715,8 @@ mod tests {
         // Opting out restores the BlcBlock.
         let mut opt_out = PipelineProfile::LITE;
         opt_out.use_gpu_split_head = false;
-        let ids: Vec<&str> = opt_out
-            .build_blocks(128, 72, 0)
-            .iter()
-            .map(|b| b.id())
-            .collect();
+        let blocks = opt_out.build_blocks(128, 72, 0);
+        let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
         assert!(
             ids.iter().any(|id| id.starts_with("blc")),
             "without gpu_split, BlcBlock must be present: {ids:?}"
@@ -1722,10 +1724,16 @@ mod tests {
         assert!(!opt_out.head_applies_blc());
     }
 
-    /// With the flag false, every non-LITE profile's composition is
+    /// With the flag false, every unpacked-raw profile (fuse NONE, rung
+    /// `use_unpack` in `profile/chain/head.rs`) keeps its composition
     /// byte-identical to before: starts at raw_input_packed and carries a
     /// BlcBlock. LITE is the exception (declares the gpu_split head on;
-    /// covered by test_gpu_split_head_selects_gpu_split_head_block).
+    /// covered by test_gpu_split_head_selects_gpu_split_head_block). UNIFIED
+    /// and WHOLE are NOT in this loop: their heads are separate lineages that
+    /// predate the gpu_split flag — UNIFIED composes the fused
+    /// `isp.unpack32_blc_normal_cfa` head (id `isp_unpack32_blc`, MnnIspMin)
+    /// and WHOLE the whole-pipeline/force_input16 head; both keep the flag
+    /// false (covered by test_gpu_split_head_defaults_false).
     #[test]
     fn test_gpu_split_head_off_is_byte_identical() {
         for profile in [
@@ -1733,10 +1741,8 @@ mod tests {
             PipelineProfile::HEAVY,
             PipelineProfile::PRO,
             PipelineProfile::TEST,
-            PipelineProfile::UNIFIED,
             PipelineProfile::HDR,
             PipelineProfile::YUV,
-            PipelineProfile::WHOLE,
         ] {
             let blocks = profile.build_blocks(128, 72, 0);
             let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
@@ -1745,7 +1751,7 @@ mod tests {
                 Some(&"raw_input_packed"),
                 "{} must keep the legacy packed head, got '{}'",
                 profile.label,
-                blocks.first().map(|b| b.id().as_str()).unwrap_or("<none>")
+                blocks.first().map(|b| b.id()).unwrap_or("<none>")
             );
             assert!(
                 ids.iter().any(|id| id.starts_with("blc")),
