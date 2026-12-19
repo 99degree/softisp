@@ -2,6 +2,33 @@
 
 > Last updated: 2026-12-19. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-19) — camera in-flight cap; post-inference stall pinned to wgpu surface wait
+
+- Landed `ef9a45f2 perf(camera): cap in-flight frames and hand off AHB before stats`.
+  Both workers now acquire a single in-flight permit (cap 2) and skip capture while
+  the presenter queue is non-empty, with a throttled `capture throttled` warning;
+  a `queued` counter tracks frames sent-but-not-polled and is decremented on poll
+  and reset on cancel. `Done` is still sent on every assigned sequence, so the
+  reorder queue cannot stall on a dropped seq. The camera input AHB continues to
+  be released immediately after `engine.process()`.
+- Verified centrally: `cargo fmt --all -- --check`, `cargo clippy -p softisp-anw
+  --lib --no-deps -- -D warnings`, `cargo check -p softisp-anw --all-targets`, and
+  `cargo test -p softisp-anw --lib --no-fail-fast` (97 passed, 0 failed, 1 ignored).
+  `--all-features` clippy is blocked locally by the missing MNN tree
+  (`MNN_generated.h` not found); CI builds MNN and runs that gate.
+- New analysis: [`docs/isp/20261219-postprocess-stall-diagnosis.md`](../isp/20261219-postprocess-stall-diagnosis.md).
+  The device stall is deterministic: both workers finish `process()` but no `Done`
+  reaches the presenter. Neither `surface pack:` log line appears, so the worker
+  blocks before `presenter.present()` — in `configure_surface()`'s unbounded
+  `device.poll(wait_indefinitely())`, which can never see the device idle while
+  cubecl worker/rectifier threads keep submitting. The AHB mitigations above are
+  inert in the affected config (`input_ahb=false`, `output_ahb_off=1`), so a
+  follow-up bounds every present-path GPU wait and adds a throttled handoff log.
+- Runtime experiment to disable the surface path via
+  `/sdcard/download/softisp-burn-surface-off` was abandoned: the installed shim
+  APK could not be relaunched from the shell. App lifecycle is user-owned
+  (AGENTS.md §1.7); no force-stop/clear was attempted.
+
 ## Status (2026-12-19) — burn engine perf optimization plan
 
 - **New doc:** [`docs/performance/BURN_PERF_OPT_PLAN.md`](../performance/BURN_PERF_OPT_PLAN.md) — a
