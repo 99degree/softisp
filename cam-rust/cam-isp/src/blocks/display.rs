@@ -581,7 +581,8 @@ impl IspBlock for DisplayBlock {
                     }
                 } else {
                     // Per-pixel pack, matching the fused shader's ARGB8888
-                    // word: Mul(255) -> Floor -> Mul(weights [65536,256,1])
+                    // word: Mul(255) -> Floor -> Clip(0,255) ->
+                    // Mul(weights [65536,256,1])
                     // -> ReduceSum -> Cast(INT32) -> Add(0xFF000000).
                     // Output: [1,1,H,W] INT32, little-endian bytes B,G,R,A.
                     //
@@ -594,11 +595,23 @@ impl IspBlock for DisplayBlock {
                     // bleed into the lower bytes: the R fraction is not a
                     // multiple of 256, so it corrupts G and B per pixel — the
                     // device chroma-speckle corruption (R smooth, G/B noise).
-                    // The tone stage clips to [0,1], so floor(v*255) is already
-                    // within [0,255] and no clamp is needed.
+                    // A defensive `Clip(0, 255)` after the Floor matches the
+                    // references (`anw/src/wgpu_pack.rs`:
+                    // `clamp(floor(v*255), 0, 255)`; burn's
+                    // `pack_display_words`: `mul_scalar(255).clamp(0,255).floor()`).
+                    // The tone stage clips to [0,1], so this is a no-op on
+                    // well-formed graphs — but if tone ever emits outside [0,1]
+                    // (misconfigured `inv_gamma <= 0`, or a future block skipping
+                    // its Clip), `floor(v*255)` can reach 256+ and bleed into the
+                    // next byte: the same fractional-bleed class, now on R. Clip
+                    // is already used by the identity path and is lowered
+                    // natively by MNN and burn.
                     let scale_255 = format!("{}/scale_255", ns);
                     let scaled = format!("{}/scaled", ns);
                     let floored = format!("{}/floored", ns);
+                    let clipped = format!("{}/clipped", ns);
+                    let clip_min = format!("{}/clip_min", ns);
+                    let clip_max = format!("{}/clip_max", ns);
                     let pack_w = format!("{}/pack_w", ns);
                     let wweighted = format!("{}/wweighted", ns);
                     let rsum = format!("{}/rsum", ns);
@@ -607,7 +620,13 @@ impl IspBlock for DisplayBlock {
                     let packed = format!("{}/packed", ns);
                     nodes.push(Proto::node("Mul", &[&prev, &scale_255], &[&scaled], &[]));
                     nodes.push(Proto::node("Floor", &[&scaled], &[&floored], &[]));
-                    nodes.push(Proto::node("Mul", &[&floored, &pack_w], &[&wweighted], &[]));
+                    nodes.push(Proto::node(
+                        "Clip",
+                        &[&floored, &clip_min, &clip_max],
+                        &[&clipped],
+                        &[],
+                    ));
+                    nodes.push(Proto::node("Mul", &[&clipped, &pack_w], &[&wweighted], &[]));
                     // Since opset 13 `axes` is an *input*, not an attribute.
                     // MNN tolerates the attribute, but a spec-following
                     // runtime ignores it and reduces over every axis - which
@@ -657,11 +676,22 @@ impl IspBlock for DisplayBlock {
     fn initializers(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         // The per-pixel PackedRgb path adds the alpha byte after the INT32
-        // cast; a constant initializer avoids a per-frame upload.
+        // cast; a constant initializer avoids a per-frame upload. clip_min /
+        // clip_max bound the per-channel `Floor` output to [0, 255] so the
+        // weighted sum can never bleed a channel past 255 (defensive clamp;
+        // see the `Clip` node in `nodes()`).
         if self.output_format == OutputFormat::PackedRgb && !self.can_pack_two_pixels() {
             out.push(Proto::tensor_proto_int32_scalar(
                 &format!("{}/alpha", self.tensor_ns()),
                 Self::PACKED_RGB_ALPHA,
+            ));
+            out.push(Proto::tensor_proto_float_scalar(
+                &format!("{}/clip_min", self.tensor_ns()),
+                0.0f32,
+            ));
+            out.push(Proto::tensor_proto_float_scalar(
+                &format!("{}/clip_max", self.tensor_ns()),
+                255.0f32,
             ));
             out.push(Proto::tensor_proto_int64(
                 &format!("{}/rsum_axes", self.tensor_ns()),
@@ -899,11 +929,65 @@ mod tests {
         let ops: Vec<&str> = nodes.iter().map(|node| op_type(node)).collect();
         assert!(ops.contains(&"Cast"), "{ops:?}");
         assert!(ops.contains(&"Add"), "alpha must follow the cast: {ops:?}");
+        // alpha (i32 scalar), clip_min / clip_max (f32 scalars, defensive clamp)
+        // and rsum_axes (int64 [1]).
         assert_eq!(
             block.initializers().len(),
-            2,
-            "alpha and rsum_axes initializers"
+            4,
+            "alpha, clip_min, clip_max and rsum_axes initializers"
         );
+    }
+
+    /// The defensive clamp is baked into the per-pixel PackedRgb pack: a
+    /// `Clip(0,255)` sits between the per-channel `Floor` and the weighted-sum
+    /// `Mul`, so `floor(v*255)` can never bleed into the next byte even if the
+    /// tone stage ever left `[0,1]`. Inspects the generated ONNX node ops only
+    /// — no MNN, GPU or device needed. Must FAIL without the clamp (no `Clip`
+    /// between `Floor` and the weighted sum) and PASS with it.
+    #[test]
+    fn packed_rgb_per_pixel_pack_clamps_before_weighted_sum() {
+        let block = DisplayBlock::new(640).with_output_format(OutputFormat::PackedRgb);
+        let nodes = block.nodes();
+        let ops: Vec<&str> = nodes.iter().map(|node| op_type(node)).collect();
+        // Per-pixel pack: Mul(255) -> Floor -> Clip(0,255) -> Mul(pack_w) ->
+        //   ReduceSum -> Cast(INT32) -> Add(alpha)
+        assert!(
+            ops.windows(3).any(|w| w == ["Mul", "Floor", "Clip"]),
+            "expected Mul -> Floor -> Clip in the per-pixel pack, got {ops:?}"
+        );
+        assert!(
+            ops.windows(2).any(|w| w == ["Clip", "Mul"]),
+            "expected Clip -> Mul before the weighted sum, got {ops:?}"
+        );
+        let clip_ix = ops.iter().position(|o| *o == "Clip").expect("a Clip node");
+        let reduce_ix = ops
+            .iter()
+            .position(|o| *o == "ReduceSum")
+            .expect("a ReduceSum node");
+        assert!(
+            clip_ix < reduce_ix,
+            "Clip must precede ReduceSum, got {ops:?}"
+        );
+    }
+
+    /// Asserts the defensive-clamp bounds are plumbed as graph initializers
+    /// (like `alpha`/`rsum_axes`), so no per-frame upload is needed.
+    /// `initializers()` returns serialized TensorProto bytes; the tensor name
+    /// (field 1, a length-prefixed UTF-8 string) appears literally within.
+    /// No MNN, GPU or device needed.
+    #[test]
+    fn packed_rgb_per_pixel_pack_emits_clamp_constants() {
+        let block = DisplayBlock::new(640).with_output_format(OutputFormat::PackedRgb);
+        let inits = block.initializers();
+        assert_eq!(
+            inits.len(),
+            4,
+            "alpha, clip_min, clip_max and rsum_axes initializers"
+        );
+        let blob: Vec<u8> = inits.into_iter().flatten().collect();
+        let text = String::from_utf8_lossy(&blob);
+        assert!(text.contains("/clip_min"), "clip_min initializer missing");
+        assert!(text.contains("/clip_max"), "clip_max initializer missing");
     }
 
     fn op_type(node: &[u8]) -> &str {

@@ -33,6 +33,24 @@
   [`docs/isp/20261218-tract-display-corruption.md`](../isp/20261218-tract-display-corruption.md)
   ("Confirmed root cause and fix"). On-device confirmation pending: rebuild + relaunch;
   the speckle guard should log `display output is smooth` on both plans.
+- Follow-up 1 (display.rs): defensive `Clip(0, 255)` after the per-channel `Floor`
+  in the primitive PackedRgb per-pixel pack, so `floor(v*255)` can never bleed into
+  the next byte if tone leaves [0,1]. New initializers `DisplayBlock/clip_min`
+  (0.0) and `DisplayBlock/clip_max` (255.0); matches `anw/src/wgpu_pack.rs` and
+  burn's `pack_display_words`. A no-op on well-formed graphs, so the cam-tract
+  golden checksum is unchanged. Verified: cam-isp `--features rectifier` 966/0/6,
+  cam-tract 27/27, clippy + fmt clean; tests
+  `packed_rgb_per_pixel_pack_clamps_before_weighted_sum` and
+  `packed_rgb_per_pixel_pack_emits_clamp_constants` in
+  `cam-isp/src/blocks/display.rs` `mod tests` (the subagent's UNVERIFIED drafts
+  carried two type errors — an `Option<usize>` vs `usize` compare and a
+  `Vec<Vec<u8>>` destructured as a tuple — fixed during central verification).
+- Follow-up 2 (display.rs): the `can_pack_two_pixels()` Conv branch has the same
+  fractional-bleed class, but its Conv weight (`[1,4,1,2]`, ci=4) is
+  shape-incompatible with the 3-channel RGB display input — the opt-in path is
+  dead code beyond the bleed and was never exercisable. Left UNCHANGED (a proper
+  fix needs a rework, disproportionate for an unused path). Proposal recorded in
+  [`docs/isp/20261219-packedrgb-followups.md`](../isp/20261219-packedrgb-followups.md).
 
 ## Status (2026-12-19) — cam-burn / cam-isp decoupling phase 4 landing
 
