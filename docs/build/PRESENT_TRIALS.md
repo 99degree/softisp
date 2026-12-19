@@ -49,7 +49,16 @@ property (`debug.softisp.*`), see `anw/src/runtime_config.rs`.
 
 ## What the device showed so far
 
-- Surface path (trials 3-6) reaches the swapchain; `vkQueuePresentKHR` can
-  block forever on this device. Containment keeps capture and preview alive
-  (CPU fallback), see `docs/isp/20261219-postprocess-stall-diagnosis.md`.
+- Surface path (trials 3-6): with the isolated presenter device the swapchain
+  present completes (4-7 ms) and the preview runs at ~4.9 fps. On the shared
+  device the present could block forever; containment keeps capture and
+  preview alive (CPU fallback), see
+  `docs/isp/20261219-postprocess-stall-diagnosis.md`.
 - CPU blit (trial 1) runs the full pipeline at ~4-5 fps at 1600x1200.
+- AHB present (trial 2) ANRs and gets the activity killed: the staging AHB is
+  a BLOB (`width = capacity, height = 1`), so SurfaceFlinger builds an
+  ExternalTexture of (capacity*4, 1) = (122880000, 1), over the 16384 limit
+  (`ANR in com.softisp.camera: Reason: App requested: Attempted to create an
+  ExternalTexture with size (122880000, 1) ... exceeds render target size
+  limit`). A BLOB AHB is not displayable; the fix in progress allocates the
+  display AHB as an RGBA image (VkImage) instead.
