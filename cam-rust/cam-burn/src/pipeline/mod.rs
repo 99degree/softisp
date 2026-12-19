@@ -17,18 +17,18 @@ use burn::tensor::{IntDType, TensorData};
 use cam_engine_common::bayer::{gains_by_plane, planes_to_rgb};
 use cam_isp::blocks::{DisplayBlock, VignettingBlock};
 use cam_isp::contracts::{
-    ccm_matrix_aliases, BAYER_PATTERN_ALIASES, BAYER_WB_GAINS_ALIASES, BLC_VALS_ALIASES,
-    CLIP_ONE_ALIASES, CLIP_ZERO_ALIASES, DEMOSAIC_CCM_B_ALIASES, DEMOSAIC_CCM_W_ALIASES,
-    ISP_WHITE_LEVEL_ALIASES, TONE_BRIGHTNESS_ALIASES, TONE_CONTRAST_ALIASES, TONE_EXPOSURE_ALIASES,
-    TONE_INV_GAMMA_ALIASES,
-};
-use cam_isp::contracts::{
     BlockOpsetMode, ExternalBuffer, IspBlock, IspController, IspError, IspParams, IspResult,
     OutputFormat, ProcessParams, ToneParams as IspToneParams,
 };
 use cam_isp::profile::PipelineProfile;
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::mmap_buffer::{MmapVec, Pod};
+use cam_types::tensor_names::{
+    ccm_matrix_aliases, BAYER_PATTERN_ALIASES, BAYER_WB_GAINS_ALIASES, BLC_VALS_ALIASES,
+    CLIP_ONE_ALIASES, CLIP_ZERO_ALIASES, DEMOSAIC_CCM_B_ALIASES, DEMOSAIC_CCM_W_ALIASES,
+    ISP_WHITE_LEVEL_ALIASES, TONE_BRIGHTNESS_ALIASES, TONE_CONTRAST_ALIASES, TONE_EXPOSURE_ALIASES,
+    TONE_INV_GAMMA_ALIASES,
+};
 
 // burn-onnx emits one positional argument per ONNX input. The generated code is
 // machine-written, so its arity is outside the project's normal style rules.

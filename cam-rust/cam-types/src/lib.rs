@@ -17,6 +17,7 @@ pub mod dynamic;
 pub mod frame_bytes;
 pub mod frame_metadata;
 pub mod mmap_buffer;
+pub mod tensor_names;
 pub mod version;
 
 /// Frame pixel format.
