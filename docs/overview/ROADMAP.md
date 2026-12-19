@@ -2735,10 +2735,17 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
 - **New doc:** [`docs/performance/20261219-tract-internal-perf-prep.md`](../performance/20261219-tract-internal-perf-prep.md) — read-only implementation-ready site map for the tract-internal perf backlog (#3 const-fold head Div constants, #4 fuse_elementwise extension across Cast/Reduce/tone-Pow boundaries, #6 decode/staging out of the timed window; sketches #5 F16 tail, #7 GPU output handoff into AHB, #8 fused custom kernels). Ranked table with exact code sites, change shape, expected ms, risk, byte-identity constraints, verification plan, dependencies, and key assumptions. Docs-only, UNVERIFIED; gated by `SOFTISP_VK_TIMING` telemetry (`dispatches=N`, `submit_ms`/`wait_ms`, `upload_bytes`, `prepare_ms`); no Rust code touched.
 ## LITE declares the shared packed32 gpu_split head (B2a follow-up) — 2026-12-19
 
-- **Landed:** `agent-lite-packed-flip` — onnx-ir-burn-ir + cam-isp profile
-  + tests + anw + docs. Four commits (`62b2a73e`, `ce267396`, `dfc54a63`,
-  `ab57e91e`), NOT yet central-verified (subagent; burn/device verification
-  outstanding — see assumptions below).
+- **Landed:** `agent-lite-packed-flip` — onnx-ir-burn-ir lowering arms +
+  cam-isp profile/tests + cam-burn runtime bindings + generated-model
+  alignment + resize contract + executor Int ops + anw fill-variant
+  hardening + docs (17 commits). CENTRALLY VERIFIED (2026-12-19): cam-burn
+  61/0/1 (parity + engine tests + suite), cam-isp 975/0/6, cam-tract 30/30
+  golden `0x29d5e7f9d85ff925` HELD, onnx-ir-burn-ir 15/15, anw 105/0/1,
+  clippy `-D warnings` 0 (cam-isp/cam-burn/onnx-ir-burn-ir), fmt clean,
+  feature matrix (cam-burn no-default-features + wgpu; `--all-targets` on
+  the changed crates; the `test_opt0` example's ungated MNN import is a
+  pre-existing gap unrelated to this branch). Device verification pending
+  the deploy.
 - **Flip:** `PipelineProfile::LITE.use_gpu_split_head` `false` → `true`
   (cam-isp/src/profile/mod.rs:334). LITE owns the packed32 head
   declaration; every other profile const (MED, FUSED, HEAVY, PRO, TEST,
@@ -2773,8 +2780,8 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   → golden checksum `0x29d5e7f9d85ff925` must NOT move; nothing here
   touches cam-tract's runtime path or vendor/.
 - **Design record:** `docs/isp/20261219-lite-packed-flip.md`.
-- **Burn-side binding fixes (agent-lite-packed-flip; UNVERIFIED, central
-  verification owns cargo build/test/fmt):**
+- **Burn-side binding fixes (agent-lite-packed-flip; CENTRALLY VERIFIED —
+  cam-burn 61/0/1, parity + engine tests green):**
   - `cam-burn/src/pipeline/kind.rs::frame_input()` now returns `"raw_frame"` for
     LITE (and FUSED); MED/HEAVY keep `"raw_input_packed_block_frame"`.
   - `cam-burn/src/pipeline/mod.rs` + `exec.rs`: `BurnPipeline` records
@@ -2793,21 +2800,33 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
     size `begin_gpu_input` stages (LITE equals width*height*2 bytes, the split
     heads width*height*4 bytes). No `cam-isp` `GpuEngine` trait change; anw
     keeps linking only the engine trait object.
-- **Pending regeneration (main agent):**
-  `cam-burn/src/generated/pipeline_meta.rs::PIPELINE_LITE_INPUTS[0]` still says
-  `"raw_input_packed_block_frame"` (stale; `Inputs::from_blocks` requires every
-  listed name be declared by the chain, spec.rs:52). `cargo check -p cam-burn
-  --features onnx-import` rewrites `pipeline_meta.rs` and `pipeline_lite.rs`
-  from the live LITE chain; this subagent does not touch `generated/`. The
-  10 `build_pipeline(Lite)` spec validation tests pass only after that
-  regeneration.
+- **Regeneration (done, with findings):** the onnx-import path cannot run to
+  completion today — burn-onnx 0.22.0 panics in burn-std on
+  `pipeline_heavy`, and `pipeline_med`/`fusedispcontroller_light` regen drifts
+  from the committed files (pre-existing toolchain debt; the flip cannot
+  affect med composition — LITE const + tests only). `PIPELINE_LITE_INPUTS`
+  was hand-updated from the generated `forward()` (`raw_frame` + 6
+  `isp_unpack32_blc_*` + downstream 14) — the 10 `build_pipeline(Lite)` spec
+  validation tests pass. `pipeline_lite.rs` regenerated from the live LITE
+  chain + one hand patch for a burn-onnx 0.22.0 codegen gap (the scalar
+  `shifts` operand of `bitwise_right_shift(self, other: Self)` is not
+  unsqueezed like `mask`); MED/HEAVY/FUSED/controller files left at their
+  committed state (unrelated drift reverted).
 - `burn_engine_processes_raw_frame` does NOT hard-code the old shape (feeds
   raw bytes); no change needed.
-- Generated-model fallback (`pipeline_lite.rs`) is maintenance-only and stale
-  for the new head; needs onnx-import regeneration (out of scope).
+- Generated-model fallback (`pipeline_lite.rs`): regenerated for the new head
+  (see above); the onnx-import regeneration debt (heavy panic + med drift)
+  remains a separate maintenance item.
 - **Open device assumption:** burn i32 arithmetic-shift + mask correctness
   on device (Adreno/Vulkan) is untested by the audit; the golden-canary
   expectation is value-identity with the host-split path.
-- **Verification status:** NOT central-verified. Lower.rs arm + cam-isp
-  changes are compilation-critical; burn binding gaps are assumptions that
-  must be confirmed (or fixed) before this counts as landed.
+- **Verification status:** CENTRALLY VERIFIED (record under "Landed" above).
+  The parity failure chain that gated it resolved in three layers: (1)
+  RgbDownscale `sizes` emitted only as a valueless graph input → now also an
+  INT64 initializer; (2) onnx-ir 0.22's `extract_sizes_input` strips
+  batch+channel — `ResizeSizes::Static` holds the spatial `[H, W]`, while the
+  lowerer's rank-4 check was dead code until this branch (master's resize
+  outputs were always concrete); (3) the RuntimeSession executor had no
+  `OperationIr::Int` arm — added `int_rank!` + `int_op()` (burn-tensor 0.22
+  `bitwise_and`/`bitwise_right_shift`/`bitwise_left_shift`). Root-cause doc:
+  `docs/isp/20261219-lite-burn-resize-dynamic-shape.md`.

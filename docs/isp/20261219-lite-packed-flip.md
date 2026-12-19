@@ -195,14 +195,36 @@ assumed the old host-split head. Five fixes, all in `cam-burn/` and `anw/`
    bytes). No `cam-isp` `GpuEngine` trait change is needed, and anw keeps
    linking only the engine trait object.
 
-5. Regeneration handoff — `cam-burn/src/generated/pipeline_meta.rs`
-   (`PIPELINE_LITE_INPUTS[0]`) and `pipeline_lite.rs` are stale for the new head
-   and are rewritten by the main agent's `cargo check -p cam-burn --features
-   onnx-import` (build.rs regenerates them from the live LITE chain). This
-   subagent does not touch `generated/`; the 10 `build_pipeline(Lite)` spec
-   validation tests pass only after that regeneration.
+5. Regeneration (done — with findings): the onnx-import path cannot run to
+   completion today (burn-onnx 0.22.0 panics in burn-std on `pipeline_heavy`;
+   `pipeline_med`/`fusedispcontroller_light` regen drifts from the committed
+   files — pre-existing toolchain debt, unrelated to the flip).
+   `PIPELINE_LITE_INPUTS` was hand-updated from the generated `forward()`
+   (`raw_frame` + 6 `isp_unpack32_blc_*` + downstream 14); `pipeline_lite.rs`
+   regenerated from the live LITE chain + one hand patch for a burn-onnx
+   0.22.0 codegen gap (the scalar `shifts` operand of `bitwise_right_shift`
+   is not unsqueezed like `mask`); MED/HEAVY/FUSED/controller files left at
+   their committed state. The 10 `build_pipeline(Lite)` spec validation
+   tests pass.
 
 Assumptions (untested on device): verbatim staging byte layout = raw u16 LE
 pairs reinterpreted as i32 row-major; `begin_gpu_input`'s `resource.size` is
 the exact tensor byte count so LITE is distinguishable by size; burn i32
 arithmetic-shift + mask correctness on device matches the host-split path.
+
+## Central verification (2026-12-19)
+
+All gates green: cam-burn 61/0/1 (runtime-graph parity + engine tests + full
+suite), cam-isp 975/0/6, cam-tract 30/30 golden `0x29d5e7f9d85ff925` HELD,
+onnx-ir-burn-ir 15/15, anw 105/0/1 (incl. 6 verbatim-fill tests), clippy
+`-D warnings` 0, fmt clean, feature matrix (cam-burn no-default-features +
+wgpu; `--all-targets` on the changed crates). The parity failure that gated
+the flip resolved in three layers: (1) RgbDownscale's `sizes` was emitted only
+as a valueless graph input — now also an INT64 initializer; (2) onnx-ir 0.22's
+`extract_sizes_input` strips batch+channel — `ResizeSizes::Static` holds the
+spatial `[H, W]`, while the lowerer's rank-4 check was dead code until this
+branch (master's resize outputs were always concrete); (3) the RuntimeSession
+executor had no `OperationIr::Int` arm — added `int_rank!` + `int_op()`.
+Root-cause record: `docs/isp/20261219-lite-burn-resize-dynamic-shape.md`.
+Device verification (burn i32 shift/mask on Adreno, verbatim staging layout)
+is pending the deploy.
