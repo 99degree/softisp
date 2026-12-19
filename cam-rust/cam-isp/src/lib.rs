@@ -31,7 +31,7 @@ pub mod cpu;
 pub mod engine;
 pub mod error;
 pub mod fused;
-pub mod isp_params;
+pub use cam_types::isp_params;
 pub mod manager;
 pub mod pipeline;
 pub mod profile;

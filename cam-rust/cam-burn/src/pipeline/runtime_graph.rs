@@ -1024,7 +1024,8 @@ mod tests {
         apply_runtime_inputs, canonical_blocks, canonical_blocks_at, canonical_blocks_with,
         BurnPipeline,
     };
-    use cam_isp::contracts::{IspController, IspParams, OutputFormat, ProcessParams};
+    use cam_isp::contracts::{IspController, OutputFormat, ProcessParams};
+    use cam_types::isp_params::IspParams;
     use std::sync::Mutex;
 
     const WIDTH: u32 = 64;

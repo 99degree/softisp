@@ -14,9 +14,12 @@
 //! ```
 
 pub mod dynamic;
+pub mod error;
 pub mod frame_bytes;
 pub mod frame_metadata;
+pub mod isp_params;
 pub mod mmap_buffer;
+pub mod runtime_config;
 pub mod tensor_names;
 pub mod version;
 

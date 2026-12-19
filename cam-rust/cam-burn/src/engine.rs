@@ -11,6 +11,7 @@ use cam_isp::contracts::{
     IspController, IspEngine, IspError, IspFrame, IspResult, ProcessParams,
 };
 use cam_types::frame_bytes::FrameBytes;
+use cam_types::runtime_config::Flag;
 use cam_types::FrameFormat;
 
 use crate::error::BurnEngineError;
@@ -25,12 +26,12 @@ use crate::pipeline::{BurnPipeline, PipelineStats};
 /// Registration stays feature-gated, so MNN-only builds are unaffected.
 pub(crate) const BURN_PRIORITY: i32 = 120;
 
-const RECTIFIER_STRIDE: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Flag::new(
+const RECTIFIER_STRIDE: Flag = Flag::new(
     "SOFTISP_BURN_RECTIFIER_STRIDE",
     "debug.softisp.burn_rectifier_stride",
     None,
 );
-const STATS_STRIDE: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Flag::new(
+const STATS_STRIDE: Flag = Flag::new(
     "SOFTISP_BURN_STATS_STRIDE",
     "debug.softisp.burn_stats_stride",
     None,
@@ -121,7 +122,7 @@ fn stats_stride_from_env() -> usize {
 /// `debug.softisp.burn_runtime_graph`, or
 /// `/sdcard/download/softisp-burn-runtime-graph`. Only read when cam-burn is
 /// built with the `burn-runtime-graph` feature.
-const RUNTIME_GRAPH: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Flag::new(
+const RUNTIME_GRAPH: Flag = Flag::new(
     "SOFTISP_BURN_RUNTIME_GRAPH",
     "debug.softisp.burn_runtime_graph",
     Some("/sdcard/download/softisp-burn-runtime-graph"),
@@ -134,7 +135,7 @@ const RUNTIME_GRAPH: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Fl
 /// launch without a rebuild.
 fn runtime_graph_enabled() -> bool {
     match RUNTIME_GRAPH.value() {
-        Some(value) => cam_isp::runtime_config::Flag::is_enabled(Some(&value)),
+        Some(value) => Flag::is_enabled(Some(&value)),
         None => true,
     }
 }
@@ -541,7 +542,7 @@ impl BurnEngine {
         &self,
         params: &'a ProcessParams<'a>,
         predicted: &RectifierOutput,
-        isp_params: &'a cam_isp::isp_params::IspParams,
+        isp_params: &'a cam_types::isp_params::IspParams,
     ) -> ProcessParams<'a> {
         let (controller_ccm, controller_awb, controller_tone, controller_scene) = self
             .controller
@@ -579,7 +580,7 @@ impl BurnEngine {
                 // linear, exposure-only frame while the MNN classical path
                 // applies the controller's gamma/contrast/brightness. The
                 // curve stays reserved for a future ToneLutBlock workstream.
-                tuned_isp.tone = cam_isp::isp_params::ToneParams {
+                tuned_isp.tone = cam_types::isp_params::ToneParams {
                     contrast: controller_tone.contrast,
                     brightness: controller_tone.brightness,
                     gamma: controller_tone.gamma,
@@ -603,7 +604,7 @@ impl BurnEngine {
                         );
                     });
                 }
-                tuned_isp.tone = cam_isp::isp_params::ToneParams {
+                tuned_isp.tone = cam_types::isp_params::ToneParams {
                     contrast: controller_tone.contrast,
                     brightness: controller_tone.brightness,
                     gamma: controller_tone.gamma,
@@ -614,8 +615,8 @@ impl BurnEngine {
                 (controller_ccm, controller_awb, controller_tone)
             }
         };
-        tuned_isp.wb = cam_isp::isp_params::WbParams::new(wb[0], wb[1], wb[2]);
-        tuned_isp.ccm = cam_isp::isp_params::CcmParams::new(ccm);
+        tuned_isp.wb = cam_types::isp_params::WbParams::new(wb[0], wb[1], wb[2]);
+        tuned_isp.ccm = cam_types::isp_params::CcmParams::new(ccm);
         tuned_isp.saturation.factor = process_tone.saturation;
         tuned_isp.sharpen.amount = process_tone.sharpness;
         let bayer = gains_by_plane(&wb, params.bayer_pattern);
@@ -822,7 +823,7 @@ impl BurnEngine {
         let base_params = params
             .isp_params
             .clone()
-            .unwrap_or_else(cam_isp::isp_params::IspParams::identity);
+            .unwrap_or_else(cam_types::isp_params::IspParams::identity);
         let tuned = self.tuned_params(params, &predicted, &base_params);
         let run_started = Instant::now();
         let output = pipeline.run(
@@ -914,7 +915,7 @@ impl BurnEngine {
         frame.params = tuned
             .isp_params
             .clone()
-            .unwrap_or_else(cam_isp::isp_params::IspParams::identity);
+            .unwrap_or_else(cam_types::isp_params::IspParams::identity);
         frame.timestamp_ns = params.timestamp_ns;
         frame.prep_duration_ns = prep_ns;
         frame.inference_duration_ns = inference_ns;
@@ -1543,7 +1544,7 @@ mod tests {
         .expect("rectifier output");
         let raw = vec![0u8; 64 * 64 * 2];
         let params = ProcessParams::new(64, 64, &raw);
-        let base = cam_isp::isp_params::IspParams::identity();
+        let base = cam_types::isp_params::IspParams::identity();
         let tuned = engine.tuned_params(&params, &predicted, &base);
         let isp = tuned.isp_params.expect("tuned isp params");
         // The ISP tone is the controller's parametric one (gamma 2.2 +
@@ -1587,7 +1588,7 @@ mod tests {
         mock_tuned_controller(&engine);
         let raw = vec![0u8; 64 * 64 * 2];
         let params = ProcessParams::new(64, 64, &raw);
-        let base = cam_isp::isp_params::IspParams::identity();
+        let base = cam_types::isp_params::IspParams::identity();
         let neural = RectifierOutput::from_raw(
             &[0.0, 0.0, 0.0],
             &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],

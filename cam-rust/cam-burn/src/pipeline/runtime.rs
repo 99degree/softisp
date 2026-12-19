@@ -4,6 +4,7 @@
 
 use super::*;
 use cam_engine_common::folding;
+use cam_types::isp_params::ToneParams as IspToneParams;
 
 pub(super) struct RuntimeInputs<'a> {
     pub(super) inputs: &'a Inputs,

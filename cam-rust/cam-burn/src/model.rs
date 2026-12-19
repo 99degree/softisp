@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use burn::prelude::{Device, Tensor};
 use burn::tensor::TensorData;
-use cam_isp::contracts::{CcmParams, IspParams, ToneParams, WbParams};
+use cam_types::isp_params::{CcmParams, IspParams, ToneParams, WbParams};
 use cam_types::ToneParams as ProcessToneParams;
 
 use crate::error::BurnEngineError;
