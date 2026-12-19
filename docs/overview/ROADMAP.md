@@ -2,6 +2,30 @@
 
 > Last updated: 2026-12-19. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-19) — cam-burn / cam-isp decoupling phase 2 landing
+
+- Landed `0ae83e29` + `aebb51fb`: moved leaf contract items down from cam-isp into
+  cam_types, each with a `pub use` re-export-up shim so nothing upstream breaks:
+  1. `tensor_names` constants → `cam_types::tensor_names` (`crate::tensor_names`
+     in cam-isp now re-exports from cam_types).
+  2. `runtime_config::Flag` → `cam_types::runtime_config` (cam-isp
+     `crate::runtime_config::Flag` is now `pub use cam_types::runtime_config::{Flag,
+     system_property}`).
+  3. `isp_params` module → `cam_types::isp_params` (cam-isp `pub use
+     cam_types::isp_params as isp_params`).
+  4. `IspError`/`IspResult` → `cam_types::error`. The two cam-isp-internal
+     `From` impls (`From<PipelineError>`, `From<HdrError>`) stay in
+     `cam-isp::error` (orphan-rule legal: local source type → foreign target).
+  cam-burn re-pointed its contract imports to the `cam_types::` paths directly
+  (`engine.rs`, `model.rs`, `pipeline/mod.rs`, `pipeline/runtime.rs`,
+  `pipeline/runtime_graph.rs`).
+- Verified: fmt clean, `cargo clippy -p cam-types/cam-isp/cam-burn --lib -- -D
+  warnings` clean, `cargo test -p cam-types --lib` 42/0/0,
+  `cargo test -p cam-burn --lib --no-fail-fast` 61/0/1,
+  `cargo test -p cam-isp --lib --features rectifier --no-fail-fast` 968/0/6.
+- Next: Phase 3 — move `IspFrame`/`IspAuxOutput`/`FramePhaseTimings`/`ExternalBuffer`
+  down to cam-types (depends on Phase 2's `isp_params`/`OutputFormat`).
+
 ## Status (2026-12-19) — cam-burn / cam-isp decoupling phase 1 landing
 
 - Landed: cam-isp gains `src/contracts.rs` — a
