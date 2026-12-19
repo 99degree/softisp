@@ -109,3 +109,28 @@ bracket the acquire`:
   which call blocks.
 
 Verified with the same central gate as above (97 passed, 0 failed, 1 ignored).
+
+## Background: how Android swapchains block (user-provided notes, 2026-12-19)
+
+- Android bridges graphics APIs with the display system through
+  `ANativeWindow` / gralloc / `AHardwareBuffer`, cycling frames through a
+  **BufferQueue**. Vulkan on Android (API 24+) uses the explicit
+  `VK_KHR_swapchain` + `VK_KHR_android_surface` extensions, i.e. wgpu-hal owns a
+  real `VkSwapchainKHR` under the hood (including pre-rotation handling).
+- Consequently `vkAcquireNextImageKHR` blocks when the BufferQueue has **no
+  free buffer**, and `vkQueuePresentKHR` blocks when the **queue is full**.
+  Both are consistent with our wedge: the acquire/present sits in the driver
+  with no timeout, and Rust-side `device.poll` timeouts cannot interrupt them.
+  A consumer that stalls (e.g. a wedged worker holding one buffer, or the
+  compositor not releasing) starves the producer.
+- **Swappy** (SwappyVk/SwappyGL, AGDK) is Google's frame-pacing layer on top of
+  the swapchain: it syncs with the Choreographer and uses display-timing
+  extensions (`VK_GOOGLE_display_timing`, `VK_EXT_present_timing` on newer
+  Android) to schedule presentation. It targets pacing/stutter, not a
+  debugging wedge, and wgpu manages the swapchain internally, so Swappy is not
+  directly pluggable here. ADPF (Dynamic Performance Framework) is similarly a
+  pacing/clocks tool.
+- Takeaway for this investigation: the wedge is best treated as a
+  BufferQueue/driver wait that must be *contained* (never allowed to hold a
+  sequence number or the presenter mutex indefinitely), not as something the
+  app can time out from the Rust side.
