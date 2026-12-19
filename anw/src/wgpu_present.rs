@@ -6,10 +6,14 @@
 //! into the image it hands us, so the compositor reads what the GPU wrote.
 //!
 //! The surface is created where the `ANativeWindow` lives and is `Send +
-//! Sync`, so the render itself can run on a worker.
+//! Sync`, so the render runs on a dedicated presenter thread: `vkQueuePresentKHR`
+//! has no timeout and can block forever, and a capture worker must never be
+//! stuck behind it.
 
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -842,18 +846,44 @@ pub(crate) fn enabled() -> bool {
     }
 }
 
-/// Whether the coordinate proof pattern is requested.
-fn test_requested() -> bool {
-    std::env::var_os("SOFTISP_BURN_SURFACE_TEST").is_some()
-        || std::path::Path::new("/sdcard/download/softisp-burn-surface-test").exists()
+/// Whether a frame may use the surface path right now.
+///
+/// The presenter thread may still be reading the previous display tensor, and
+/// staging a new one would let cubecl reuse its buffer under the presenter.
+/// A presenter that never finishes keeps this false for good, which retires
+/// the surface path without touching the camera pipeline.
+pub(crate) fn ready() -> bool {
+    enabled() && !IN_FLIGHT.load(Ordering::Acquire)
 }
 
-/// Pack `src` into the shared window surface, creating it on first use.
+/// A display tensor handed to the presenter thread.
+struct PresentJob {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    src: wgpu::Buffer,
+    offset: u64,
+    size: u64,
+    width: u32,
+    height: u32,
+    rotate: i32,
+}
+
+/// Set while the presenter thread owns a job. A `vkQueuePresentKHR` has no
+/// timeout (Android's BufferQueue can stop draining), so the presenter may
+/// never finish; the flag then stays set and the surface path is retired.
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Channel to the presenter thread, created on the first job.
+static PRESENTER_TX: OnceLock<SyncSender<PresentJob>> = OnceLock::new();
+
+/// Hand a display tensor to the presenter thread.
 ///
-/// Returns `Ok(false)` when the surface is not ready; the caller keeps the
-/// previous frame.
+/// Returns whether the job was accepted. The caller must not release the
+/// tensor on `true`: the presenter may still be reading it.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn present(
+pub(crate) fn submit(
     instance: &wgpu::Instance,
     adapter: &wgpu::Adapter,
     device: &wgpu::Device,
@@ -864,50 +894,72 @@ pub(crate) fn present(
     width: u32,
     height: u32,
     rotate: i32,
-) -> Result<bool, String> {
-    struct State {
-        presenter: Option<SurfacePresenter>,
-        /// The window the presenter was built from. A recreated window has a
-        /// different pointer, and the old surface must not be used.
-        window: usize,
-        failed: bool,
+) -> bool {
+    if !ready() {
+        return false;
     }
-    static STATE: std::sync::OnceLock<std::sync::Mutex<State>> = std::sync::OnceLock::new();
-    let state = STATE.get_or_init(|| {
-        std::sync::Mutex::new(State {
-            presenter: None,
-            window: 0,
-            failed: false,
-        })
+    if IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    let tx = PRESENTER_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("isp-present".into())
+            .spawn(move || presenter_loop(rx))
+            .expect("spawn the presenter thread");
+        tx
     });
-    // A presenter wedged inside the swapchain (an unbounded Vulkan acquire or
-    // present) holds this mutex forever. Never let that take the whole camera
-    // pipeline down with it: bound the wait, then retire the surface path and
-    // keep presenting through the CPU/AHB path.
-    static WEDGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if WEDGED.load(std::sync::atomic::Ordering::Relaxed) {
-        return Ok(false);
-    }
-    let mut state = {
-        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-        loop {
-            match state.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::Poisoned(poison)) => break poison.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
-                        WEDGED.store(true, std::sync::atomic::Ordering::Relaxed);
-                        log::warn!(
-                            "surface presenter busy for >1500ms; retiring the surface path, frames continue via the CPU present path"
-                        );
-                        return Ok(false);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-        }
+    let job = PresentJob {
+        instance: instance.clone(),
+        adapter: adapter.clone(),
+        device: device.clone(),
+        queue: queue.clone(),
+        src: src.clone(),
+        offset,
+        size,
+        width,
+        height,
+        rotate,
     };
-    trace(19, "presenter lock acquired");
+    if tx.try_send(job).is_err() {
+        IN_FLIGHT.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+/// State owned by the presenter thread. Keeping it on one thread means no
+/// mutex ever sits between a worker and the swapchain.
+struct PresentState {
+    presenter: Option<SurfacePresenter>,
+    /// The window the presenter was built from. A recreated window has a
+    /// different pointer, and the old surface must not be used.
+    window: usize,
+    failed: bool,
+}
+
+fn presenter_loop(rx: Receiver<PresentJob>) {
+    let mut state = PresentState {
+        presenter: None,
+        window: 0,
+        failed: false,
+    };
+    while let Ok(job) = rx.recv() {
+        trace(19, "presenter job start");
+        if let Err(error) = present_job(&mut state, &job) {
+            log::warn!("surface present failed: {error}");
+        }
+        trace(22, "presenter job end");
+        // Released only after the tensor was fully consumed. If the present
+        // wedged, this is never reached and the path stays retired.
+        IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+fn present_job(state: &mut PresentState, job: &PresentJob) -> Result<bool, String> {
     let window = cam_isp::native_window();
     if window.is_null() {
         // The activity has no window (yet, or any more): never touch a
@@ -923,7 +975,7 @@ pub(crate) fn present(
         return Ok(false);
     }
     if state.presenter.is_none() {
-        match SurfacePresenter::new(instance, adapter, device, window) {
+        match SurfacePresenter::new(&job.instance, &job.adapter, &job.device, window) {
             Ok(presenter) => state.presenter = Some(presenter),
             Err(error) => {
                 log::warn!("Burn surface presentation unavailable: {error}");
@@ -937,20 +989,20 @@ pub(crate) fn present(
     // output size: the shader letterboxes the (possibly rotated) frame into
     // it. Using the frame size here stretched non-matching aspect ratios.
     trace(20, "resize begin");
-    presenter.resize(device, window_width(window), window_height(window));
+    presenter.resize(&job.device, window_width(window), window_height(window));
     trace(21, "resize end");
     {
         // One line with the geometry the shader works from.
-        static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        static LOGGED: OnceLock<()> = OnceLock::new();
         if LOGGED.set(()).is_ok() {
             log::info!(
                 "surface pack: format {:?}, window {}x{}, display {}x{}, rotate {}, test {}, copy_src {}",
                 presenter.config.format,
                 presenter.config.width,
                 presenter.config.height,
-                width,
-                height,
-                rotate,
+                job.width,
+                job.height,
+                job.rotate,
                 u32::from(test_requested()),
                 presenter
                     .config
@@ -959,7 +1011,22 @@ pub(crate) fn present(
             );
         }
     }
-    presenter.present(device, queue, src, offset, size, width, height, rotate)
+    presenter.present(
+        &job.device,
+        &job.queue,
+        &job.src,
+        job.offset,
+        job.size,
+        job.width,
+        job.height,
+        job.rotate,
+    )
+}
+
+/// Whether the coordinate proof pattern is requested.
+fn test_requested() -> bool {
+    std::env::var_os("SOFTISP_BURN_SURFACE_TEST").is_some()
+        || std::path::Path::new("/sdcard/download/softisp-burn-surface-test").exists()
 }
 
 /// Configure the surface while other threads keep submitting GPU work.

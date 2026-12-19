@@ -437,7 +437,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // needs no AHB slot at all (a bound AHB would force the host output
         // path and starve the surface).
         #[cfg(feature = "burn-wgpu")]
-        let surface_frame = burn_wgpu_engine.is_some() && crate::wgpu_present::enabled();
+        let surface_frame = burn_wgpu_engine.is_some() && crate::wgpu_present::ready();
         #[cfg(not(feature = "burn-wgpu"))]
         let surface_frame = false;
         let ahb_wanted = ahb_output::output_ahb_enabled()
@@ -982,7 +982,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 }
             }
             #[cfg(feature = "burn-wgpu")]
-            if crate::wgpu_present::enabled()
+            if crate::wgpu_present::ready()
                 && params.output_ahb.is_none()
                 && burn_wgpu_engine.is_some()
             {
@@ -1152,7 +1152,15 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         Ok(out) => {
                             #[cfg(feature = "burn-wgpu")]
                             if let Some(gpu) = burn_wgpu_engine {
-                                if gpu_ahb_used {
+                                // A submitted job keeps its tensor in the engine
+                                // display slot until the presenter finishes, so
+                                // taking a new display would release it under
+                                // the presenter. While one is in flight, leave
+                                // the slot alone; the AHB slot is released by
+                                // the `ahb_bound` check below.
+                                let presenter_busy =
+                                    crate::wgpu_present::enabled() && !crate::wgpu_present::ready();
+                                if gpu_ahb_used && !presenter_busy {
                                     if let Some(display) = gpu.take_gpu_display() {
                                         let handles = gpu
                                             .gpu_handles()
@@ -1173,8 +1181,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                 display.buffer.buffer as *mut wgpu::Buffer,
                                             )
                                         };
-                                        if crate::wgpu_present::enabled() {
-                                            match crate::wgpu_present::present(
+                                        if crate::wgpu_present::ready() {
+                                            surface_presented = crate::wgpu_present::submit(
                                                 unsafe {
                                                     &*(handles.instance as *const wgpu::Instance)
                                                 },
@@ -1189,30 +1197,33 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                                 display.width,
                                                 display.height,
                                                 display.rotate,
-                                            ) {
-                                                Ok(presented) => surface_presented = presented,
-                                                Err(e) => log::warn!(
-                                                    "surface present failed: {e}; dropping this frame"
-                                                ),
-                                            }
-                                        } else if let Some(target) = state.gpu_ahb.as_ref() {
-                                            match target.pack.pack(
-                                                device,
-                                                queue,
-                                                &src,
-                                                display.buffer.offset,
-                                                display.buffer.size,
-                                                &target.buffer,
-                                                display.width,
-                                                display.height,
-                                            ) {
-                                                Ok(()) => gpu_ahb_written = true,
-                                                Err(e) => log::warn!(
-                                                    "AHB GPU pack failed: {e}; dropping this frame"
-                                                ),
-                                            }
+                                            );
                                         }
-                                        gpu.drop_gpu_display();
+                                        if !surface_presented {
+                                            if let Some(target) = state.gpu_ahb.as_ref() {
+                                                match target.pack.pack(
+                                                    device,
+                                                    queue,
+                                                    &src,
+                                                    display.buffer.offset,
+                                                    display.buffer.size,
+                                                    &target.buffer,
+                                                    display.width,
+                                                    display.height,
+                                                ) {
+                                                    Ok(()) => gpu_ahb_written = true,
+                                                    Err(e) => log::warn!(
+                                                        "AHB GPU pack failed: {e}; dropping this frame"
+                                                    ),
+                                                }
+                                            }
+                                            // Not handed to the presenter: release
+                                            // the slot. A submitted job keeps it
+                                            // alive until the presenter finishes
+                                            // (the slot is only taken again once
+                                            // `ready()` is true).
+                                            gpu.drop_gpu_display();
+                                        }
                                     }
                                 }
                                 if ahb_bound && !gpu_ahb_written {
