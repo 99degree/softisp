@@ -134,3 +134,20 @@ Verified with the same central gate as above (97 passed, 0 failed, 1 ignored).
   BufferQueue/driver wait that must be *contained* (never allowed to hold a
   sequence number or the presenter mutex indefinitely), not as something the
   app can time out from the Rust side.
+
+## Background: Rust options for frame pacing (user-provided notes, 2026-12-19)
+
+- No mature official Rust wrapper for Swappy exists. The usual options:
+  **ash** (raw Vulkan incl. `VK_GOOGLE_display_timing`), **ndk**
+  (`AChoreographer` VSYNC sync; e.g. `mln-rs-frame-pacer` wraps it), or manual
+  FFI/bindgen against the AGDK's prebuilt `libswappy.so` (`swappyVk.h`).
+- Higher-level stacks (wgpu/winit/Bevy) do not integrate Swappy; they rely on
+  standard Vulkan present modes (FIFO/VSYNC).
+- Cross-check against the cloned AGDK source
+  (`.tmp/gamesdk/games-frame-pacing`): `SwappyVk_queuePresent` only wraps
+  `vkQueuePresentKHR` (`vulkan/swappyVk_c.cpp:71`); the caller still owns
+  `vkAcquireNextImageKHR`. Swappy therefore cannot fix an acquire-side wedge,
+  and injecting it under wgpu would require forking wgpu-hal's Vulkan backend.
+  Swappy itself contains an unbounded fence wait (`SwappyVkBase.cpp:254`)
+  with only a configurable timeout. Conclusion: no Swappy port; contain the
+  wait in our own presenter instead.
