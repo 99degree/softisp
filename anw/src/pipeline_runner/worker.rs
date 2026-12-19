@@ -675,6 +675,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         };
 
         let mut engine_inference_ns = 0u64;
+        let mut engine_prepare_ns = 0u64;
+        let mut engine_post_ns = 0u64;
         let mut stage_ns = 0u64;
         // Holds the camera AHB CPU mapping for exactly one inference. Dropping
         // it unlocks the buffer on every exit path.
@@ -991,9 +993,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             raw,
                             t_capture_ns: capture_ns,
                             t_stage_ns: stage_ns,
-                            t_mnn_prepare_ns: 0,
+                            t_mnn_prepare_ns: out.prep_duration_ns,
                             t_mnn_inference_ns: out.inference_duration_ns,
-                            t_mnn_output_ns: 0,
+                            t_mnn_output_ns: out.post_duration_ns,
                             error: None,
                             data: out.data,
                             presented: false,
@@ -1075,16 +1077,6 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         FrameKind::Bgra
                     };
                     // Extract engine-internal phase timings from the returned frame.
-                    let inf_ns = out.inference_duration_ns;
-                    let out_ns = out
-                        .aux
-                        .as_ref()
-                        .and_then(|a| a.timing)
-                        .map(|t| t.output_meta_ns.saturating_add(t.output_copy_ns))
-                        .unwrap_or(0);
-                    // `external_data` is set only when the GPU wrote the frame
-                    // into this worker's AHB. Claiming the handle otherwise
-                    // makes the presenter read memory MNN never filled.
                     let pixels_in_ahb = out.external_data.is_some();
                     let done = Done {
                         seq: s,
@@ -1092,9 +1084,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         raw,
                         t_capture_ns: capture_ns,
                         t_stage_ns: stage_ns,
-                        t_mnn_prepare_ns: 0, // engine-internal; see PreparedMeta.prep_setup_ns/prep_tensors_ns
-                        t_mnn_inference_ns: inf_ns,
-                        t_mnn_output_ns: out_ns,
+                        t_mnn_prepare_ns: out.prep_duration_ns,
+                        t_mnn_inference_ns: out.inference_duration_ns,
+                        t_mnn_output_ns: out.post_duration_ns,
                         error: None,
                         data: out.data,
                         presented: false,
@@ -1225,6 +1217,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                 burn_ahb_written |= gpu_ahb_written;
                             }
                             engine_inference_ns = out.inference_duration_ns;
+                            engine_prepare_ns = out.prep_duration_ns;
+                            engine_post_ns = out.post_duration_ns;
                             (out.data, out.width, out.height, kind, None)
                         }
                         Err(e) => {
@@ -1282,9 +1276,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             raw,
             t_capture_ns: capture_ns,
             t_stage_ns: stage_ns,
-            t_mnn_prepare_ns: 0,
+            t_mnn_prepare_ns: engine_prepare_ns,
             t_mnn_inference_ns: engine_inference_ns,
-            t_mnn_output_ns: 0,
+            t_mnn_output_ns: engine_post_ns,
             error,
             data,
             presented: surface_presented,

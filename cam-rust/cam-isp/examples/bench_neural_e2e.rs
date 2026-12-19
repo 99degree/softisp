@@ -229,6 +229,7 @@ fn dummy_frame(w: u32, h: u32, raw: &[u8]) -> cam_isp::pipeline::IspFrame {
         timestamp_ns: 0,
         prep_duration_ns: 0,
         inference_duration_ns: 0,
+        post_duration_ns: 0,
         total_duration_ns: 0,
         external_data: None,
     }

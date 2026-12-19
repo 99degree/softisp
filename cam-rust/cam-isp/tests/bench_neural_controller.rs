@@ -21,6 +21,7 @@ fn create_test_frame() -> IspFrame {
         timestamp_ns: 1000,
         prep_duration_ns: 0,
         inference_duration_ns: 0,
+        post_duration_ns: 0,
         total_duration_ns: 0,
         external_data: None,
     }

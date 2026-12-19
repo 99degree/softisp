@@ -164,10 +164,19 @@ pub struct IspFrame {
     /// Capture timestamp from sensor (ns since epoch, monotonic).
     pub timestamp_ns: u64,
     /// Frame preparation duration (ns) - time from capture to inference input ready.
+    ///
+    /// For the tract engine this is the parameter-overhead + frame-tensor
+    /// construction window that precedes `plan.run()`. For engines that stage
+    /// parameters ahead of the capture (prepare pipelining) it can be zero on
+    /// the hot path.
     pub prep_duration_ns: u64,
-    /// Inference duration (ns).
+    /// Inference duration (ns) - `plan.run()` only, not input construction or
+    /// output decode.
     pub inference_duration_ns: u64,
-    /// Total pipeline duration (ns).
+    /// Output decode duration (ns) - decoding the plan's display tensor into
+    /// the presenter's byte layout.
+    pub post_duration_ns: u64,
+    /// Total pipeline duration (ns) - prep + inference + post.
     pub total_duration_ns: u64,
     /// Optional externally-owned buffer that MNN wrote into directly.
     ///
@@ -246,6 +255,7 @@ impl IspFrame {
             timestamp_ns: 0,
             prep_duration_ns: 0,
             inference_duration_ns: 0,
+            post_duration_ns: 0,
             total_duration_ns: 0,
             external_data: None,
         }
@@ -268,6 +278,7 @@ impl IspFrame {
             timestamp_ns: 0,
             prep_duration_ns: 0,
             inference_duration_ns: 0,
+            post_duration_ns: 0,
             total_duration_ns: 0,
             external_data: None,
         }

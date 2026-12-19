@@ -602,7 +602,10 @@ impl Preview {
         self.last_frame = Some((done.data, done.width, done.height, done.kind, stored_ahb));
 
         // Per-stage timing diagnostic (all ns → ms). Everything came from the
-        // worker via `Done` except `t_present` measured here.
+        // worker via `Done` except `t_present` measured here. The `t_mnn_*`
+        // fields on `Done` are historical names; they carry the engine's
+        // generic prepare / inference / output (post) durations regardless of
+        // which engine is selected (tract is the production engine).
         let pipeline_ms = (done.t_capture_ns
             + done.t_stage_ns
             + done.t_mnn_prepare_ns
@@ -615,7 +618,7 @@ impl Preview {
                 "WARN",
                 "loop",
                 &format!(
-                    "frame took {:.1} ms (media_ndk_capture {:.1} / input_stage {:.1} / mnn_prepare {:.1} / mnn_inference {:.1} / mnn_output {:.1} / present {:.1} ms)",
+                    "frame took {:.1} ms (media_ndk_capture {:.1} / input_stage {:.1} / prepare {:.1} / inference {:.1} / post {:.1} / present {:.1} ms)",
                     pipeline_ms,
                     done.t_capture_ns as f64 / 1_000_000.0,
                     done.t_stage_ns as f64 / 1_000_000.0,

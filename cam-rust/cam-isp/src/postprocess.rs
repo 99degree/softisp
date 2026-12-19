@@ -277,6 +277,7 @@ impl PostProcessPipeline {
                 timestamp_ns,
                 prep_duration_ns: 0,
                 inference_duration_ns: 0,
+                post_duration_ns: 0,
                 total_duration_ns: 0,
                 external_data: None,
             };
@@ -361,6 +362,7 @@ impl PostProcessPipeline {
             timestamp_ns,
             prep_duration_ns: 0,
             inference_duration_ns: 0,
+            post_duration_ns: 0,
             total_duration_ns: 0,
             external_data: None,
         };

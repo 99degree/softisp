@@ -75,11 +75,15 @@ pub(crate) struct Done {
     pub(crate) t_capture_ns: u64,
     /// Monotonic timestamp (ns) when staging finished.
     pub(crate) t_stage_ns: u64,
-    /// Monotonic timestamp (ns) when MNN prepare finished.
+    /// Engine prepare duration (ns): parameter folding + input tensor
+    /// construction. Historical name `t_mnn_prepare_ns`; generic across
+    /// engines (tract is the production engine).
     pub(crate) t_mnn_prepare_ns: u64,
-    /// Monotonic timestamp (ns) when MNN inference finished.
+    /// Engine inference duration (ns): `plan.run()` only, not input
+    /// construction or output decode. Historical name `t_mnn_inference_ns`.
     pub(crate) t_mnn_inference_ns: u64,
-    /// Monotonic timestamp (ns) when MNN output finished.
+    /// Engine output/decode duration (ns): decoding the display tensor into
+    /// presenter bytes. Historical name `t_mnn_output_ns`.
     pub(crate) t_mnn_output_ns: u64,
     /// ISP failure. Reported without stalling the reorder queue: the sequence
     /// is consumed so later frames are not held behind a failed one.

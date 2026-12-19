@@ -491,28 +491,21 @@ impl TractEngine {
         values
     }
 
-    /// Feed one frame through the plan and return every output, plus the
-    /// index of the display tensor.
-    fn infer(&self, p: &ProcessParams) -> IspResult<(TVec<TValue>, usize)> {
-        // Read the controller before taking the runtime lock: the LSC
-        // strength (and the legacy gain maps derived from it) and the
-        // effective exposure gain are the only values sourced from it, and
-        // keeping the two locks apart leaves no lock-order question for
-        // process().
-        let (lsc_strength, exposure_gain) = self
-            .controller()
-            .lock()
-            .map(|c| (c.get_lsc_strength(), c.get_effective_exposure_gain()))
-            .unwrap_or((0.0, 1.0));
-
-        let mut guard = self
-            .runtime
-            .lock()
-            .map_err(|_| IspError::Config("tract runtime mutex poisoned".into()))?;
-        let Some(runtime) = guard.as_mut() else {
-            return Err(IspError::Config("tract engine not built".into()));
-        };
-
+    /// Build the per-frame input tensors (overrides + frame buffer) without
+    /// running the plan. Split out of [`infer`] so the caller can time
+    /// preparation separately from inference — the prepare window can be
+    /// pipelined ahead of the capture buffer arriving.
+    ///
+    /// `lsc_strength` and `exposure_gain` are read from the controller before
+    /// the runtime lock is taken (consistent controller → runtime lock order).
+    /// Returns the tensor values ready for `runtime.plan.run()`.
+    fn prepare_inputs(
+        &self,
+        p: &ProcessParams,
+        runtime: &Runtime,
+        lsc_strength: f32,
+        exposure_gain: f32,
+    ) -> IspResult<TVec<TValue>> {
         // The plan's declared input names drive the sink detection inside
         // `overrides` (which demosaic/CCM/tone tensors this chain actually
         // has), so the WB/CCM fold resolves per plan exactly as the MNN and
@@ -524,8 +517,8 @@ impl TractEngine {
             .collect();
         let overrides = self.overrides(p, &available, exposure_gain);
         let mut values: TVec<TValue> = TVec::new();
-        for input in &mut runtime.inputs {
-            let tensor = match &mut input.param {
+        for input in &runtime.inputs {
+            let tensor = match &input.param {
                 None => frame_tensor(runtime.layout, runtime.frame_datum, p)?,
                 Some(param) => {
                     let datum = param.datum;
@@ -549,10 +542,47 @@ impl TractEngine {
             };
             values.push(tensor.into());
         }
-        let outputs = runtime
+        Ok(values)
+    }
+
+    /// Run the plan with pre-built input tensors. This is the inference
+    /// phase proper — `plan.run()` only, no input construction or output
+    /// decode. Call [`prepare_inputs`] first to build the tensors.
+    fn run_plan(&self, runtime: &Runtime, values: TVec<TValue>) -> IspResult<TVec<TValue>> {
+        runtime
             .plan
             .run(values)
-            .map_err(|e| IspError::Onnx(format!("tract run: {e:?}")))?;
+            .map_err(|e| IspError::Onnx(format!("tract run: {e:?}")))
+    }
+
+    /// Feed one frame through the plan and return every output, plus the
+    /// index of the display tensor.
+    ///
+    /// The full window (overrides + input construction + `plan.run()`) is
+    /// timed as one block for backwards compatibility; callers that need the
+    /// prepare/inference split should use [`prepare_inputs`] + [`run_plan`]
+    /// directly.
+    fn infer(&self, p: &ProcessParams) -> IspResult<(TVec<TValue>, usize)> {
+        // Read the controller before taking the runtime lock: the LSC
+        // strength (and the legacy gain maps derived from it) and the
+        // effective exposure gain are the only values sourced from it, and
+        // keeping the two locks apart leaves no lock-order question for
+        // process().
+        let (lsc_strength, exposure_gain) = self
+            .controller()
+            .lock()
+            .map(|c| (c.get_lsc_strength(), c.get_effective_exposure_gain()))
+            .unwrap_or((0.0, 1.0));
+
+        let mut guard = self
+            .runtime
+            .lock()
+            .map_err(|_| IspError::Config("tract runtime mutex poisoned".into()))?;
+        let Some(runtime) = guard.as_mut() else {
+            return Err(IspError::Config("tract engine not built".into()));
+        };
+        let values = self.prepare_inputs(p, runtime, lsc_strength, exposure_gain)?;
+        let outputs = self.run_plan(runtime, values)?;
         Ok((outputs, runtime.output))
     }
 
@@ -954,14 +984,49 @@ impl IspEngine for TractEngine {
     }
 
     fn process(&self, p: &ProcessParams) -> IspResult<IspFrame> {
-        let start = std::time::Instant::now();
-        let (outputs, display) = self.infer(p)?;
-        let elapsed_ns = start.elapsed().as_nanos() as u64;
+        // Read the controller before taking the runtime lock (consistent
+        // controller → runtime lock order). These are the only controller
+        // values the prepare phase needs.
+        let (lsc_strength, exposure_gain) = self
+            .controller()
+            .lock()
+            .map(|c| (c.get_lsc_strength(), c.get_effective_exposure_gain()))
+            .unwrap_or((0.0, 1.0));
+
+        let mut guard = self
+            .runtime
+            .lock()
+            .map_err(|_| IspError::Config("tract runtime mutex poisoned".into()))?;
+        let Some(runtime) = guard.as_mut() else {
+            return Err(IspError::Config("tract engine not built".into()));
+        };
+
+        // Phase 1: prepare — controller read (done above) + override folding
+        // + input tensor construction. This window can be pipelined ahead of
+        // the capture buffer arriving; only the frame bytes change per frame.
+        let t_prepare = Instant::now();
+        let values = self.prepare_inputs(p, runtime, lsc_strength, exposure_gain)?;
+        let prep_ns = t_prepare.elapsed().as_nanos() as u64;
+
+        // Phase 2: inference — `plan.run()` only. No input construction, no
+        // output decode. This is the pure GPU/CPU dispatch the hot path must
+        // minimize.
+        let t_infer = Instant::now();
+        let outputs = self.run_plan(runtime, values)?;
+        let inference_ns = t_infer.elapsed().as_nanos() as u64;
 
         let output = outputs
-            .get(display)
+            .get(runtime.output)
             .ok_or_else(|| IspError::Onnx("tract: plan produced no output".into()))?;
+        drop(guard);
+
+        // Phase 3: post — decode the display tensor into the presenter's byte
+        // layout.
+        let t_post = Instant::now();
         let mut frame = frame_from_output(output)?;
+        let post_ns = t_post.elapsed().as_nanos() as u64;
+
+        let elapsed_ns = prep_ns.saturating_add(inference_ns).saturating_add(post_ns);
 
         // Silent-corruption guard: a backend kernel bug can leave whole
         // display planes as stale device memory - per-pixel white noise with
@@ -995,7 +1060,10 @@ impl IspEngine for TractEngine {
         if self.stats_enabled {
             self.feed_stats(&outputs, p.bayer_pattern);
         }
-        frame.inference_duration_ns = elapsed_ns;
+        frame.prep_duration_ns = prep_ns;
+        frame.inference_duration_ns = inference_ns;
+        frame.post_duration_ns = post_ns;
+        frame.total_duration_ns = elapsed_ns;
         frame.timestamp_ns = p.timestamp_ns;
         Ok(frame)
     }

@@ -193,11 +193,12 @@ impl IpaContext {
             timestamp_ns: 0,
             prep_duration_ns: 0,
             inference_duration_ns: 0,
+            post_duration_ns: 0,
             total_duration_ns: 0,
             external_data: None,
         };
 
-        // Run 3A analysis via neural controller (complementary: neural predicts WB/CCM/tone LUT/zoom,
+        // Run 3A analysis via neural controller
         // rule-based handles BLC/denoise/sharpen/lens/saturation/parametric tone).
         let params = if let Some(ref mut ctrl) = self.neural_controller {
             ctrl.analyze_and_update(&dummy_frame)

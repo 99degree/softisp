@@ -345,6 +345,7 @@ impl UnifiedPipeline {
                 timestamp_ns: 0,
                 prep_duration_ns: 0,
                 inference_duration_ns: 0,
+                post_duration_ns: 0,
                 total_duration_ns: 0,
                 external_data: None,
             };
@@ -408,6 +409,7 @@ impl UnifiedPipeline {
             timestamp_ns: 0,
             prep_duration_ns: 0,
             inference_duration_ns: 0,
+            post_duration_ns: 0,
             total_duration_ns: 0,
             external_data: None,
         };
@@ -518,6 +520,7 @@ impl UnifiedPipeline {
                                 timestamp_ns: post_output.timestamp_ns,
                                 prep_duration_ns: post_output.prep_duration_ns,
                                 inference_duration_ns: post_output.inference_duration_ns,
+                                post_duration_ns: post_output.post_duration_ns,
                                 total_duration_ns: post_output.total_duration_ns,
                                 external_data: None,
                             }
@@ -690,6 +693,7 @@ impl UnifiedPipeline {
                             timestamp_ns: 0,
                             prep_duration_ns: 0,
                             inference_duration_ns: 0,
+                            post_duration_ns: 0,
                             total_duration_ns: 0,
                             external_data: None,
                         })
@@ -762,6 +766,7 @@ impl UnifiedPipeline {
             timestamp_ns: 0,
             prep_duration_ns: 0,
             inference_duration_ns: 0,
+            post_duration_ns: 0,
             total_duration_ns: 0,
             external_data: None,
         };
