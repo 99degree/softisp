@@ -2687,3 +2687,7 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
 - **Design record:** `docs/isp/20261219-tract-packed-boundary.md`.
 - **Out of scope:** `input_ahb` consumption / `wrap_external_tensor`
   zero-copy (B2b, separate task).
+
+## Status (2026-12-19) — tract-internal perf prep site map
+
+- **New doc:** [`docs/performance/20261219-tract-internal-perf-prep.md`](../performance/20261219-tract-internal-perf-prep.md) — read-only implementation-ready site map for the tract-internal perf backlog (#3 const-fold head Div constants, #4 fuse_elementwise extension across Cast/Reduce/tone-Pow boundaries, #6 decode/staging out of the timed window; sketches #5 F16 tail, #7 GPU output handoff into AHB, #8 fused custom kernels). Ranked table with exact code sites, change shape, expected ms, risk, byte-identity constraints, verification plan, dependencies, and key assumptions. Docs-only, UNVERIFIED; gated by `SOFTISP_VK_TIMING` telemetry (`dispatches=N`, `submit_ms`/`wait_ms`, `upload_bytes`, `prepare_ms`); no Rust code touched.
