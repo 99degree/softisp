@@ -36,6 +36,21 @@ pub(crate) fn present_source(host_bytes: usize, ahb_present: bool) -> PresentSou
 pub(crate) fn repaint_allowed(ahb_display: bool) -> bool {
     !ahb_display
 }
+
+/// Whether the wgpu surface swapchain owns the window's buffer queue.
+///
+/// After the swapchain presented once, `ANativeWindow_lock`/dequeue from the
+/// AHB or CPU present paths fails, so they must stay out of the window.
+pub(crate) fn window_owned_by_surface() -> bool {
+    #[cfg(feature = "burn-wgpu")]
+    {
+        crate::wgpu_present::owns_window()
+    }
+    #[cfg(not(feature = "burn-wgpu"))]
+    {
+        false
+    }
+}
 /// Present a frame regardless of how it is encoded.
 pub(crate) fn present_frame(
     target: &WindowTarget<'_>,

@@ -566,8 +566,9 @@ impl Preview {
 
         let present_t0 = Instant::now();
         let mut release_handed_off = false;
-        let presented = if done.presented {
-            // The worker already presented it through the window surface.
+        let presented = if done.presented || window_owned_by_surface() {
+            // The worker already presented it through the window surface, or
+            // the surface swapchain owns the window's buffer queue.
             Ok(0)
         } else {
             match (source, self.ahb_display.as_mut()) {
@@ -722,6 +723,11 @@ impl Preview {
 
     /// Repaint the last good frame when no new result is ready.
     pub(super) fn repaint_last(&mut self, target: &WindowTarget<'_>) {
+        // Once the surface swapchain has presented, it owns the window's
+        // buffer queue and locking the window from here fails.
+        if window_owned_by_surface() {
+            return;
+        }
         // SurfaceFlinger keeps the last AHB after `setBuffer`; replaying the
         // same transaction on every event-loop turn floods its queue and can
         // block the presenter for seconds, which starves the camera reader.

@@ -642,6 +642,10 @@ impl SurfacePresenter {
         );
         trace(17, "present begin");
         self.queue.present(texture);
+        // The swapchain now feeds the window's buffer queue: ANativeWindow
+        // lock/dequeue by any other presenter becomes invalid, so the preview
+        // must stop presenting through the AHB/CPU paths.
+        WINDOW_OWNED.store(true, Ordering::Release);
         trace(18, "present end");
         if let Some((buffer, padded)) = capture_target {
             write_surface_capture(
@@ -944,6 +948,15 @@ struct PresentJob {
 /// timeout (Android's BufferQueue can stop draining), so the presenter may
 /// never finish; the flag then stays set and the surface path is retired.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Set once the swapchain has presented: the window's buffer queue then
+/// belongs to it, and any other presenter on the same window would fail.
+static WINDOW_OWNED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the swapchain owns the window (it has presented at least once).
+pub(crate) fn owns_window() -> bool {
+    WINDOW_OWNED.load(Ordering::Acquire)
+}
 
 /// Set once the presenter failed for a non-transient reason (AHB import,
 /// device loss, validation). Retires the path for the process lifetime.
