@@ -2531,3 +2531,40 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   may need shared-contract change.
 - **Design record:** `docs/isp/20261219-tract-hotpath-refactor.md` (UNVERIFIED —
   subagent may not run cargo build/check/test/clippy per §1.10).
+
+## MNN AHB input — bind pooled slot, drop per-frame copyFromHostTensor (2026-12-19)
+
+- **Landed:** `agent-anw-ahb-mnn` branch, commit pending — anw-local only
+  (`anw/src/pipeline_runner/worker.rs`). The MNN graph input is already verbatim
+  packed INT32 `[1,1,H,W/2]` via the fused `isp.unpack32_blc_normal_cfa` head and
+  `MnnEngine` uses `InputMode::RawInt` (no CPU lane-split/widening), yet every
+  frame paid a ~10 MB `copyFromHostTensor` host→device upload because the RAW16
+  camera AHB (format 0x20) is rejected by `mnn_input_ahb_supported` and the
+  worker invalidated its own pooled BLOB slot (format 0x21, accepted) as a side
+  effect.
+- **Fix:** in the RAW16 block, keep `mnn_input_ahb_ok = false` (camera RAW16 AHB
+  still never bound directly — guard NOT weakened) but stop clearing
+  `input_ahb_slot`/`prepared`. Stage the frame into the pooled slot
+  (`slot.stage()`, identical-bytes memcpy into owned tensor memory), set
+  `params.input_buffer`/`params.input_ahb` from it, and let `run_prepared()` keep
+  the AHB binding so `mnn_run_true_zero_copy` skips `copyFromHostTensor`. The
+  only host work per frame is `slot.stage()`'s identical-bytes memcpy.
+  Central-verification fix folded in: the pooled slot's CREATION gate was also
+  decoupled from the camera-format latch (`input_slot_ok = !input_ahb_off ||
+  direct_active`) — the latch flips in the same first frame that makes
+  `state.geometry` known, so the old gate (`&& (mnn.is_none() ||
+  state.mnn_input_ahb_ok)`) would never create the slot for RAW16 cameras and
+  the fix would have been dead code. The post-capture `input_ahb_ok` still
+  gates `camera_ahb` (the camera RAW16 AHB stays unbound).
+- **Design record:** `docs/isp/20261219-mnn-ahb-input-fix.md` (UNVERIFIED —
+  subagent may not run cargo build/check/test/clippy per §1.10; main agent
+  verifies, user runs the device test).
+- **Not done (follow-ups):** tract skip-CPU/`input_ahb` (depends on the
+  tract-wgpu external-buffer fork); direct camera RAW16 AHB binding (needs an
+  MNN importer change — the eventual no-memcpy endgame); MNN output-side
+  `ahb_wanted`/`mnn_run_ahb_output` gating (separate gap).
+- **Expected device-log evidence:** `input binding: flags=0x2000
+  ahb_backed=true ...` on every MNN frame after the first (previously host
+  upload); `camera AHB is RAW16; MNN input stays on host upload` still fires
+  once (camera AHB not bound directly) but no longer invalidates the pooled
+  slot.

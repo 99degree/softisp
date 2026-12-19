@@ -473,9 +473,19 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // requires `input_ahb` — so gating it on the MNN switch left
         // `state.input_ahb_slot` permanently None and the warmup guard below
         // dropped every captured frame at debug level.
-        let input_ahb_ok =
-            (!input_ahb_off || direct_active) && (mnn.is_none() || state.mnn_input_ahb_ok);
-        if uses_ahb && input_ahb_ok {
+        //
+        // The pooled input slot is gated on the GLOBAL AHB switch only, NOT on
+        // the camera-format latch `state.mnn_input_ahb_ok`: the slot is a
+        // BLOB-format AHB (0x21) that MNN's importer accepts, and the worker
+        // stages identical frame bytes into it synchronously before each run
+        // (no acquire-fence concern — unlike the camera's AHB). The latch only
+        // disqualifies binding the camera's own RAW16 AHB (it gates
+        // `camera_ahb` below). Gating slot creation on the latch too would
+        // never create a slot for RAW16 cameras: `state.geometry` is only
+        // known after the first capture, and the latch flips in that same
+        // first frame — leaving MNN on the per-frame copyFromHostTensor upload.
+        let input_slot_ok = !input_ahb_off || direct_active;
+        if uses_ahb && input_slot_ok {
             if let Some((w, h)) = state.geometry {
                 let stale = state
                     .input_ahb_slot
@@ -542,16 +552,24 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
 
         // RAW16 camera buffers are padded and the MNN Vulkan backend rejects
         // them as the packed-int32 input; a rejected rebind leaves the session
-        // input unusable, so the MNN worker stays on the host upload. Direct
-        // Vulkan reads RAW16 AHBs with its own strided shader and is exempt.
+        // input unusable, so the camera's own AHB must not be bound to MNN — it
+        // stays on the host-upload path for the camera handle. Direct Vulkan
+        // reads RAW16 AHBs with its own strided shader and is exempt.
+        //
+        // The worker's pooled BLOB input slot (format 0x21, which
+        // mnn_input_ahb_supported accepts) is deliberately *not* invalidated
+        // here. It is staged into before every MNN run and bound as
+        // params.input_ahb, so the MNN input tensor stays AHB-backed and no
+        // per-frame copyFromHostTensor is paid. Only mnn_input_ahb_ok is
+        // latched false, which keeps camera_ahb None below and prevents binding
+        // the camera RAW16 AHB directly.
         if mnn.is_some() && state.mnn_input_ahb_ok {
             if let Some(ahb) = frame.ahb.as_ref() {
                 if !mnn_input_ahb_supported(ahb_format(ahb.ptr())) {
                     state.mnn_input_ahb_ok = false;
-                    state.input_ahb_slot = None;
-                    state.prepared = None;
                     log::warn!(
-                        "camera AHB is RAW16; MNN input stays on host upload \
+                        "camera AHB is RAW16; camera AHB not bound to MNN — \
+                         staging into the pooled BLOB input slot instead \
                          (direct Vulkan keeps its AHB path)"
                     );
                 }
