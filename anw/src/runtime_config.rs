@@ -49,6 +49,18 @@ pub(crate) const OUTPUT_AHB_OFF: Flag = Flag::new(
     "debug.softisp.output_ahb_off",
     Some("/sdcard/download/softisp-output-ahb-off"),
 );
+/// Marker-gated device-validation probe for the output-side zero-copy gate.
+/// Default OFF: zero behavior change to every allocation/import/present path.
+/// When enabled, runs once per session (from `PipelineRunner::new`, engine-
+/// agnostic) and logs PASS/FAIL for the three questions that gate the
+/// output-side zero-copy fix: dual-purpose gralloc usage, engine-context AHB
+/// import + GPU write, and presenter texture-import visibility of the GPU-
+/// written pixels.
+pub(crate) const AHB_OUTPUT_PROBE: Flag = Flag::new(
+    "SOFTISP_AHB_OUTPUT_PROBE",
+    "debug.softisp.ahb_output_probe",
+    Some("/sdcard/download/softisp-ahb-output-probe"),
+);
 pub(crate) const AHB_CPU_HEAP: Flag = Flag::new(
     "SOFTISP_AHB_CPU_HEAP",
     "debug.softisp.ahb_cpu_heap",
@@ -82,6 +94,7 @@ pub(crate) const ALL: &[(&str, &Flag)] = &[
     ("burn_surface", &BURN_SURFACE),
     ("output_ahb", &OUTPUT_AHB),
     ("output_ahb_off", &OUTPUT_AHB_OFF),
+    ("ahb_output_probe", &AHB_OUTPUT_PROBE),
     ("ahb_cpu_heap", &AHB_CPU_HEAP),
     ("raw_ahb_skip_cpu", &RAW_AHB_SKIP_CPU),
     ("burn_warm_up", &BURN_WARM_UP),

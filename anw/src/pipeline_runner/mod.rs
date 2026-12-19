@@ -164,6 +164,15 @@ impl PipelineRunner {
         show_raw: Arc<AtomicBool>,
     ) -> Self {
         ahb_output::log_switch_state();
+        // Marker-gated one-shot capability probe for the output-side
+        // zero-copy gate. Default OFF: when the marker is unset this is a
+        // no-op and pipeline start is unchanged. When enabled it runs once
+        // per session for every engine (tract included — tract does not
+        // allocate a production display output slot today) and logs PASS/FAIL
+        // for the dual-purpose usage, engine-context import + GPU write, and
+        // texture-import visibility questions. Probe failure is never fatal.
+        let (probe_w, probe_h) = crate::ahb_output_probe::probe_geometry();
+        let _ = crate::ahb_output_probe::run_probe(probe_w, probe_h);
         // A rebuilt pipeline starts unfrozen even if the previous one was.
         crate::debug_capture::reset();
         // Debug loop: arm the paired capture a fixed delay after the pipeline
