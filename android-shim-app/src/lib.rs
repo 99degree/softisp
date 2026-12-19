@@ -1208,9 +1208,30 @@ fn spawn_control_watcher(
                     "shim",
                     &format!("control intent '{command}'; finishing activity"),
                 );
+                // Finish the activity FIRST: the system then tears the
+                // lifecycle down even if a wedged ISP worker later blocks the
+                // pipeline cancellation below (a join cannot be interrupted).
+                if let Some(activity) = activity.as_ref() {
+                    let result = vm.attach_current_thread(|env| {
+                        env.call_method(
+                            activity.as_obj(),
+                            jni::jni_str!("finish"),
+                            jni::jni_sig!("()V"),
+                            &[],
+                        )?;
+                        Ok::<(), jni::errors::Error>(())
+                    });
+                    if let Err(err) = result {
+                        log.line("WARN", "shim", &format!("Activity.finish() failed: {err}"));
+                    } else {
+                        log.line("INFO", "shim", "Activity.finish() requested");
+                    }
+                }
                 // Ask the core to join its workers and release the camera
                 // before the process exits: an abrupt exit while the HAL still
                 // owns the RAW stream leaves the camera stuck until a reboot.
+                // The join runs on a helper thread with a bounded wait, since
+                // a worker wedged in the GPU or camera driver never returns.
                 let handle = core_handle.load(Ordering::Relaxed);
                 if handle != 0 {
                     unsafe { dlerror() };
@@ -1229,35 +1250,30 @@ fn spawn_control_watcher(
                     } else {
                         let cancel: unsafe extern "C" fn() =
                             unsafe { std::mem::transmute::<*mut c_void, _>(symbol) };
-                        unsafe { cancel() };
-                        log.line(
-                            "INFO",
-                            "shim",
-                            "stop intent: pipeline cancellation requested",
-                        );
+                        let (done_tx, done_rx) = std::sync::mpsc::channel();
+                        thread::spawn(move || {
+                            unsafe { cancel() };
+                            let _ = done_tx.send(());
+                        });
+                        match done_rx.recv_timeout(Duration::from_secs(5)) {
+                            Ok(()) => log.line(
+                                "INFO",
+                                "shim",
+                                "stop intent: pipeline cancelled",
+                            ),
+                            Err(_) => log.line(
+                                "WARN",
+                                "shim",
+                                "stop intent: pipeline cancellation did not return in 5s; exiting anyway",
+                            ),
+                        }
                     }
                 }
                 remove_legacy_staged_libs(legacy_dir.as_deref(), &log);
-                let Some(activity) = activity.as_ref() else {
-                    std::process::exit(0);
-                };
-                let result = vm.attach_current_thread(|env| {
-                    env.call_method(
-                        activity.as_obj(),
-                        jni::jni_str!("finish"),
-                        jni::jni_sig!("()V"),
-                        &[],
-                    )?;
-                    Ok::<(), jni::errors::Error>(())
-                });
-                if let Err(err) = result {
-                    log.line("WARN", "shim", &format!("Activity.finish() failed: {err}"));
-                } else {
-                    log.line("INFO", "shim", "Activity.finish() requested");
-                }
-                // Give the activity loop time to join the workers and close
-                // the camera session before the process goes away.
-                thread::sleep(Duration::from_secs(5));
+                // Give the activity loop time to process the teardown before
+                // the process goes away, then exit: a wedged worker thread
+                // would otherwise keep the process alive forever.
+                thread::sleep(Duration::from_secs(3));
                 log.line("WARN", "shim", "forced exit after stop intent");
                 std::process::exit(0);
             }
