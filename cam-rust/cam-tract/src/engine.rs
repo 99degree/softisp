@@ -1139,13 +1139,18 @@ impl IspEngine for TractEngine {
         }
 
         // TODO(readback): per-frame mid-inference host readback. STATS HALF
-        // IMPLEMENTED — the blocking stats readback no longer sits on this
-        // frame's critical path: the controller consumes the PREVIOUS frame's
-        // decoded stats (fed below), while the current frame's stats are
-        // decoded and stored for the next frame's feed. The display/output
-        // readback (~2.5-5 MB) is decoded above and remains time-critical —
-        // never deferred; it rides the GPU/AHB handoff (DISPLAY HALF, out of
-        // scope here) and is not touched by this task.
+        // IMPLEMENTED — the controller no longer blocks on a fresh stats
+        // readback: it consumes the PREVIOUS frame's decoded stats (fed
+        // below), while the current frame's stats are decoded AFTER the
+        // display decode (off the picture's critical path) and stored for the
+        // next frame's feed. The display/output readback (~2.5-5 MB) is
+        // decoded above and remains time-critical — never deferred.
+        // TODO(user directive, 2026-12-20): check whether the tract output
+        // tensor is AHB-backed and make it AHB-based at best — today
+        // `frame_from_output` decodes the display tensor into a host
+        // `Vec<u8>` (NOT AHB-backed). It must cooperate with the presenter
+        // logic for the screen-display code (user is syncing this soon); the
+        // DISPLAY HALF is intentionally not implemented here.
         //
         // Mechanism: `feed_stats` used to read this frame's stats and block
         // on a fresh device→host readback every frame. Now `process()` feeds
@@ -1923,16 +1928,26 @@ mod tests {
         params.bayer_pattern = 2;
         params.output_format = OutputFormat::PackedRgb;
 
-        engines[0].process(&params).expect("engine B");
+        // Engine B (stats disabled) must never feed the shared controller —
+        // process it twice so the second frame is confirmed silent too.
+        engines[0].process(&params).expect("engine B frame 1");
+        engines[0].process(&params).expect("engine B frame 2");
         assert_eq!(
             shared.lock().unwrap().frame_count,
             0,
-            "engine B must not feed the controller"
+            "engine B must not feed the controller (on either frame)"
         );
-        engines[1].process(&params).expect("engine A");
+        // Engine A (stats enabled) feeds from its SECOND frame: the pipelined
+        // design hands the controller the PREVIOUS frame's stats, so frame 1
+        // is a cold start (nothing pending — the snapshot is stored) and frame
+        // 2 delivers frame 1's stats. One process() call no longer observes a
+        // feed; this mirrors stats_outputs_update_the_controller's two-frame
+        // contract rather than weakening it.
+        engines[1].process(&params).expect("engine A frame 1");
+        engines[1].process(&params).expect("engine A frame 2");
         assert!(
             shared.lock().unwrap().frame_count > 0,
-            "engine A feeds the controller"
+            "engine A feeds the controller (from frame 2 — stats pipelined one frame)"
         );
     }
 
