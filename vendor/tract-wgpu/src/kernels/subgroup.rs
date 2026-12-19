@@ -853,6 +853,9 @@ fn matrix_plan(
             }
             caps.f16_tile?
         }
+        // Subgroup matmul is float-only (no I32 matmul pipeline keys); no
+        // matrix plan for i32.
+        ShaderDtype::I32 => return None,
     };
     let choice = chosen_subgroup(caps)?;
     // Every subgroup participates. Returning the extras before a cooperative

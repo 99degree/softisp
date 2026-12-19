@@ -96,7 +96,44 @@ Applied:
     bypassing `tensor_to_device`'s host copy. Feeding that `DeviceTensor` as a
     tract-core model input is the cam-tract side of the boundary.
 
-Planned: none.
+### Central-verification fixes (2026-12-19, main agent)
+
+The patches above arrived UNVERIFIED (subagent may not compile). The main
+agent's verification build found and fixed:
+
+1. **Duplicate `BINARY_OPS`** (`kernels/bin_ops.rs`): the integer patch added
+   a merged 9-op `BINARY_OPS` (float ops + `bitand`/`shiftright`, for
+   `op_in_set` name resolution and `is_supported` membership) near the top but
+   left the original 7-op const at the bottom — E0428. Removed the original;
+   `FLOAT_BINARY_OPS` keeps the float-only set for WGSL generation.
+2. **`ManuallyDrop::take` unsafe** (`context.rs`, `WgpuBuffer::drop`):
+   `take` is an unsafe fn — wrapped both branches (external `forget` / owned
+   `drop`) in `unsafe` blocks with safety comments (drop runs once; the taken
+   value is consumed immediately).
+3. **`ShaderDtype::I32` exhaustiveness** (E0004 ×4): added arms to
+   `gelu_approximate_module` (`unreachable!` — gelu is float-only, no I32
+   pipeline keys), `pool_wgsl` (`unreachable!` — pool is float-only),
+   `preamble` (`""` — REACHABLE: the i32 binary module calls it; no feature
+   enable needed), and the subgroup matmul tile match (`return None` —
+   float-only).
+4. **Rewrite rules keep upstream float-only fusion**:
+   `fuse_elementwise.rs` / `fuse_epilogue.rs` / `lift_above_slices.rs` now
+   match `FLOAT_BINARY_OPS` instead of `BINARY_OPS`. Consequence (deliberate):
+   elementwise/epilogue chain fusion behavior is byte-identical to upstream
+   for float graphs, and the integer binary ops (`bitand`/`shiftright`) are
+   NOT fusion-eligible — they dispatch standalone via their I32 pipeline keys.
+   Integer-chain fusion is a future optimization to validate on device first.
+5. **Unused import**: dropped `BINARY_OPS` from `shaders.rs`'s bin_ops import
+   (only `FLOAT_BINARY_OPS`/`binary_wgsl` are used there).
+
+Verification (main agent): `cargo check -p tract-wgpu --lib` clean;
+`cargo clippy -p tract-wgpu --lib -- -D warnings` exit 0;
+`cargo check -p cam-tract --all-targets` (consumes the vendored crate via the
+workspace `[patch]`) clean; `cargo test -p cam-tract --lib` 27/27 with the
+PackedRgb golden checksum unchanged.
+
+Planned: integer-chain fusion (after on-device validation of the standalone
+integer dispatch path); upstream PR of the kernel additions to sonos/tract.
 
 
 Each patch is documented in its own commit; this README is updated to describe

@@ -5,7 +5,7 @@ use tract_gpu::ops::change_axes::GpuAxisOp;
 use tract_gpu::ops::element_wise::GpuElementWise;
 use tract_gpu::rule_ensure;
 
-use crate::kernels::bin_ops::BINARY_OPS;
+use crate::kernels::bin_ops::FLOAT_BINARY_OPS;
 use crate::kernels::element_wise::ELEMENT_WISE_OPS;
 use crate::kernels::shaders::ChainStep;
 use crate::ops::chain::WgpuElementWiseChain;
@@ -57,7 +57,7 @@ fn steps_of(node: &TypedNode, slot: usize, rhs: usize) -> Option<(Vec<ChainStep>
     }
     let op = node.op_as::<GpuBinOp>()?;
     let name = op.mini_op.name().to_lowercase();
-    BINARY_OPS
+    FLOAT_BINARY_OPS
         .contains(&name.as_str())
         .then(|| (vec![ChainStep::Binary { op: name, rhs, swapped: slot == 1 }], 1))
 }

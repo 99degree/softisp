@@ -3,7 +3,11 @@ use tract_gpu::ops::binary::GpuBinOp;
 use tract_gpu::ops::element_wise::GpuElementWise;
 use tract_gpu::rule_ensure;
 
-use crate::kernels::bin_ops::BINARY_OPS;
+// Fusion stays float-only (upstream behavior): the integer binary ops
+// (bitand/shiftright) dispatch standalone via their I32 pipeline keys and are
+// deliberately kept out of elementwise chains until integer-chain fusion is
+// validated on device.
+use crate::kernels::bin_ops::FLOAT_BINARY_OPS;
 use crate::kernels::chain::MAX_EXTRA_INPUTS;
 use crate::kernels::element_wise::ELEMENT_WISE_OPS;
 use crate::kernels::shaders::ChainStep;
@@ -19,7 +23,7 @@ fn unary_name(node: &TypedNode) -> Option<String> {
 fn binary_name(node: &TypedNode) -> Option<String> {
     let op = node.op_as::<GpuBinOp>()?;
     let name = op.mini_op.name().to_lowercase();
-    BINARY_OPS.contains(&name.as_str()).then_some(name)
+    FLOAT_BINARY_OPS.contains(&name.as_str()).then_some(name)
 }
 
 /// A single elementwise op, as the one step it becomes. `slot` is the input the

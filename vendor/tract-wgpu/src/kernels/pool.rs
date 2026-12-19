@@ -112,6 +112,9 @@ pub(crate) fn pool_wgsl(dt: ShaderDtype) -> String {
     let neg_inf = match dt {
         ShaderDtype::F32 => "f32(-3.402823e+38)",
         ShaderDtype::F16 => "f16(-65504.0)",
+        // Pooling is float-only: no I32 pipeline keys exist for it, so this
+        // arm is unreachable.
+        ShaderDtype::I32 => unreachable!("pool is float-only; no I32 pipeline keys"),
     };
     let mut s = preamble(dt);
     s.push_str(&format!(

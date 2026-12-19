@@ -70,6 +70,9 @@ pub fn gelu_approximate_module(dt: ShaderDtype) -> String {
     let accurate = match dt {
         ShaderDtype::F32 => "true",
         ShaderDtype::F16 => "false",
+        // Gelu is float-only: no I32 pipeline keys exist for it, so this arm
+        // is unreachable. A loud panic beats a silently wrong module.
+        ShaderDtype::I32 => unreachable!("gelu is float-only; no I32 pipeline keys"),
     };
     let mut s = preamble(dt);
     s.push_str(&format!(

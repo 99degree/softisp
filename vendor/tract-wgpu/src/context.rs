@@ -1859,9 +1859,19 @@ impl Drop for WgpuBuffer {
             // The caller owns the GPU memory (an externally imported buffer):
             // forget `inner` so we do not free it. `Retire` still records the
             // id so bind groups naming this buffer are trimmed.
-            std::mem::forget(ManuallyDrop::take(&mut self.inner));
+            // SAFETY: `drop` runs exactly once per `WgpuBuffer`; taking the
+            // inner buffer out of the `ManuallyDrop` leaves it logically
+            // moved, but nothing reads it afterwards — `forget`/`drop` below
+            // consume it immediately.
+            unsafe {
+                std::mem::forget(ManuallyDrop::take(&mut self.inner));
+            }
         } else {
-            drop(ManuallyDrop::take(&mut self.inner));
+            // SAFETY: same as above — `inner` is consumed by the `drop`
+            // immediately after the take.
+            unsafe {
+                drop(ManuallyDrop::take(&mut self.inner));
+            }
         }
     }
 }

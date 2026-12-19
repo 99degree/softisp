@@ -6,7 +6,7 @@ use tract_gpu::ops::element_wise::GpuElementWise;
 use tract_gpu::ops::slice::GpuSlice;
 use tract_gpu::rule_ensure;
 
-use crate::kernels::bin_ops::BINARY_OPS;
+use crate::kernels::bin_ops::FLOAT_BINARY_OPS;
 use crate::kernels::element_wise::ELEMENT_WISE_OPS;
 use crate::ops::conv::WgpuConv;
 
@@ -48,7 +48,7 @@ fn tail_of(model: &TypedModel, slice: &TypedNode) -> TractResult<Option<Tail>> {
     if let Some(op) = succ.op_as::<GpuBinOp>() {
         rule_ensure!(op.backend_name == "Wgpu");
         let name = op.mini_op.name().to_lowercase();
-        rule_ensure!(BINARY_OPS.contains(&name.as_str()));
+        rule_ensure!(FLOAT_BINARY_OPS.contains(&name.as_str()));
         rule_ensure!(succ.inputs.len() == 2);
         let slot = succ.inputs.iter().position(|i| i.node == slice.id).unwrap();
         let other = succ.inputs[1 - slot];

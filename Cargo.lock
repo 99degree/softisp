@@ -7825,8 +7825,6 @@ dependencies = [
 [[package]]
 name = "tract-wgpu"
 version = "0.23.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6357ed2a715df3d12d3ffc6da8146a362273d5d807cf1093cc482ce33b747ff2"
 dependencies = [
  "anyhow",
  "derive-new 0.7.0",

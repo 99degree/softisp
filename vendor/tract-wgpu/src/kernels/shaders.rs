@@ -11,7 +11,7 @@
 
 use tract_core::internal::*;
 
-use crate::kernels::bin_ops::{BINARY_OPS, FLOAT_BINARY_OPS, binary_wgsl};
+use crate::kernels::bin_ops::{FLOAT_BINARY_OPS, binary_wgsl};
 use crate::kernels::cast::cast_wgsl;
 use crate::kernels::conv::conv_wgsl;
 use crate::kernels::copy::{copy_wgsl, transpose_wgsl};
@@ -369,6 +369,9 @@ pub(crate) fn preamble(dt: ShaderDtype) -> String {
     let enable = match dt {
         ShaderDtype::F16 => "enable f16;\n",
         ShaderDtype::F32 => "",
+        // i32 needs no feature enable (the integer binary module runs without
+        // `enable f16`).
+        ShaderDtype::I32 => "",
     };
     enable.to_string()
 }

@@ -272,4 +272,4 @@ fn {name}_v4s_{suf}(@builtin(global_invocation_id) gid: vec3<u32>) {{
     s
 }
 
-pub const BINARY_OPS: &[&str] = &["mul", "add", "div", "sub", "pow", "min", "max"];
+
