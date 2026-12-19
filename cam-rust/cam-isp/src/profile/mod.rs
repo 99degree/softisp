@@ -1666,8 +1666,8 @@ mod tests {
     }
 
     /// With `use_gpu_split_head` set, the head applies BLC itself, so the core
-    /// stage must not emit a second `BlcBlock` — otherwise BLC is subtracted
-    // twice.
+    /// stage must not emit a second `BlcBlock` (BLC would otherwise be
+    /// subtracted twice).
     #[test]
     fn test_gpu_split_head_skips_blc_block() {
         let mut p = PipelineProfile::LITE;
