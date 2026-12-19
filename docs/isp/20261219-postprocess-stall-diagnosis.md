@@ -59,13 +59,24 @@ could not be relaunched from the shell (`am start` returned without a process);
 per AGENTS.md §1.7 app lifecycle is user-owned, so the experiment was abandoned
 rather than forcing the app.
 
-## Fix / follow-up
+## Fix (landed)
 
-- Bound every `device.poll(wait_indefinitely())` on the worker's present path
-  with a finite timeout and log when the timeout fires, so the GPU can never
-  wedge the capture pipeline indefinitely.
-- Add a throttled `frame handed off` log after `tx.send(done)` so a future stall
-  can be attributed to the handoff boundary in one line.
+Commit `6673c189 fix(wgpu): bound present-path GPU waits to keep camera frames
+flowing`:
+
+- `anw/src/wgpu_present.rs`: a single `bounded_poll()` helper replaces every
+  `device.poll(wait_indefinitely())` on the present path (present wait,
+  surface configure, readback/dump/capture maps) with a 500 ms timeout. A
+  timeout is logged once and the pipeline continues; a map callback that never
+  arrives is bounded by `recv_timeout(5s)` instead of an infinite `recv()`.
+- `anw/src/pipeline_runner/worker.rs`: a throttled `frame {seq} handed off
+  (queued=…, in_flight=…)` log right after the common `tx.send(done)`, so the
+  next stall is attributable to a boundary in one line.
+
+Verified: `cargo fmt --all -- --check`, `cargo clippy -p softisp-anw --lib
+--no-deps -- -D warnings`, `cargo check -p softisp-anw --all-targets`,
+`cargo test -p softisp-anw --lib` (97 passed, 0 failed, 1 ignored). On-device
+confirmation pending rebuild, reload and a fresh log.
 
 Verification is central (worktree subagents never build): `cargo fmt`,
 `cargo clippy -p softisp-anw --lib --no-deps -- -D warnings`,
