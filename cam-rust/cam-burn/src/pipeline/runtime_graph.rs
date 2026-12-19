@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use burn::prelude::{Bool, Device, Int, Tensor};
 use burn::tensor::{DType, TensorData};
 use burn_ir::{
-    ActivationOperationIr, BaseOperationIr, BoolOperationIr, FloatOperationIr, ModuleOperationIr,
-    NumericOperationIr, OperationIr, TensorId, TensorIr, TensorStatus,
+    ActivationOperationIr, BaseOperationIr, BoolOperationIr, FloatOperationIr, IntOperationIr,
+    ModuleOperationIr, NumericOperationIr, OperationIr, TensorId, TensorIr, TensorStatus,
 };
 use cam_isp::contracts::{IspError, IspResult};
 use onnx_ir_burn_ir::{lower, LoweredGraph};
@@ -130,6 +130,21 @@ macro_rules! numeric_unary {
             Value::Int3($t) => Value::Int3($body),
             Value::Int4($t) => Value::Int4($body),
             _ => return Err(mismatch("numeric operand")),
+        }
+    };
+}
+
+/// Dispatch over two int values, keeping kind and rank. The bitwise/shift ops
+/// exist only on `Tensor<R, Int>` (burn-tensor 0.22 `tensor/api/int.rs`), so
+/// the float arms of `numeric_rank!` cannot serve them.
+macro_rules! int_rank {
+    ($lhs:expr, $rhs:expr, |$a:ident, $b:ident| $body:expr) => {
+        match ($lhs, $rhs) {
+            (Value::Int1($a), Value::Int1($b)) => Value::Int1($body),
+            (Value::Int2($a), Value::Int2($b)) => Value::Int2($body),
+            (Value::Int3($a), Value::Int3($b)) => Value::Int3($body),
+            (Value::Int4($a), Value::Int4($b)) => Value::Int4($body),
+            _ => return Err(mismatch("int operands")),
         }
     };
 }
@@ -436,6 +451,7 @@ impl Interpreter {
                 self.base(op)
             }
             OperationIr::NumericFloat(_, op) | OperationIr::NumericInt(_, op) => self.numeric(op),
+            OperationIr::Int(op) => self.int_op(op),
             OperationIr::Float(_, op) => self.float(op),
             OperationIr::Bool(op) => self.bool_op(op),
             OperationIr::Module(op) => self.module(op),
@@ -480,6 +496,35 @@ impl Interpreter {
                 self.insert(&desc.out, value);
             }
             other => return Err(unsupported_operation("base", other)),
+        }
+        Ok(())
+    }
+
+    /// Execute the gpu_split head's integer ops (the lowered `BitwiseAnd` /
+    /// `BitShift` nodes). burn-tensor 0.22 exposes these on `Tensor<R, Int>`
+    /// with `other: Self` — the IR operands are rank-aligned by the lowerer,
+    /// so the pairs below are same-rank by construction.
+    fn int_op(&mut self, op: &IntOperationIr) -> IspResult<()> {
+        match op {
+            IntOperationIr::BitwiseAnd(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = self.take(&desc.rhs)?;
+                let value = int_rank!(lhs, rhs, |a, b| a.bitwise_and(b));
+                self.insert(&desc.out, value);
+            }
+            IntOperationIr::BitwiseRightShift(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = self.take(&desc.rhs)?;
+                let value = int_rank!(lhs, rhs, |a, b| a.bitwise_right_shift(b));
+                self.insert(&desc.out, value);
+            }
+            IntOperationIr::BitwiseLeftShift(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let rhs = self.take(&desc.rhs)?;
+                let value = int_rank!(lhs, rhs, |a, b| a.bitwise_left_shift(b));
+                self.insert(&desc.out, value);
+            }
+            other => return Err(unsupported_operation("int", other)),
         }
         Ok(())
     }

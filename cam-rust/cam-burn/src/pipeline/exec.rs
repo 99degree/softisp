@@ -829,16 +829,13 @@ impl BurnPipeline {
             planes.into_bytes(),
             burn::tensor::AllocationProperty::Other,
         );
-        let data = TensorData::try_from_bytes(
-            shared,
-            shape,
-            burn::tensor::DType::I32,
-        )
-        .map_err(|error| {
-            IspError::Memory(format!(
-                "Burn frame staging bytes do not match the plane shape: {error}"
-            ))
-        })?;
+        let data = TensorData::try_from_bytes(shared, shape, burn::tensor::DType::I32).map_err(
+            |error| {
+                IspError::Memory(format!(
+                    "Burn frame staging bytes do not match the plane shape: {error}"
+                ))
+            },
+        )?;
         Ok(Tensor::from_data(data, &self.device))
     }
 
