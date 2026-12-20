@@ -796,14 +796,17 @@ When starting a new task, consult `docs/overview/ROADMAP.md` first and keep it i
   (mandatory):** whenever ANY task — implementation, analysis, review,
   verification, or a device run — finds or figures out a follow-up or side issue
   (a related bug, a needed refactor, an improvement, a gap, a newly-discovered
-  dependency, a "while-I'm-here" opportunity, a question the work raised), write
-  it as a NEW PENDING/actionable TODO in `docs/overview/ROADMAP.md` in the same
-  turn — do not leave it only in code comments, the commit message,
-  `.agent/briefs/` scratch, or chat. A discovered follow-up that never reaches
-  the ROADMAP is a follow-up that gets lost. This complements "Pending items
-  from new requests" (which covers user-requested work): this rule covers
-  anything DISCOVERED while doing ANY task, regardless of origin. Give each such
-  entry its dependency info per the rule below.
+  dependency, a "while-I'm-here" opportunity), record it as a PENDING/actionable
+  TODO in `docs/overview/ROADMAP.md` in the same turn — do not leave it only in
+  code comments, the commit message, `.agent/briefs/` scratch, or chat. Search
+  the ROADMAP for an existing entry first and merge into it rather than
+  duplicating; a minimal one-line entry is fine. A discovered follow-up that
+  never reaches the ROADMAP is a follow-up that gets lost. Subagents cannot edit
+  the ROADMAP (§1.10 parent-owned docs): they report discovered follow-ups in
+  their result and the parent records them. This complements "Pending items from
+  new requests" (which covers user-requested work): this rule covers anything
+  DISCOVERED while doing ANY task, regardless of origin. Give each such entry
+  its dependency info per the rule below.
 - **Tasks carry their dependencies (mandatory):** a ROADMAP task often has a
   prerequisite task that must be done before the actual task can carry on (a
   device-validation gate before the implementation it gates; a foundation/API
