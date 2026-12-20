@@ -82,6 +82,10 @@ impl BurnPipeline {
                         gpu_input: Mutex::new(None),
                         #[cfg(feature = "wgpu")]
                         gpu_input_pending: AtomicBool::new(false),
+                        #[cfg(feature = "wgpu")]
+                        gpu_output: Mutex::new(None),
+                        #[cfg(feature = "wgpu")]
+                        gpu_ahb_written: AtomicBool::new(false),
                         stats_stride: AtomicUsize::new(1),
                         stats_frame: AtomicUsize::new(0),
                         last_prep_ns: AtomicU64::new(0),
@@ -156,6 +160,10 @@ impl BurnPipeline {
             gpu_input: Mutex::new(None),
             #[cfg(feature = "wgpu")]
             gpu_input_pending: AtomicBool::new(false),
+            #[cfg(feature = "wgpu")]
+            gpu_output: Mutex::new(None),
+            #[cfg(feature = "wgpu")]
+            gpu_ahb_written: AtomicBool::new(false),
             stats_stride: AtomicUsize::new(1),
             stats_frame: AtomicUsize::new(0),
             last_prep_ns: AtomicU64::new(0),
@@ -505,6 +513,23 @@ impl BurnPipeline {
             .lock()
             .ok()
             .and_then(|mut slot| slot.take())
+    }
+
+    /// Attach the wgpu runtime behind the Burn device, enabling the AHB image
+    /// output. Called once by the engine build with the shared setup; without
+    /// it the output stays on the host path.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn set_wgpu_setup(&self, setup: burn_wgpu::WgpuSetup) {
+        if let Ok(mut output) = self.gpu_output.lock() {
+            *output = Some(GpuOutput::new(setup));
+        }
+    }
+
+    /// Whether the last frame was written into the output AHB on the GPU.
+    /// Consumes the flag.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn take_gpu_ahb_written(&self) -> bool {
+        self.gpu_ahb_written.swap(false, Ordering::Relaxed)
     }
 
     /// Stage the display tensor for the AHB pack pass instead of reading it back.
@@ -886,8 +911,53 @@ impl BurnPipeline {
         // GPU display handoff: the caller imported the output AHB on this
         // device and asked for the raw display tensor instead of a readback.
         // Keep the tensor alive (allocation bound) until its pack pass ran.
+        //
+        // Image-shaped AHBs take the engine's own render pass below instead:
+        // the storage-buffer pack path needs a data-buffer AHB, while a
+        // display image is written through a `VkImage` render target.
         #[cfg(feature = "wgpu")]
-        let gpu_output = if params.output_ahb.is_some()
+        let image_slot = params
+            .output_ahb
+            .is_some_and(|ahb| ahb.width != 0 && ahb.height != 0);
+        #[cfg(feature = "wgpu")]
+        let mut gpu_image: Option<(u32, u32)> = None;
+        #[cfg(feature = "wgpu")]
+        let mut gpu_image_external: Option<ExternalBuffer> = None;
+        #[cfg(feature = "wgpu")]
+        if params.output_buffer.is_none()
+            && params.output_format == OutputFormat::PackedRgb
+            // Rotation is applied by the host decode; the image pass writes
+            // the tensor as-is (rotation ownership is a separate step).
+            && self.rotate_mode.unwrap_or(0) == 0
+        {
+            if let Some(binding) = params.output_ahb {
+                let written = match self.gpu_output.lock() {
+                    Ok(output) => output
+                        .as_ref()
+                        .map(|output| output.write_display(rgb.clone(), binding)),
+                    Err(_) => None,
+                };
+                match written {
+                    Some(Ok(Some(extent))) => {
+                        gpu_image = Some(extent);
+                        gpu_image_external = Some(ExternalBuffer {
+                            ptr: binding.ptr.cast::<u8>(),
+                            len: extent.0 as usize * extent.1 as usize * 4,
+                        });
+                        self.gpu_ahb_written.store(true, Ordering::Relaxed);
+                    }
+                    Some(Ok(None)) => {}
+                    Some(Err(error)) => {
+                        log::warn!("burn: GPU AHB output failed: {error}; using the host decode")
+                    }
+                    None => {}
+                }
+            }
+        }
+        #[cfg(feature = "wgpu")]
+        let gpu_output = if gpu_image.is_none()
+            && !image_slot
+            && params.output_ahb.is_some()
             && params.output_buffer.is_none()
             && params.output_format == OutputFormat::PackedRgb
         {
@@ -897,10 +967,22 @@ impl BurnPipeline {
         };
         #[cfg(not(feature = "wgpu"))]
         let gpu_output: Option<DecodedDisplay> = None;
+        #[cfg(not(feature = "wgpu"))]
+        let gpu_image: Option<(u32, u32)> = None;
+        #[cfg(not(feature = "wgpu"))]
+        let gpu_image_external: Option<ExternalBuffer> = None;
 
-        let (data, float_data, width, height, written) = match gpu_output {
-            Some(output) => output,
-            None => decode_rgb(
+        let (data, float_data, width, height, written) = match (gpu_image, gpu_output) {
+            // The image pass wrote the AHB on the GPU: no host bytes.
+            (Some((width, height)), _) => (
+                FrameBytes::default(),
+                None,
+                width as usize,
+                height as usize,
+                None,
+            ),
+            (None, Some(output)) => output,
+            (None, None) => decode_rgb(
                 rgb,
                 params.output_format,
                 self.rotate_mode,
@@ -989,7 +1071,7 @@ impl BurnPipeline {
                     len: data.len(),
                 })
             }
-            (_, None) => None,
+            (_, None) => gpu_image_external,
         };
 
         Ok(PipelineOutput {

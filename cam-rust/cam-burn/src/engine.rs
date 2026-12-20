@@ -1160,6 +1160,13 @@ impl IspEngine for BurnEngine {
             self.backend.quantize_on_gpu(),
             runtime_graph,
         )?;
+        // The AHB output import needs the raw Vulkan handles behind the Burn
+        // device; only the wgpu backend has them (and `as_hal` only matches
+        // inside this library, where wgpu is one crate instance).
+        #[cfg(feature = "wgpu")]
+        if let Some((_, setup)) = self.wgpu.as_ref() {
+            pipeline.set_wgpu_setup(setup.clone());
+        }
         let config = RectifierConfig { device };
         pipeline.set_stats_stride(stats_stride_from_env());
         self.pipeline = Some(pipeline);
@@ -1663,6 +1670,12 @@ impl cam_isp::engine::GpuEngine for BurnEngine {
         if let Ok(mut slot) = self.gpu_display_out.lock() {
             slot.take();
         }
+    }
+
+    fn take_gpu_ahb_written(&self) -> bool {
+        self.pipeline
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.take_gpu_ahb_written())
     }
 }
 
