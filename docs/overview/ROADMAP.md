@@ -83,6 +83,14 @@
   output path + the `output_ahb` contract in cam-isp; needs a device test to
   confirm the engine-side image import and the GPU write are visible to the
   presenter device.
+- **TODO (zero-copy input):** the matching input-side goal for Burn - bind the
+  camera AHB as the input tensor on the GPU instead of staging a host copy
+  (the worker currently de-interleaves/uploads; `input_ahb` and the GPU input
+  window are the existing partial steps, see `docs/isp/20261219-zero-copy-architecture.md`
+  and the `input zero-copy` item in `docs/performance/BURN_PERF_OPT_PLAN.md`).
+  The camera AHB is vendor-owned (its usage flags cannot be chosen by us), so
+  this needs the engine-internal import path and a device test for format and
+  fence compatibility.
 - New doc: [`docs/isp/20261219-presenter-device-isolation.md`](../isp/20261219-presenter-device-isolation.md)
   (design, `.so`-boundary rationale, sync, residual risks, assumptions).
 - **Verification pending the main agent** (shared target dir): fmt done;
