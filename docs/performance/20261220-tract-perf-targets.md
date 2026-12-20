@@ -292,6 +292,29 @@ are the already-recorded zero-copy PENDING work — tied, not re-derived.
   effort, no user decision beyond the site map's own notes — **land first
   regardless of the rankings above**.
 
+### R7 — Prefill the param bundles into the prepare phase (off the critical inference path)  [user directive 2026-12-20]
+
+- **Consumer:** the small param-bundle uploads (demosaic 60 B/2 chunks, CCM
+  56 B/4, tone 24 B/6 — VERIFIED byte+chunk arithmetic, §2) ride inside the
+  inference flush groups as `upload_count` chunks, each with a sync point.
+- **Why off-critical (user directive):** these params are **prev-n-frame
+  metadata** (last-available controller outputs), NOT strictly synced to the
+  current frame — so prefilling them EARLY is fine and "should not be a critical
+  thing." Move the param-bundle prefill/upload into the **prepare phase**
+  (11.8–21.7 ms, off the critical inference path) so the param uploads stop
+  being a critical-path element. If zero-copy applies to the params too, they
+  become zero-duration AND their prefill goes to the pre-stage (the same
+  treatment as R1's frame input).
+- **Saving opportunity:** param-upload staging + sync-point latency off the
+  critical inference path (the demosaic/CCM/tone GPU kernels are separate and
+  unchanged); modest wall-time, but it declutters the critical path and pairs
+  naturally with R1.
+- **Feasibility/dependencies:** a reorder (prefill during prepare), no new graph
+  paths; the params are genuinely last-available (the controller runs ahead).
+  Cheap × high feasibility.
+- **Rank:** cheap × high feasibility but modest saving → below the gated R1/R2
+  and the free R3/R6; do it as a prepare-phase reorder alongside R6.
+
 ---
 
 ## 5. CPU-side overhead — the gap, and the verdict
