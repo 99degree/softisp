@@ -303,13 +303,13 @@ fn json_field(text: &str, key: &str) -> Option<String> {
     let start = text.find(&k)? + k.len();
     let rest = &text[start..];
     let colon = rest.find(':')?;
-    let mut value = rest[colon + 1..].trim_start();
+    let value = rest[colon + 1..].trim_start();
     if let Some(inner) = value.strip_prefix('"') {
         let end = inner.find('"')?;
         Some(inner[..end].to_string())
     } else {
         let end = value
-            .find(|c: char| matches!(c, ',' | '}' | ']' | ' ' | '\n' | '\r' | '\t'))
+            .find([',', '}', ']', ' ', '\n', '\r', '\t'])
             .unwrap_or(value.len());
         Some(value[..end].trim().to_string())
     }

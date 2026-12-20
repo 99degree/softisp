@@ -49,7 +49,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cam_isp::engine::{engine_names, select_engine_by_name, IspEngine, ProcessParams};
+use cam_isp::engine::{engine_names, select_engine_by_name, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_isp::scene_generator::{CapturedSpec, SceneConfig, SceneGenerator, SceneSource, SynthKind};
 
@@ -80,7 +80,7 @@ fn env_str(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-fn env_num<T: std::str::FromStr>(key: &str, default: T) -> T {
+fn env_num<T: std::str::FromStr + std::fmt::Debug>(key: &str, default: T) -> T {
     match std::env::var(key) {
         Ok(v) => match v.trim().parse() {
             Ok(parsed) => parsed,
@@ -192,7 +192,7 @@ fn main() {
     let head = blocks.remove(0);
     let aux_blocks = profile.build_aux_blocks(gen.height() as i64, gen.width() as i64);
     blocks.extend(aux_blocks);
-    if let Err(e) = engine.build(Box::new(head), blocks, None, 21) {
+    if let Err(e) = engine.build(head, blocks, None, 21) {
         eprintln!(
             "FATAL: engine '{}' build failed: {e}",
             engine.backend_name()
@@ -397,7 +397,7 @@ fn main() {
     println!(
         "scene_offline_loop: {} frame(s) | avg {:?}/frame | warnings {}{}",
         frames,
-        total_wall / frames.max(1),
+        u64::from(total_wall) / frames.max(1),
         warns,
         if jsonl.is_some() {
             " | metrics appended to SCENE_OUT"

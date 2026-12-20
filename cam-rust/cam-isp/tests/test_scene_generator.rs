@@ -158,12 +158,13 @@ fn frame_size_matches_dimensions() {
 
 #[test]
 fn zero_size_is_an_error_not_a_panic() {
-    let err = SceneGenerator::new(
+    match SceneGenerator::new(
         SceneSource::Synthetic(SynthKind::Maze, 0, 16),
         SceneConfig::default(),
-    )
-    .expect_err("zero size must error");
-    assert!(matches!(err, SceneError::InvalidSize(0, 16)));
+    ) {
+        Err(err) => assert!(matches!(err, SceneError::InvalidSize(0, 16))),
+        Ok(_) => panic!("zero size must error"),
+    }
 }
 
 #[test]
@@ -175,9 +176,10 @@ fn captured_missing_corpus_is_an_error_not_a_panic() {
         dir: Some(PathBuf::from(".nonexistent_corpus_dir_xyz")),
         ..Default::default()
     };
-    let err = SceneGenerator::new(SceneSource::Captured(spec), SceneConfig::default())
-        .expect_err("missing corpus must error");
-    assert!(matches!(err, SceneError::CorpusNotFound { .. }));
+    match SceneGenerator::new(SceneSource::Captured(spec), SceneConfig::default()) {
+        Err(err) => assert!(matches!(err, SceneError::CorpusNotFound { .. })),
+        Ok(_) => panic!("missing corpus must error"),
+    }
 }
 
 #[test]
@@ -186,8 +188,8 @@ fn captured_source_runs_when_corpus_present_or_skips() {
     // none — skip gracefully instead of failing.
     let roots = corpus_roots(None);
     let mut found = None;
-    for root in roots {
-        let Ok(entries) = std::fs::read_dir(&root) else {
+    for root in &roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
             continue;
         };
         for entry in entries.flatten() {
