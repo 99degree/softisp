@@ -119,6 +119,8 @@ pub const DV_FLAG_ISP: u32 = 1;
 pub const DV_FLAG_AVERAGE: u32 = 2;
 /// `flags` bit: legacy strided preview inverts the sample.
 pub const DV_FLAG_INVERT: u32 = 4;
+/// `flags` bit: edge-enhance the tone-mapped colour (the fused `isp.ee`).
+pub const DV_FLAG_EE: u32 = 8;
 
 /// Push-constant payload shared with `direct_vulkan/direct_vulkan.cpp`.
 ///

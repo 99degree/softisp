@@ -7,9 +7,10 @@
 // Two modes share one dispatch shape:
 //   * legacy preview (config.x bit 0 clear): grey words, exactly as before;
 //   * fused ISP (bit 0 set): black level, lens shading, Bayer demosaic,
-//     white balance, CCM, tone/gamma and saturation, box-resampled to the
-//     output geometry. This is the direct-Vulkan counterpart of the fused
-//     profile's isp.* chain, with the same per-frame parameters.
+//     white balance, CCM, tone/gamma, edge enhancement and saturation,
+//     box-resampled to the output geometry. This is the direct-Vulkan
+//     counterpart of the fused profile's isp.* chain, with the same per-frame
+//     parameters.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -38,6 +39,7 @@ layout(push_constant) uniform Params {
 
 const uint FLAG_ISP = 1u;
 const uint FLAG_AVERAGE = 2u;
+const uint FLAG_EE = 8u;
 
 uint grey(uint value) {
     return (value * 255u + 511u) / 1023u;
@@ -55,14 +57,21 @@ uint sample_at(uint x, uint y) {
     return (word >> ((byte_offset & 3u) * 8u)) & 0xffffu;
 }
 
-// Radial lens-shading gain: 1 at the centre, 1 + lsc_strength at a corner.
-float lsc_gain(float nx, float ny) {
-    float dx = nx * 2.0 - 1.0;
-    float dy = ny * 2.0 - 1.0;
-    return 1.0 + params.lsc_strength * (dx * dx + dy * dy) * 0.5;
+// Radial lens-shading gain, matching the fused profile's VignettingBlock gain
+// map: 1 / max(1 - strength * r², 0.1), r normalised to the corner distance.
+float lsc_gain(float px, float py) {
+    float cx = 0.5 * float(params.size.x);
+    float cy = 0.5 * float(params.size.y);
+    float dx = px - cx;
+    float dy = py - cy;
+    float max_dist2 = cx * cx + cy * cy;
+    float r2 = (dx * dx + dy * dy) / max(max_dist2, 1.0);
+    return 1.0 / max(1.0 - params.lsc_strength * r2, 0.1);
 }
 
-vec3 isp_pixel(uint ox, uint oy) {
+// Tone-mapped colour at an output pixel, before saturation. Split out of
+// isp_pixel so the EE pass can evaluate the 3x3 laplacian on it.
+vec3 isp_color(uint ox, uint oy) {
     float in_w = float(params.size.x);
     float in_h = float(params.size.y);
     float out_w = float(params.size.z);
@@ -89,7 +98,7 @@ vec3 isp_pixel(uint ox, uint oy) {
             uint site = (uint(y) & 1u) * 2u + (uint(x) & 1u);
             float v = float(sample_at(uint(x), uint(y)));
             v = (v - params.blc[site]) * params.wb[site];
-            v *= lsc_gain((float(x) + 0.5) / in_w, (float(y) + 0.5) / in_h);
+            v *= lsc_gain(float(x) + 0.5, float(y) + 0.5);
             acc[site] += v;
             cnt[site] += 1.0;
         }
@@ -118,9 +127,33 @@ vec3 isp_pixel(uint ox, uint oy) {
                       0.0, 1.0);
     float inv_gamma = params.gamma > 0.0 ? 1.0 / params.gamma : 1.0;
     corrected = pow(corrected, vec3(inv_gamma));
+    return corrected;
+}
 
-    float luma = dot(corrected, vec3(0.299, 0.587, 0.114));
-    return clamp(mix(vec3(luma), corrected, params.saturation), 0.0, 1.0);
+vec3 isp_pixel(uint ox, uint oy) {
+    vec3 color = isp_color(ox, oy);
+    if ((params.config.x & FLAG_EE) != 0u) {
+        // Edge enhancement, the same unsharp kernel as isp.ee:
+        // [0,-0.5,0; -0.5,3,-0.5; 0,-0.5,0] == c + 0.5*laplacian, applied per
+        // channel only where the edge exceeds the 0.01 threshold. Neighbours
+        // clamp at the frame edge. Each neighbour is a full isp_color()
+        // evaluation (four extra passes over the demosaic window), so this
+        // only runs when the chain contains an EE stage.
+        int xm = max(int(ox) - 1, 0);
+        int ym = max(int(oy) - 1, 0);
+        int xp = min(int(ox) + 1, int(params.size.z) - 1);
+        int yp = min(int(oy) + 1, int(params.size.w) - 1);
+        vec3 laplacian = 4.0 * color
+            - (isp_color(uint(xm), oy) + isp_color(uint(xp), oy)
+             + isp_color(ox, uint(ym)) + isp_color(ox, uint(yp)));
+        vec3 edge = abs(laplacian);
+        color.r += edge.r > 0.01 ? 0.5 * laplacian.r : 0.0;
+        color.g += edge.g > 0.01 ? 0.5 * laplacian.g : 0.0;
+        color.b += edge.b > 0.01 ? 0.5 * laplacian.b : 0.0;
+        color = clamp(color, 0.0, 1.0);
+    }
+    float luma = dot(color, vec3(0.299, 0.587, 0.114));
+    return clamp(mix(vec3(luma), color, params.saturation), 0.0, 1.0);
 }
 
 void main() {

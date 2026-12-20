@@ -84,6 +84,7 @@ constexpr VkDeviceSize DV_STATS_BYTES = DV_STATS_WORDS * sizeof(uint32_t);
 constexpr uint32_t DV_FLAG_ISP = 1u;      // run the fused ISP instead of the grey preview
 constexpr uint32_t DV_FLAG_AVERAGE = 2u;  // legacy preview: average each packed pair
 constexpr uint32_t DV_FLAG_INVERT = 4u;   // legacy strided preview: invert the sample
+constexpr uint32_t DV_FLAG_EE = 8u;       // fused ISP: edge-enhance the tone-mapped colour
 
 extern "C" const NativeHandleLite* AHardwareBuffer_getNativeHandle(const AHardwareBuffer* buffer);
 

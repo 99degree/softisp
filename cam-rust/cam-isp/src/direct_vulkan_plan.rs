@@ -8,11 +8,12 @@
 //!
 //! The fused profile (`PipelineProfile::FUSED`) is the reference: its chain is
 //! head → LSC → demosaic+CCM → tone → EE → saturation → display. The shader
-//! folds everything except EE into one pass; EE is reported as unsupported
+//! folds all of those into one pass; the stages it has no form for (the extra
+//! statistics branches, cosmetic tail blocks) are reported as unsupported
 //! rather than silently dropped.
 
 use crate::controller::IspController;
-use crate::direct_vulkan_sys::{DvIspParams, DV_FLAG_ISP};
+use crate::direct_vulkan_sys::{DvIspParams, DV_FLAG_EE, DV_FLAG_ISP};
 use crate::engine::ProcessParams;
 use crate::pipeline::{BlockKind, IspBlock};
 
@@ -31,6 +32,8 @@ pub struct DirectVulkanStages {
     pub ccm: bool,
     /// Tone curve and gamma encode.
     pub tone: bool,
+    /// Edge enhancement (unsharp laplacian) on the tone-mapped colour.
+    pub ee: bool,
     /// Saturation around luma.
     pub saturation: bool,
     /// Display conversion to the output format.
@@ -50,6 +53,7 @@ impl DirectVulkanStages {
         white_balance: true,
         ccm: true,
         tone: true,
+        ee: true,
         saturation: true,
         display: true,
         downscale: true,
@@ -117,6 +121,8 @@ impl DirectVulkanPlan {
             stages.ccm = true;
         } else if kind.is_a(BlockKind::Tone) || kind.is_a(BlockKind::Gamma) {
             stages.tone = true;
+        } else if kind.is_a(BlockKind::Ee) {
+            stages.ee = true;
         } else if kind.is_a(BlockKind::Saturation) {
             stages.saturation = true;
         } else if kind.is_a(BlockKind::Display) {
@@ -197,16 +203,24 @@ impl DirectVulkanPlan {
             .or(fallback_lsc)
             .unwrap_or(0.0);
 
+        // The flags are the shader's stage mask: the fused ISP bit turns the
+        // preview into the ISP pass, and each optional stage adds its own bit.
+        // An empty plan stays the legacy preview.
+        let mut flags = if self.stages == DirectVulkanStages::default() {
+            0
+        } else {
+            DV_FLAG_ISP
+        };
+        if self.stages.ee {
+            flags |= DV_FLAG_EE;
+        }
+
         DvIspParams {
             in_width: p.width.max(1),
             in_height: p.height.max(1),
             out_width: p.target_width.max(1),
             out_height: p.target_height.max(1),
-            flags: if self.stages == DirectVulkanStages::default() {
-                0
-            } else {
-                DV_FLAG_ISP
-            },
+            flags,
             bayer_pattern: p.bayer_pattern.clamp(0, 3) as u32,
             input_stride_bytes: p.input_row_stride.max(p.width.saturating_mul(2)),
             sensor_max: p.sensor_max,
@@ -248,8 +262,9 @@ mod tests {
         assert!(plan.stages.tone);
         assert!(plan.stages.saturation);
         assert!(plan.stages.display);
-        // FUSED runs `isp.ee`, which the fused shader does not implement yet.
-        assert!(plan.unsupported.contains(&"Ee".to_string()));
+        // FUSED runs `isp.ee`; the shader now applies the same unsharp kernel.
+        assert!(plan.stages.ee);
+        assert!(!plan.unsupported.contains(&"Ee".to_string()));
         // The statistics pass covers the histogram and channel means; the
         // remaining aux blocks have no direct-Vulkan form yet and are
         // reported rather than silently dropped.
@@ -323,6 +338,18 @@ mod tests {
         // from default_tone_params), so the plan passes them through even
         // without a controller.
         assert_eq!(params.gamma, 2.2);
+    }
+
+    #[test]
+    fn params_request_ee_only_when_the_chain_has_it() {
+        let raw = vec![0u8; 16 * 8 * 2];
+        let p = ProcessParams::new(16, 8, &raw);
+        let fused = walk(PipelineProfile::FUSED).params(&p, None);
+        assert_eq!(fused.flags & DV_FLAG_ISP, DV_FLAG_ISP);
+        assert_eq!(fused.flags & DV_FLAG_EE, DV_FLAG_EE);
+        // LITE has no EE stage, so the shader must not pay for the 3x3 pass.
+        let lite = walk(PipelineProfile::LITE).params(&p, None);
+        assert_eq!(lite.flags & DV_FLAG_EE, 0);
     }
 
     #[test]
