@@ -11,12 +11,14 @@
 //! answers the three capability questions that gate the output-side
 //! zero-copy fix:
 //!
-//!   (a) Can gralloc allocate one RGBA AHB carrying
-//!       `GPU_DATA_BUFFER | GPU_SAMPLED_IMAGE | GPU_FRAMEBUFFER` at once,
-//!       so the GPU can pack/write into it and the presenter can import the
-//!       same memory as a sampled texture? gralloc rejects `GPU_DATA_BUFFER`
-//!       for private RAW16 on this device (anw/src/camera/mod.rs:36), so
-//!       image-shaped RGBA is its own question.
+//!   (a) Can gralloc allocate one RGBA AHB carrying both `GPU_DATA_BUFFER`
+//!       and `GPU_SAMPLED_IMAGE` at once, so the GPU can pack/write into it
+//!       and the presenter can import the same memory as a sampled texture?
+//!       A matrix phase first maps which usage combinations gralloc accepts
+//!       at all, and (a) runs against the first accepted dual-purpose
+//!       combination instead of a hardcoded guess. gralloc rejects
+//!       `GPU_DATA_BUFFER` for private RAW16 on this device
+//!       (anw/src/camera/mod.rs:36), so image-shaped RGBA is its own question.
 //!   (b) Can a wgpu context import an AHB via external memory, GPU-write into
 //!       it, and read the write back? This is the device-capability half of
 //!       the engine-context import question: cam-tract cannot call
@@ -31,8 +33,10 @@
 //!       verifies the pattern came back — layout-invariant (solid color), so
 //!       AHB stride/tile padding cannot fake a pass or a fail.
 //!
-//! Each check logs a single `ahb-output-probe: (N) ... PASS/FAIL/SKIP ...`
-//! line at INFO. The user runs the app with the marker set and reads the log.
+//! The matrix phase logs one `ahb-output-probe: matrix <usage>: ACCEPTED /
+//! FAILED(rc)` line per combination at INFO; each check then logs a single
+//! `ahb-output-probe: (N) ... PASS/FAIL/SKIP ...` line. The user runs the app
+//! with the marker set and reads the log.
 //!
 //! No production allocation is changed: the probe allocates its own temporary
 //! AHB, frees it, and never touches the worker's slot. Nothing is wired into
@@ -120,37 +124,30 @@ fn probe(width: u32, height: u32) -> Result<(), String> {
         .saturating_mul(height as usize)
         .saturating_mul(4);
 
-    // ---- (a) dual-purpose allocation -------------------------------------
-    // Pure gralloc test: does it accept the combined usage on an RGBA image?
-    let mut desc: sys::AHardwareBuffer_Desc = unsafe { std::mem::zeroed() };
-    desc.layers = 1;
-    desc.format = sys::AHardwareBuffer_Format::AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM.0;
-    desc.width = width;
-    desc.height = height;
-    // The production display slot deliberately omits GPU_DATA_BUFFER; this
-    // probe asks gralloc for the combination the zero-copy pack path needs.
-    desc.usage = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0
-        | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN.0
-        | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER.0
-        | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE.0
-        | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER.0;
+    // ---- usage matrix: what does gralloc accept on this device? ----------
+    // The previously hardcoded combination was rejected on device
+    // (rc=1, BAD_PARAMETER), so map the accepted usage space first; (a)/(b)/(c)
+    // then run against the first accepted dual-purpose combination.
+    let dual = probe_usage_matrix(width, height);
 
-    let mut ahb: *mut sys::AHardwareBuffer = std::ptr::null_mut();
-    let rc = unsafe { sys::AHardwareBuffer_allocate(&desc, &mut ahb) };
-    let dual_ok = rc == 0 && !ahb.is_null();
-    if dual_ok {
+    // ---- (a) dual-purpose allocation -------------------------------------
+    // Pure gralloc test: does it accept the chosen usage on an RGBA image?
+    let Some((usage_label, usage)) = dual else {
         log::info!(
-            "ahb-output-probe: (a) dual-purpose allocation {}x{} R8G8B8A8 + \
-             GPU_DATA_BUFFER|GPU_SAMPLED_IMAGE|GPU_FRAMEBUFFER: PASS \
-             (gralloc accepted the combined usage, {capacity}B)",
+            "ahb-output-probe: (a) dual-purpose allocation {}x{} R8G8B8A8: FAIL \
+             (no matrix combination accepted GPU_DATA_BUFFER|GPU_SAMPLED_IMAGE)",
             width,
             height
         );
-    } else {
+        log::info!("ahb-output-probe: (b) GPU write: SKIPPED (no dual-purpose allocation)");
+        log::info!("ahb-output-probe: (c) texture import: SKIPPED (no dual-purpose allocation)");
+        return Ok(());
+    };
+    let (rc, ahb) = allocate_image_ahb(width, height, usage);
+    if rc != 0 || ahb.is_null() {
         log::info!(
-            "ahb-output-probe: (a) dual-purpose allocation {}x{} R8G8B8A8 + \
-             GPU_DATA_BUFFER|GPU_SAMPLED_IMAGE|GPU_FRAMEBUFFER: FAIL \
-             (gralloc rejected the combined usage, rc={rc})",
+            "ahb-output-probe: (a) dual-purpose allocation {}x{} R8G8B8A8 + {usage_label}: \
+             FAIL (re-allocation after matrix acceptance, rc={rc})",
             width,
             height
         );
@@ -160,6 +157,12 @@ fn probe(width: u32, height: u32) -> Result<(), String> {
         );
         return Ok(());
     }
+    log::info!(
+        "ahb-output-probe: (a) dual-purpose allocation {}x{} R8G8B8A8 + {usage_label}: PASS \
+         (gralloc accepted the combined usage, {capacity}B)",
+        width,
+        height
+    );
 
     // ---- (b) and (c) need an AHB-capable wgpu device ---------------------
     let (device, queue) = match create_probe_device() {
@@ -184,6 +187,92 @@ fn probe(width: u32, height: u32) -> Result<(), String> {
     } else {
         Err("ahb-output-probe: (b) or (c) reported failure".into())
     }
+}
+
+/// Allocate one `R8G8B8A8_UNORM` image AHB at `width`x`height` with `usage`.
+///
+/// Returns gralloc's raw result code and handle; the caller owns a non-null
+/// handle and must release it.
+fn allocate_image_ahb(width: u32, height: u32, usage: u64) -> (i32, *mut sys::AHardwareBuffer) {
+    let mut desc: sys::AHardwareBuffer_Desc = unsafe { std::mem::zeroed() };
+    desc.layers = 1;
+    desc.format = sys::AHardwareBuffer_Format::AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM.0;
+    desc.width = width;
+    desc.height = height;
+    desc.usage = usage;
+
+    let mut ahb: *mut sys::AHardwareBuffer = std::ptr::null_mut();
+    let rc = unsafe { sys::AHardwareBuffer_allocate(&desc, &mut ahb) };
+    (rc, ahb)
+}
+
+/// The usage combinations the matrix phase tries, in order.
+///
+/// The `+` rows extend the `CPU_READ|CPU_WRITE` base; the standalone rows
+/// isolate which single usage gralloc refuses. The production display
+/// combination and the production combination plus `GPU_DATA_BUFFER` are
+/// included so one run shows whether the slot's own usage is still accepted
+/// and whether it can simply gain the data-buffer bit. The previous (a)
+/// combination is kept as the last row for comparison with earlier runs.
+fn usage_matrix() -> [(&'static str, u64); 12] {
+    let cpu = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0
+        | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN.0;
+    let sampled = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE.0;
+    let framebuffer = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER.0;
+    let data = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER.0;
+    [
+        ("CPU_READ|CPU_WRITE", cpu),
+        ("CPU_READ|CPU_WRITE|GPU_SAMPLED_IMAGE", cpu | sampled),
+        ("CPU_READ|CPU_WRITE|GPU_FRAMEBUFFER", cpu | framebuffer),
+        ("CPU_READ|CPU_WRITE|GPU_DATA_BUFFER", cpu | data),
+        ("GPU_SAMPLED_IMAGE|GPU_DATA_BUFFER", sampled | data),
+        ("GPU_FRAMEBUFFER|GPU_DATA_BUFFER", framebuffer | data),
+        ("GPU_DATA_BUFFER", data),
+        ("GPU_SAMPLED_IMAGE", sampled),
+        ("GPU_FRAMEBUFFER", framebuffer),
+        (
+            "CPU_READ|CPU_WRITE|GPU_FRAMEBUFFER|GPU_SAMPLED_IMAGE (production)",
+            cpu | framebuffer | sampled,
+        ),
+        (
+            "CPU_READ|CPU_WRITE|GPU_FRAMEBUFFER|GPU_SAMPLED_IMAGE|GPU_DATA_BUFFER",
+            cpu | framebuffer | sampled | data,
+        ),
+        (
+            "GPU_DATA_BUFFER|GPU_SAMPLED_IMAGE|GPU_FRAMEBUFFER",
+            data | sampled | framebuffer,
+        ),
+    ]
+}
+
+/// Whether `usage` serves both zero-copy purposes the probe exercises: the
+/// GPU storage-buffer pack (`GPU_DATA_BUFFER`) and the presenter's sampled
+/// texture import (`GPU_SAMPLED_IMAGE`). `GPU_FRAMEBUFFER` is optional.
+fn is_dual_purpose(usage: u64) -> bool {
+    let data = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER.0;
+    let sampled = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE.0;
+    let dual = data | sampled;
+    (usage & dual) == dual
+}
+
+/// Try every usage combination once, logging `ACCEPTED` or `FAILED(rc)` per
+/// line and releasing each allocation immediately. Returns the first accepted
+/// dual-purpose combination, if any.
+fn probe_usage_matrix(width: u32, height: u32) -> Option<(&'static str, u64)> {
+    let mut dual = None;
+    for (label, usage) in usage_matrix() {
+        let (rc, ahb) = allocate_image_ahb(width, height, usage);
+        if rc == 0 && !ahb.is_null() {
+            log::info!("ahb-output-probe: matrix {label}: ACCEPTED");
+            unsafe { sys::AHardwareBuffer_release(ahb) };
+            if dual.is_none() && is_dual_purpose(usage) {
+                dual = Some((label, usage));
+            }
+        } else {
+            log::info!("ahb-output-probe: matrix {label}: FAILED(rc={rc})");
+        }
+    }
+    dual
 }
 
 /// (b): import the AHB as a storage buffer, GPU-write an index pattern,
