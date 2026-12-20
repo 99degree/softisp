@@ -2,6 +2,18 @@
 
 > Last updated: 2026-12-20. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-20) — AHB output row stride honored
+
+- Landed `f8112afe fix(anw,cam-types,cam-burn): write AHB output rows at the real row stride`.
+- The slot now reads the gralloc row stride (`AHardwareBuffer_describe`),
+  `AhbBinding::row_stride` carries it additively, the CPU window length is the
+  strided span, and the Burn display decode writes each row at its stride
+  (`io.layout.stride` feeds it through `process_with_io`).
+- Verified: clippy 0 (cam-types, cam-burn), cam-types 58/0, cam-burn 70/0 + 1
+  ignored, anw `--no-default-features` check clean (pre-existing warnings).
+- Remaining: device confirmation (rebuild deployed) and the tight-packed stats
+  readback diagnostic.
+
 ## Status (2026-12-20) — IspIo wrapper landed; Burn is the first consumer
 
 - Landed `3e5b7771 feat(cam-types,cam-isp,cam-burn): non-breaking IspIo wrapper with Burn as first consumer`.
@@ -2966,8 +2978,8 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
 
 - **PENDING — `IoMem` cannot carry both the AHB handle and the mmap address (zero-copy consumer blocker).** Burn's `exec.rs:192-203` requires `input_ahb`+`input_buffer` (and `output_ahb`+`output_buffer` unless wgpu), but `IoMem::Ptr` holds one address: `Device`-backed io maps only to `*_ahb` and then hits the pairing check. Fix: extend `IoMem` (e.g. an `Ahb { handle, addr, len }` variant or a `mapping` field beside the device handle) and consume `io.layout` as the extent contract (`width`/`height`/`stride`/`format`; audit step 1, `docs/isp/20261220-burn-zero-copy-output-audit.md`).
   - **Dependencies:** builds on the landed `IspIo` wrapper (`3e5b7771`); unblocks true device-backed consumption and B2b. The GPU import itself still needs the Adreno device test.
-- **PENDING — latent stride bug in the Burn output CPU window.** `cam-burn/src/pipeline/decode.rs:99-107` writes tightly packed rows into the AHB mapping, ignoring `desc.stride` (noted in `docs/isp/20261220-burn-zero-copy-output-audit.md`).
-  - **Dependencies:** none known yet; affects the Host/`Ptr` `output_buffer` path for any non-zero-stride AHB allocation.
+- **PENDING (partial) — AHB row stride.** `f8112afe fix(anw,cam-types,cam-burn): write AHB output rows at the real row stride`: the slot reads `AHardwareBuffer_describe`'s stride, `AhbBinding::row_stride` carries it (bytes, additive builder), the CPU window length is the strided span, and the Burn display decode writes row-by-row (`decode_rgb` gained the stride; `io.layout.stride` feeds it via `process_with_io`). Verified: clippy 0 (cam-types, cam-burn), cam-types 58/0, cam-burn 70/0 + 1 ignored, anw checks with `--no-default-features` (pre-existing dead-code warnings only). Remaining: device confirmation that the stride is padded and the output is unsheared; the stats readback (`AhbView::bytes()`) is still tight-packed, so its black-frame diagnostic is skewed on a padded mapping (diagnostic only, not the display).
+  - **Dependencies:** none code-side; device validation needs the app relaunch on the rebuilt core.
 - **PENDING — cam-isp examples need MNN under `--all-targets`.** `examples/bench_opt.rs` and `examples/final_bench.rs` fail to compile without `--features mnn` (pre-existing feature gating, not a regression from `3e5b7771`); verify them in the with-MNN CI job or gate them with `required-features`. (Same class: `examples/test_isp_unified_4k_fhd.rs` + `examples/test_opt0.rs` call `register_mnn_engine!` ungated — found during the tract-consumer verification 2026-12-20.)
   - **Dependencies:** none known yet.
 - **PENDING — fd-universal backend selection policy for zero-copy I/O; memfd preferred over raw mmap (user design direction 2026-12-20).** Keep the zero-copy API uniformly **fd-based** ("universal fd api"). Ladder: (1) **dma-buf fd + `IoBacking::Device`** → GPU zero-copy — the TOP preference and the universal interchange format (camera dma/AHB, gpu dma, display dmabuf, stagefright/MediaCodec all share buffers as dma-buf, so end-to-end zero-copy is dma-buf); AHB `AHardwareBuffer_getNativeHandle` / Linux dma-heap / V4L2 `VIDIOC_EXPBUF`; Vulkan external-memory import; gated on the Adreno validation = B2b. (2) **memfd fd + `IoBacking::Host`** → the PREFERRED host fallback: a memfd is mmap-able for CPU *and* carries an fd, so the API stays fd-based; `memfd_create` is a bare syscall (always available, unlike dma-buf which needs dma-heap/ION + a driver that imports it). (3) **raw mmap + `IoMem::Ptr` + `IoBacking::Host`** → last resort, still supported but "too low level" (pointer-based, no fd). User: "if down to that [host path], memfd this mmap and use universal fd api" — prefer memfd-backing over a bare anon mmap. Honesty: only rung (1) is zero-copy; (2)/(3) are copy-backed host fallbacks (memfd is NOT GPU-importable). Maps onto `IoMem`/`IoBacking` (no API change); interacts with the `IoMem` dual-address gap (an Fd may need to carry the mmap addr too). **Unification (user 2026-12-20):** memfd is the same fd-based handle family as dma-buf *minus its ioctls*, so memfd is chosen over a bare anon mmap for the host path → ONE fd-based API (mmap = internal CPU step on the fd, not a variant; bare `Ptr` = low-level last resort). **Caveat:** never apply dma-buf ioctls (import/export/sync, `VK_EXT_external_memory_dma_buf`) to a memfd — distinguish via `IoBacking` (Device = dma-buf → GPU import; Host = memfd → mmap/CPU); memfd is CPU/mmap-only, which is fine by design.
