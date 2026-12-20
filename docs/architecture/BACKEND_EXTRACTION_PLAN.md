@@ -381,7 +381,11 @@ wrapper, `build.rs:343` — Android/NDK clang only, no ABI mismatch) and the
 ORT link (`:387`).
 
 **In flight: MNN zero-copy phase A (branch `agent-mnn-zerocopy`, commits
-`1522583b` + `347c6462`, unlanded).** Adds `cam-isp/src/mnn_io_plan.rs` (798
+`1522583b` + `347c6462` + review fixup `6c93412f`, unlanded as of this
+refresh; central gate green — rectifier-feature lib tests incl. 27 hermetic
+`mnn_io_plan` tests, clippy, compile gate; the `mnn`-gated executor compiles
+only in CI; ROADMAP status `docs/overview/ROADMAP.md` "MNN phase-A status +
+phase-B block", commit `15e48842`).** Adds `cam-isp/src/mnn_io_plan.rs` (798
 lines — pure routing decisions, *deliberately free of any MNN dependency* and
 gated `cfg(any(target_os = "linux", target_os = "android"))` rather than the
 `mnn` feature, so it unit-tests on the rectifier gate),
@@ -393,9 +397,13 @@ fallback (map input fd → fold into the legacy `ProcessParams` fields → pwrit
 the finished frame into the output fd); `Device` (dma-buf) fds are rejected
 with `Unsupported` (MNN's device-memory import takes an `AHardwareBuffer*`,
 `mnn_sys/mnn_wrapper.cpp:1217`, and the fd-only handle carries no AHB
-pointer). ROADMAP entry: `docs/overview/ROADMAP.md:3053`. **This branch edits
-exactly the files the cut moves** — it must land first (§9.0), and its two new
-files join the moved inventory (§8.2).
+pointer). ROADMAP entry: `docs/overview/ROADMAP.md:3053`. **Phase B is
+blocked** (same ROADMAP commit): the worker-side `Device`-backed fds cannot
+feed MNN's AHB-pointer-only import — phase B needs either an AHB-pointer
+field on `IspIoBuffer` or a dma-buf fd import in `mnn_wrapper`; this does not
+affect the cut (phase B touches `anw`, not the moved stack). **This branch
+edits exactly the files the cut moves** — it must land first (§9.0), and its
+two new files join the moved inventory (§8.2).
 
 ### 8.2 Refreshed inventory
 
@@ -429,6 +437,13 @@ lists every non-self reference found by grep.
 
 Zero-copy-branch additions join the table at move time (`mnn_io_plan.rs`,
 `mnnengine/io.rs` rows above are marked *branch only*).
+
+**Line-count drift after rebase:** the counts above are the `e0278fdb` base.
+`origin/master` has since moved (13 commits at refresh time); the landed MNN
+output row-stride fix `fe76ae20` changed three cited files
+(`mnn_sys.rs` +7, `mnnengine/staged.rs` +9/-5, `mnn_sys/mnn_wrapper.cpp`
++63/-6), so re-measure after rebasing onto a newer master — the inventory's
+*structure* (locations, consumers) is unaffected, only the sizes.
 
 ### 8.3 Dependency edges, re-derived (the circularity check)
 
@@ -535,17 +550,20 @@ This section supersedes §4's X4-X8 staging. It is written for the executor
 
 ### 9.0 Sequencing constraint: the zero-copy branch lands first
 
-`agent-mnn-zerocopy` (commits `1522583b` + `347c6462`, unlanded at the time of
-writing) edits `cam-isp/src/mnnengine/mod.rs`, `mnnengine/tests.rs`,
-`cam-isp/src/lib.rs` and adds `mnn_io_plan.rs` + `mnnengine/io.rs` — the exact
-files the cut moves. **The cut branch must be based on `origin/master` after
-the zero-copy branch lands**, and must rebase onto `origin/master` again before
-landing (§1.10). If the zero-copy branch slips, the cut can still start, but
-its `mnnengine/` move will conflict with the branch's `mod.rs`/`tests.rs`
-edits — do not run both in parallel worktrees on the same files (§1.10
+`agent-mnn-zerocopy` (commits `1522583b` + `347c6462` + fixup `6c93412f`,
+based on `9c625cce` — since merged into `origin/master` history; unlanded at
+the time of writing, central gate green per §8.1) edits
+`cam-isp/src/mnnengine/mod.rs`, `mnnengine/tests.rs`, `cam-isp/src/lib.rs`
+and adds `mnn_io_plan.rs` + `mnnengine/io.rs` — the exact files the cut
+moves. **The cut branch must be based on `origin/master` after the zero-copy
+branch lands**, and must rebase onto `origin/master` again before landing
+(§1.10). If the zero-copy branch slips, the cut can still start, but its
+`mnnengine/` move will conflict with the branch's `mod.rs`/`tests.rs` edits —
+do not run both in parallel worktrees on the same files (§1.10
 one-workstream-per-file-set). The cut's inventory therefore includes
 `mnn_io_plan.rs` (798 lines) and `mnnengine/io.rs` (142 lines), and its
-`mnnengine/` line count grows past the §8.2 figure.
+`mnnengine/` line count grows past the §8.2 figure. (Phase B is blocked per
+§8.1 and touches `anw` only — it neither gates nor collides with the cut.)
 
 Note the zero-copy branch's gate asymmetry: `mnn_io_plan.rs` is deliberately
 MNN-free and rectifier-testable *inside cam-isp*; after the move it lives in
