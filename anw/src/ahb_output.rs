@@ -730,7 +730,8 @@ impl AhbOutputSlot {
             self.capacity,
             AhbFenceTokens::new(-1, -1, self.generation),
         )
-        .with_row_stride(self.row_stride);
+        .with_row_stride(self.row_stride)
+        .with_extent(self.width, self.height);
         (
             binding,
             (
