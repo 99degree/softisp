@@ -123,9 +123,9 @@ pub(crate) enum FrameKind {
 /// The payload is [`FrameBytes`]: storing it or cloning it for a repaint is a
 /// refcount bump, not a frame copy.
 ///
-/// The optional view points into a worker-owned AHB. It is released after the
-/// present that stored it; a repaint skips it while the worker has marked the
-/// slot busy for the next inference.
+/// The optional view shares ownership of its AHB allocation, so it stays valid
+/// even after the worker's slot is replaced; a repaint skips it while the
+/// worker has marked the slot busy for the next inference.
 type LastFrame = (FrameBytes, u32, u32, FrameKind, Option<AhbView>);
 
 /// Convert a raw u16 Bayer frame to grayscale BGRA for the debug preview.

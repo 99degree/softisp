@@ -122,6 +122,13 @@ pub(super) fn android_main(app: AndroidApp) {
                     if let Some(mut preview) = preview.take() {
                         preview.cancel();
                     }
+                    // Park the surface presenter and drop its window-scoped
+                    // state (surface, swapchain, AHB imports, failure latches)
+                    // before the window reference below is released. The
+                    // presenter holds its own window reference if a wedged
+                    // present keeps it from parking in time.
+                    #[cfg(feature = "burn-wgpu")]
+                    crate::wgpu_present::on_window_terminated();
                     // Drop the surface: release the ANativeWindow ref held by
                     // cam-isp so the surface can be destroyed cleanly.
                     release_native_window();
@@ -198,6 +205,8 @@ pub(super) fn android_main(app: AndroidApp) {
             preview = None;
             target = None;
             window = None;
+            #[cfg(feature = "burn-wgpu")]
+            crate::wgpu_present::on_window_terminated();
             release_native_window();
             exit = true;
         }

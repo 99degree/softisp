@@ -47,7 +47,7 @@ use std::ffi::c_void;
 #[cfg(target_os = "android")]
 use std::ffi::{c_char, CStr};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -179,16 +179,80 @@ pub(crate) fn slot_debug(message: impl std::fmt::Display) {
     }
 }
 
+/// One AHB allocation, shared by the slot, every view of it and the
+/// presenter's import cache.
+///
+/// The handle and the CPU mapping are released exactly once, when the last
+/// owner drops: a view that outlives its slot (the preview's last frame, a
+/// queued present job, a cached `VkDeviceMemory` import) keeps the allocation
+/// alive instead of pointing at freed memory.
+pub(crate) struct AhbAllocation {
+    ahb: *mut sys::AHardwareBuffer,
+    map: AtomicPtr<u8>,
+    id: u64,
+}
+
+// The handle and mapping are process-wide resources; access to the mapping is
+// serialized by the slot handoff and by the Vulkan/gralloc contracts.
+unsafe impl Send for AhbAllocation {}
+unsafe impl Sync for AhbAllocation {}
+
+/// Source of unique non-zero ids for allocations. `0` is the "none" sentinel
+/// everywhere it is used.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+impl AhbAllocation {
+    /// Unique id: the presenter keys its import cache on it, so a recycled
+    /// AHB address can never hit an import of a different allocation.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn ahb(&self) -> *mut sys::AHardwareBuffer {
+        self.ahb
+    }
+
+    fn map(&self) -> &AtomicPtr<u8> {
+        &self.map
+    }
+
+    #[cfg(test)]
+    fn detached() -> Arc<Self> {
+        Arc::new(Self {
+            ahb: null_mut(),
+            map: AtomicPtr::new(null_mut()),
+            id: next_id(),
+        })
+    }
+}
+
+impl Drop for AhbAllocation {
+    fn drop(&mut self) {
+        if !self.map.load(Ordering::Acquire).is_null() && !self.ahb.is_null() {
+            unsafe { sys::AHardwareBuffer_unlock(self.ahb, null_mut()) };
+            self.map.store(null_mut(), Ordering::Release);
+        }
+        if !self.ahb.is_null() {
+            unsafe { sys::AHardwareBuffer_release(self.ahb) };
+            self.ahb = null_mut();
+        }
+    }
+}
+
 /// A shareable view of one worker's AHB mapping.
 ///
 /// The worker marks the slot busy before inference; the presenter releases it
 /// after the blit. A worker starting its next frame waits for its own slot to
 /// come free — never for the other engine — so the GPU cannot overwrite pixels
-/// the surface is still reading.
+/// the surface is still reading. The view holds the allocation it points into,
+/// so it stays valid when the slot itself is dropped.
 #[derive(Clone)]
 pub(crate) struct AhbView {
-    map: Arc<AtomicPtr<u8>>,
-    ahb: *mut std::ffi::c_void,
+    allocation: Arc<AhbAllocation>,
     len: usize,
     capacity: usize,
     width: u32,
@@ -198,17 +262,10 @@ pub(crate) struct AhbView {
     fence: Arc<AtomicI32>,
 }
 
-// The pointer is owned by the worker's `AhbOutputSlot`, which outlives every
-// view. `busy` is the explicit handoff flag, so moving a view across threads is
-// safe as long as the slot is still alive.
-unsafe impl Send for AhbView {}
-unsafe impl Sync for AhbView {}
-
 impl AhbView {
     fn new(slot: &AhbOutputSlot) -> Self {
         Self {
-            map: Arc::clone(&slot.map),
-            ahb: slot.ahb as *mut std::ffi::c_void,
+            allocation: Arc::clone(&slot.allocation),
             len: slot.display_bytes(),
             capacity: slot.capacity,
             width: slot.width,
@@ -226,6 +283,11 @@ impl AhbView {
         self.capacity
     }
 
+    /// The allocation backing this view, for the presenter's import cache.
+    pub(crate) fn allocation(&self) -> Arc<AhbAllocation> {
+        Arc::clone(&self.allocation)
+    }
+
     /// The AHB's allocated width/height in pixels — the extent any image
     /// import must use (it is the allocation shape, not the frame geometry the
     /// engine happened to decode).
@@ -239,7 +301,7 @@ impl AhbView {
 
     /// Bytes the presenter is allowed to read: one BGRA pixel per output pixel.
     pub(crate) fn bytes(&self) -> &[u8] {
-        let ptr = self.map.load(Ordering::Acquire);
+        let ptr = self.allocation.map().load(Ordering::Acquire);
         if ptr.is_null() {
             return &[];
         }
@@ -252,8 +314,8 @@ impl AhbView {
     /// path must never wait on the fence.
     pub(crate) fn begin_cpu_read(&self) -> Result<(), String> {
         relock_cpu_window(
-            self.ahb as *mut sys::AHardwareBuffer,
-            &self.map,
+            self.allocation.ahb(),
+            self.allocation.map(),
             sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0,
         )
     }
@@ -265,23 +327,21 @@ impl AhbView {
     /// show a black or stale buffer. A GPU-written AHB is already unlocked
     /// (the map is null) and this is a no-op.
     pub(crate) fn end_cpu_write(&self) -> Result<(), String> {
-        if self.map.load(Ordering::Acquire).is_null() {
+        if self.allocation.map().load(Ordering::Acquire).is_null() {
             return Ok(());
         }
-        let rc = unsafe {
-            sys::AHardwareBuffer_unlock(self.ahb as *mut sys::AHardwareBuffer, null_mut())
-        };
+        let rc = unsafe { sys::AHardwareBuffer_unlock(self.allocation.ahb(), null_mut()) };
         if rc != 0 {
             return Err(format!("AHardwareBuffer_unlock(output) failed: rc={rc}"));
         }
-        self.map.store(null_mut(), Ordering::Release);
+        self.allocation.map().store(null_mut(), Ordering::Release);
         Ok(())
     }
 
     /// Raw `AHardwareBuffer*` backing this view, for `ASurfaceTransaction_setBuffer`
     /// (Path B presentation — no CPU blit).
     pub(crate) fn ahb_ptr(&self) -> *mut std::ffi::c_void {
-        self.ahb
+        self.allocation.ahb() as *mut std::ffi::c_void
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -357,8 +417,9 @@ extern "C" fn buffer_released(context: *mut std::ffi::c_void, release_fence_fd: 
 /// resize, and the presenter caches its image import. It stays mapped for its
 /// whole lifetime so the pointer handed to MNN and to the presenter is stable.
 pub(crate) struct AhbOutputSlot {
-    ahb: *mut sys::AHardwareBuffer,
-    map: Arc<AtomicPtr<u8>>,
+    /// The AHB handle and mapping, shared with every view and presenter
+    /// import; released once, by [`AhbAllocation::drop`].
+    allocation: Arc<AhbAllocation>,
     capacity: usize,
     width: u32,
     height: u32,
@@ -372,8 +433,9 @@ pub(crate) struct AhbOutputSlot {
     fence: Arc<AtomicI32>,
 }
 
-// The NDK handles are owned by this struct and only touched on the worker that
-// owns the session. `busy` is the explicit handoff flag read by the presenter.
+// The NDK handles are owned by the shared allocation and only touched on the
+// worker that owns the session. `busy` is the explicit handoff flag read by the
+// presenter.
 unsafe impl Send for AhbOutputSlot {}
 unsafe impl Sync for AhbOutputSlot {}
 
@@ -489,8 +551,11 @@ impl AhbOutputSlot {
             "allocated {width}x{height} R8G8B8A8 image slot generation={generation} capacity={capacity}B stride={row_stride}B"
         ));
         Ok(Self {
-            ahb,
-            map: Arc::new(AtomicPtr::new(map as *mut u8)),
+            allocation: Arc::new(AhbAllocation {
+                ahb,
+                map: AtomicPtr::new(map as *mut u8),
+                id: next_id(),
+            }),
             capacity,
             width,
             height,
@@ -522,14 +587,17 @@ impl AhbOutputSlot {
     /// The AHB for `setDevicePtr` and the mapping for `ProcessParams::output_buffer`.
     pub(crate) fn buffers(&self) -> (AhbBinding, (*mut u8, usize)) {
         let binding = AhbBinding::new(
-            self.ahb as *mut c_void,
+            self.allocation.ahb() as *mut c_void,
             self.capacity,
             AhbFenceTokens::new(-1, -1, self.generation),
         )
         .with_row_stride(self.row_stride);
         (
             binding,
-            (self.map.load(Ordering::Acquire), self.window_bytes()),
+            (
+                self.allocation.map().load(Ordering::Acquire),
+                self.window_bytes(),
+            ),
         )
     }
 
@@ -547,12 +615,12 @@ impl AhbOutputSlot {
     /// zero-copy contract, so the slot is unmapped here and reopened by the
     /// presenter after the fence wait.
     pub(crate) fn begin_gpu_window(&self) -> Result<(), String> {
-        if !self.map.load(Ordering::Acquire).is_null() {
-            let rc = unsafe { sys::AHardwareBuffer_unlock(self.ahb, null_mut()) };
+        if !self.allocation.map().load(Ordering::Acquire).is_null() {
+            let rc = unsafe { sys::AHardwareBuffer_unlock(self.allocation.ahb(), null_mut()) };
             if rc != 0 {
                 return Err(format!("AHardwareBuffer_unlock(output) failed: rc={rc}"));
             }
-            self.map.store(null_mut(), Ordering::Release);
+            self.allocation.map().store(null_mut(), Ordering::Release);
         }
         Ok(())
     }
@@ -562,8 +630,8 @@ impl AhbOutputSlot {
     /// stale mappings before MNN can write into the same AHB again.
     pub(crate) fn begin_worker_window(&self) -> Result<(), String> {
         relock_cpu_window(
-            self.ahb,
-            &self.map,
+            self.allocation.ahb(),
+            self.allocation.map(),
             sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0
                 | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN.0,
         )
@@ -698,18 +766,9 @@ impl Drop for AhbOutputSlot {
         if fd >= 0 {
             unsafe { libc::close(fd) };
         }
-        if !self.map.load(Ordering::Acquire).is_null() {
-            unsafe {
-                sys::AHardwareBuffer_unlock(self.ahb, null_mut());
-            }
-            self.map.store(null_mut(), Ordering::Release);
-        }
-        if !self.ahb.is_null() {
-            unsafe {
-                sys::AHardwareBuffer_release(self.ahb);
-            }
-            self.ahb = null_mut();
-        }
+        // The AHB handle and mapping are owned by the shared allocation: views
+        // still held by the preview or the presenter's import cache keep it
+        // alive, and the last owner releases it exactly once.
     }
 }
 
@@ -760,5 +819,26 @@ mod tests {
         assert!(ahb_api_unavailable(25));
         assert!(!ahb_api_unavailable(26));
         assert!(!ahb_api_unavailable(36));
+    }
+
+    #[test]
+    fn a_view_keeps_its_allocation_alive_after_the_slot_is_gone() {
+        let allocation = AhbAllocation::detached();
+        let held = Arc::clone(&allocation);
+        assert_eq!(Arc::strong_count(&allocation), 2);
+        // The slot drops its reference; the view still owns the allocation.
+        drop(allocation);
+        assert_eq!(Arc::strong_count(&held), 1);
+        // Dropping the last owner releases it exactly once.
+        drop(held);
+    }
+
+    #[test]
+    fn allocations_get_distinct_import_ids() {
+        // The presenter keys imports by id: two allocations cannot share one
+        // even if gralloc hands the second the first one's address.
+        let a = AhbAllocation::detached();
+        let b = AhbAllocation::detached();
+        assert_ne!(a.id(), b.id());
     }
 }

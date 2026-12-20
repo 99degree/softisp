@@ -17,14 +17,14 @@
 //! scaling; see [`layout`]), so the only data crossing the boundary is the AHB.
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use wgpu::rwh::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 
-use crate::ahb_output::AhbView;
+use crate::ahb_output::{AhbAllocation, AhbView};
 
 /// Log each swapchain stage once, when the trace marker exists.
 ///
@@ -224,9 +224,48 @@ pub(crate) struct SurfacePresenter {
     /// Linear/clamp sampler for the imported AHB image: the shader computes
     /// source UVs itself, the sampler only supplies the bilinear blend.
     sampler: wgpu::Sampler,
-    /// AHB texture imports on this device, keyed by (AHB address, width,
-    /// height) — the image extent the AHB was allocated with.
-    imports: Vec<(usize, u32, u32, wgpu::Texture)>,
+    /// AHB texture imports on this device, keyed by allocation id and the
+    /// image extent the AHB was allocated with.
+    imports: Vec<AhbImport>,
+    /// Keeps the `ANativeWindow` alive while the surface exists: wgpu does not
+    /// acquire a reference, and this presenter can outlive the activity's
+    /// window reference (a wedged present). Declared last so the surface is
+    /// destroyed before the window is released.
+    _window: WindowRef,
+}
+
+/// One cached AHB texture import.
+struct AhbImport {
+    /// The `VkImage` and its imported `VkDeviceMemory`: declared first so they
+    /// are destroyed before `allocation` can release the AHB they came from.
+    texture: wgpu::Texture,
+    allocation: Arc<AhbAllocation>,
+    width: u32,
+    height: u32,
+}
+
+/// An acquired `ANativeWindow` reference held for a surface's lifetime.
+struct WindowRef(usize);
+
+impl WindowRef {
+    /// # Safety
+    /// `window` must be a valid `ANativeWindow*` (or null).
+    unsafe fn acquire(window: *mut std::ffi::c_void) -> Self {
+        let window = window as *mut ndk_sys::ANativeWindow;
+        if !window.is_null() {
+            unsafe { ndk_sys::ANativeWindow_acquire(window) };
+        }
+        Self(window as usize)
+    }
+}
+
+impl Drop for WindowRef {
+    fn drop(&mut self) {
+        let window = self.0 as *mut ndk_sys::ANativeWindow;
+        if !window.is_null() {
+            unsafe { ndk_sys::ANativeWindow_release(window) };
+        }
+    }
 }
 
 impl SurfacePresenter {
@@ -392,6 +431,10 @@ impl SurfacePresenter {
             dims,
             sampler,
             imports: Vec::new(),
+            // Acquired after every fallible step, so an early error never
+            // leaks the reference. The surface now keeps the window alive for
+            // as long as it exists, independent of the activity's reference.
+            _window: unsafe { WindowRef::acquire(window) },
         };
         Ok(presenter)
     }
@@ -631,7 +674,11 @@ impl SurfacePresenter {
         if !wait_for_copy(&self.device) {
             // The copy may still be reading the AHB and the device may be
             // wedged: retire the surface path instead of racing the next pack.
-            FAILED.store(true, Ordering::Release);
+            // Only for the current window: a stale job must not kill the next
+            // window's fresh surface path.
+            if job_is_current(job.generation, WINDOW_GENERATION.load(Ordering::Acquire)) {
+                FAILED.store(true, Ordering::Release);
+            }
         }
         trace(28, "copy wait end");
         lease.release();
@@ -643,8 +690,12 @@ impl SurfacePresenter {
         self.queue.present(texture);
         // The swapchain now feeds the window's buffer queue: ANativeWindow
         // lock/dequeue by any other presenter becomes invalid, so the preview
-        // must stop presenting through the AHB/CPU paths.
-        WINDOW_OWNED.store(true, Ordering::Release);
+        // must stop presenting through the AHB/CPU paths. Guarded by the
+        // window generation: a job that outlived its window must not claim
+        // the next window's buffer queue.
+        if job_is_current(job.generation, WINDOW_GENERATION.load(Ordering::Acquire)) {
+            WINDOW_OWNED.store(true, Ordering::Release);
+        }
         trace(18, "present end");
         if let Some((buffer, padded)) = capture_target {
             write_surface_capture(
@@ -659,28 +710,29 @@ impl SurfacePresenter {
     }
 
     /// Import the job's AHB as a texture on this device, cached per
-    /// (address, width, height) — the image extent the AHB was allocated with.
+    /// allocation id and image extent.
+    ///
+    /// The cache entry owns a reference to the allocation: the imported
+    /// `VkDeviceMemory` is only valid while the `AHardwareBuffer` it came from
+    /// is alive, even if the worker's slot is dropped meanwhile.
     fn import(&mut self, job: &PresentJob) -> Result<wgpu::Texture, String> {
-        let ahb = job.view.ahb_ptr() as usize;
+        let allocation = job.view.allocation();
         let width = job.view.image_width();
         let height = job.view.image_height();
-        if let Some((_, _, _, texture)) =
-            self.imports
-                .iter()
-                .find(|(entry_ahb, entry_w, entry_h, _)| {
-                    *entry_ahb == ahb && *entry_w == width && *entry_h == height
-                })
-        {
-            return Ok(texture.clone());
+        if let Some(entry) = self.imports.iter().find(|entry| {
+            entry.allocation.id() == allocation.id()
+                && entry.width == width
+                && entry.height == height
+        }) {
+            return Ok(entry.texture.clone());
         }
-        // SAFETY: the AHB is owned by the worker's output slot, which hands it
-        // to this presenter exclusively (the slot stays busy until released),
-        // so it outlives the import.
+        // SAFETY: `allocation` is kept alive by this import entry (and by the
+        // caller's view) for as long as the texture exists.
         trace(29, "AHB import begin");
         let texture = unsafe {
             crate::wgpu_ahb::import_ahb_texture(
                 &self.device,
-                ahb as *mut ndk_sys::AHardwareBuffer,
+                allocation.ahb(),
                 width,
                 height,
                 wgpu::TextureFormat::Rgba8Unorm,
@@ -692,7 +744,12 @@ impl SurfacePresenter {
         if self.imports.len() >= 4 {
             self.imports.remove(0);
         }
-        self.imports.push((ahb, width, height, texture.clone()));
+        self.imports.push(AhbImport {
+            texture: texture.clone(),
+            allocation,
+            width,
+            height,
+        });
         Ok(texture)
     }
 
@@ -930,9 +987,10 @@ pub(crate) fn enabled() -> bool {
 
 /// Whether a frame may use the surface path right now.
 ///
-/// A presenter that never finishes keeps this false for good, and a presenter
-/// that failed (import, validation) retires it too; either way the AHB present
-/// path takes over without touching the camera pipeline.
+/// A presenter that never finishes keeps this false for the rest of the
+/// window, and a presenter that failed (import, validation) retires it too;
+/// either way the AHB present path takes over without touching the camera
+/// pipeline, and the next window starts with both latches reset.
 pub(crate) fn ready() -> bool {
     enabled() && !FAILED.load(Ordering::Acquire) && !IN_FLIGHT.load(Ordering::Acquire)
 }
@@ -948,10 +1006,25 @@ pub(crate) fn in_flight() -> bool {
 
 /// A packed AHB handed to the presenter thread.
 struct PresentJob {
+    /// Window generation the job was submitted for. A job whose generation
+    /// is no longer current is dropped without importing its AHB.
+    generation: u64,
     view: AhbView,
     width: u32,
     height: u32,
     rotate: i32,
+}
+
+/// Commands the presenter thread consumes.
+enum PresentCommand {
+    Frame(PresentJob),
+    /// Drop the `SurfacePresenter` (surface, swapchain, AHB import cache) and
+    /// reset the window-scoped state to the current generation. The ack tells
+    /// the terminate path the presenter is parked; it is bounded-waited,
+    /// since a presenter wedged in `vkQueuePresentKHR` never acks.
+    Shutdown {
+        ack: SyncSender<()>,
+    },
 }
 
 /// Set while the presenter thread owns a job. A `vkQueuePresentKHR` has no
@@ -959,8 +1032,19 @@ struct PresentJob {
 /// never finish; the flag then stays set and the surface path is retired.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// Window generation, bumped when the window is terminated. Jobs from an
+/// older generation are dropped and the presenter's window-scoped state is
+/// reset under the new one.
+static WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a job belongs to the current window.
+fn job_is_current(job_generation: u64, window_generation: u64) -> bool {
+    job_generation == window_generation
+}
+
 /// Set once the swapchain has presented: the window's buffer queue then
 /// belongs to it, and any other presenter on the same window would fail.
+/// Window-scoped: [`on_window_terminated`] resets it.
 static WINDOW_OWNED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the swapchain owns the window (it has presented at least once).
@@ -969,20 +1053,25 @@ pub(crate) fn owns_window() -> bool {
 }
 
 /// Set once the presenter failed for a non-transient reason (AHB import,
-/// device loss, validation). Retires the path for the process lifetime.
+/// device loss, validation). Window-scoped: [`on_window_terminated`] resets
+/// it so the next window gets a fresh surface path instead of inheriting a
+/// process-wide failure latch.
 static FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Channel to the presenter thread, created on the first job.
-static PRESENTER_TX: OnceLock<SyncSender<PresentJob>> = OnceLock::new();
+/// Channel to the presenter thread, created on the first job. The thread is
+/// kept for the process lifetime but holds no window resources between
+/// windows: [`on_window_terminated`] parks it.
+static PRESENTER_TX: OnceLock<SyncSender<PresentCommand>> = OnceLock::new();
 
-/// A presenter built at startup, adopted by the presenter thread.
-static PREWARMED: std::sync::Mutex<Option<SurfacePresenter>> = std::sync::Mutex::new(None);
+/// A presenter built at startup for `(window generation, window pointer)`,
+/// adopted by the presenter thread for a matching job.
+static PREWARMED: Mutex<Option<(u64, usize, SurfacePresenter)>> = Mutex::new(None);
 
 /// Create and configure the surface on its own device before any inference.
 ///
 /// The presenter no longer shares the inference device, so configuring it is
 /// safe at any time; doing it at startup keeps the first frame from paying the
-/// swapchain setup. The presenter thread adopts it.
+/// swapchain setup. The presenter thread adopts it for the same window.
 pub(crate) fn prewarm() {
     if !enabled() {
         return;
@@ -995,12 +1084,59 @@ pub(crate) fn prewarm() {
     match SurfacePresenter::new(window) {
         Ok(presenter) => {
             if let Ok(mut slot) = PREWARMED.lock() {
-                *slot = Some(presenter);
+                *slot = Some((
+                    WINDOW_GENERATION.load(Ordering::Acquire),
+                    window as usize,
+                    presenter,
+                ));
             }
             log::info!("surface prewarmed in {} ms", started.elapsed().as_millis());
         }
         Err(error) => log::warn!("surface prewarm failed: {error}"),
     }
+}
+
+/// Park the surface presenter for a window that is going away.
+///
+/// Called from the activity's terminate path *before* the window reference is
+/// released, after the pipeline workers have been joined. It drops the
+/// prewarmed presenter, asks the presenter thread to drop its
+/// `SurfacePresenter` (surface, swapchain and AHB import cache) and resets the
+/// window-scoped state under a new generation: stale jobs are dropped instead
+/// of importing a freed AHB, and the next window starts clean (the
+/// `WINDOW_OWNED`/`FAILED` latches used to stay forever).
+///
+/// The wait is bounded: a presenter wedged in `vkQueuePresentKHR` never acks
+/// and the window must still be released. The presenter holds its own
+/// `ANativeWindow` reference in that case, so the window outlives the surface
+/// even when the handshake times out.
+pub(crate) fn on_window_terminated() {
+    let generation = WINDOW_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    WINDOW_OWNED.store(false, Ordering::Release);
+    FAILED.store(false, Ordering::Release);
+    if let Ok(mut slot) = PREWARMED.lock() {
+        *slot = None;
+    }
+    if let Some(tx) = PRESENTER_TX.get() {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+        if tx
+            .try_send(PresentCommand::Shutdown { ack: ack_tx })
+            .is_ok()
+        {
+            match ack_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(()) => log::info!("surface presenter parked for window generation {generation}"),
+                Err(_) => log::warn!(
+                    "surface presenter did not park within 250 ms; it keeps its own window \
+                     reference until the pending present returns"
+                ),
+            }
+        }
+        // Channel full: a job is queued. The presenter notices the generation
+        // mismatch when it processes it and parks itself then; waiting here
+        // could block the terminate path behind a wedged present.
+    }
+    // The old window's jobs are gone (the workers were joined).
+    IN_FLIGHT.store(false, Ordering::Release);
 }
 
 /// Hand a packed AHB to the presenter thread.
@@ -1029,17 +1165,19 @@ pub(crate) fn submit(view: AhbView, width: u32, height: u32, rotate: i32) -> boo
         tx
     });
     let job = PresentJob {
+        generation: WINDOW_GENERATION.load(Ordering::Acquire),
         view,
         width,
         height,
         rotate,
     };
-    if let Err(error) = tx.try_send(job) {
+    if let Err(error) = tx.try_send(PresentCommand::Frame(job)) {
         // The channel is full (or dead): the job never reaches the presenter,
         // so the AHB slot must be released here.
         let job = match error {
-            std::sync::mpsc::TrySendError::Full(job)
-            | std::sync::mpsc::TrySendError::Disconnected(job) => job,
+            std::sync::mpsc::TrySendError::Full(PresentCommand::Frame(job))
+            | std::sync::mpsc::TrySendError::Disconnected(PresentCommand::Frame(job)) => job,
+            _ => unreachable!("only frames are sent on the presenter channel"),
         };
         job.view.mark_free();
         IN_FLIGHT.store(false, Ordering::Release);
@@ -1056,24 +1194,90 @@ struct PresentState {
     /// different pointer, and the old surface must not be used.
     window: usize,
     failed: bool,
+    /// Window generation this state belongs to.
+    generation: u64,
 }
 
-fn presenter_loop(rx: Receiver<PresentJob>) {
+impl PresentState {
+    /// Drop everything tied to the old window and start over.
+    fn reset(&mut self, generation: u64) {
+        // The import cache goes with the presenter: each entry drops its
+        // texture (freeing the VkDeviceMemory) before its AHB allocation.
+        self.presenter = None;
+        self.window = 0;
+        self.failed = false;
+        self.generation = generation;
+    }
+}
+
+/// Take the prewarmed presenter when it was built for `window` in the current
+/// generation; a presenter built for a destroyed window is dropped instead of
+/// being used against stale window state.
+fn take_prewarmed(window: usize, generation: u64) -> Option<SurfacePresenter> {
+    let mut slot = PREWARMED.lock().ok()?;
+    let matches = slot
+        .as_ref()
+        .is_some_and(|(prewarmed_generation, prewarmed_window, _)| {
+            *prewarmed_generation == generation && *prewarmed_window == window
+        });
+    if matches {
+        slot.take().map(|(_, _, presenter)| presenter)
+    } else {
+        // A presenter for another (destroyed) window is dead weight.
+        *slot = None;
+        None
+    }
+}
+
+fn presenter_loop(rx: Receiver<PresentCommand>) {
     let mut state = PresentState {
-        presenter: PREWARMED.lock().ok().and_then(|mut slot| slot.take()),
-        window: cam_isp::native_window() as usize,
+        presenter: None,
+        window: 0,
         failed: false,
+        generation: WINDOW_GENERATION.load(Ordering::Acquire),
     };
-    while let Ok(job) = rx.recv() {
-        trace(19, "presenter job start");
-        if let Err(error) = present_job(&mut state, &job) {
-            log::warn!("surface present failed: {error}");
+    while let Ok(command) = rx.recv() {
+        match command {
+            PresentCommand::Frame(job) => {
+                trace(19, "presenter job start");
+                if !job_is_current(job.generation, WINDOW_GENERATION.load(Ordering::Acquire)) {
+                    log::debug!(
+                        "surface present: dropping stale job (window generation {} is gone)",
+                        job.generation
+                    );
+                    job.view.mark_free();
+                } else {
+                    if state.generation != job.generation {
+                        state.reset(job.generation);
+                    }
+                    if let Err(error) = present_job(&mut state, &job) {
+                        log::warn!("surface present failed: {error}");
+                        // A stale job's failure must not retire the next
+                        // window's fresh surface path.
+                        if state.generation == WINDOW_GENERATION.load(Ordering::Acquire) {
+                            FAILED.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                trace(22, "presenter job end");
+                // Released only after the job finished. If `present` wedged,
+                // this is never reached and the surface path stays retired -
+                // on its own device, so inference keeps submitting.
+                IN_FLIGHT.store(false, Ordering::Release);
+                // A Shutdown may have been skipped because the channel was
+                // full: park now that the job is done.
+                let current = WINDOW_GENERATION.load(Ordering::Acquire);
+                if state.generation != current {
+                    state.reset(current);
+                }
+            }
+            PresentCommand::Shutdown { ack } => {
+                // Always park against the *current* generation: a queued
+                // shutdown from an older one must not move the state back.
+                state.reset(WINDOW_GENERATION.load(Ordering::Acquire));
+                let _ = ack.send(());
+            }
         }
-        trace(22, "presenter job end");
-        // Released only after the job finished. If `present` wedged, this is
-        // never reached and the surface path stays retired - on its own
-        // device, so inference keeps submitting.
-        IN_FLIGHT.store(false, Ordering::Release);
     }
 }
 
@@ -1095,12 +1299,17 @@ fn present_job(state: &mut PresentState, job: &PresentJob) -> Result<bool, Strin
         return Ok(false);
     }
     if state.presenter.is_none() {
+        state.presenter = take_prewarmed(window as usize, job.generation);
+    }
+    if state.presenter.is_none() {
         match SurfacePresenter::new(window) {
             Ok(presenter) => state.presenter = Some(presenter),
             Err(error) => {
                 log::warn!("Burn surface presentation unavailable: {error}");
                 state.failed = true;
-                FAILED.store(true, Ordering::Release);
+                if job_is_current(job.generation, WINDOW_GENERATION.load(Ordering::Acquire)) {
+                    FAILED.store(true, Ordering::Release);
+                }
                 job.view.mark_free();
                 return Ok(false);
             }
@@ -1133,11 +1342,7 @@ fn present_job(state: &mut PresentState, job: &PresentJob) -> Result<bool, Strin
             );
         }
     }
-    presenter.present(job).inspect_err(|_| {
-        // A failed present (import, validation, device loss) is not transient:
-        // retire the path so the AHB presenter takes over.
-        FAILED.store(true, Ordering::Release);
-    })
+    presenter.present(job)
 }
 
 /// Whether the coordinate proof pattern is requested.
@@ -1461,5 +1666,12 @@ mod tests {
             assert_eq!(dims.off_x.fract(), 0.0, "{dims:?}");
             assert_eq!(dims.off_y.fract(), 0.0, "{dims:?}");
         }
+    }
+
+    #[test]
+    fn a_job_from_a_terminated_window_generation_is_stale() {
+        assert!(job_is_current(4, 4));
+        assert!(!job_is_current(3, 4), "a job from the old window");
+        assert!(!job_is_current(4, 5), "a job from a future window");
     }
 }
