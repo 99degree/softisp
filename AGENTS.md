@@ -270,6 +270,14 @@ branches under a running build:
   rebase committed `<<<<<<< HEAD` markers to `master` because the resolver's
   `assert` threw but the `&&`-chain still staged and continued. If markers
   reach `master`, fix them with a dedicated `docs(roadmap): resolve …` commit.
+* **Hand off unlanded work; never leave it local.** When a task branch is not
+  landed in the same session (verification pending, device gate pending, work
+  paused or superseded), push it to `origin` and record it in
+  `docs/overview/ROADMAP.md`: branch name @ tip hash, the commits and files it
+  owns, what is already verified, exactly what remains, and its dependencies
+  (AGENTS.md §11 "Tasks carry their dependencies"). Any later session must be
+  able to pick it up from that entry alone. Then remove the worktree (keep the
+  branch) unless the receiving session continues immediately.
 * **Keep the main checkout clean.** The main checkout stays on `master` with
   a clean tree whenever possible, so device builds and CI-equivalent gates
   always run against a known, pushed state.
