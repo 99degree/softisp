@@ -102,6 +102,7 @@ pub mod serializer;
 pub mod simd;
 pub mod stats;
 pub mod store;
+pub mod scene_generator;
 pub mod synth_bayer;
 pub mod temporal;
 pub mod tensor_names;
