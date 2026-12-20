@@ -1960,6 +1960,28 @@ mod tests {
         (head, blocks)
     }
 
+    /// The main chain WITHOUT the aux/stats blocks — the R3 composition
+    /// (`docs/performance/20261220-tract-perf-targets.md` R3: engine B's
+    /// stats kernels run every frame but are never read). The stats blocks
+    /// are not merely unread here, they are absent from the graph, so their
+    /// GPU work does not run at all. The `aux_hook_src`/`aux_hook_out` taps
+    /// the stats blocks used to read remain in the main chain as outputs
+    /// nothing consumes — harmless: the chain validates on read-tensor
+    /// resolvability only, and an unconsumed tensor is a dead end the plan
+    /// computes and drops.
+    fn profile_blocks_without_stats(
+        profile: PipelineProfile,
+        width: u32,
+        height: u32,
+    ) -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
+        let mut profile = profile;
+        profile.use_gpu_split_head = true;
+        profile.output_format = OutputFormat::PackedRgb;
+        let mut blocks = profile.build_blocks(width, height, 2);
+        let head = blocks.remove(0);
+        (head, blocks)
+    }
+
     /// A chain has to survive tract's type analysis - that is where an ONNX
     /// fragment with inconsistent shapes shows up.
     fn plans_with_tract(profile: PipelineProfile, name: &str) {
@@ -2190,6 +2212,139 @@ mod tests {
         assert!(
             shared.lock().unwrap().frame_count > 0,
             "engine A feeds the controller (from frame 2 — stats pipelined one frame)"
+        );
+    }
+
+    /// The R3 composition as a hermetic test: the tract chain WITHOUT the
+    /// graph's stats blocks (`docs/performance/20261220-tract-perf-targets.md`
+    /// R3 — engine B's stats kernels run every frame but are never read;
+    /// removing them is GPU work saved plus two fewer graph outputs).
+    /// `stats_enabled=false` alone is NOT this: it stops the read but the
+    /// graph still computes the stats; here the stats kernels are absent
+    /// from the plan.
+    ///
+    /// What it proves: (1) the stats-free composition is expressible with
+    /// the existing public API — build the main chain, omit
+    /// `build_aux_blocks` (no cam-isp change); (2) the plan exposes no stats
+    /// outputs; (3) the picture pipeline still runs end to end — the smooth
+    /// gradient stays smooth on every colour channel (the same discriminator
+    /// as `lite_packed_rgb_smooth_gradient_stays_smooth`, so dropping the
+    /// stats chain cannot have introduced pack corruption); (4) the
+    /// controller never advances — there is no stats to feed, even with the
+    /// feed path left enabled (`stats_enabled` stays at its default true),
+    /// and with no stats feedback the engine carries no state between
+    /// frames, so the same input produces the same bytes.
+    ///
+    /// What it does NOT prove: the GPU-time saving itself — the stats-reduce
+    /// dispatches are gone from the graph by construction, but measuring the
+    /// saving is the device perf-profile item's job (ROADMAP R3).
+    #[test]
+    fn lite_profile_runs_without_the_stats_blocks() {
+        let _cpu = CpuPlanGuard::new();
+
+        let (width, height) = (320u32, 240u32);
+        let (head, blocks) = profile_blocks_without_stats(PipelineProfile::LITE, width, height);
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        engine.build(head, blocks, None, 21).expect("plan");
+
+        let stats_count = engine
+            .runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("plan")
+            .stats
+            .len();
+        assert_eq!(
+            stats_count, 0,
+            "the stats-free plan must expose no stats outputs (R3: the stats \
+             kernels are not in the graph, not merely unread)"
+        );
+
+        // The same smooth gradient as the smoothness discriminator: every
+        // colour channel of a correct plan is a monotonic ramp after gamma.
+        let buf: Vec<u8> = (0..width as usize * height as usize)
+            .flat_map(|i| {
+                let x = i % width as usize;
+                ((1023 * x / (width as usize - 1)) as u16).to_le_bytes()
+            })
+            .collect();
+        let params = golden_params(&buf, width, height);
+
+        let first = engine.process(&params).expect("first frame");
+        let second = engine.process(&params).expect("second frame");
+        assert_eq!(
+            first.data, second.data,
+            "the stats-free engine moved between frames (a stats path leaked in?)"
+        );
+
+        // The CFA/demosaic pair halves both edges; the pack emits one BGRA
+        // word per display pixel.
+        assert_eq!(
+            (first.width, first.height),
+            (width / 2, height / 2),
+            "display geometry"
+        );
+        assert_eq!(
+            first.data.len(),
+            4 * (width / 2 * height / 2) as usize,
+            "one BGRA word per pixel"
+        );
+        assert!(
+            first.data.iter().any(|&byte| byte != 0),
+            "the display frame is all black"
+        );
+
+        let stats = display_channel_stats(&first.data);
+        eprintln!("stats-free smooth-gradient channel stats: {stats:#?}");
+        for (channel, stat) in stats.iter().enumerate().take(3) {
+            assert!(
+                stat.std > 20.0,
+                "channel {channel} is dead (std {:.1}): the stats-free plan collapsed the frame",
+                stat.std
+            );
+            assert!(
+                stat.rough / stat.std < 0.5,
+                "channel {channel} is not smooth (mean {:.1} std {:.1} rough {:.1})",
+                stat.mean,
+                stat.std,
+                stat.rough
+            );
+        }
+
+        // Nothing was ever fed: the controller stayed at its cold-start
+        // state across both frames.
+        assert_eq!(
+            engine.controller().lock().unwrap().frame_count,
+            0,
+            "the controller must not advance without stats outputs"
+        );
+    }
+
+    /// The same R3 composition on the FUSED chain: the plan must build and
+    /// expose no stats outputs. Build-only — the frame-run coverage is the
+    /// LITE test above; FUSED exercises the fused-op retargeting path
+    /// (`build` forces `Primitive` on every block), and its stats labels are
+    /// the same four names the LITE plan registers.
+    #[test]
+    fn fused_profile_plans_without_the_stats_blocks() {
+        let _cpu = CpuPlanGuard::new();
+        let (head, blocks) = profile_blocks_without_stats(PipelineProfile::FUSED, 320, 240);
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        engine.build(head, blocks, None, 21).expect("plan");
+        assert!(engine.is_loaded());
+        assert!(
+            engine
+                .runtime
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("plan")
+                .stats
+                .is_empty(),
+            "the stats-free FUSED plan must expose no stats outputs"
         );
     }
 
