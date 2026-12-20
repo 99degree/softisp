@@ -73,6 +73,16 @@
 - Containment is kept: a wedged presenter leaves `IN_FLIGHT` set and retires the
   surface path; the AHB/CPU present path keeps the preview alive, and the
   worker never blocks on the presenter (zero-timeout slot acquisition).
+- **TODO (zero-copy output):** now that the display AHB is a valid RGBA image
+  (`GPU_SAMPLED_IMAGE|GPU_FRAMEBUFFER`, gralloc rejects adding
+  `GPU_DATA_BUFFER`), let the Burn engine write the display tensor into the AHB
+  on the GPU from inside `libcam_burn` (its own wgpu copy is self-consistent, so
+  no cross-`.so` import is needed) instead of decoding to the CPU and memcpy'ing
+  through the CPU window. The presenter already imports the same AHB as a
+  texture, so the handoff would become fully zero-copy. Blast radius: cam-burn
+  output path + the `output_ahb` contract in cam-isp; needs a device test to
+  confirm the engine-side image import and the GPU write are visible to the
+  presenter device.
 - New doc: [`docs/isp/20261219-presenter-device-isolation.md`](../isp/20261219-presenter-device-isolation.md)
   (design, `.so`-boundary rationale, sync, residual risks, assumptions).
 - **Verification pending the main agent** (shared target dir): fmt done;
