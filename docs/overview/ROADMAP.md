@@ -2911,10 +2911,28 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
 ## PENDING (actionable — tracked so it is not forgotten; status not maintained until work starts) — zero-copy I/O, 2026-12-20
 
 - **PENDING — tract zero-copy + unified zero-copy API** (user directive 2026-12-20: "should add todo tract engine zero copy input output" + "a common unification code for zero copy input output ... make the zero copy api not ahb based but support ahb the best so non android path can have a same api ... as follow up todo").
+  - **Dependencies (prereq order — AGENTS.md §11 "Tasks carry their
+    dependencies"):** (1) cam-types foundation `IspIoBuffer` — LANDED
+    (`8c7bc615`, verified: cam-types 57/0, clippy 0, fmt ok). (2) NON-BREAKING
+    wrapper — `Option<IspIoBuffer>` input_io/output_io passed ALONGSIDE
+    `ProcessParams` (the 61-site exhaustive-literal blast radius forbids editing
+    `ProcessParams` fields directly) — prereq for ANY engine to consume the API.
+    (3) **zerocopy consumer wired up** (one engine consuming `IspIoBuffer`
+    end-to-end) — prereq for B2b. (4) **B2b (tract zero-copy INPUT)**
+    additionally gated on the Adreno external-memory AHB-import device
+    validation (Step 0, `docs/isp/20261220-tract-ahb-zero-copy-feasibility.md`
+    §6) — mechanism already PROVEN in production by Burn's worker
+    (`anw/src/pipeline_runner/worker.rs:799` imports the camera AHB via
+    `import_ahb_buffer`); the tract-specific gap is the `import_ahb_buffer`
+    exposure (`pub(crate)` in anw; cam-tract is a dlopen'd .so with no
+    ash/wgpu-hal dep — move to cam-engine-common or replicate). (5) **OUTPUT
+    image-write path** gated on the presenter image-format-AHB device test. Per
+    the user (2026-12-20): B2b-related work is delegated to a subagent AFTER
+    the zerocopy consumer is wired up — do not start B2b before prereqs (2)-(3).
   - **INPUT (tract):** the camera RAW16 AHB (~10 MB/frame) is copied to host + uploaded to the GPU every frame (`upload_bytes=10057068`); zero-copy feeds the AHB directly. Design recorded (`docs/isp/20261219-zero-copy-architecture.md` §4 item 4 — direct wgpu/vulkan AHB import preferred; mmap'd-addr last resort via `wrap_external_tensor` as verbatim INT32, no tract fork). Status: B2b PAUSED by the user; gate = Adreno external-memory AHB import device validation. Code marker: `TODO(zero-copy):` at the tract `frame_tensor` input seam.
   - **OUTPUT (tract):** the display tensor (~2.5-5 MB/frame) is read back host-side every frame (`frame_from_output`). The `GPU_DATA_BUFFER` storage-buffer pack path is **gralloc-BLOCKED** on this device (device-validated rc=1 BAD_PARAMETER — `ahb-output-probe` matrix + `gralloc_dual_purpose_usage` unit test) — the same fact the Burn zero-copy output TODO above already relies on. The Burn-style **image-write path** (engine-internal AHB import + GPU write as a `GPU_FRAMEBUFFER` image, no `GPU_DATA_BUFFER`) is the viable goal — needs a device test (engine-side image import + GPU write visible to the presenter). Code marker: `TODO(zero-copy):` extending `TODO(readback):`.
   - **FOLLOW-UP (unified API):** a common, platform-agnostic zero-copy API for input + output — NOT AHB-based but AHB-supporting (best-effort backend), so non-Android paths (V4L2 dma-buf / host buffers) share the SAME API; zero-copy AND non-zero-copy paths use it where possible. Code marker: `TODO(zero-copy-api):` at the `ProcessParams` / `IspEngine::process` I/O boundary. Design recorded: `docs/isp/20261220-unified-zero-copy-api-design.md` (UNVERIFIED + assumptions, docs-only, no code change).
-  - **Phase-1 finding (verified this branch):** `ProcessParams` uses exhaustive struct literals at 61 sites (cam-isp/src/manager.rs:1, cam-burn/src/engine.rs:1, cam-isp/tests/: 59 across 49 test files), ZERO functional-update — adding `input_io`/`output_io` is BREAKING, not additive. Phase 1 requires either a coordinated 61-site update or a non-breaking wrapper/handle passed alongside. cam-types foundation (`IspIoBuffer`/`IoMem`/`IoBacking`/`IoLayout`, additive, no consumers) committed on branch `agent-zero-copy-api-phase1` (UNVERIFIED, no cargo).
+  - **Phase-1 finding (verified this branch):** `ProcessParams` uses exhaustive struct literals at 61 sites (cam-isp/src/manager.rs:1, cam-burn/src/engine.rs:1, cam-isp/tests/: 59 across 49 test files), ZERO functional-update — adding `input_io`/`output_io` is BREAKING, not additive. Phase 1 requires either a coordinated 61-site update or a non-breaking wrapper/handle passed alongside. cam-types foundation (`IspIoBuffer`/`IoMem`/`IoBacking`/`IoLayout`, additive, no consumers) LANDED (`8c7bc615`, verified: cam-types 57/0, clippy 0, fmt ok).
   - Aligned with the Burn zero-copy input/output TODOs above (same vision, engine-specific seams). Docs: `docs/isp/20261220-tract-ahb-zero-copy-feasibility.md` §9, `docs/isp/20261220-ahb-output-zero-copy-probe.md`.
   - **Telemetry-ranked targets (2026-12-20):** [`docs/performance/20261220-tract-perf-targets.md`](../performance/20261220-tract-perf-targets.md) — ranked tract-engine perf targets from the 05:39 device session; the input/output zero-copy items above are its R1/R2, plus R3 (engine-B stats blocks computed but never read), R4 (flush/sync serialization), R5 (full-sensor-res head). UNVERIFIED, read-only analysis.
 

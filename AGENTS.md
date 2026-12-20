@@ -792,6 +792,15 @@ When starting a new task, consult `docs/overview/ROADMAP.md` first and keep it i
   leave it only in `.agent/briefs/` (scratch) or only as a code `TODO(...)`
   marker; the ROADMAP is the durable tracker. This complements the per-task
   completion sequence above, which covers work that IS complete.
+- **Tasks carry their dependencies (mandatory):** a ROADMAP task often has a
+  prerequisite task that must be done before the actual task can carry on (a
+  device-validation gate before the implementation it gates; a foundation/API
+  landing before the consumer that builds on it; a design decision before the
+  code that assumes it). Every task entry MUST record its dependency info — the
+  prerequisite task(s) that must land first and/or the task it unblocks,
+  referenced by ROADMAP entry/short name — so ordering is never ambiguous and a
+  task is never started before its prereqs are satisfied. A task blocked on a
+  prereq is marked PENDING/blocked-with-prereq, not started.
 - **Outstanding priorities / pending-actionable items live in
   `docs/overview/ROADMAP.md`, not here** — this file holds GENERAL rules only
   (process, conventions, workflows). Project-specific work items (priorities,
