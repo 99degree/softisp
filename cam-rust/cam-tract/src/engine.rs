@@ -2844,6 +2844,7 @@ mod tests {
                 addr: buf.as_ptr() as usize,
                 len: buf.len(),
             },
+            mapping: None,
             layout: IoLayout::default(),
             backing: IoBacking::Host,
             acquire: SyncFenceToken::NONE,
@@ -3207,6 +3208,7 @@ mod tests {
                 addr: buf.as_ptr() as usize,
                 len: buf.len(),
             },
+            mapping: None,
             layout: IoLayout {
                 width,
                 height,

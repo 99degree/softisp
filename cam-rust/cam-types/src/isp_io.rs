@@ -78,7 +78,16 @@ impl Default for IoLayout {
 /// input and signals `release` when output is consumable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IspIoBuffer {
+    /// The primary handle: the device handle for `Device` backing, the host
+    /// address for `Host` backing.
     pub mem: IoMem,
+    /// Optional CPU mapping of the same memory when `mem` is a device handle.
+    ///
+    /// An AHB carries both a device handle and an mmap address: `mem` is the
+    /// handle and `mapping` is the address the CPU can read/write. `None` (the
+    /// default) keeps the single-address contract; constructors using
+    /// `..Default::default()` are unaffected.
+    pub mapping: Option<IoMem>,
     pub layout: IoLayout,
     pub backing: IoBacking,
     pub acquire: SyncFenceToken,
@@ -89,6 +98,7 @@ impl Default for IspIoBuffer {
     fn default() -> Self {
         Self {
             mem: IoMem::default(),
+            mapping: None,
             layout: IoLayout::default(),
             backing: IoBacking::default(),
             acquire: SyncFenceToken::NONE,

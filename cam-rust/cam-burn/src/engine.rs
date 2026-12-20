@@ -8,7 +8,7 @@ use burn::prelude::Device;
 use cam_engine_common::bayer::gains_by_plane;
 use cam_isp::contracts::{
     register_engine, BlockOpsetMode, EngineFactory, IspBlock, IspController, IspEngine, IspError,
-    IspResult, ProcessParams,
+    IspResult, OutputFormat, ProcessParams,
 };
 use cam_types::frame::{FramePhaseTimings, IspAuxOutput, IspFrame};
 use cam_types::frame_bytes::FrameBytes;
@@ -1118,45 +1118,82 @@ impl IspEngine for BurnEngine {
 /// `input_buffer`/`output_buffer`/`input_ahb`/`output_ahb` fields the pipeline
 /// already consumes. Fields `io` does not set stay as the caller supplied them.
 ///
-/// `IspIoBuffer::layout.stride` (bytes per row) rides on the AHB bindings as
-/// [`AhbBinding::row_stride`], the extent the CPU-window decode honors. The
-/// remaining layout fields (`width`/`height`/`format`) are not folded in yet:
-/// they map to `width`/`height`/`output_format` once the extent contract lands
-/// (step 1 of docs/isp/20261220-burn-zero-copy-output-audit.md).
+/// - **Dual address:** a `Device`-backed handle describes an AHB-style buffer:
+///   [`IspIoBuffer::mem`] is the device handle and
+///   [`IspIoBuffer::mapping`], when present, is the CPU mapping of the same
+///   memory. The handle fills `*_ahb` and the mapping fills the paired
+///   `*_buffer` - exactly the pairing `exec.rs:192-203` requires. Without a
+///   mapping only `*_ahb` is set, so the honest pairing error remains. A
+///   `Host`-backed handle keeps the single-address behavior: `mem` is already
+///   the host address and `mapping` is ignored.
+/// - **Extent:** `layout.width`/`height` fill `width`/`height` only when the
+///   caller left them zero, input handle first then output; a non-zero param
+///   always wins.
+/// - **Format:** on the output side `layout.format` fills `output_format` only
+///   when the caller left the default (`Bgra`) and the format has an exact
+///   `OutputFormat` counterpart (see [`output_format_of`]).
+/// - `layout.stride` (bytes per row) rides on the AHB bindings as
+///   [`AhbBinding::row_stride`], the extent the CPU-window decode honors.
 fn io_mapped_params<'a>(params: &ProcessParams<'a>, io: &IspIo) -> IspResult<ProcessParams<'a>> {
     let mut input_buffer = params.input_buffer;
     let mut output_buffer = params.output_buffer;
     let mut input_ahb = params.input_ahb;
     let mut output_ahb = params.output_ahb;
+    let mut width = params.width;
+    let mut height = params.height;
+    let mut output_format = params.output_format;
+
+    for buffer in [io.input.as_ref(), io.output.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if width == 0 {
+            width = buffer.layout.width;
+        }
+        if height == 0 {
+            height = buffer.layout.height;
+        }
+    }
 
     if let Some(buffer) = io.input.as_ref() {
-        let (ptr, len) = io_ptr(buffer, "input")?;
+        let (ptr, len) = io_ptr(buffer.mem, "input")?;
         match buffer.backing {
             IoBacking::Host => input_buffer = Some((ptr, len)),
             IoBacking::Device => {
                 input_ahb = Some(
                     AhbBinding::new(ptr.cast(), len, ahb_fences(buffer))
                         .with_row_stride(buffer.layout.stride),
-                )
+                );
+                if let Some(mapping) = buffer.mapping {
+                    let (mapped, mapped_len) = io_ptr(mapping, "input mapping")?;
+                    input_buffer = Some((mapped, mapped_len));
+                }
             }
         }
     }
     if let Some(buffer) = io.output.as_ref() {
-        let (ptr, len) = io_ptr(buffer, "output")?;
+        let (ptr, len) = io_ptr(buffer.mem, "output")?;
         match buffer.backing {
             IoBacking::Host => output_buffer = Some((ptr, len)),
             IoBacking::Device => {
                 output_ahb = Some(
                     AhbBinding::new(ptr.cast(), len, ahb_fences(buffer))
                         .with_row_stride(buffer.layout.stride),
-                )
+                );
+                if let Some(mapping) = buffer.mapping {
+                    let (mapped, mapped_len) = io_ptr(mapping, "output mapping")?;
+                    output_buffer = Some((mapped, mapped_len));
+                }
             }
+        }
+        if output_format == OutputFormat::default() {
+            output_format = output_format_of(buffer.layout.format).unwrap_or(output_format);
         }
     }
 
     Ok(ProcessParams {
-        width: params.width,
-        height: params.height,
+        width,
+        height,
         stride_width: params.stride_width,
         input_row_stride: params.input_row_stride,
         buf: params.buf,
@@ -1178,21 +1215,41 @@ fn io_mapped_params<'a>(params: &ProcessParams<'a>, io: &IspIo) -> IspResult<Pro
         output_buffer,
         input_ahb,
         output_ahb,
-        output_format: params.output_format,
+        output_format,
         timestamp_ns: params.timestamp_ns,
         isp_params: params.isp_params.clone(),
     })
 }
 
-/// Address + length of a `Ptr`-backed handle; fd-backed memory has no Burn
-/// consumer yet.
-fn io_ptr(buffer: &IspIoBuffer, side: &str) -> IspResult<(*mut u8, usize)> {
-    match buffer.mem {
+/// Address + length of a `Ptr`-backed memory reference; fd-backed memory has
+/// no Burn consumer yet.
+fn io_ptr(mem: IoMem, side: &str) -> IspResult<(*mut u8, usize)> {
+    match mem {
         IoMem::Ptr { addr, len } if len > 0 => Ok((addr as *mut u8, len)),
         IoMem::Ptr { .. } => Err(IspError::InvalidInput(format!("IspIo {side} Ptr is empty"))),
         IoMem::Fd { .. } => Err(IspError::Unsupported(format!(
             "Burn engine cannot consume fd-backed {side} I/O yet (no Vulkan dma-buf import)"
         ))),
+    }
+}
+
+/// Exact `FrameFormat` -> `OutputFormat` counterparts for the output side.
+///
+/// Only the u8 display encodings have a lossless match: `Rgba8888` -> `Rgba`
+/// and `Rgb888` -> `Rgb`. The rest have none: `Yuv420888` has no YUV
+/// `OutputFormat`; `NchwFloat` is a tensor layout, not a pixel packing (the
+/// `Float*` formats are f32 planar RGB/BGRA, not NCHW); `RawSensor`/`Raw10`/
+/// `Raw12` describe Bayer *input*, and `PackedRgb` is INT32-packed RGB, not raw
+/// Bayer. Conversely `FrameFormat` has no BGRA/ARGB/ABGR/f16 variants.
+fn output_format_of(format: FrameFormat) -> Option<OutputFormat> {
+    match format {
+        FrameFormat::Rgba8888 => Some(OutputFormat::Rgba),
+        FrameFormat::Rgb888 => Some(OutputFormat::Rgb),
+        FrameFormat::Yuv420888
+        | FrameFormat::NchwFloat
+        | FrameFormat::RawSensor
+        | FrameFormat::Raw10
+        | FrameFormat::Raw12 => None,
     }
 }
 
@@ -1378,6 +1435,7 @@ mod tests {
     use super::*;
     use cam_isp::contracts::select_engine_by_name;
     use cam_isp::profile::PipelineProfile;
+    use cam_types::isp_io::IoLayout;
     use cam_types::SyncFenceToken;
 
     fn primitive_chain(profile: PipelineProfile) -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
@@ -1583,6 +1641,209 @@ mod tests {
         };
 
         assert!(matches!(error, IspError::Unsupported(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn io_mapping_dual_address_fills_ahb_and_paired_buffer() {
+        let data = vec![0u8; 64];
+        let params = ProcessParams::new(8, 8, &data);
+        let mut input_handle = vec![0u8; 128];
+        let mut input_mapping = vec![0u8; 256];
+        let mut output_handle = vec![0u8; 64];
+        let mut output_mapping = vec![0u8; 512];
+        let io = IspIo {
+            input: Some(IspIoBuffer {
+                mem: IoMem::Ptr {
+                    addr: input_handle.as_mut_ptr() as usize,
+                    len: input_handle.len(),
+                },
+                mapping: Some(IoMem::Ptr {
+                    addr: input_mapping.as_mut_ptr() as usize,
+                    len: input_mapping.len(),
+                }),
+                backing: IoBacking::Device,
+                acquire: SyncFenceToken::new(7, 3),
+                release: SyncFenceToken::new(8, 3),
+                ..Default::default()
+            }),
+            output: Some(IspIoBuffer {
+                mem: IoMem::Ptr {
+                    addr: output_handle.as_mut_ptr() as usize,
+                    len: output_handle.len(),
+                },
+                mapping: Some(IoMem::Ptr {
+                    addr: output_mapping.as_mut_ptr() as usize,
+                    len: output_mapping.len(),
+                }),
+                backing: IoBacking::Device,
+                ..Default::default()
+            }),
+        };
+
+        let mapped = io_mapped_params(&params, &io).expect("dual-address io maps");
+
+        let ahb = mapped.input_ahb.expect("device handle fills input_ahb");
+        assert_eq!(ahb.ptr as usize, input_handle.as_mut_ptr() as usize);
+        assert_eq!(ahb.fences.acquire, SyncFenceToken::new(7, 3));
+        assert_eq!(
+            mapped.input_buffer,
+            Some((input_mapping.as_mut_ptr(), input_mapping.len()))
+        );
+        let ahb = mapped.output_ahb.expect("device handle fills output_ahb");
+        assert_eq!(ahb.ptr as usize, output_handle.as_mut_ptr() as usize);
+        assert_eq!(
+            mapped.output_buffer,
+            Some((output_mapping.as_mut_ptr(), output_mapping.len()))
+        );
+    }
+
+    /// The dual-address handle must clear `exec.rs`'s pairing check: a
+    /// `Device` input/output carries both `*_ahb` (handle) and `*_buffer`
+    /// (CPU mapping), so the full pipeline runs instead of rejecting it.
+    #[test]
+    fn process_with_io_dual_address_passes_the_pairing_check() {
+        let engine = build_engine();
+        let raw = test_raw_frame(64, 64);
+        let params = ProcessParams::new(64, 64, &raw);
+        let mut input_mapping = raw.clone();
+        let mut output_mapping = vec![0xAAu8; 32 * 32 * 4];
+        let io = IspIo {
+            input: Some(IspIoBuffer {
+                mem: IoMem::Ptr {
+                    addr: input_mapping.as_mut_ptr() as usize,
+                    len: input_mapping.len(),
+                },
+                mapping: Some(IoMem::Ptr {
+                    addr: input_mapping.as_mut_ptr() as usize,
+                    len: input_mapping.len(),
+                }),
+                backing: IoBacking::Device,
+                ..Default::default()
+            }),
+            output: Some(IspIoBuffer {
+                mem: IoMem::Ptr {
+                    addr: output_mapping.as_mut_ptr() as usize,
+                    len: output_mapping.len(),
+                },
+                mapping: Some(IoMem::Ptr {
+                    addr: output_mapping.as_mut_ptr() as usize,
+                    len: output_mapping.len(),
+                }),
+                backing: IoBacking::Device,
+                ..Default::default()
+            }),
+        };
+
+        let frame = engine
+            .process_with_io(&params, &io)
+            .expect("dual-address io passes the pairing check");
+
+        // The mapping-backed output is handed back through `external_data`
+        // (the pixels live in `output_mapping`, so `frame.data` stays empty).
+        assert!(frame.external_data.is_some());
+        assert_eq!((frame.width, frame.height), (32, 32));
+        assert!(
+            output_mapping.iter().any(|&byte| byte != 0xAA),
+            "the output mapping received decoded pixels"
+        );
+    }
+
+    #[test]
+    fn io_mapping_layout_extent_fills_only_zero_dimensions() {
+        let data = vec![0u8; 64];
+        let mut source = vec![0u8; 128];
+        let handle = |layout: IoLayout| IspIoBuffer {
+            mem: IoMem::Ptr {
+                addr: source.as_mut_ptr() as usize,
+                len: source.len(),
+            },
+            layout,
+            backing: IoBacking::Host,
+            ..Default::default()
+        };
+        let wide = IoLayout {
+            width: 640,
+            height: 480,
+            ..Default::default()
+        };
+        let small = IoLayout {
+            width: 320,
+            height: 240,
+            ..Default::default()
+        };
+
+        // A set param always wins over the layout extent.
+        let params = ProcessParams::new(8, 8, &data);
+        let io = IspIo {
+            input: Some(handle(wide)),
+            output: None,
+        };
+        let mapped = io_mapped_params(&params, &io).expect("layout maps");
+        assert_eq!((mapped.width, mapped.height), (8, 8));
+
+        // Zero params are unset: the input layout fills them, output is a
+        // fallback only when the input carries no extent.
+        let mut params = ProcessParams::new(8, 8, &data);
+        params.width = 0;
+        params.height = 0;
+        let io = IspIo {
+            input: Some(handle(wide)),
+            output: Some(handle(small)),
+        };
+        let mapped = io_mapped_params(&params, &io).expect("layout maps");
+        assert_eq!((mapped.width, mapped.height), (640, 480));
+
+        let io = IspIo {
+            input: None,
+            output: Some(handle(small)),
+        };
+        let mapped = io_mapped_params(&params, &io).expect("layout maps");
+        assert_eq!((mapped.width, mapped.height), (320, 240));
+    }
+
+    #[test]
+    fn io_mapping_layout_format_fills_only_the_default_output_format() {
+        fn output_io(target: &mut [u8], format: FrameFormat) -> IspIo {
+            IspIo {
+                input: None,
+                output: Some(IspIoBuffer {
+                    mem: IoMem::Ptr {
+                        addr: target.as_mut_ptr() as usize,
+                        len: target.len(),
+                    },
+                    layout: IoLayout {
+                        format,
+                        ..Default::default()
+                    },
+                    backing: IoBacking::Host,
+                    ..Default::default()
+                }),
+            }
+        }
+
+        let data = vec![0u8; 64];
+        let mut target = vec![0u8; 64];
+
+        let params = ProcessParams::new(8, 8, &data);
+        let mapped = io_mapped_params(&params, &output_io(&mut target, FrameFormat::Rgba8888))
+            .expect("maps");
+        assert_eq!(mapped.output_format, OutputFormat::Rgba);
+        let mapped =
+            io_mapped_params(&params, &output_io(&mut target, FrameFormat::Rgb888)).expect("maps");
+        assert_eq!(mapped.output_format, OutputFormat::Rgb);
+
+        // A caller's non-default format wins over the layout hint.
+        let mut params = ProcessParams::new(8, 8, &data);
+        params.output_format = OutputFormat::Argb;
+        let mapped = io_mapped_params(&params, &output_io(&mut target, FrameFormat::Rgba8888))
+            .expect("maps");
+        assert_eq!(mapped.output_format, OutputFormat::Argb);
+
+        // A format with no exact counterpart leaves the default untouched.
+        let params = ProcessParams::new(8, 8, &data);
+        let mapped = io_mapped_params(&params, &output_io(&mut target, FrameFormat::Yuv420888))
+            .expect("maps");
+        assert_eq!(mapped.output_format, OutputFormat::default());
     }
 
     #[test]
