@@ -850,3 +850,83 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
         }
     }
 }
+
+/// Allocate one RGBA AHB with the given usage flags. `Ok(())` on success (the
+/// buffer is released again); `Err(rc)` when gralloc rejects the request.
+#[cfg(test)]
+fn alloc_ahb(width: u32, height: u32, usage: u64) -> Result<(), i32> {
+    let mut desc: sys::AHardwareBuffer_Desc = unsafe { std::mem::zeroed() };
+    desc.layers = 1;
+    desc.format = sys::AHardwareBuffer_Format::AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM.0;
+    desc.width = width;
+    desc.height = height;
+    desc.usage = usage;
+    let mut ahb: *mut sys::AHardwareBuffer = std::ptr::null_mut();
+    let rc = unsafe { sys::AHardwareBuffer_allocate(&desc, &mut ahb) };
+    if rc == 0 && !ahb.is_null() {
+        unsafe { sys::AHardwareBuffer_release(ahb) };
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// gralloc unit test for probe question (a): can one RGBA AHB carry
+/// `GPU_DATA_BUFFER` alongside `GPU_SAMPLED_IMAGE | GPU_FRAMEBUFFER` — the
+/// combination the zero-copy pack path (GPU writes the display) AND the
+/// presenter's texture import both need?
+///
+/// A CONTROL allocation (the production display flags, no `GPU_DATA_BUFFER`)
+/// runs first so a failure disambiguates "gralloc rejects the flag" (control
+/// OK, dual FAIL) from "gralloc is unavailable in this test context" (control
+/// FAIL — the on-device probe is then the only answer). Pure gralloc: no wgpu
+/// device, no display. This is a diagnostic — the printed verdict is the
+/// answer; the test body itself does not assert on the unknown result.
+#[cfg(test)]
+mod tests {
+    use super::{alloc_ahb, probe_geometry};
+    use ndk_sys as sys;
+
+    /// The production display-slot usage (post ANR fix): CPU + framebuffer +
+    /// sampled image, deliberately WITHOUT GPU_DATA_BUFFER.
+    const CONTROL_USAGE: u64 = sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+        .0
+        | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN.0
+        | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER.0
+        | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE.0;
+
+    const GPU_DATA_BUFFER: u64 =
+        sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER.0;
+
+    #[test]
+    fn gralloc_dual_purpose_usage() {
+        let (w, h) = probe_geometry();
+        let control = alloc_ahb(w, h, CONTROL_USAGE);
+        let dual = alloc_ahb(w, h, CONTROL_USAGE | GPU_DATA_BUFFER);
+        println!("gralloc-test: geometry {w}x{h} R8G8B8A8");
+        println!(
+            "gralloc-test: control (CPU|FRAMEBUFFER|SAMPLED_IMAGE) -> {}",
+            if control.is_ok() { "OK" } else { "REJECTED" }
+        );
+        println!(
+            "gralloc-test: dual-purpose (+GPU_DATA_BUFFER)     -> {}",
+            if dual.is_ok() { "OK" } else { "REJECTED" }
+        );
+        match (&control, &dual) {
+            (Ok(_), Ok(_)) => println!(
+                "gralloc-test: (a) PASS — dual-purpose usage accepted; \
+                 the zero-copy pack path (GPU_DATA_BUFFER + displayable image) is viable"
+            ),
+            (Ok(_), Err(rc)) => println!(
+                "gralloc-test: (a) FAIL — gralloc rejected GPU_DATA_BUFFER on an RGBA \
+                 image (control OK, dual rc={rc}); hard wall: keep the CPU output window \
+                 or use a separate data-buffer AHB"
+            ),
+            (Err(rc), _) => println!(
+                "gralloc-test: (a) INCONCLUSIVE — control allocation rejected (rc={rc}); \
+                 gralloc is unavailable in this test context, so the dual-purpose question \
+                 needs the on-device probe (SOFTISP_AHB_OUTPUT_PROBE)"
+            ),
+        }
+    }
+}
