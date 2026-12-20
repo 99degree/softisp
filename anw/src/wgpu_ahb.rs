@@ -297,6 +297,13 @@ pub(crate) unsafe fn import_ahb_buffer(
 /// imported `VkDeviceMemory` when the returned texture is dropped, while the
 /// `AHardwareBuffer` itself stays owned by the caller's slot.
 ///
+/// `initial_state` is the state the memory is already in. A producer that
+/// wrote the AHB on its own GPU leaves a `VkImage` layout behind; telling
+/// wgpu (`initial_state`) and Vulkan (`initialLayout`) the same layout lets
+/// the first barrier transition it instead of discarding the pixels. Pass
+/// `wgpu::TextureUses::UNINITIALIZED` for CPU-written memory, whose contents
+/// do not depend on any previous layout.
+///
 /// Only the AHB Vulkan extension is wired up. A driver without it (Mesa
 /// Turnip has dma-buf, not AHB) gets an error and the caller retires the
 /// surface path to the CPU blit; an image import over a dma-buf fd is not
@@ -311,6 +318,7 @@ pub(crate) unsafe fn import_ahb_texture(
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
+    initial_state: wgpu::TextureUses,
 ) -> Result<wgpu::Texture, String> {
     use ash::vk;
 
@@ -359,9 +367,15 @@ pub(crate) unsafe fn import_ahb_texture(
         .map_err(|error| format!("vkGetAndroidHardwareBufferPropertiesANDROID: {error:?}"))?;
 
     // Sampled by the present shader, color-attachable for the proof-pattern
-    // verify path, transferable for the one-shot display dump. Initial layout
-    // UNDEFINED: the contents belong to the engine's CPU/GPU writes, not to
-    // this device; the first wgpu barrier establishes the sampling layout.
+    // verify path, transferable for the one-shot display dump. The initial
+    // layout mirrors `initial_state`: a tiler may discard the contents on a
+    // transition from UNDEFINED, so a GPU-written AHB must name the layout its
+    // producer left it in.
+    let initial_layout = if initial_state.contains(wgpu::TextureUses::COLOR_TARGET) {
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    } else {
+        vk::ImageLayout::UNDEFINED
+    };
     let mut external = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
     let create = vk::ImageCreateInfo::default()
@@ -382,7 +396,7 @@ pub(crate) unsafe fn import_ahb_texture(
                 | vk::ImageUsageFlags::TRANSFER_SRC,
         )
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .initial_layout(initial_layout)
         .push_next(&mut external);
     let raw_image = match raw_device.create_image(&create, None) {
         Ok(image) => image,
@@ -460,8 +474,9 @@ pub(crate) unsafe fn import_ahb_texture(
         None,
         hal::vulkan::TextureMemory::Dedicated(memory),
     );
-    // UNINITIALIZED: the image contents are the engine's writes, not this
-    // device's; the first use emits the UNDEFINED -> sampled barrier.
+    // `initial_state` is the layout the memory was left in by its producer;
+    // wgpu's first use emits the matching transition (never an UNDEFINED
+    // discard of a GPU-written image).
     let texture = device.create_texture_from_hal::<hal::api::Vulkan>(
         hal_texture,
         &wgpu::TextureDescriptor {
@@ -480,7 +495,7 @@ pub(crate) unsafe fn import_ahb_texture(
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         },
-        wgpu::TextureUses::UNINITIALIZED,
+        initial_state,
     );
     Ok(texture)
 }

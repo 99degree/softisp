@@ -1165,6 +1165,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let mut input_lock: Option<CameraAhbLock> = None;
         #[cfg(feature = "burn-wgpu")]
         let mut gpu_ahb_written = false;
+        // The Burn engine rendered the display frame straight into the output
+        // AHB image on its own GPU (no CPU window). The AHB holds native RGBA
+        // and was left in COLOR_ATTACHMENT_OPTIMAL.
+        #[cfg(feature = "burn-wgpu")]
+        let mut gpu_rgba_written = false;
         // The worker presented the frame through the window surface.
         #[cfg(feature = "burn-wgpu")]
         let mut surface_presented = false;
@@ -1404,6 +1409,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             let mut gpu_ahb_used = false;
             #[cfg(not(feature = "burn-wgpu"))]
             let gpu_ahb_used = false;
+            // The engine rendered this frame into the output AHB image itself
+            // (no CPU window, no output_buffer).
+            #[cfg(feature = "burn-wgpu")]
+            let mut gpu_image_used = false;
+            #[cfg(not(feature = "burn-wgpu"))]
+            let gpu_image_used = false;
             // The surface presenter is taking this frame: the AHB is filled
             // through its CPU window and imported by the presenter's own
             // device, never by the inference device. The surface shader reads
@@ -1446,28 +1457,42 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         // SAFETY: the handles point into the wgpu runtime the
                         // engine keeps alive for its lifetime.
                         let device = unsafe { &*(handles.device as *const wgpu::Device) };
-                        // The inference device must never import the staging
-                        // AHB for the surface path: wgpu lives in both
-                        // libsoftisp.so and libcam_burn.so and `as_hal` cannot
-                        // match across that boundary. The surface path uses the
-                        // AHB CPU window below instead, and the presenter's own
-                        // device imports it for the copy.
-                        if !state.gpu_ahb_disabled && !surface_frame {
-                            if slot.is_image() {
-                                // The display AHB is allocated as an R8G8B8A8
-                                // image: the presenter imports it as a texture on
-                                // its own device, and SurfaceFlinger needs a
-                                // displayable buffer. The storage-buffer pack
-                                // below needs a data-buffer/BLOB AHB with
-                                // GPU_DATA_BUFFER usage, which the display slot
-                                // no longer carries — gate it here (the log fires
-                                // once: this sets the disable flag) and keep the
-                                // CPU output window below.
-                                log::info!(
-                                    "worker {worker}: display AHB is an RGBA image; GPU storage-buffer pack unavailable, using the CPU output window"
-                                );
-                                state.gpu_ahb_disabled = true;
-                            } else {
+                        // Image slots are written by the engine itself (the
+                        // AHB is imported as a `VkImage` inside libcam_burn,
+                        // where wgpu is one crate instance). Data-buffer slots
+                        // keep the storage-buffer pack below.
+                        if slot.is_image() {
+                            // The display AHB is allocated as an R8G8B8A8
+                            // image: the engine renders the display tensor
+                            // into it as a VkImage on the inference device
+                            // (cam-burn's AHB image output). No CPU window and
+                            // no output_buffer: the engine owns the write and
+                            // reports it through the external buffer.
+                            if burn_active && !config.float_output() {
+                                match slot.begin_gpu_window() {
+                                    Ok(()) => {
+                                        let (binding, _) = slot.buffers();
+                                        params.output_ahb = Some(binding);
+                                        params.output_buffer = None;
+                                        gpu_image_used = true;
+                                        static LOGGED: std::sync::OnceLock<()> =
+                                            std::sync::OnceLock::new();
+                                        if LOGGED.set(()).is_ok() {
+                                            log::info!(
+                                                "worker {worker}: Burn output AHB image render on"
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::warn!(
+                                            "AHB output GPU window failed: {e}; using the CPU output window"
+                                        );
+                                        state.prepared = None;
+                                    }
+                                }
+                            }
+                        } else if !state.gpu_ahb_disabled && !surface_frame {
+                            {
                                 let (binding, _) = slot.buffers();
                                 let key = binding.ptr as usize;
                                 if state
@@ -1520,7 +1545,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         }
                     }
                 }
-                if !gpu_ahb_used && (mnn.is_some() || burn_active) {
+                if !gpu_ahb_used && !gpu_image_used && (mnn.is_some() || burn_active) {
                     match slot.begin_worker_window() {
                         Ok(()) => {
                             cpu_window.view = Some(slot.view());
@@ -1537,7 +1562,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             state.prepared = None;
                         }
                     }
-                } else if !gpu_ahb_used && !burn_active && mnn.is_none() {
+                } else if !gpu_ahb_used && !gpu_image_used && !burn_active && mnn.is_none() {
                     match slot.begin_gpu_window() {
                         Ok(()) => {
                             // Reuse the binding pre-prepared for this slot
@@ -1742,11 +1767,16 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         Ok(out) => {
                             #[cfg(feature = "burn-wgpu")]
                             if let Some(gpu) = burn_wgpu_engine {
-                                // The engine wrote this frame into the AHB CPU
-                                // window: the presenter can copy it from the
-                                // AHB on its own device, so keep the slot busy
-                                // until it does.
-                                let ahb_host_written = out.external_data.is_some();
+                                // The engine rendered the display frame into
+                                // the output AHB image on its own GPU (no CPU
+                                // window): the presenter must consume the AHB
+                                // handle and the slot stays leased until it
+                                // does.
+                                gpu_rgba_written = gpu.take_gpu_ahb_written();
+                                // The engine filled this frame's AHB (CPU window
+                                // or GPU image pass): keep the slot busy until
+                                // the presenter consumed it.
+                                let ahb_written = out.external_data.is_some();
                                 if gpu_ahb_used {
                                     if let Some(display) = gpu.take_gpu_display() {
                                         let handles = gpu
@@ -1789,18 +1819,14 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                     }
                                 }
                                 surface_handoff = ahb_bound
-                                    && cpu_window.is_open()
-                                    && ahb_host_written
+                                    && (gpu_rgba_written || (cpu_window.is_open() && ahb_written))
                                     && !config.float_output()
                                     && crate::wgpu_present::ready();
                                 // Only release here when the frame will
                                 // neither be packed on the GPU nor presented:
-                                // a host-written AHB still travels to the
-                                // preview in `Done.ahb` with this lease.
-                                if ahb_bound
-                                    && !gpu_ahb_written
-                                    && !surface_handoff
-                                    && !ahb_host_written
+                                // a written AHB still travels to the preview
+                                // in `Done.ahb` with this lease.
+                                if ahb_bound && !gpu_ahb_written && !surface_handoff && !ahb_written
                                 {
                                     release_lease(&mut ahb_lease);
                                 }
@@ -1830,6 +1856,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             #[cfg(feature = "burn-wgpu")]
                             if let Some(gpu) = burn_wgpu_engine {
                                 gpu.cancel_gpu_input();
+                                // A flag set by a decode that failed after
+                                // writing must not leak into the next frame.
+                                let _ = gpu.take_gpu_ahb_written();
                             }
                             (
                                 FrameBytes::default(),
@@ -1862,33 +1891,31 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // presents the AHB, so close the window now (a GPU-written AHB is
         // already unlocked and this is a no-op).
         if cpu_window.is_open() {
-            if let Some(slot) = state.ahb_slot.as_ref() {
-                match cpu_window.close() {
-                    Ok(()) => {
-                        // The packed frame is in the AHB and its CPU window is
-                        // closed: hand it to the surface presenter, whose own
-                        // device imports it and copies it into the swapchain
-                        // image. The engine's CPU decode already applied the
-                        // rotation, so the presenter gets the final geometry.
-                        #[cfg(feature = "burn-wgpu")]
-                        if surface_handoff {
-                            match ahb_lease.take() {
-                                Some(lease) => {
-                                    surface_presented = crate::wgpu_present::submit(
-                                        slot.view(),
-                                        lease,
-                                        width,
-                                        height,
-                                        0,
-                                    );
-                                }
-                                None => log::warn!(
-                                    "surface handoff without an output lease; dropping the frame"
-                                ),
-                            }
-                        }
-                    }
-                    Err(e) => log::warn!("AHB unlock before present failed: {e}"),
+            match cpu_window.close() {
+                Ok(()) => {}
+                Err(e) => log::warn!("AHB unlock before present failed: {e}"),
+            }
+        }
+        // The frame is in the AHB (CPU window or engine GPU render pass):
+        // hand it to the surface presenter, whose own device imports it and
+        // copies it into the swapchain image. The engine already applied the
+        // rotation, so the presenter gets the final geometry.
+        #[cfg(feature = "burn-wgpu")]
+        if surface_handoff {
+            match (state.ahb_slot.as_ref(), ahb_lease.take()) {
+                (Some(slot), Some(lease)) => {
+                    surface_presented = crate::wgpu_present::submit(
+                        slot.view(),
+                        lease,
+                        width,
+                        height,
+                        0,
+                        gpu_rgba_written,
+                    );
+                }
+                (_, lease) => {
+                    drop(lease);
+                    log::warn!("surface handoff without an output lease; dropping the frame");
                 }
             }
         }

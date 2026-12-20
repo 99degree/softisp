@@ -83,7 +83,9 @@ struct Dims {
     scale: f32,
     off_x: f32,
     off_y: f32,
-    _pad1: f32,
+    /// `1` swaps the sampled R/B back to the CPU pack's BGRA byte order;
+    /// `0` keeps native RGBA from the engine's image render pass.
+    swizzle: u32,
 }
 
 /// Place the (possibly rotated) display frame in the surface at 1:1.
@@ -105,7 +107,7 @@ fn layout(surface_w: f32, surface_h: f32, width: u32, height: u32, rotate: i32) 
         scale: 1.0,
         off_x: ((surface_w - placed_w as f32) * 0.5).floor(),
         off_y: ((surface_h - placed_h as f32) * 0.5).floor(),
-        _pad1: 0.0,
+        swizzle: 0,
     }
 }
 
@@ -117,7 +119,7 @@ struct Dims {
     scale: f32,
     off_x: f32,
     off_y: f32,
-    _pad1: f32,
+    swizzle: u32,
 };
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_samp: sampler;
@@ -195,13 +197,13 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let fy = clamp(f32(dy), 0.0, f32(dst_h) - 1.0);
     let uv = source_uv(fx, fy, w, h, dims.rotate);
     let c = textureSample(src_tex, src_samp, uv);
-    // TODO(ahb-image-followup): the display pack (OutputFormat::PackedRgb)
-    // stores little-endian BGRA words — bytes B,G,R,A — while the AHB image
-    // format is R8G8B8A8_UNORM — bytes R,G,B,A — so the sample arrives
-    // R/B-swapped. Swap here until the display pack emits RGBA natively
-    // (the AHB-present fallback cannot swap: SurfaceFlinger reads the AHB
-    // directly). See docs/isp/20261220-ahb-display-image.md.
-    let rgb = vec3<f32>(c.b, c.g, c.r);
+    // The CPU display pack (OutputFormat::PackedRgb) stores little-endian
+    // BGRA words - bytes B,G,R,A - while the AHB image format is
+    // R8G8B8A8_UNORM - bytes R,G,B,A - so those frames arrive R/B-swapped and
+    // are swapped back here. The engine's image render pass writes native
+    // RGBA, so it sets no swizzle (the AHB-present fallback cannot swap either
+    // way: SurfaceFlinger reads the AHB directly).
+    let rgb = select(vec3<f32>(c.r, c.g, c.b), vec3<f32>(c.b, c.g, c.r), dims.swizzle == 1u);
     return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "#;
@@ -242,6 +244,9 @@ struct AhbImport {
     allocation: Arc<AhbAllocation>,
     width: u32,
     height: u32,
+    /// Whether the producer wrote native RGBA through a GPU image pass (and
+    /// left the memory in `COLOR_ATTACHMENT_OPTIMAL`).
+    rgba: bool,
 }
 
 /// An acquired `ANativeWindow` reference held for a surface's lifetime.
@@ -473,6 +478,7 @@ impl SurfacePresenter {
         height: u32,
         rotate: i32,
         generation: u64,
+        rgba: bool,
     ) -> Result<bool, String> {
         let mut lease = PresentLease::new(lease);
         if width == 0 || height == 0 {
@@ -485,7 +491,7 @@ impl SurfacePresenter {
             return Ok(true);
         }
         let size = width as u64 * height as u64 * 4;
-        let src = self.import(view)?;
+        let src = self.import(view, rgba)?;
         // The imported image has the AHB's allocated extent; the frame must
         // fit inside it (the engine writes the final geometry there).
         let capacity = view.capacity() as u64;
@@ -503,6 +509,7 @@ impl SurfacePresenter {
             rotate,
         );
         dims.test = u32::from(test_requested());
+        dims.swizzle = u32::from(!rgba);
         trace(8, "write dims begin");
         self.queue.write_buffer(&self.dims, 0, as_bytes(&dims));
         trace(9, "write dims end");
@@ -670,6 +677,19 @@ impl SurfacePresenter {
                 },
             );
         }
+        // Hand the imported image back in the state the engine's next render
+        // pass assumes (COLOR_TARGET), so the two devices stay agreed on the
+        // layout of the shared memory instead of this one leaving it sampled.
+        if rgba {
+            encoder.transition_resources(
+                std::iter::empty(),
+                std::iter::once(wgpu::TextureTransition {
+                    texture: &src,
+                    selector: None,
+                    state: wgpu::TextureUses::COLOR_TARGET,
+                }),
+            );
+        }
         trace(15, "submit begin");
         self.queue.submit(Some(encoder.finish()));
         trace(16, "submit end");
@@ -719,12 +739,15 @@ impl SurfacePresenter {
     }
 
     /// Import the view's AHB as a texture on this device, cached per
-    /// allocation id and image extent.
+    /// allocation id, image extent and producer layout.
     ///
     /// The cache entry owns a reference to the allocation: the imported
     /// `VkDeviceMemory` is only valid while the `AHardwareBuffer` it came from
-    /// is alive, even if the worker's slot is dropped meanwhile.
-    fn import(&mut self, view: &AhbView) -> Result<wgpu::Texture, String> {
+    /// is alive, even if the worker's slot is dropped meanwhile. `rgba` is part
+    /// of the key because it decides the tracked initial layout: a texture
+    /// imported as `COLOR_TARGET` must not be reused for a CPU-written frame
+    /// (or the reverse).
+    fn import(&mut self, view: &AhbView, rgba: bool) -> Result<wgpu::Texture, String> {
         let allocation = view.allocation();
         let width = view.image_width();
         let height = view.image_height();
@@ -732,9 +755,18 @@ impl SurfacePresenter {
             entry.allocation.id() == allocation.id()
                 && entry.width == width
                 && entry.height == height
+                && entry.rgba == rgba
         }) {
             return Ok(entry.texture.clone());
         }
+        // A GPU-written AHB was left in COLOR_ATTACHMENT_OPTIMAL by the
+        // engine's render pass; a CPU-written one has no tracked layout, so
+        // the first use may discard it.
+        let initial_state = if rgba {
+            wgpu::TextureUses::COLOR_TARGET
+        } else {
+            wgpu::TextureUses::UNINITIALIZED
+        };
         // SAFETY: `allocation` is kept alive by this import entry (and by the
         // caller's view) for as long as the texture exists.
         trace(29, "AHB import begin");
@@ -745,6 +777,7 @@ impl SurfacePresenter {
                 width,
                 height,
                 wgpu::TextureFormat::Rgba8Unorm,
+                initial_state,
             )
         }?;
         trace(30, "AHB import end");
@@ -758,6 +791,7 @@ impl SurfacePresenter {
             allocation,
             width,
             height,
+            rgba,
         });
         Ok(texture)
     }
@@ -1025,6 +1059,9 @@ struct PresentJob {
     width: u32,
     height: u32,
     rotate: i32,
+    /// The engine wrote native RGBA through a GPU image pass (no R/B swap
+    /// and a `COLOR_TARGET` initial layout on the import).
+    rgba: bool,
 }
 
 /// Commands the presenter thread consumes.
@@ -1199,9 +1236,17 @@ pub(crate) fn on_window_terminated() {
 /// AHB slot and releases it once its copy into the swapchain image is done
 /// (or when it fails), so a wedged present cannot hold the worker's slot. On
 /// `false` the lease has already been released here. `width`/`height` are the
-/// final (already rotated) frame geometry and `rotate` is 0 unless the source
-/// is still unrotated.
-pub(crate) fn submit(view: AhbView, lease: AhbLease, width: u32, height: u32, rotate: i32) -> bool {
+/// final (already rotated) frame geometry, `rotate` is 0 unless the source
+/// is still unrotated, and `rgba` says the AHB holds native RGBA written by a
+/// GPU image pass.
+pub(crate) fn submit(
+    view: AhbView,
+    lease: AhbLease,
+    width: u32,
+    height: u32,
+    rotate: i32,
+    rgba: bool,
+) -> bool {
     if !ready() {
         lease.release();
         return false;
@@ -1227,6 +1272,7 @@ pub(crate) fn submit(view: AhbView, lease: AhbLease, width: u32, height: u32, ro
         width,
         height,
         rotate,
+        rgba,
     };
     if let Err(error) = tx.try_send(PresentCommand::Frame(job)) {
         // The channel is full (or dead): the job never reaches the presenter,
@@ -1348,6 +1394,7 @@ fn present_job(state: &mut PresentState, job: PresentJob) -> Result<bool, String
         width,
         height,
         rotate,
+        rgba,
         generation,
         id: _,
     } = job;
@@ -1411,7 +1458,7 @@ fn present_job(state: &mut PresentState, job: PresentJob) -> Result<bool, String
             );
         }
     }
-    presenter.present(&view, lease, width, height, rotate, generation)
+    presenter.present(&view, lease, width, height, rotate, generation, rgba)
 }
 
 /// Whether the coordinate proof pattern is requested.
