@@ -20,6 +20,7 @@ mod sensor;
 use sensor::*;
 mod frame;
 mod hal3a;
+mod hal_controller;
 mod metadata;
 pub(crate) use callbacks::latest_hal3a_ref;
 pub(crate) use callbacks::mark_frame_presented;
@@ -29,6 +30,7 @@ pub(crate) use frame::AhbRef;
 use frame::ImageGuard;
 pub use frame::RawFrame;
 pub(crate) use hal3a::{comparison_due, format_comparison, CtrlSnapshot};
+pub(crate) use hal_controller::hal_controller_input;
 use metadata::*;
 
 /// Longest capture edge accepted. Larger sensors are downscaled at capture
@@ -566,8 +568,15 @@ impl CameraSession {
         // (see `CameraSession::capture_callbacks`): the framework keeps the
         // pointer for the session's lifetime, and this struct is moved into
         // the pipeline runner after this point.
+        //
+        // Two consumers read the same latest-ref static: the comparison log
+        // (gated on `HAL_3A_REF` at its own log site) and the HAL fallback
+        // controller (gated on `HAL_CONTROLLER` in the worker). Either flag
+        // installs the callback; with both off there is no callback at all.
         let mut result_callbacks: *mut sys::ACameraCaptureSession_captureCallbacks = null_mut();
-        if crate::runtime_config::HAL_3A_REF.enabled() {
+        if crate::runtime_config::HAL_3A_REF.enabled()
+            || crate::runtime_config::HAL_CONTROLLER.enabled()
+        {
             self.capture_callbacks = Some(Box::new(hal3a_capture_callbacks()));
             if let Some(callbacks) = self.capture_callbacks.as_mut() {
                 result_callbacks = &mut **callbacks;

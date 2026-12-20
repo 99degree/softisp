@@ -96,6 +96,22 @@ pub(crate) const HAL_3A_REF: Flag = Flag::new(
     "debug.softisp.hal_3a_ref",
     Some("/sdcard/download/softisp-hal-3a-ref"),
 );
+/// Marker-gated HAL fallback controller. Default OFF: no behavior change.
+/// When enabled, the worker whose engine runs with its own stats path off
+/// (engine B of the ping-pong pair) feeds the shared 3A controller from the
+/// camera HAL's metadata — `cc_gains` → AWB gains and `cc_transform` → CCM,
+/// via `IspController::update_from_hardware` (the `StatsFeed` carries only
+/// pixel-measured signals, which the HAL reference does not publish) — so
+/// the tract engine can drop its stats blocks entirely and still run
+/// closed-loop 3A on the HAL's own decisions. Also installs the capture
+/// callback when `HAL_3A_REF` is off (the comparison log stays gated on its
+/// own flag). Flip it before launch: the capture side resolves the flag when
+/// the camera session starts.
+pub(crate) const HAL_CONTROLLER: Flag = Flag::new(
+    "SOFTISP_HAL_CONTROLLER",
+    "debug.softisp.hal_controller",
+    Some("/sdcard/download/softisp-hal-controller"),
+);
 
 /// Every named flag, for the startup dump.
 pub(crate) const ALL: &[(&str, &Flag)] = &[
@@ -113,6 +129,7 @@ pub(crate) const ALL: &[(&str, &Flag)] = &[
     ("burn_warm_up", &BURN_WARM_UP),
     ("engine", &ENGINE),
     ("hal_3a_ref", &HAL_3A_REF),
+    ("hal_controller", &HAL_CONTROLLER),
     ("verbose", &VERBOSE),
 ];
 

@@ -2,13 +2,23 @@
 //! `pipeline_runner.rs`.
 
 use super::*;
-use crate::camera::{comparison_due, format_comparison, latest_hal3a_ref, CtrlSnapshot};
+use crate::camera::{
+    comparison_due, format_comparison, hal_controller_input, latest_hal3a_ref, CtrlSnapshot,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Captured-frame cadence of the HAL 3A comparison line: the first frame,
 /// then every 100th — the same rhythm as the capture/handoff diagnostics, so
 /// the line cannot flood the rotating app log.
 const HAL3A_LOG_EVERY: u64 = 100;
+
+/// The worker whose engine runs with its own stats path off — engine B of
+/// the ping-pong pair: `app/preview.rs` builds engine A with stats on and
+/// engine B with stats off, and `PipelineRunner::new` gives worker `i`
+/// engine `i`. The HAL fallback controller feeds only this worker — both
+/// workers share one controller, and engine A's worker already feeds it
+/// from its own stats (feeding it from both would double-apply).
+const HAL_FALLBACK_WORKER: usize = 1;
 
 /// Loop-carried state of one pipeline worker.
 struct WorkerState<'a> {
@@ -540,6 +550,14 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
     // switches. The grab side gates on the same flag when the camera session
     // starts; a comparison line appears only when both are on.
     let hal3a_ref_log = crate::runtime_config::HAL_3A_REF.enabled();
+    // HAL fallback controller: when this worker's engine runs with its own
+    // stats path off (engine B of the ping-pong pair — see
+    // `HAL_FALLBACK_WORKER`), the shared controller is fed from the camera
+    // HAL's 3A metadata instead — see the feed site in the loop below.
+    // Latched once like the other runtime switches; the capture side
+    // installs the grab callback on this flag or the comparison flag when
+    // the camera session starts.
+    let hal_controller = crate::runtime_config::HAL_CONTROLLER.enabled();
     let sensor = if eis_enabled {
         SensorSource::open()
     } else {
@@ -554,6 +572,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         direct_active,
         mnn.is_some()
     );
+    if hal_controller && worker == HAL_FALLBACK_WORKER {
+        log::info!(
+            "worker {worker}: HAL fallback controller active (this engine's stats path \
+             is off; the shared controller is fed from the camera HAL's 3A metadata)"
+        );
+    }
     // Latched from the first camera frame: RAW16 camera AHBs cannot back the
     // packed-int32 MNN input, so the MNN worker must not offer one. Direct
     // Vulkan has its own RAW16 shader and keeps the AHB.
@@ -731,6 +755,31 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     "worker {worker}: {}",
                     format_comparison(&hal, &controller_snapshot(&*engine))
                 );
+            }
+        }
+        // HAL fallback controller (marker-gated): this worker's engine runs
+        // with its own stats path off (engine B of the ping-pong pair — see
+        // `HAL_FALLBACK_WORKER`), so the shared controller takes its 3A from
+        // the camera HAL's own decisions instead of engine stats. The HAL
+        // capture result lags the frame by 1-2 frames (noted in
+        // `camera/hal3a.rs`): the fallback is stale by design, acceptable for
+        // tracking the HAL's converged 3A. Malformed values (non-finite or
+        // non-positive) are sanitized into absence by `hal_controller_input`;
+        // an absent or fully-malformed reference feeds nothing.
+        if hal_controller && worker == HAL_FALLBACK_WORKER {
+            if let Some(hal) = latest_hal3a_ref() {
+                let input = hal_controller_input(&hal);
+                if !input.is_empty() {
+                    let mut controller = engine
+                        .controller()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    controller.update_from_hardware(
+                        input.awb_gains.as_ref(),
+                        input.ccm.as_ref(),
+                        None,
+                    );
+                }
             }
         }
         // Count this frame as in-flight only after a successful capture. The

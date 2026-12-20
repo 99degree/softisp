@@ -79,15 +79,16 @@ pub(super) static LAST_FRAME_MS: AtomicU64 = AtomicU64::new(0);
 pub(super) static FATAL_CAMERA_ERROR: AtomicBool = AtomicBool::new(false);
 
 // ── HAL 3A reference grab ────────────────────────────────────────────────
-// Marker-gated (see `crate::runtime_config::HAL_3A_REF`): the session installs
-// [`hal3a_capture_callbacks`] only when the flag is on, so the default path
-// registers no capture callback at all.
+// Marker-gated (see `crate::runtime_config::HAL_3A_REF` and
+// `crate::runtime_config::HAL_CONTROLLER`): the session installs
+// [`hal3a_capture_callbacks`] when either flag is on, so the default path
+// (both off) registers no capture callback at all.
 
 /// The latest HAL/vendor 3A reference seen in a capture result, for the
-/// worker's comparison log. Written by the framework's capture callback and
-/// read (never consumed) by the workers, so both keep seeing the newest
-/// value. Plain data only: the callback runs on a binder thread and must not
-/// touch session state.
+/// worker's comparison log and the HAL fallback controller. Written by the
+/// framework's capture callback and read (never consumed) by the workers, so
+/// both keep seeing the newest value. Plain data only: the callback runs on
+/// a binder thread and must not touch session state.
 pub(super) static HAL_3A_LATEST: std::sync::Mutex<Option<super::hal3a::Hal3aRef>> =
     std::sync::Mutex::new(None);
 
