@@ -253,6 +253,34 @@ phase). Verified per engine feature combo at landing (`cargo check --all-targets
 and the feature matrix per AGENTS.md §1.10 — run by the main agent, not this
 worktree).
 
+> **BREAKING-CHANGE NOTE (verified, this branch):** `ProcessParams`
+> (cam-isp/src/engine.rs:169) is constructed via **exhaustive struct literals at
+> 61 sites** and **zero sites use functional-update syntax** (`..Default::default()`
+> / `..ProcessParams::new()`). Breakdown:
+> - cam-rust/cam-isp/src/manager.rs: 1 (lib)
+> - cam-rust/cam-burn/src/engine.rs: 1 (lib)
+> - cam-rust/cam-isp/tests/: 59 sites across 49 test files
+>   (incl. 10 in test_mnn_engine.rs, 2 in probe_4k_perf.rs)
+> - anw/: 0 literal sites (uses the `ProcessParams::new` builder — safe)
+>
+> Therefore adding `input_io`/`output_io` to `ProcessParams` is a **breaking
+> change**, not a trivial additive step. Phase 1 requires EITHER:
+>   (a) a coordinated update of all 61 sites in one change (lib + tests +
+>       cam-burn, all touching `ProcessParams { … }`), or
+>   (b) a non-breaking approach: keep `ProcessParams` untouched and pass the
+>       zero-copy handle alongside it (a separate `Option<IspIoBuffer>` parameter
+>       or a builder/wrapper), or `#[non_exhaustive]` + `Default` on
+>       `ProcessParams` so existing literals keep compiling.
+>
+> Recommendation: **(b) non-breaking** for Phase 1. Rationale: (a) is a
+> multi-crate, 61-site coordinated change that touches 49 test files and two
+> engine crates — high blast radius for a "no engine consumption" phase, and
+> any missed site is a silent compile failure. (b) keeps `ProcessParams`
+> byte-identical, truly additive, and lets engines opt in incrementally without
+> touching every caller. The cam-types `IspIoBuffer` foundation (this branch,
+> Part B) is the safe first step regardless of which path is chosen; it compiles
+> standalone and is consumed by nothing yet.
+
 **Phase 2 — tract input (B2b, ROADMAP: PAUSED by the user, gate = device
 validation):** `frame_tensor` arm for `Device`-backed io → `wrap_external_tensor`
 verbatim INT32 `[1,1,H,W/2]` through the exotic-storage passthrough (feasibility
