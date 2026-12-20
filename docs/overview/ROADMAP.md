@@ -2,6 +2,28 @@
 
 > Last updated: 2026-12-20. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-20) — fd-only `IspIoBuffer` simplification landed
+
+- Landed `ec5d7a9c refactor(isp)!: simplify IspIoBuffer to a flat fd-only handle`
+  (rebased off the `agent-zero-copy-api-simplify` worktree; worktree + branch removed).
+- `IspIoBuffer` is now a flat fd-only handle (`fd`/`len`/`layout`/`backing` +
+  acquire/release): the `IoMem` enum (`Ptr`/`Fd`) and `offset` are removed; an
+  external mmap/Ptr buffer is memfd-ified at the boundary
+  (`IspIoBuffer::memfd`) so the engine only ever sees an fd — the copy is
+  acceptable but must be logged, per the user's fd-universal policy.
+- Host-fallback fd reads use `libc::pread` directly, NOT procfs
+  `/proc/self/fd/<n>` reopen — procfs reopen is Permission-denied (os error 13,
+  SELinux) on Android/Termux, device-confirmed; `File::from_raw_fd` is still
+  avoided (it would close the caller's fd).
+- Collision merged: another session's `f8112afe` (AHB row stride) landed in the
+  same files (`cam-types/isp_io.rs`, `cam-burn/engine.rs` `io_mapped_params`);
+  the rebase kept both sides — the mmap host path AND
+  `.with_row_stride(buffer.layout.stride)` on the Device `AhbBinding`s.
+- Verified post-rebase: cam-types 60/0, cam-tract 32/0 (golden
+  `0x29d5e7f9d85ff925` held through the io seam), cam-burn 71/0/1, cam-isp
+  983/0/6, cam-burn `--all-targets`, clippy `-D warnings` ×4, fmt.
+- Unblocks the held zero-copy API/client work (the `bdc3a145` hold condition).
+
 ## Status (2026-12-20) — AHB output row stride honored
 
 - Landed `f8112afe fix(anw,cam-types,cam-burn): write AHB output rows at the real row stride`.
@@ -2939,13 +2961,12 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
 
 ## PENDING (actionable — tracked so it is not forgotten; status not maintained until work starts) — zero-copy I/O, 2026-12-20
 
-> **ON HOLD (user directive 2026-12-20):** the zero-copy API and its client are
-> paused until the pending simplification outside this chain lands; rework them
-> afterwards. Do not start new zero-copy-API/consumer work in the meantime.
-> Unlanded state to rework from: branch `agent-iomem-dual` @ `058d0150`
-> (`feat(cam-types,cam-burn): dual-address io handles and layout extent
-> consumption`) — `IspIoBuffer.mapping`, Burn layout extent/format precedence,
-> cam-tract test literals; cargo-fmt clean, NOT compiled or verified.
+> **HOLD condition satisfied (2026-12-20):** the pending simplification landed
+> as `ec5d7a9c` (fd-only `IspIoBuffer`). The unlanded `agent-iomem-dual` @
+> `058d0150` draft is OBSOLETE — its premise (`IoMem` enum with `Ptr`/`Fd`
+> variants + an `IspIoBuffer.mapping` field) was removed by the fd-only
+> refactor; do not rebase or rework it. Rework of the zero-copy API/client on
+> the new fd-only base is the user's call; B2b stays PAUSED.
 
 - **PENDING — tract zero-copy + unified zero-copy API** (user directive 2026-12-20: "should add todo tract engine zero copy input output" + "a common unification code for zero copy input output ... make the zero copy api not ahb based but support ahb the best so non android path can have a same api ... as follow up todo").
   - **Dependencies (prereq order — AGENTS.md §11 "Tasks carry their
@@ -2955,7 +2976,11 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
     default `IspEngine::process_with_io` (the 61-site exhaustive-literal blast
     radius forbids editing `ProcessParams` fields directly) — LANDED
     (`3e5b7771`, verified: clippy 0, cam-types 57/0, cam-isp 983/0, cam-burn
-    69/0, fmt ok). (3) **zerocopy consumer wired up** (one engine consuming
+    69/0, fmt ok). (2b) **fd-only simplification** — LANDED (`ec5d7a9c`):
+    `IspIoBuffer` collapsed to a flat fd-only handle (`IoMem`/`Ptr` removed);
+    external mmap/Ptr buffers are memfd-ified at the boundary; host fd reads
+    use `libc::pread` (procfs reopen is EPERM on Android/Termux). (3)
+    **zerocopy consumer wired up** (one engine consuming
     `IspIoBuffer` end-to-end) — PARTIAL: `BurnEngine::process_with_io` consumes
     `IspIo` at the boundary (`3e5b7771`); true device-backed consumption is
     blocked by the `IoMem` dual-address gap (PENDING entry below). Prereq for
@@ -2984,21 +3009,23 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
 - **PENDING (partial device validation) — AE oscillation fix landed.** `8b7e931e fix(isp): decay the histogram-constrained gain and slew-limit exposure`: the neutral branch now decays `hist_constrained_gain` toward 1.0 (`HIST_GAIN_DECAY = 0.05`/frame, ~0.7 s time constant) and `exposure_gain` is slew-limited (`EXPOSURE_SLEW_RATIO = 1.25`, ≤ +25 %/−20 % per frame) after `sanitize_tone`, so a scene cut still converges in ~13 frames but cannot snap in one. Verified: clippy `-D warnings` (cam-isp, rectifier) and 981 passed / 0 failed / 6 ignored. Device log: gain and exposure hold constant for 75+ s (no more 0.5x↔8x swing). Remaining: the neutral-branch decay was not exercised on device (the test scene stayed dark, shadow branch active) — needs a bright-scene check (`docs/isp/20261220-black-output-trap.md`).
   - **Dependencies:** none code-side; closure needs a bright-scene device run (device-validation gate).
 
-- **PENDING (ON HOLD) — `IoMem` cannot carry both the AHB handle and the mmap address (zero-copy consumer blocker).** Burn's `exec.rs:192-203` requires `input_ahb`+`input_buffer` (and `output_ahb`+`output_buffer` unless wgpu), but `IoMem::Ptr` holds one address: `Device`-backed io maps only to `*_ahb` and then hits the pairing check. Fix: extend `IoMem` (e.g. an `Ahb { handle, addr, len }` variant or a `mapping` field beside the device handle) and consume `io.layout` as the extent contract (`width`/`height`/`stride`/`format`; audit step 1, `docs/isp/20261220-burn-zero-copy-output-audit.md`).
-  - **Dependencies:** builds on the landed `IspIo` wrapper (`3e5b7771`); unblocks true device-backed consumption and B2b. The GPU import itself still needs the Adreno device test. **ON HOLD** per the user directive above; draft implementation exists on `agent-iomem-dual` @ `058d0150` (unverified).
+- **SUPERSEDED (2026-12-20) — the `IoMem` dual-address gap.** The fd-only simplification (`ec5d7a9c`) removed the `IoMem` enum entirely: `IspIoBuffer` is a flat fd-only handle, and Burn maps each fd for the frame (`IoFdMappings`, munmap on drop) and folds the mapping pointer into the legacy `*_buffer`/`*_ahb` fields. The `agent-iomem-dual` @ `058d0150` draft is obsolete — do not rebase it. The underlying `exec.rs` input_buffer/ahb pairing remains a DOCUMENTED limit in cam-burn (see the `io_mapped_params` TODO + `docs/isp/20261220-burn-zero-copy-output-audit.md` step 1), not an `IoMem` gap; the GPU import still needs the Adreno device test.
+  - **Dependencies:** superseded by `ec5d7a9c`; the extent-contract consumption (`io.layout` width/height/format) stays open under that audit doc.
 - **PENDING (partial) — AHB row stride.** `f8112afe fix(anw,cam-types,cam-burn): write AHB output rows at the real row stride`: the slot reads `AHardwareBuffer_describe`'s stride, `AhbBinding::row_stride` carries it (bytes, additive builder), the CPU window length is the strided span, and the Burn display decode writes row-by-row (`decode_rgb` gained the stride; `io.layout.stride` feeds it via `process_with_io`). Verified: clippy 0 (cam-types, cam-burn), cam-types 58/0, cam-burn 70/0 + 1 ignored, anw checks with `--no-default-features` (pre-existing dead-code warnings only). Remaining: device confirmation that the stride is padded and the output is unsheared; the stats readback (`AhbView::bytes()`) is still tight-packed, so its black-frame diagnostic is skewed on a padded mapping (diagnostic only, not the display).
   - **Dependencies:** none code-side; device validation needs the app relaunch on the rebuilt core.
 - **PENDING — cam-isp examples need MNN under `--all-targets`.** `examples/bench_opt.rs` and `examples/final_bench.rs` fail to compile without `--features mnn` (pre-existing feature gating, not a regression from `3e5b7771`); verify them in the with-MNN CI job or gate them with `required-features`. (Same class: `examples/test_isp_unified_4k_fhd.rs` + `examples/test_opt0.rs` call `register_mnn_engine!` ungated — found during the tract-consumer verification 2026-12-20.)
-  - **Dependencies:** none known yet.
+  - **In progress (2026-12-20):** branch `agent-examples-mnn-gate` @ `61bc8207` gates 36 MNN-bound examples with `required-features = ["mnn"]`; landing is blocked on gating the ~70 MNN-bound TESTS (same class — e.g. `test_mnn_engine` imports the mnn-gated `mnn_converter`), which `cargo check -p cam-isp --all-targets --features rectifier` currently fails on.
+  - **Dependencies:** none known yet; the strategic engine-agnostic follow-up is the entry below.
 - **PENDING — make the MNN-centric cam-isp tests engine-agnostic for multi-engine regression coverage (user observation 2026-12-20).** The cam-isp test suite is MNN-centric: the probe/e2e tests (`probe_4k_perf`, `probe_stats_reduce`, `test_e2e_isp_pipeline`, `test_warp_vulkan`, ~70 test files) hardcode `MnnEngine`/MNN FFI, but they exercise ENGINE-AGNOSTIC pipeline features (4K perf, stats reduce/cascade, warp, e2e ISP). Gating them behind `--features mnn` (the examples-gate interim fix) makes them MNN-only — missing engine-feature regression coverage for tract/burn/cpu/direct_vulkan. Opportunity: parameterize the engine-agnostic-features tests over the engine (drive the pipeline through the engine-agnostic `IspEngine` API / `select_engine`) so they regression-test ALL engines; keep the genuinely-MNN-specific ones (`test_mnn_engine`, `test_mnn_per_block_profiling`, `mnn/*`) MNN-gated. Distinguish: truly-MNN (tests MNN itself) vs engine-agnostic-features-hardcoded-to-MNN (tests pipeline features via MNN).
   - **Dependencies:** the examples-gate gating is the interim `--all-targets` unblock; this is the strategic improvement. Suggest a pilot (refactor a representative few as templates) before a bulk effort.
 - **PENDING — fd-universal backend selection policy for zero-copy I/O; memfd preferred over raw mmap (user design direction 2026-12-20).** Keep the zero-copy API uniformly **fd-based** ("universal fd api"). Ladder: (1) **dma-buf fd + `IoBacking::Device`** → GPU zero-copy — the TOP preference and the universal interchange format (camera dma/AHB, gpu dma, display dmabuf, stagefright/MediaCodec all share buffers as dma-buf, so end-to-end zero-copy is dma-buf); AHB `AHardwareBuffer_getNativeHandle` / Linux dma-heap / V4L2 `VIDIOC_EXPBUF`; Vulkan external-memory import; gated on the Adreno validation = B2b. (2) **memfd fd + `IoBacking::Host`** → the PREFERRED host fallback: a memfd is mmap-able for CPU *and* carries an fd, so the API stays fd-based; `memfd_create` is a bare syscall (always available, unlike dma-buf which needs dma-heap/ION + a driver that imports it). (3) **raw mmap + `IoMem::Ptr` + `IoBacking::Host`** → last resort, still supported but "too low level" (pointer-based, no fd). User: "if down to that [host path], memfd this mmap and use universal fd api" — prefer memfd-backing over a bare anon mmap. Honesty: only rung (1) is zero-copy; (2)/(3) are copy-backed host fallbacks (memfd is NOT GPU-importable). Maps onto `IoMem`/`IoBacking` (no API change); interacts with the `IoMem` dual-address gap (an Fd may need to carry the mmap addr too). **Unification (user 2026-12-20):** memfd is the same fd-based handle family as dma-buf *minus its ioctls*, so memfd is chosen over a bare anon mmap for the host path → ONE fd-based API (mmap = internal CPU step on the fd, not a variant; bare `Ptr` = low-level last resort). **Caveat:** never apply dma-buf ioctls (import/export/sync, `VK_EXT_external_memory_dma_buf`) to a memfd — distinguish via `IoBacking` (Device = dma-buf → GPU import; Host = memfd → mmap/CPU); memfd is CPU/mmap-only, which is fine by design.
+  - **Implemented (2026-12-20):** `ec5d7a9c` collapsed `IspIoBuffer` to the flat fd-only handle (`IoMem`/`Ptr` removed) — the API is now ONE fd-based family exactly as this policy prescribes, with `IoBacking` carrying the Device/Host distinction; host fd reads use `libc::pread` (procfs reopen is EPERM on Android/Termux).
   - **Dependencies:** builds on the landed `IspIo`/`process_with_io` wrapper (`3e5b7771`) + the tract consumer (`e6ecc7c6`); informs B2b (the dma-buf rung) + the host-fallback policy. memfd preference = user direction (2026-12-20).
 - **PENDING — study: why memfd-ifying an mmap requires a copy + whether/when it is avoidable (zero-copy boundary normalization).** The fd-unification policy normalizes a caller-supplied raw mmap/pointer buffer to memfd (fd) at the boundary; for an ANONYMOUS mmap (MAP_ANONYMOUS — e.g. `MmapVec`'s `MmapMut::map_anon`, cam-types/mmap_buffer.rs:28) this needs a COPY: anon pages have no file/inode/page-cache/fd backing and a memfd is a shmem inode, so there is no kernel mechanism to retro-attach an fd to an existing anon VMA (`remap_file_pages` removed; `mremap` cannot change anon→file backing). Study points: (a) confirm the kernel-level reason (anon VMA vs shmem inode); (b) when it is AVOIDABLE — buffer allocated memfd/dma-buf/file-backed from the start (camera AHB = dma-buf fd: no copy; a host buffer allocated as memfd: no copy); (c) the copy cost for large frames (~10 MB memcpy) and whether it is an EXTRA copy (anon→memfd→engine tensor) or REPLACES the existing host-path copy into the tensor (engine reads the memfd directly); (d) exotic avoiders (userfaultfd, MAP_SHARED memfd from allocation) and whether they are worth it. cam-ipa already has a memfd test path (`create_memfd_dmabuf`, buffer.rs:222).
   - **Dependencies:** the fd-universal backend policy (above); governs the cost of the boundary-normalization step in the `IoMem` simplification (Ptr→memfd).
   - **Update (2026-12-20):** user confirmed the copy is acceptable + wants it logged at the boundary (design doc §3, external-mmap normalization). The GPU/mmap arrangement (design doc §3, "Can the GPU work with mmap?") confirms the GPU cannot use mmap/memfd directly — dma-buf fd is the zero-copy path (wgpu_ahb.rs; host-memory import `VK_EXT_external_memory_host` is niche + unused), reinforcing the ladder. The study (avoidability/performance) stays open.
-- **PENDING — tract `IoMem::Fd` host path: gralloc/AHB fds may not survive `/proc/self/fd` reopen (discovered 2026-12-20, tract consumer `e6ecc7c6`).** The tract `io_fd_frame_bytes` host fallback reopens the fd via `/proc/self/fd/<n>` + `read_at` (linux-gated; never `File::from_raw_fd`, which would close the caller's fd). Unit tests cover `Ptr` only (no fd fixture). dma-heap/memfd/ION fds reopen fine; a vendor gralloc/AHB fd may reject the procfs reopen — needs a device check if an Android caller passes an Fd-backed handle on the Host path.
-  - **Dependencies:** the tract consumer (`e6ecc7c6`); interacts with the fd-universal backend policy (memfd fds reopen fine; vendor-gralloc dma-buf fds may not).
+- **RESOLVED (2026-12-20) — tract host-path fd reads: procfs reopen is dead on Android; use `libc::pread`.** The concern ("gralloc/AHB fds may not survive `/proc/self/fd` reopen", discovered during the tract consumer `e6ecc7c6`) got a definitive answer during the fd-only refactor verification: procfs reopen of fds is Permission-denied (os error 13, SELinux) on Android/Termux — device-confirmed, for ANY fd, not just vendor gralloc. The host fallback (`io_fd_frame_bytes`, cam-tract) now reads the fd directly with `libc::pread(fd, buf, len, 0)` (landed `ec5d7a9c`; `libc` added to cam-tract); `File::from_raw_fd` is still never used (it would close the caller's fd). No reopen path remains to device-check: the Host path is memfd (pread-verified), and Device-path dma-buf fds are GPU-imported, never read host-side.
+  - **Dependencies:** closed by `ec5d7a9c`; the fd-universal backend policy above is its design basis.
 - **PENDING — cam-tract unit tests are not in the CI per-crate loop (discovered 2026-12-20).** `.github/workflows/ci.yml`'s per-crate clippy/test loops omit cam-tract, so the golden checksum canary (`0x29d5e7f9d85ff925`) + the LSC-binding tests are not run by CI; central verification must run `cargo test -p cam-tract --lib` explicitly. Closing this is a deliberate `ci:` change (per AGENTS.md §3 coverage caveat), never a side effect of a feature branch.
   - **Dependencies:** none known yet.
 
