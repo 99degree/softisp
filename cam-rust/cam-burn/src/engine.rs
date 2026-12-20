@@ -67,8 +67,9 @@ impl BlackOutput {
 
 /// What the black-output trap should report, if anything.
 ///
-/// `input` is the normalized raw signal, `means` the last output channel
-/// means, `gain` the effective exposure gain and `hl` the AE highlight ratio.
+/// `input` is the normalized raw signal of the same frame that produced
+/// `means`, `means` the stats-tap channel means (pre-gain, at `aux_hook_src`),
+/// `gain` the effective exposure gain and `hl` the AE highlight ratio.
 /// Returns `None` when the frame is not black or the state explains it (a
 /// genuinely dark scene).
 fn black_output_report(input: f32, means: [f32; 3], gain: f32, hl: f32) -> Option<BlackOutput> {
@@ -83,6 +84,17 @@ fn black_output_report(input: f32, means: [f32; 3], gain: f32, hl: f32) -> Optio
     } else {
         None
     }
+}
+
+/// The trap's decision for one frame's paired statistics.
+///
+/// Both the input estimate and the channel means come from `stats`, i.e. from
+/// the same run, so a bright frame can never be compared against a previous
+/// frame's dark means. A missing input estimate reads as no signal, leaving
+/// only the AE-floor branch.
+fn black_output_from_stats(stats: &PipelineStats, gain: f32, hl: f32) -> Option<BlackOutput> {
+    let means = stats.channel_means?;
+    black_output_report(stats.input.unwrap_or(0.0), means, gain, hl)
 }
 
 /// `SOFTISP_BURN_RECTIFIER_STRIDE` — frame cadence for the neural rectifier
@@ -733,6 +745,12 @@ impl BurnEngine {
     /// latched and the preview fades out. Logging the whole state once per
     /// second is what makes that visible after the fact.
     ///
+    /// The channel, tone and histogram statistics are read at `aux_hook_src`
+    /// (the head of the chain, right after BLC, pre-gain) - not from the
+    /// display output - and the input estimate travels in the same
+    /// [`PipelineStats`], so the trap only ever compares one frame with
+    /// itself.
+    ///
     /// The input estimate is best-effort: an AHB frame exposes only a
     /// zero-filled host placeholder, so the raw check simply finds no signal
     /// and only the AE-floor branch can fire.
@@ -751,20 +769,6 @@ impl BurnEngine {
             return;
         }
         LAST.store(now, Ordering::Relaxed);
-
-        let black = params.blc_values.map(|b| b[0]).unwrap_or(0.0);
-        let span = (params.sensor_max - black).max(1.0);
-        let mut sum = 0u64;
-        let mut n = 0u64;
-        for pair in params.buf.as_chunks::<2>().0.iter().step_by(64) {
-            sum += u16::from_le_bytes(*pair) as u64;
-            n += 1;
-        }
-        let input = if n == 0 {
-            0.0
-        } else {
-            ((sum as f32 / n as f32) - black) / span
-        };
 
         let (gain, exposure, hl, lum, bayer, ccm, tone) = match self.controller.lock() {
             Ok(controller) => (
@@ -785,9 +789,10 @@ impl BurnEngine {
              hist={hist:?} sensor_max={:.0}",
             tone.contrast, tone.brightness, tone.gamma, params.sensor_max
         );
-        if let Some(report) = black_output_report(input, means, gain, hl) {
+        if let Some(report) = black_output_from_stats(stats, gain, hl) {
+            let input = stats.input.unwrap_or(0.0);
             log::error!(
-                "{}: input {input:.3} output means {means:?} {context}",
+                "{}: input {input:.3} stats-tap means {means:?} {context}",
                 report.headline()
             );
         }
@@ -1519,6 +1524,51 @@ mod tests {
             None,
             "a visible frame is never a trap"
         );
+    }
+
+    #[test]
+    fn black_output_trap_pairs_the_input_with_its_own_frame_stats() {
+        let dark = [0.001, 0.001, 0.001];
+        let bright_frame_input = 0.2;
+
+        // Stats drained from a dark frame carry that frame's input estimate,
+        // so the next (bright) frame cannot turn them into a contradiction.
+        let dark_stats = PipelineStats {
+            channel_means: Some(dark),
+            input: Some(0.002),
+            ..Default::default()
+        };
+        assert_eq!(
+            black_output_from_stats(&dark_stats, 1.0, 0.1),
+            None,
+            "a genuinely dark frame with dark input stays silent"
+        );
+
+        // The old cross-frame comparison - the bright current frame's raw
+        // buffer against these dark means - is exactly what reported the
+        // false contradiction.
+        assert_eq!(
+            black_output_report(bright_frame_input, dark, 1.0, 0.1),
+            Some(BlackOutput::Contradiction)
+        );
+
+        // When one frame really is bright-input/black-output, it still reports.
+        let bright_stats = PipelineStats {
+            channel_means: Some(dark),
+            input: Some(bright_frame_input),
+            ..Default::default()
+        };
+        assert_eq!(
+            black_output_from_stats(&bright_stats, 1.0, 0.1),
+            Some(BlackOutput::Contradiction)
+        );
+
+        // No carried estimate reads as no signal: only the AE-floor branch.
+        let unmeasured = PipelineStats {
+            channel_means: Some(dark),
+            ..Default::default()
+        };
+        assert_eq!(black_output_from_stats(&unmeasured, 1.0, 0.1), None);
     }
 
     /// Controller state for the `tuned_params` tests: a parametric tone and

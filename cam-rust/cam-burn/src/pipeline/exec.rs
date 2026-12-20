@@ -924,6 +924,7 @@ impl BurnPipeline {
                 let pending = PendingStats {
                     tensor: batched,
                     layout,
+                    input: input_estimate(params),
                 };
                 std::thread::spawn(move || {
                     match parse_stats(pending) {

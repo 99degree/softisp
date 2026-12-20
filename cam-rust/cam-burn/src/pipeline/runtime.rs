@@ -84,6 +84,10 @@ pub(crate) struct PipelineStats {
     pub histogram: Option<[f32; 16]>,
     pub zone_stats: Option<Vec<f32>>,
     pub zone_dims: Option<(usize, usize)>,
+    /// Normalized raw input estimate of the frame that produced these stats:
+    /// `(raw mean - black) / sensor_max`, captured alongside the stats so a
+    /// consumer never pairs one frame's input with another frame's means.
+    pub input: Option<f32>,
 }
 pub(super) struct OutputTensors {
     pub(super) calibration: Tensor<2>,

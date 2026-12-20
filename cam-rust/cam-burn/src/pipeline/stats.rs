@@ -66,14 +66,49 @@ impl StatsLayout {
 }
 
 /// One frame's concatenated statistics tensor waiting for its readback.
+///
+/// `input` is the raw input estimate of the same frame that produced
+/// `tensor`, captured when the frame ran, so the two always travel together.
 pub(super) struct PendingStats {
     pub(super) tensor: Tensor<2>,
     pub(super) layout: StatsLayout,
+    pub(super) input: f32,
+}
+
+/// Normalized raw input estimate of the frame about to run.
+///
+/// The mean of a strided u16 sample, BLC-subtracted and divided by
+/// `sensor_max` exactly like the graph (`folding::blc_normalized`: the frame is
+/// scaled by the white level before the black offset is subtracted), never by
+/// `sensor_max - black`. A non-positive `sensor_max` yields 0.0 instead of a
+/// division. Best-effort: an AHB frame exposes only a zero-filled host
+/// placeholder, so its estimate is near zero and only the AE-floor trap
+/// branch can fire.
+pub(super) fn input_estimate(params: &ProcessParams<'_>) -> f32 {
+    if params.sensor_max <= 0.0 {
+        return 0.0;
+    }
+    let black = params.blc_values.map(|b| b[0]).unwrap_or(0.0);
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    for pair in params.buf.as_chunks::<2>().0.iter().step_by(64) {
+        sum += u16::from_le_bytes(*pair) as u64;
+        n += 1;
+    }
+    if n == 0 {
+        0.0
+    } else {
+        ((sum as f32 / n as f32) - black) / params.sensor_max
+    }
 }
 
 /// Read back one pending stats tensor and decode its concatenated sections.
 pub(super) fn parse_stats(pending: PendingStats) -> IspResult<PipelineStats> {
-    let PendingStats { tensor, layout } = pending;
+    let PendingStats {
+        tensor,
+        layout,
+        input,
+    } = pending;
     let data = tensor.into_data();
     let values = data
         .as_slice::<f32>()
@@ -129,6 +164,7 @@ pub(super) fn parse_stats(pending: PendingStats) -> IspResult<PipelineStats> {
         histogram,
         zone_stats: Some(zone_stats),
         zone_dims: Some((rows, cols)),
+        input: Some(input),
     })
 }
 
@@ -245,6 +281,37 @@ mod tests {
     fn parse_histogram_is_none_without_a_histogram_output() {
         let layout = layout_with_histogram(None, 0);
         assert!(parse_histogram(&[], &layout).is_none());
+    }
+
+    #[test]
+    fn input_estimate_normalizes_by_the_white_level_like_the_graph() {
+        // Uniform RAW16 at 234 counts, black 64, white 1023: the graph scales
+        // by the white level before subtracting BLC, so the estimate is
+        // (234 - 64) / 1023, not (234 - 64) / (1023 - 64).
+        let raw = 234u16.to_le_bytes().repeat(256);
+        let mut params = ProcessParams::new(16, 16, &raw);
+        params.blc_values = Some([64.0; 4]);
+        let estimate = input_estimate(&params);
+        let want = (234.0 - 64.0) / 1023.0;
+        assert!(
+            (estimate - want).abs() < 1e-6,
+            "estimate {estimate} != {want}"
+        );
+        assert!(
+            (estimate - (234.0 - 64.0) / (1023.0 - 64.0)).abs() > 1e-3,
+            "must not normalize by sensor_max - black"
+        );
+
+        // A frame at the black level carries no signal.
+        let dark = 64u16.to_le_bytes().repeat(256);
+        let mut dark_params = ProcessParams::new(16, 16, &dark);
+        dark_params.blc_values = Some([64.0; 4]);
+        assert_eq!(input_estimate(&dark_params), 0.0);
+
+        // A non-positive white level zeroes the estimate instead of dividing.
+        let mut bad_max = ProcessParams::new(16, 16, &raw);
+        bad_max.sensor_max = 0.0;
+        assert_eq!(input_estimate(&bad_max), 0.0);
     }
 
     #[test]
