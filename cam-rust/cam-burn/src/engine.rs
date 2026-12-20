@@ -1138,8 +1138,47 @@ impl IspEngine for BurnEngine {
 /// - **Format:** on the output side `layout.format` fills `output_format` only
 ///   when the caller left the default (`Bgra`) and the format has an exact
 ///   `OutputFormat` counterpart (see [`output_format_of`]).
-/// - `layout.stride` (bytes per row) rides on the AHB bindings as
-///   [`AhbBinding::row_stride`], the extent the CPU-window decode honors.
+/// - **Input stride:** `layout.stride` fills `input_row_stride` when the
+///   caller left it `0` (the mapping's real row pitch); an explicit value
+///   always wins. `ProcessParams::new` defaults it to `width * 2`, so a
+///   padded host caller must pass `0` (or the stride itself) for the layout
+///   to apply.
+/// - **Output stride:** there is no `output_row_stride` field in
+///   `ProcessParams`. Only a `Device` output carries `layout.stride`, via
+///   [`AhbBinding::row_stride`] on `output_ahb` (the display decode's stride
+///   source). A `Host` output is written tightly packed; a non-zero layout
+///   stride there is dropped with a one-shot warning rather than mislabeled
+///   onto `output_ahb` (which means AHB memory).
+///
+/// # Fences (honest limits)
+///
+/// The tokens ride only on the `Device` bindings: `ProcessParams` has no
+/// host-fence field, so a `Host` handle's acquire/release are dropped.
+/// `AhbFenceTokens` carries ONE generation shared by both tokens, so
+/// [`ahb_fences`] preserves the pair only when the generations agree (an
+/// absent token is normalized to `NONE`); a split valid pair is dropped with
+/// a one-shot warning. Burn does not wait the acquire fence or signal the
+/// release fence itself yet — it only forwards the tokens to consumers such
+/// as MNN's staged path.
+///
+/// # GPU zero-copy: what stays BLOCKED on this device
+///
+/// The `Device` branch below is a CPU view, not a GPU import:
+/// - The Adreno GPU on this device does not expose
+///   `VK_EXT_external_memory_dma_buf` (the direct-vulkan device tests skip on
+///   `supports_dma_buf`), so a dma-buf fd cannot be imported as GPU memory.
+/// - Android's working external-memory route is
+///   `VK_ANDROID_external_memory_android_hardware_buffer`, which imports an
+///   **AHB handle** (what `AhbBinding.ptr` carries on the MNN path); the
+///   fd-only `IspIoBuffer` does not carry that handle.
+///
+/// A future fix needs one of: (a) a platform-specific AHB handle alongside
+/// the fd in the handle (an extra optional field or a handle variant), or
+/// (b) an AHB→fd bridge at the boundary that also yields the AHB handle for
+/// import. The output side additionally needs the image-write path (the
+/// display AHB is a `GPU_FRAMEBUFFER`/`GPU_SAMPLED_IMAGE` image; the
+/// storage-buffer pack path is gralloc-blocked) and a real release signal
+/// (semaphore export), per `docs/isp/20261220-burn-zero-copy-output-audit.md`.
 fn io_mapped_params<'a>(
     params: &ProcessParams<'a>,
     io: &IspIo,
@@ -1151,6 +1190,7 @@ fn io_mapped_params<'a>(
     let mut output_ahb = params.output_ahb;
     let mut width = params.width;
     let mut height = params.height;
+    let mut input_row_stride = params.input_row_stride;
     let mut output_format = params.output_format;
 
     for buffer in [io.input.as_ref(), io.output.as_ref()]
@@ -1167,10 +1207,24 @@ fn io_mapped_params<'a>(
 
     if let Some(buffer) = io.input.as_ref() {
         let mapping = map_io_fd(buffer, "input")?;
+        // The input mapping's real row pitch: honored only when the caller
+        // left `input_row_stride` unset (an explicit value wins). Applies to
+        // both backings - a `Device` CPU view reads rows exactly like a
+        // `Host` memfd.
+        if input_row_stride == 0 && buffer.layout.stride > 0 {
+            input_row_stride = buffer.layout.stride;
+        }
         match buffer.backing {
             IoBacking::Host => input_buffer = Some((mapping.ptr, buffer.len)),
             IoBacking::Device => {
                 let fences = ahb_fences(buffer);
+                // TODO(zero-copy-api): this binding is a CPU view, not a GPU
+                // import: `ptr` is the mmap of the fd, NOT an AHB handle.
+                // GPU zero-copy stays BLOCKED on this device (no
+                // VK_EXT_external_memory_dma_buf) and the AHB import route
+                // needs the AHB handle the fd-only API does not carry - see
+                // the `io_mapped_params` doc for the future fix shape. Never
+                // hand this binding to MNN's AHB import.
                 input_ahb = Some(
                     AhbBinding::new(mapping.ptr.cast(), buffer.len, fences)
                         .with_row_stride(buffer.layout.stride),
@@ -1182,7 +1236,24 @@ fn io_mapped_params<'a>(
     if let Some(buffer) = io.output.as_ref() {
         let mapping = map_io_fd(buffer, "output")?;
         match buffer.backing {
-            IoBacking::Host => output_buffer = Some((mapping.ptr, buffer.len)),
+            IoBacking::Host => {
+                output_buffer = Some((mapping.ptr, buffer.len));
+                // No output_row_stride field exists to carry this: the decode
+                // reads a stride only from `output_ahb.row_stride`, and a
+                // Host handle must not claim to be AHB memory. Say so once
+                // instead of silently shearing a padded output.
+                if buffer.layout.stride > 0 {
+                    static STRIDE_WARNED: Once = Once::new();
+                    STRIDE_WARNED.call_once(|| {
+                        log::warn!(
+                            "IspIo host output layout stride {} cannot be honored: \
+                             ProcessParams has no output row stride, rows are written \
+                             tightly packed",
+                            buffer.layout.stride
+                        );
+                    });
+                }
+            }
             IoBacking::Device => {
                 let fences = ahb_fences(buffer);
                 output_ahb = Some(
@@ -1201,7 +1272,7 @@ fn io_mapped_params<'a>(
         width,
         height,
         stride_width: params.stride_width,
-        input_row_stride: params.input_row_stride,
+        input_row_stride,
         buf: params.buf,
         sensor_max: params.sensor_max,
         target_width: params.target_width,
@@ -1252,13 +1323,29 @@ fn output_format_of(format: FrameFormat) -> Option<OutputFormat> {
 ///
 /// Read/write + shared: the input side only reads, the output side writes the
 /// display back into the memfd (a private mapping would silently drop the
-/// writes). An empty handle is rejected — a zero-length buffer is never a
-/// live I/O handle.
+/// writes). The handle is rejected before any mmap when it cannot be live: a
+/// zero length, a default/placeholder fd (`<= 0`), or a length the fd cannot
+/// back (a mapping past the object's end SIGBUSes on first touch instead of
+/// failing the mmap). A failed mmap itself surfaces as a `Memory` error.
 fn map_io_fd(buffer: &IspIoBuffer, side: &str) -> IspResult<IoFdMapping> {
     if buffer.len == 0 {
         return Err(IspError::InvalidInput(format!(
             "IspIo {side} buffer is empty"
         )));
+    }
+    if buffer.fd <= 0 {
+        return Err(IspError::InvalidInput(format!(
+            "IspIo {side} buffer has fd {}: a default handle (fd 0) is never a live buffer",
+            buffer.fd
+        )));
+    }
+    if let Some(size) = fd_size(buffer.fd) {
+        if size > 0 && buffer.len as u64 > size {
+            return Err(IspError::InvalidInput(format!(
+                "IspIo {side} buffer is {} bytes but fd {} backs only {size}",
+                buffer.len, buffer.fd
+            )));
+        }
     }
     let mapping = IoFdMapping::map(buffer.fd, buffer.len);
     mapping.map_err(|error| {
@@ -1267,6 +1354,21 @@ fn map_io_fd(buffer: &IspIoBuffer, side: &str) -> IspResult<IoFdMapping> {
             buffer.fd
         ))
     })
+}
+
+/// Size of the object behind `fd`, for [`map_io_fd`]'s length guard.
+///
+/// `None` when `fstat` fails (mmap then reports the fd error itself) and `0`
+/// for objects that report no size (dma-buf fds typically have `st_size` 0) -
+/// both skip the guard, since only a positive size can prove `len` too large.
+fn fd_size(fd: i32) -> Option<u64> {
+    // SAFETY: `fstat` only writes into `stat`; any fd value is valid input.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    u64::try_from(stat.st_size).ok()
 }
 
 /// A CPU mapping of one io fd, munmap'd on drop.
@@ -1325,19 +1427,36 @@ struct IoFdMappings {
 /// Map the io fence pair onto `AhbFenceTokens`' single-generation shape.
 ///
 /// `AhbFenceTokens` carries one generation shared by both tokens, so the pair
-/// is preserved only when the generations agree; an absent token defers to the
-/// other side. A pair with two different generations keeps the all-`NONE`
-/// default instead of mislabeling a fence.
+/// is lossless only when the generations agree. A token with no fd carries no
+/// fence and is normalized to `NONE` (so the other side's generation is kept
+/// instead of being dropped along with it); a pair of two *valid* tokens with
+/// different generations keeps the all-`NONE` default, with a one-shot
+/// warning, rather than mislabeling a fence.
 fn ahb_fences(buffer: &IspIoBuffer) -> AhbFenceTokens {
-    let (acquire, release) = (buffer.acquire, buffer.release);
-    let generation = if acquire.generation == release.generation {
-        acquire.generation
-    } else if !acquire.is_valid() && acquire.generation == 0 {
-        release.generation
-    } else if !release.is_valid() && release.generation == 0 {
-        acquire.generation
+    let acquire = if buffer.acquire.is_valid() {
+        buffer.acquire
     } else {
-        return AhbFenceTokens::default();
+        cam_types::SyncFenceToken::NONE
+    };
+    let release = if buffer.release.is_valid() {
+        buffer.release
+    } else {
+        cam_types::SyncFenceToken::NONE
+    };
+    let generation = match (acquire.generation, release.generation) {
+        (acquire, release) if acquire == release => acquire,
+        (acquire, 0) => acquire,
+        (0, release) => release,
+        (acquire, release) => {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                log::warn!(
+                    "IspIo fences carry split generations (acquire {acquire}, release {release}) \
+                     but AhbFenceTokens holds one; dropping the pair"
+                );
+            });
+            return AhbFenceTokens::default();
+        }
     };
     AhbFenceTokens {
         acquire,
@@ -1674,6 +1793,33 @@ mod tests {
         assert_eq!(ahb.fences, AhbFenceTokens::default());
     }
 
+    /// A token without an fd carries no fence: it is normalized to `NONE` and
+    /// the other side's valid token + generation survive (a stale generation
+    /// on the absent token must not discard the real fence).
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn io_mapping_keeps_the_valid_fence_when_the_other_side_is_absent() {
+        let data = vec![0u8; 64];
+        let params = ProcessParams::new(8, 8, &data);
+        let io = IspIo {
+            input: Some(IspIoBuffer {
+                backing: IoBacking::Device,
+                acquire: SyncFenceToken::new(-1, 5),
+                release: SyncFenceToken::new(8, 3),
+                ..IspIoBuffer::memfd(&vec![0u8; 64], Default::default()).expect("device memfd")
+            }),
+            output: None,
+        };
+
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("device input maps");
+        let ahb = mapped.input_ahb.expect("device input fills input_ahb");
+
+        assert_eq!(ahb.fences.acquire, SyncFenceToken::NONE);
+        assert_eq!(ahb.fences.release, SyncFenceToken::new(8, 3));
+        assert_eq!(ahb.generation(), 3);
+    }
+
     #[test]
     fn io_mapping_empty_keeps_the_legacy_fields() {
         let data = vec![0u8; 64];
@@ -1720,6 +1866,78 @@ mod tests {
         };
 
         assert!(matches!(error, IspError::InvalidInput(_)), "got {error:?}");
+    }
+
+    /// A default/placeholder handle (fd 0) is rejected with a clear error even
+    /// when its length is non-zero: fd 0 is the `IspIoBuffer::default()`
+    /// marker, never a live dma-buf/memfd in this process.
+    #[test]
+    fn io_mapping_rejects_a_default_handle() {
+        let data = vec![0u8; 64];
+        let params = ProcessParams::new(8, 8, &data);
+        let io = IspIo {
+            input: Some(IspIoBuffer {
+                len: 64,
+                ..IspIoBuffer::default()
+            }),
+            output: None,
+        };
+
+        let mut mappings = IoFdMappings::default();
+        let error = match io_mapped_params(&params, &io, &mut mappings) {
+            Ok(_) => panic!("a default io handle has no Burn consumer"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, IspError::InvalidInput(_)), "got {error:?}");
+    }
+
+    /// A length the fd cannot back is rejected before mmap: the mapping would
+    /// succeed and the first touch past the object's end would SIGBUS.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn io_mapping_rejects_a_len_larger_than_the_fd() {
+        let data = vec![0u8; 64];
+        let params = ProcessParams::new(8, 8, &data);
+        let io = IspIo {
+            input: Some(IspIoBuffer {
+                len: 128,
+                ..IspIoBuffer::memfd(&[0u8; 32], Default::default()).expect("memfd")
+            }),
+            output: None,
+        };
+
+        let mut mappings = IoFdMappings::default();
+        let error = match io_mapped_params(&params, &io, &mut mappings) {
+            Ok(_) => panic!("a len past the fd's size has no Burn consumer"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, IspError::InvalidInput(_)), "got {error:?}");
+    }
+
+    /// An fd that is not mappable surfaces as a memory error naming the fd,
+    /// not as a panic or a silent fallback.
+    #[test]
+    fn io_mapping_reports_an_unmappable_fd() {
+        let data = vec![0u8; 64];
+        let params = ProcessParams::new(8, 8, &data);
+        let io = IspIo {
+            input: Some(IspIoBuffer {
+                fd: i32::MAX,
+                len: 64,
+                ..IspIoBuffer::default()
+            }),
+            output: None,
+        };
+
+        let mut mappings = IoFdMappings::default();
+        let error = match io_mapped_params(&params, &io, &mut mappings) {
+            Ok(_) => panic!("an unmappable fd has no Burn consumer"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, IspError::Memory(_)), "got {error:?}");
     }
 
     /// Extent precedence: the layout width/height fill only zero params, the
@@ -1781,6 +1999,54 @@ mod tests {
         let mut mappings = IoFdMappings::default();
         let mapped = io_mapped_params(&params, &io, &mut mappings).expect("layout maps");
         assert_eq!((mapped.width, mapped.height), (640, 8));
+    }
+
+    /// `layout.stride` fills an unset `input_row_stride` (the mapped input's
+    /// real row pitch) and never overwrites an explicit value.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn io_mapping_layout_stride_fills_only_an_unset_input_row_stride() {
+        let data = vec![0u8; 64];
+        let io = IspIo {
+            input: Some(
+                IspIoBuffer::memfd(
+                    &[0u8; 8 * 24],
+                    IoLayout {
+                        width: 8,
+                        height: 8,
+                        stride: 24,
+                        ..Default::default()
+                    },
+                )
+                .expect("memfd"),
+            ),
+            output: None,
+        };
+
+        // Unset (0): the layout's row pitch is adopted.
+        let mut params = ProcessParams::new(8, 8, &data);
+        params.input_row_stride = 0;
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("stride maps");
+        assert_eq!(mapped.input_row_stride, 24);
+
+        // Explicit: the caller's value wins.
+        let mut params = ProcessParams::new(8, 8, &data);
+        params.input_row_stride = 20;
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("stride maps");
+        assert_eq!(mapped.input_row_stride, 20);
+
+        // No layout stride: nothing to adopt, the unset value stays 0.
+        let io = IspIo {
+            input: Some(IspIoBuffer::memfd(&[0u8; 64], IoLayout::default()).expect("memfd")),
+            output: None,
+        };
+        let mut params = ProcessParams::new(8, 8, &data);
+        params.input_row_stride = 0;
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("stride maps");
+        assert_eq!(mapped.input_row_stride, 0);
     }
 
     /// Format precedence: the output layout's format fills `output_format`
@@ -1885,6 +2151,53 @@ mod tests {
                 },
             )
             .expect("memfd io process");
+
+        assert_eq!(with_io.width, legacy.width);
+        assert_eq!(with_io.height, legacy.height);
+        assert_eq!(with_io.data.as_slice(), legacy.data.as_slice());
+    }
+
+    /// End-to-end padded host input: a `Host` memfd whose row pitch exceeds
+    /// `width * 2` must produce the same display bytes as the packed legacy
+    /// path. `input_row_stride` is left 0 so the layout stride is the only
+    /// carrier, and the padding is a sentinel a tight read would consume.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn host_io_layout_stride_input_matches_process_byte_for_byte() {
+        let (width, height) = (64u32, 64u32);
+        let raw = test_raw_frame(width, height);
+        let params = ProcessParams::new(width, height, &raw);
+
+        let legacy = build_engine().process(&params).expect("legacy process");
+
+        let tight = width as usize * 2;
+        let stride = tight + 8;
+        let mut padded = vec![0xA5u8; stride * height as usize];
+        for y in 0..height as usize {
+            padded[y * stride..y * stride + tight]
+                .copy_from_slice(&raw[y * tight..(y + 1) * tight]);
+        }
+        let io = IspIoBuffer::memfd(
+            &padded,
+            IoLayout {
+                width,
+                height,
+                stride: stride as u32,
+                ..Default::default()
+            },
+        )
+        .expect("memfd");
+        let mut params = ProcessParams::new(width, height, &raw);
+        params.input_row_stride = 0;
+        let with_io = build_engine()
+            .process_with_io(
+                &params,
+                &IspIo {
+                    input: Some(io),
+                    output: None,
+                },
+            )
+            .expect("strided io process");
 
         assert_eq!(with_io.width, legacy.width);
         assert_eq!(with_io.height, legacy.height);
