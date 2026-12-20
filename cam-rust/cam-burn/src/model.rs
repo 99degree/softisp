@@ -87,6 +87,12 @@ impl IspRectifier {
             TensorData::new(features.metadata.to_vec(), [1, 52]),
             &self.device,
         );
+        // Design §2.3's rectifier upload site (histogram + metadata f32):
+        // counted so `upload_bytes` is not under-reported on rectifier frames.
+        telemetry::note_upload(
+            (features.histogram.len() + features.metadata.len()) as u64
+                * std::mem::size_of::<f32>() as u64,
+        );
         self.upload_ns.store(
             upload_started.elapsed().as_nanos() as u64,
             Ordering::Relaxed,

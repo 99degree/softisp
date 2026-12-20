@@ -953,8 +953,13 @@ impl BurnEngine {
         // Per-frame GPU sync telemetry (gated by `SOFTISP_VK_TIMING`, default
         // off): per-source columns, NOT folded — `stats_ms` stays its own
         // column so the deferred readback's frame skew stays visible (design §6
-        // risk 5); compare like with tract as `wait_ms + display_ms + stats_ms +
-        // rect_ms` vs tract's `wait_ms` (design §6 risk 6b). `fwd_ms` is the
+        // risk 5). `wait_ms` already FOLDS `display_ms` + `rect_ms` + `drain_ms`
+        // (+ unattributed), so comparing against tract is either `drain_ms` vs
+        // tract's `wait_ms` (both are queue-completion polls; drain is coarser,
+        // design §6 risk 3) or `(wait_ms + stats_ms)` as burn's total same-frame
+        // GPU-sync cost vs tract's `wait_ms` PLUS tract's unreported readback
+        // waits (tract's known under-count) — never summing display/rect on top
+        // of wait (design §6 risk 6b, corrected 2026-12-20). `fwd_ms` is the
         // phase-1 submit proxy: forward wall + `cube.client.flush()` wall.
         if telemetry::enabled() {
             let snapshot = telemetry::take_frame();
