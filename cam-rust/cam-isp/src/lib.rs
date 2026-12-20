@@ -57,6 +57,14 @@ pub mod hdr;
 pub mod mnn_buffer;
 #[cfg(feature = "mnn")]
 pub mod mnn_converter;
+/// Phase-A io plumbing for the MNN engine's unified zero-copy consumer
+/// (`mnnengine::io`): pure routing decisions, host-copy fallback machinery,
+/// and fd helpers. Deliberately free of any MNN dependency (and of the `mnn`
+/// feature) so the decision logic is unit-testable on the rectifier gate; the
+/// `mnn`-gated executor consumes it. linux/android: the fd helpers use
+/// `mmap`/`pwrite`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod mnn_io_plan;
 #[cfg(feature = "mnn")]
 pub mod mnn_session_pool;
 #[cfg(feature = "mnn")]
