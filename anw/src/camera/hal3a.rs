@@ -92,7 +92,11 @@ pub(crate) struct CtrlSnapshot {
 /// scheme is "first frame plus every `every`-th frame": bounded volume that
 /// matches the capture/handoff diagnostic cadence, never per-frame.
 pub(crate) fn comparison_due(frames_captured: u64, every: u64) -> bool {
-    frames_captured > 0 && frames_captured.is_multiple_of(every)
+    match frames_captured {
+        0 => false,
+        1 => true,
+        n => n.is_multiple_of(every),
+    }
 }
 
 /// One grep-friendly comparison line: the HAL/vendor 3A reference, then the
@@ -123,11 +127,13 @@ pub(crate) fn format_comparison(hal: &Hal3aRef, ctrl: &CtrlSnapshot) -> String {
     out
 }
 
-/// Append ` key=<value>`, or ` key=-` when absent.
+/// Append `key=<value>`, or `key=-` when absent. The key carries its own
+/// leading space (the call sites pass `" ts"` etc.), so the helpers must not
+/// add another — the line stays single-spaced and column-diffable.
 fn push_opt(out: &mut String, key: &str, value: Option<impl std::fmt::Display>) {
     match value {
         Some(value) => {
-            let _ = write!(out, " {key}={value}");
+            let _ = write!(out, "{key}={value}");
         }
         None => push_none(out, key),
     }
@@ -136,7 +142,7 @@ fn push_opt(out: &mut String, key: &str, value: Option<impl std::fmt::Display>) 
 /// Append ` key=<value>` with 3 decimals — a fixed width keeps the line
 /// diffable column-wise.
 fn push_f32(out: &mut String, key: &str, value: f32) {
-    let _ = write!(out, " {key}={value:.3}");
+    let _ = write!(out, "{key}={value:.3}");
 }
 
 /// [`push_f32`] for an optional value; `-` when absent.
@@ -153,7 +159,7 @@ fn push_opt_f32(out: &mut String, key: &str, value: Option<f32>) {
 fn push_array(out: &mut String, key: &str, values: Option<&[f32]>) {
     match values {
         Some(values) => {
-            let _ = write!(out, " {key}=[");
+            let _ = write!(out, "{key}=[");
             for (i, value) in values.iter().enumerate() {
                 if i != 0 {
                     out.push(',');
@@ -168,7 +174,7 @@ fn push_array(out: &mut String, key: &str, values: Option<&[f32]>) {
 
 /// Append ` key=-`.
 fn push_none(out: &mut String, key: &str) {
-    let _ = write!(out, " {key}=-");
+    let _ = write!(out, "{key}=-");
 }
 
 /// Read one capture-result entry as a slice of `T` through the union arm
