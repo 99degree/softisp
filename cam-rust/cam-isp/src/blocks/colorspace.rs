@@ -74,6 +74,14 @@ impl IspBlock for ColorSpaceBlock {
     fn kinds(&self) -> &'static [BlockKind] {
         &[BlockKind::Colorspace]
     }
+
+    fn stage_tuning(&self) -> crate::pipeline::StageTuning {
+        crate::pipeline::StageTuning {
+            colorspace: Some(self.conversion),
+            ..Default::default()
+        }
+    }
+
     fn id(&self) -> &str {
         match self.conversion {
             ColorSpace::RgbToHsv => "rgb_to_hsv",

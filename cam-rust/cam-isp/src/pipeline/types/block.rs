@@ -307,6 +307,10 @@ pub struct StageTuning {
     pub bilateral: Option<(f32, u32)>,
     /// `AutoContrastBlock`: `(contrast, shadow_lift, highlight_compress)`.
     pub auto_contrast: Option<(f32, f32, f32)>,
+    /// `ColorSpaceBlock`: the conversion mode the block carries. The mode
+    /// lives on the block and `IspBlock` has no downcast, so this is the
+    /// channel a fused engine reads it through.
+    pub colorspace: Option<crate::blocks::ColorSpace>,
 }
 
 /// Whether a block's ONNX fragment uses custom or primitive ops.

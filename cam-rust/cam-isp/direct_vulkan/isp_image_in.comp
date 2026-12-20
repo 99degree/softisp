@@ -43,15 +43,21 @@ layout(push_constant) uniform Params {
 const uint FLAG_ISP = 1u;
 const uint FLAG_EE = 8u;
 const uint FLAG_LDCI = 16u;
+const uint FLAG_BILATERAL = 32u;
 const uint FLAG_WAVELET = 64u;
 const uint FLAG_AUTO_CONTRAST = 128u;
 // Orientation permutation sub-field of flags (RotateBlock modes).
 const uint FLAG_ROTATE_SHIFT = 8u;
 const uint FLAG_ROTATE_MASK = 7u;
+// Colour-space conversion selector sub-field of flags (DV_CS_* modes).
+const uint FLAG_COLORSPACE_SHIFT = 11u;
+const uint FLAG_COLORSPACE_MASK = 7u;
 
 // config.y stage selectors, mirrored by the DV_Y_* constants in
 // cam-isp/src/direct_vulkan_sys.rs.
 const uint Y_LDCI_SHIFT = 2u;
+const uint Y_BILATERAL_SIGMA_SHIFT = 10u;
+const uint Y_BILATERAL_KERNEL_SHIFT = 18u;
 const uint Y_AC_LIFT = 1u << 20;
 const uint Y_AC_CONTRAST = 1u << 21;
 const uint Y_AC_COMPRESS = 1u << 22;
@@ -293,14 +299,190 @@ vec3 auto_contrast_stage(vec3 color) {
     return res;
 }
 
+// Bilateral denoise (BilateralBlock). The block is a joint bilateral built
+// from standard ONNX ops: a box cascade (n passes of AveragePool, n chosen
+// so the cascade approximates a Gaussian of sigma_spatial) estimates the
+// local mean, the per-channel range weight is
+// exp(-(input - local_mean)^2 / (2 sigma^2)), and the output is the
+// normalised box average of weight*input (blocks/bilateral.rs nodes()).
+// A single fused pass cannot run the cascade (each box pass is a dependent
+// pass over the full frame), so the fused form is the classic single-pass
+// bilateral over the shared tone-mapped domain: per channel,
+// out = sum(w * c_q) / sum(w) with
+//   w = exp(-(c_q - c_p)^2 / (2 sigma_r^2)) * exp(-d^2 / (2 sigma_s^2)),
+// the same edge-preserving character but a pairwise deviation and a Gaussian
+// spatial weight instead of the box-cascade mean and box support. sigma_r
+// rides in config.y (q/256); sigma_spatial is not carried (the push block
+// has no room for it), so it is derived from the kernel as kernel/2 — a
+// documented approximation of the constructor's Gaussian. The kernel
+// selector picks 3x3 / 5x5 / 7x7.
+vec3 bilateral_stage(vec3 color, uint ox, uint oy) {
+    float sigma_r = float((params.config.y >> Y_BILATERAL_SIGMA_SHIFT) & 0xffu) / 256.0;
+    if (sigma_r <= 0.0) {
+        return color;
+    }
+    uint sel = (params.config.y >> Y_BILATERAL_KERNEL_SHIFT) & 0x3u;
+    int radius = sel == 0u ? 1 : (sel == 1u ? 2 : 3);
+    // sigma_spatial = kernel/2: 3 -> 1.5, 5 -> 2.5, 7 -> 3.5.
+    float sigma_s = float(radius + 1) * 0.5;
+    int ow = int(params.size.z);
+    int oh = int(params.size.w);
+    int x = int(ox);
+    int y = int(oy);
+    vec3 num = vec3(0.0);
+    vec3 den = vec3(0.0);
+    for (int dy = -radius; dy <= radius; ++dy) {
+        int sy = y + dy;
+        if (sy < 0 || sy >= oh) {
+            continue;
+        }
+        for (int dx = -radius; dx <= radius; ++dx) {
+            int sx = x + dx;
+            if (sx < 0 || sx >= ow) {
+                continue;
+            }
+            vec3 cq = isp_src_color(uint(sx), uint(sy));
+            vec3 d = cq - color;
+            float spatial = exp(-float(dx * dx + dy * dy) / (2.0 * sigma_s * sigma_s));
+            vec3 w = spatial * exp(-d * d / (2.0 * sigma_r * sigma_r));
+            num += w * cq;
+            den += w;
+        }
+    }
+    // The block's eps (1e-6) keeps the division defined where the weights
+    // underflow; it rides the summed denominator here.
+    return clamp(num / (den + vec3(1e-6)), 0.0, 1.0);
+}
+
+// Colour-space conversion (ColorSpaceBlock). The six modes mirror the
+// block's CPU helpers and emitted graphs (blocks/colorspace.rs): HSV keeps
+// H normalised to [0,1] as the graph's H/360 output does; Lab stores L/100,
+// a/128, b/128 as the plane convention does; YCbCr is full-range BT.601 with
+// the block's exact matrices. The selector rides in flags (DV_CS_*); 0 is
+// "no conversion" and the caller skips the stage.
+vec3 colorspace_stage(vec3 c) {
+    uint cs = (params.config.x >> FLAG_COLORSPACE_SHIFT) & FLAG_COLORSPACE_MASK;
+    if (cs == 1u) {
+        // RGB -> HSV (rgb_to_hsv_pixel): V = max, S = delta/V, hue by sector.
+        float v = max(c.r, max(c.g, c.b));
+        float mn = min(c.r, min(c.g, c.b));
+        float delta = v - mn;
+        if (delta < 1e-8 || v < 1e-8) {
+            return vec3(0.0, 0.0, v);
+        }
+        float s = delta / v;
+        float h;
+        if (v == c.r) {
+            h = 60.0 * mod((c.g - c.b) / delta, 6.0);
+        } else if (v == c.g) {
+            h = 60.0 * ((c.b - c.r) / delta + 2.0);
+        } else {
+            h = 60.0 * ((c.r - c.g) / delta + 4.0);
+        }
+        return vec3(clamp(h, 0.0, 360.0) / 360.0, s, v);
+    }
+    if (cs == 2u) {
+        // HSV -> RGB (hsv_to_rgb_pixel); H arrives normalised.
+        float h = c.x * 360.0;
+        float s = c.y;
+        float v = c.z;
+        if (s < 1e-8) {
+            return vec3(v);
+        }
+        float hn = mod(h / 60.0, 6.0);
+        float i = floor(hn);
+        float f = hn - i;
+        float p = v * (1.0 - s);
+        float q = v * (1.0 - s * f);
+        float t = v * (1.0 - s * (1.0 - f));
+        if (i == 0.0) {
+            return vec3(v, t, p);
+        }
+        if (i == 1.0) {
+            return vec3(q, v, p);
+        }
+        if (i == 2.0) {
+            return vec3(p, v, t);
+        }
+        if (i == 3.0) {
+            return vec3(p, q, v);
+        }
+        if (i == 4.0) {
+            return vec3(t, p, v);
+        }
+        return vec3(v, p, q);
+    }
+    if (cs == 3u) {
+        // RGB -> Lab (rgb_to_lab_pixel): sRGB linearise, D65 XYZ, piecewise
+        // cube root; stored L/100, a/128, b/128 as the plane convention does.
+        vec3 lin = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+        float x = 0.4124564 * lin.r + 0.3575761 * lin.g + 0.1804375 * lin.b;
+        float y = 0.2126729 * lin.r + 0.7151522 * lin.g + 0.0721750 * lin.b;
+        float z = 0.0193339 * lin.r + 0.1191920 * lin.g + 0.9503041 * lin.b;
+        vec3 xyz = vec3(x / 0.95047, y, z / 1.08883);
+        vec3 fp = mix(
+            7.787 * xyz + 16.0 / 116.0,
+            pow(xyz, vec3(1.0 / 3.0)),
+            step(vec3(0.008856), xyz)
+        );
+        float l = 116.0 * fp.g - 16.0;
+        float a = 500.0 * (fp.r - fp.g);
+        float b = 200.0 * (fp.g - fp.b);
+        return vec3(l / 100.0, a / 128.0, b / 128.0);
+    }
+    if (cs == 4u) {
+        // Lab -> RGB (lab_to_rgb_nodes): denormalise, invert f, the inverse
+        // D65 matrix with the white point folded into the columns (the
+        // block's rgb_w initializer), a display-gamut clamp, sRGB encode.
+        float lv = c.x * 100.0;
+        float av = c.y * 128.0;
+        float bv = c.z * 128.0;
+        float fy = (lv + 16.0) / 116.0;
+        vec3 f = vec3(fy + av / 500.0, fy, fy - bv / 200.0);
+        vec3 f3 = f * f * f;
+        vec3 t = mix((f - 16.0 / 116.0) / 7.787, f3, step(vec3(0.008856), f3));
+        vec3 tw = vec3(t.x * 0.95047, t.y, t.z * 1.08883);
+        vec3 lin = vec3(
+            3.2404542 * tw.x - 1.5371385 * tw.y - 0.4985314 * tw.z,
+            -0.969266 * tw.x + 1.8760108 * tw.y + 0.041556 * tw.z,
+            0.0556434 * tw.x - 0.2040259 * tw.y + 1.0572252 * tw.z
+        );
+        vec3 g = clamp(lin, 0.0, 1.0);
+        return mix(
+            12.92 * g,
+            1.055 * pow(g, vec3(1.0 / 2.4)) - 0.055,
+            step(vec3(0.0031308), g)
+        );
+    }
+    if (cs == 5u) {
+        // RGB -> YCbCr, full-range BT.601 (the block's ycbcr_w/ycbcr_b).
+        vec3 res;
+        res.x = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+        res.y = -0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b + 0.5;
+        res.z = 0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b + 0.5;
+        return clamp(res, 0.0, 1.0);
+    }
+    if (cs == 6u) {
+        // YCbCr -> RGB, inverse full-range BT.601 with the -0.5 chroma
+        // offset folded into the bias (the block's rgb_w/rgb_b).
+        vec3 res;
+        res.x = c.r + 1.402 * c.z - 0.701;
+        res.y = c.r - 0.344136 * c.y - 0.714136 * c.z + 0.529136;
+        res.z = c.r + 1.772 * c.y - 0.886;
+        return clamp(res, 0.0, 1.0);
+    }
+    return c;
+}
+
 // Stage order mirrors the chain's post-CCM tail as closely as one dispatch
 // allows: LDCI (first tail stage after the absorbed FCS slot) -> wavelet ->
-// EE -> saturation -> auto contrast. Every neighbourhood stage evaluates its
-// neighbours in the shared tone-mapped domain (isp_src_color); re-running an
-// upstream spatial stage per neighbour would multiply the evaluation count
-// (LDCI alone is 81 taps), so a later stage's neighbourhood does not carry
-// an earlier stage's effect — a documented approximation of the stacked
-// chain, each stage individually exact against its own block reference.
+// bilateral -> EE -> saturation -> colour space -> auto contrast. Every
+// neighbourhood stage evaluates its neighbours in the shared tone-mapped
+// domain (isp_src_color); re-running an upstream spatial stage per neighbour
+// would multiply the evaluation count (LDCI alone is 81 taps), so a later
+// stage's neighbourhood does not carry an earlier stage's effect — a
+// documented approximation of the stacked chain, each stage individually
+// exact against its own block reference.
 vec3 isp_pixel(uint ox, uint oy) {
     vec3 color = isp_src_color(ox, oy);
     if ((params.config.x & FLAG_LDCI) != 0u) {
@@ -309,11 +491,17 @@ vec3 isp_pixel(uint ox, uint oy) {
     if ((params.config.x & FLAG_WAVELET) != 0u) {
         color = wavelet_stage(color, ox, oy);
     }
+    if ((params.config.x & FLAG_BILATERAL) != 0u) {
+        color = bilateral_stage(color, ox, oy);
+    }
     if ((params.config.x & FLAG_EE) != 0u) {
         color = ee_stage(color, ox, oy);
     }
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
     color = clamp(mix(vec3(luma), color, params.saturation), 0.0, 1.0);
+    if (((params.config.x >> FLAG_COLORSPACE_SHIFT) & FLAG_COLORSPACE_MASK) != 0u) {
+        color = colorspace_stage(color);
+    }
     if ((params.config.x & FLAG_AUTO_CONTRAST) != 0u) {
         color = auto_contrast_stage(color);
     }

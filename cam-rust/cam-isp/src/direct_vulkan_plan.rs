@@ -12,13 +12,27 @@
 //! statistics branches, cosmetic tail blocks) are reported as unsupported
 //! rather than silently dropped.
 
+use crate::blocks::ColorSpace;
 use crate::controller::IspController;
 use crate::direct_vulkan_sys::{
-    DvIspParams, DV_FLAG_AUTO_CONTRAST, DV_FLAG_EE, DV_FLAG_ISP, DV_FLAG_LDCI, DV_FLAG_ROTATE_MASK,
-    DV_FLAG_ROTATE_SHIFT, DV_FLAG_WAVELET,
+    DvIspParams, DV_CS_HSV_TO_RGB, DV_CS_LAB_TO_RGB, DV_CS_RGB_TO_HSV, DV_CS_RGB_TO_LAB,
+    DV_CS_RGB_TO_YCBCR, DV_CS_YCBCR_TO_RGB, DV_FLAG_AUTO_CONTRAST, DV_FLAG_BILATERAL, DV_FLAG_EE,
+    DV_FLAG_ISP, DV_FLAG_LDCI, DV_FLAG_ROTATE_MASK, DV_FLAG_ROTATE_SHIFT, DV_FLAG_WAVELET,
 };
 use crate::engine::ProcessParams;
 use crate::pipeline::{BlockKind, IspBlock, StageTuning};
+
+/// Map a block conversion mode onto its `DV_CS_*` selector.
+fn colorspace_selector(mode: ColorSpace) -> u32 {
+    match mode {
+        ColorSpace::RgbToHsv => DV_CS_RGB_TO_HSV,
+        ColorSpace::HsvToRgb => DV_CS_HSV_TO_RGB,
+        ColorSpace::RgbToLab => DV_CS_RGB_TO_LAB,
+        ColorSpace::LabToRgb => DV_CS_LAB_TO_RGB,
+        ColorSpace::RgbToYCbCr => DV_CS_RGB_TO_YCBCR,
+        ColorSpace::YCbCrToRgb => DV_CS_YCBCR_TO_RGB,
+    }
+}
 
 /// Stages of a block chain the direct Vulkan fused shader can apply.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -73,6 +87,14 @@ pub struct DirectVulkanStages {
     /// and the shader maps the output pixel through the block's
     /// Transpose/Gather decomposition.
     pub rotate: bool,
+    /// Bilateral denoise (`BilateralBlock`): the single-pass Gaussian
+    /// bilateral approximation of the block's box-cascade joint bilateral,
+    /// with the range sigma and kernel selector from the block's
+    /// constructor riding in `config_y`.
+    pub bilateral: bool,
+    /// Colour-space conversion (`ColorSpaceBlock`): the mode rides in the
+    /// `flags` selector sub-field; the shader mirrors the block's helpers.
+    pub colorspace: bool,
     /// Saturation around luma.
     pub saturation: bool,
     /// Display conversion to the output format.
@@ -98,6 +120,8 @@ impl DirectVulkanStages {
         wavelet: true,
         auto_contrast: true,
         rotate: true,
+        bilateral: true,
+        colorspace: true,
         saturation: true,
         display: true,
         downscale: true,
@@ -150,6 +174,9 @@ impl DirectVulkanPlan {
         }
         if self.tuning.auto_contrast.is_none() {
             self.tuning.auto_contrast = tuning.auto_contrast;
+        }
+        if self.tuning.colorspace.is_none() {
+            self.tuning.colorspace = tuning.colorspace;
         }
         if self.rotate_mode == 0 {
             if let Some(mode) = block.rotate_mode() {
@@ -205,6 +232,10 @@ impl DirectVulkanPlan {
             stages.auto_contrast = true;
         } else if kind.is_a(BlockKind::Rotate) {
             stages.rotate = true;
+        } else if kind.is_a(BlockKind::Bilateral) {
+            stages.bilateral = true;
+        } else if kind.is_a(BlockKind::Colorspace) {
+            stages.colorspace = true;
         } else if kind.is_a(BlockKind::Saturation) {
             stages.saturation = true;
         } else if kind.is_a(BlockKind::Display) {
@@ -232,21 +263,19 @@ impl DirectVulkanPlan {
             // concrete reason. Fcs is no longer here: its gain/bias are the
             // CCM diagonal and the tone brightness, which the fused CCM +
             // tone stages already apply — see `DirectVulkanStages::fcs`.
-            // Ldci, WaveletDenoise, AutoContrast and Rotate are no longer
-            // here either: they landed as fused stages — see
-            // `DirectVulkanStages` and the shader's stage functions.
-            //   * Bilateral - a range-weighted neighbourhood filter, so it
-            //     needs a neighbourhood of full ISP evaluations (9-25) per
-            //     pixel and a range sigma the push-constant block has no
-            //     room for.
-            //   * Colorspace - `ColorSpaceBlock` carries the conversion mode
-            //     (RGB->HSV, HSV->RGB, Lab, YCbCr) on the block, and IspBlock
-            //     exposes no downcast to read it; the direct shader would have
-            //     to guess which way the frame is converted.
-            //   * Warp - needs the per-frame warp grid as a runtime input
-            //     buffer; the direct path has no grid upload.
-            //   * HdrMerge - merges several exposures; the direct engine
-            //     processes one frame at a time.
+            // Ldci, WaveletDenoise, AutoContrast, Rotate, Bilateral and
+            // Colorspace are no longer here either: they landed as fused
+            // stages — see `DirectVulkanStages` and the shader's stage
+            // functions.
+            //   * Warp - the per-frame grid IS obtainable
+            //     (`ProcessParams::warp_grid`), but the direct path has no
+            //     runtime input upload: the C++ entry point would need a new
+            //     storage-buffer binding plus a fence-safe per-grid copy, and
+            //     the push-constant block (already at its 128-byte minimum)
+            //     cannot carry a grid.
+            //   * HdrMerge - the block blends three exposures (its under /
+            //     neutral / over graph inputs); the direct engine processes
+            //     one frame per dispatch and has no multi-frame input path.
             let label = format!("{kind:?}");
             if !self.unsupported.contains(&label) {
                 self.unsupported.push(label);
@@ -355,6 +384,17 @@ impl DirectVulkanPlan {
         if self.stages.rotate && self.rotate_mode != 0 {
             flags |= (self.rotate_mode as u32 & DV_FLAG_ROTATE_MASK) << DV_FLAG_ROTATE_SHIFT;
         }
+        if self.stages.bilateral {
+            flags |= DV_FLAG_BILATERAL;
+        }
+        // The colour-space selector rides in its own flags sub-field; a chain
+        // whose block did not report its mode (no stage tuning) leaves it at
+        // DV_CS_NONE rather than guessing a conversion.
+        let colorspace = if self.stages.colorspace {
+            self.tuning.colorspace.map(colorspace_selector)
+        } else {
+            None
+        };
 
         let mut params = DvIspParams {
             in_width: p.width.max(1),
@@ -386,6 +426,15 @@ impl DirectVulkanPlan {
             params.set_ac_gates(ac_lift, ac_contrast, ac_compress);
             // AutoContrast/lift <- isp.tone.black_crush (the MNN binder).
             params.set_ac_lift(isp.map(|i| i.tone.black_crush).unwrap_or(0.0));
+        }
+        if self.stages.bilateral {
+            if let Some((sigma, kernel)) = self.tuning.bilateral {
+                params.set_bilateral_sigma(sigma);
+                params.set_bilateral_kernel(kernel);
+            }
+        }
+        if let Some(selector) = colorspace {
+            params.set_colorspace(selector);
         }
         params
     }
@@ -588,6 +637,29 @@ mod tests {
         assert!(!params.ac_lift_gate());
         assert!(!params.ac_compress_gate());
         assert!((params.ac_lift() - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn bilateral_and_colorspace_reach_the_shader_params() {
+        // The default bilateral (sigma_range 0.1, kernel 5) and the profile's
+        // RGB->HSV colorspace: the stage bits ride in flags, the sigma and
+        // kernel selector in config_y, the conversion mode in the flags
+        // selector sub-field.
+        let bilateral = crate::blocks::BilateralBlock::new_default();
+        let colorspace = crate::blocks::ColorSpaceBlock::rgb_to_hsv();
+        let plan = DirectVulkanPlan::from_blocks(&bilateral, &[Box::new(colorspace)]);
+        assert!(plan.stages.bilateral);
+        assert!(plan.stages.colorspace);
+        assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
+
+        let raw = vec![0u8; 16 * 8 * 2];
+        let params = plan.params(&ProcessParams::new(16, 8, &raw), None);
+        assert_eq!(params.flags & DV_FLAG_BILATERAL, DV_FLAG_BILATERAL);
+        // 0.1 quantises to 26/256 = 0.1016 (q/256 field).
+        assert!((params.bilateral_sigma() - 0.1).abs() < 0.01);
+        // Kernel 5 maps onto the 5x5 selector.
+        assert_eq!(params.bilateral_kernel(), 1);
+        assert_eq!(params.colorspace(), DV_CS_RGB_TO_HSV);
     }
 
     #[test]
