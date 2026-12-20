@@ -12,8 +12,9 @@ use cam_isp::contracts::{
 };
 use cam_types::frame::{FramePhaseTimings, IspAuxOutput, IspFrame};
 use cam_types::frame_bytes::FrameBytes;
+use cam_types::isp_io::{IoBacking, IoMem, IspIo, IspIoBuffer};
 use cam_types::runtime_config::Flag;
-use cam_types::FrameFormat;
+use cam_types::{AhbBinding, AhbFenceTokens, FrameFormat};
 
 use crate::error::BurnEngineError;
 use crate::features::RectifierFeatures;
@@ -1084,6 +1085,14 @@ impl IspEngine for BurnEngine {
         result
     }
 
+    fn process_with_io(&self, params: &ProcessParams<'_>, io: &IspIo) -> IspResult<IspFrame> {
+        if io.is_empty() {
+            return self.process(params);
+        }
+        let mapped = io_mapped_params(params, io)?;
+        self.process(&mapped)
+    }
+
     fn share_controller(&mut self, controller: &Arc<Mutex<IspController>>) {
         BurnEngine::share_controller(self, controller)
     }
@@ -1099,6 +1108,108 @@ impl IspEngine for BurnEngine {
     #[cfg(feature = "wgpu")]
     fn as_gpu(&self) -> Option<&dyn cam_isp::engine::GpuEngine> {
         Some(self)
+    }
+}
+
+/// Fold the zero-copy handles into the legacy `ProcessParams` fields Burn reads.
+///
+/// `ProcessParams` keeps its shape (exhaustive literals across the workspace),
+/// so this is where a Burn caller's [`IspIo`] becomes the
+/// `input_buffer`/`output_buffer`/`input_ahb`/`output_ahb` fields the pipeline
+/// already consumes. Fields `io` does not set stay as the caller supplied them.
+///
+/// TODO(zero-copy-api): `IspIoBuffer::layout` is not folded in yet. It would
+/// map to `width`/`height`/`stride_width`/`input_row_stride` on the input and
+/// `output_format` on the output once the extent contract lands (step 1 of
+/// docs/isp/20261220-burn-zero-copy-output-audit.md).
+fn io_mapped_params<'a>(params: &ProcessParams<'a>, io: &IspIo) -> IspResult<ProcessParams<'a>> {
+    let mut input_buffer = params.input_buffer;
+    let mut output_buffer = params.output_buffer;
+    let mut input_ahb = params.input_ahb;
+    let mut output_ahb = params.output_ahb;
+
+    if let Some(buffer) = io.input.as_ref() {
+        let (ptr, len) = io_ptr(buffer, "input")?;
+        match buffer.backing {
+            IoBacking::Host => input_buffer = Some((ptr, len)),
+            IoBacking::Device => {
+                input_ahb = Some(AhbBinding::new(ptr.cast(), len, ahb_fences(buffer)))
+            }
+        }
+    }
+    if let Some(buffer) = io.output.as_ref() {
+        let (ptr, len) = io_ptr(buffer, "output")?;
+        match buffer.backing {
+            IoBacking::Host => output_buffer = Some((ptr, len)),
+            IoBacking::Device => {
+                output_ahb = Some(AhbBinding::new(ptr.cast(), len, ahb_fences(buffer)))
+            }
+        }
+    }
+
+    Ok(ProcessParams {
+        width: params.width,
+        height: params.height,
+        stride_width: params.stride_width,
+        input_row_stride: params.input_row_stride,
+        buf: params.buf,
+        sensor_max: params.sensor_max,
+        target_width: params.target_width,
+        target_height: params.target_height,
+        ccm_matrix: params.ccm_matrix,
+        tone_params: params.tone_params.clone(),
+        bayer_gains: params.bayer_gains,
+        awb_gains: params.awb_gains,
+        bayer_pattern: params.bayer_pattern,
+        analog_gain: params.analog_gain,
+        scene_change: params.scene_change,
+        lsc_gains: params.lsc_gains,
+        blc_values: params.blc_values,
+        warp_grid: params.warp_grid,
+        warp_shading: params.warp_shading,
+        input_buffer,
+        output_buffer,
+        input_ahb,
+        output_ahb,
+        output_format: params.output_format,
+        timestamp_ns: params.timestamp_ns,
+        isp_params: params.isp_params.clone(),
+    })
+}
+
+/// Address + length of a `Ptr`-backed handle; fd-backed memory has no Burn
+/// consumer yet.
+fn io_ptr(buffer: &IspIoBuffer, side: &str) -> IspResult<(*mut u8, usize)> {
+    match buffer.mem {
+        IoMem::Ptr { addr, len } if len > 0 => Ok((addr as *mut u8, len)),
+        IoMem::Ptr { .. } => Err(IspError::InvalidInput(format!("IspIo {side} Ptr is empty"))),
+        IoMem::Fd { .. } => Err(IspError::Unsupported(format!(
+            "Burn engine cannot consume fd-backed {side} I/O yet (no Vulkan dma-buf import)"
+        ))),
+    }
+}
+
+/// Map the io fence pair onto `AhbFenceTokens`' single-generation shape.
+///
+/// `AhbFenceTokens` carries one generation shared by both tokens, so the pair
+/// is preserved only when the generations agree; an absent token defers to the
+/// other side. A pair with two different generations keeps the all-`NONE`
+/// default instead of mislabeling a fence.
+fn ahb_fences(buffer: &IspIoBuffer) -> AhbFenceTokens {
+    let (acquire, release) = (buffer.acquire, buffer.release);
+    let generation = if acquire.generation == release.generation {
+        acquire.generation
+    } else if !acquire.is_valid() && acquire.generation == 0 {
+        release.generation
+    } else if !release.is_valid() && release.generation == 0 {
+        acquire.generation
+    } else {
+        return AhbFenceTokens::default();
+    };
+    AhbFenceTokens {
+        acquire,
+        release,
+        generation,
     }
 }
 
@@ -1260,6 +1371,7 @@ mod tests {
     use super::*;
     use cam_isp::contracts::select_engine_by_name;
     use cam_isp::profile::PipelineProfile;
+    use cam_types::SyncFenceToken;
 
     fn primitive_chain(profile: PipelineProfile) -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
         let mut blocks = profile.build_blocks(64, 64, 0);
@@ -1311,6 +1423,159 @@ mod tests {
         assert!(!frame.data.is_empty());
         assert!(frame.params.wb.r.is_finite());
         assert!((1.0..=4.0).contains(&frame.params.zoom));
+    }
+
+    #[test]
+    fn process_with_io_empty_matches_process_byte_for_byte() {
+        let raw = test_raw_frame(64, 64);
+        let params = ProcessParams::new(64, 64, &raw);
+
+        // A fresh engine per call: the controller consumes the previous
+        // frame's stats, so reusing one engine would not compare like with
+        // like.
+        let legacy = build_engine().process(&params).expect("legacy process");
+        let with_io = build_engine()
+            .process_with_io(&params, &IspIo::default())
+            .expect("empty io process");
+
+        assert_eq!(with_io.width, legacy.width);
+        assert_eq!(with_io.height, legacy.height);
+        assert_eq!(with_io.data.as_slice(), legacy.data.as_slice());
+    }
+
+    #[test]
+    fn io_mapping_host_ptrs_fill_the_legacy_buffers() {
+        let data = vec![0u8; 64];
+        let params = ProcessParams::new(8, 8, &data);
+        let mut input = vec![0u8; 128];
+        let mut output = vec![0u8; 256];
+        let (input_addr, output_addr) = (input.as_mut_ptr() as usize, output.as_mut_ptr() as usize);
+        let io = IspIo {
+            input: Some(IspIoBuffer {
+                mem: IoMem::Ptr {
+                    addr: input_addr,
+                    len: 128,
+                },
+                backing: IoBacking::Host,
+                ..Default::default()
+            }),
+            output: Some(IspIoBuffer {
+                mem: IoMem::Ptr {
+                    addr: output_addr,
+                    len: 256,
+                },
+                backing: IoBacking::Host,
+                ..Default::default()
+            }),
+        };
+
+        let mapped = io_mapped_params(&params, &io).expect("host io maps");
+
+        assert_eq!(mapped.input_buffer, Some((input_addr as *mut u8, 128)));
+        assert_eq!(mapped.output_buffer, Some((output_addr as *mut u8, 256)));
+        assert!(mapped.input_ahb.is_none());
+        assert!(mapped.output_ahb.is_none());
+    }
+
+    #[test]
+    fn io_mapping_device_input_fills_input_ahb_with_fences() {
+        let data = vec![0u8; 64];
+        let params = ProcessParams::new(8, 8, &data);
+        let addr = 0x1234_5000usize;
+        let io = IspIo {
+            input: Some(IspIoBuffer {
+                mem: IoMem::Ptr { addr, len: 96 },
+                backing: IoBacking::Device,
+                acquire: SyncFenceToken::new(7, 3),
+                release: SyncFenceToken::new(8, 3),
+                ..Default::default()
+            }),
+            output: None,
+        };
+
+        let mapped = io_mapped_params(&params, &io).expect("device input maps");
+
+        assert!(
+            mapped.input_buffer.is_none(),
+            "device memory is not a host slice"
+        );
+        let ahb = mapped.input_ahb.expect("device input fills input_ahb");
+        assert_eq!(ahb.ptr, addr as *mut std::ffi::c_void);
+        assert_eq!(ahb.len, 96);
+        assert_eq!(ahb.fences.acquire, SyncFenceToken::new(7, 3));
+        assert_eq!(ahb.fences.release, SyncFenceToken::new(8, 3));
+        assert_eq!(ahb.generation(), 3);
+    }
+
+    #[test]
+    fn io_mapping_keeps_none_for_a_split_generation_fence_pair() {
+        let data = vec![0u8; 64];
+        let params = ProcessParams::new(8, 8, &data);
+        let io = IspIo {
+            input: Some(IspIoBuffer {
+                mem: IoMem::Ptr {
+                    addr: 0x1000,
+                    len: 64,
+                },
+                backing: IoBacking::Device,
+                acquire: SyncFenceToken::new(7, 3),
+                release: SyncFenceToken::new(8, 4),
+                ..Default::default()
+            }),
+            output: None,
+        };
+
+        let mapped = io_mapped_params(&params, &io).expect("device input maps");
+        let ahb = mapped.input_ahb.expect("device input fills input_ahb");
+
+        assert_eq!(ahb.fences, AhbFenceTokens::default());
+    }
+
+    #[test]
+    fn io_mapping_empty_keeps_the_legacy_fields() {
+        let data = vec![0u8; 64];
+        let mut source = vec![0u8; 32];
+        let ptr = source.as_mut_ptr();
+        let mut params = ProcessParams::new(8, 8, &data);
+        params.input_buffer = Some((ptr, 32));
+        params.output_ahb = Some(AhbBinding::new(
+            std::ptr::null_mut(),
+            8,
+            AhbFenceTokens::new(-1, 5, 9),
+        ));
+
+        let mapped = io_mapped_params(&params, &IspIo::default()).expect("empty io maps");
+
+        assert_eq!(mapped.input_buffer, Some((ptr, 32)));
+        assert_eq!(mapped.output_ahb.map(|ahb| ahb.generation()), Some(9));
+        assert_eq!(mapped.width, params.width);
+        assert_eq!(mapped.height, params.height);
+    }
+
+    #[test]
+    fn io_mapping_rejects_fd_backed_memory() {
+        let data = vec![0u8; 64];
+        let params = ProcessParams::new(8, 8, &data);
+        let io = IspIo {
+            input: Some(IspIoBuffer {
+                mem: IoMem::Fd {
+                    fd: 12,
+                    offset: 0,
+                    len: 64,
+                },
+                backing: IoBacking::Device,
+                ..Default::default()
+            }),
+            output: None,
+        };
+
+        // ProcessParams has no Debug impl, so match instead of expect_err.
+        let error = match io_mapped_params(&params, &io) {
+            Ok(_) => panic!("fd io has no Burn consumer"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, IspError::Unsupported(_)), "got {error:?}");
     }
 
     #[test]

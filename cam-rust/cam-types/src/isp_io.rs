@@ -1,13 +1,13 @@
 //! Zero-copy I/O buffer foundation types.
 //!
-//! Pure additive types: no consumers, no logic, no complex method bodies.
+//! Pure data types: no platform dependencies and no complex logic.
 //! `IspIoBuffer` is a platform-agnostic handle describing a memory region the
 //! ISP engine may read or write, with a backing hint (`Host` = engine copies,
 //! `Device` = zero-copy eligible) and acquire/release sync-fence tokens.
 //!
 //! This module is intentionally dependency-free (std only) so it compiles on
-//! host/linux as well as Android. It is a foundation only: nothing consumes
-//! `IspIoBuffer` yet — `ProcessParams` and every engine are left untouched.
+//! host/linux as well as Android. [`IspIo`] pairs the input and output handles
+//! for one frame; engines adopt it incrementally, starting with Burn.
 
 use crate::FrameFormat;
 use crate::SyncFenceToken;
@@ -68,8 +68,8 @@ impl Default for IoLayout {
 
 /// A zero-copy-capable I/O buffer handle, one type for input and output.
 ///
-/// Pass `Option<IspIoBuffer>` through `ProcessParams`; `None` preserves the
-/// existing byte-identical path. `backing` selects the path at the engine:
+/// Carried by [`IspIo`] beside `ProcessParams`; `None` preserves the existing
+/// byte-identical path. `backing` selects the path at the engine:
 /// `Host` falls back to today's memcpy behavior, `Device` opts into zero copy.
 ///
 /// The acquire/release fence tokens (`SyncFenceToken`, reused from cam-types)
@@ -93,5 +93,24 @@ impl Default for IspIoBuffer {
             acquire: SyncFenceToken::NONE,
             release: SyncFenceToken::NONE,
         }
+    }
+}
+
+/// The input/output pair of [`IspIoBuffer`] handles for one frame.
+///
+/// Travels beside `ProcessParams` rather than inside it: the params struct is
+/// an exhaustive cross-crate literal contract, so the zero-copy handles enter
+/// through a separate argument and engines adopt them incrementally.
+/// `Default` is the empty pair, which keeps every engine's existing path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IspIo {
+    pub input: Option<IspIoBuffer>,
+    pub output: Option<IspIoBuffer>,
+}
+
+impl IspIo {
+    /// Whether neither side carries a buffer (the legacy path).
+    pub fn is_empty(&self) -> bool {
+        self.input.is_none() && self.output.is_none()
     }
 }

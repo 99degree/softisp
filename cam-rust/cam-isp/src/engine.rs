@@ -1,6 +1,7 @@
 //! Backend-agnostic inference engine for the ISP pipeline.
 //! Ported from com.camcore.isp.engine.IspEngine
 
+use cam_types::isp_io::IspIo;
 use cam_types::{AhbBinding, ToneParams};
 use log::info;
 use std::collections::BTreeMap;
@@ -507,6 +508,27 @@ pub trait IspEngine: Send + Sync {
     /// Takes raw sensor data and returns a processed IspFrame.
     /// The engine applies all configured blocks in sequence.
     fn process(&self, params: &ProcessParams) -> crate::error::IspResult<IspFrame>;
+
+    /// Process a frame with optional zero-copy I/O handles.
+    ///
+    /// The non-breaking wrapper around [`IspEngine::process`]: `io` travels
+    /// beside `ProcessParams` because that struct is an exhaustive literal
+    /// contract across every caller. An empty `io` keeps the engine's existing
+    /// behavior. A non-empty `io` on an engine that has not adopted the
+    /// handles is an explicit error, never a silent fallback: the caller
+    /// would otherwise believe zero-copy happened.
+    fn process_with_io(
+        &self,
+        params: &ProcessParams,
+        io: &IspIo,
+    ) -> crate::error::IspResult<IspFrame> {
+        if io.is_empty() {
+            return self.process(params);
+        }
+        Err(crate::error::IspError::Unsupported(
+            "process_with_io: this engine does not consume IspIo handles yet".into(),
+        ))
+    }
 
     /// Process a frame with the metadata the controller derived from the
     /// previous frame's statistics.
@@ -1134,5 +1156,49 @@ mod tests {
             .expect("the default implementation delegates to process");
 
         assert_eq!(probe.process_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_process_with_io_defaults_to_process_when_empty() {
+        use std::sync::atomic::Ordering;
+
+        let probe = MetadataDelegationProbe {
+            controller: Mutex::new(IspController::new()),
+            process_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let data = vec![0u8; 16];
+        let params = ProcessParams::new(4, 4, &data);
+
+        probe
+            .process_with_io(&params, &cam_types::isp_io::IspIo::default())
+            .expect("an empty io keeps the engine's existing path");
+
+        assert_eq!(probe.process_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_process_with_io_rejects_non_empty_io_by_default() {
+        use std::sync::atomic::Ordering;
+
+        let probe = MetadataDelegationProbe {
+            controller: Mutex::new(IspController::new()),
+            process_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let data = vec![0u8; 16];
+        let params = ProcessParams::new(4, 4, &data);
+        let io = cam_types::isp_io::IspIo {
+            input: Some(cam_types::isp_io::IspIoBuffer::default()),
+            output: None,
+        };
+
+        let error = probe
+            .process_with_io(&params, &io)
+            .expect_err("a non-empty io must not be silently ignored");
+
+        assert!(
+            matches!(error, crate::error::IspError::Unsupported(_)),
+            "got {error:?}"
+        );
+        assert_eq!(probe.process_calls.load(Ordering::Relaxed), 0);
     }
 }
