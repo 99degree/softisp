@@ -94,8 +94,12 @@ pub(super) static HAL_3A_LATEST: std::sync::Mutex<Option<super::hal3a::Hal3aRef>
 /// The most recent HAL 3A reference, or `None` when the grab is disabled or
 /// no capture result has arrived yet.
 pub(crate) fn latest_hal3a_ref() -> Option<super::hal3a::Hal3aRef> {
-    // `Hal3aRef` is Copy (plain data); deref the guard to copy it out.
-    HAL_3A_LATEST.lock().ok().map(|guard| *guard)
+    // `Hal3aRef` is Copy (plain data) and the Mutex already holds an
+    // `Option`, so dereferencing the guard copies the value out directly.
+    match HAL_3A_LATEST.lock() {
+        Ok(guard) => *guard,
+        Err(_) => None,
+    }
 }
 
 /// Capture-result callbacks with only `onCaptureCompleted` installed: the
