@@ -74,6 +74,17 @@ the quantitative confirmation the engine-switch study wanted: tract's frame is
 wait-dominated (cf. burn's `fwd_ms`-dominated profile once its telemetry
 lands, `docs/performance/20261220-burn-telemetry-design.md`).
 
+Per-frame submit attribution (VERIFIED — awk over the snapshot, 177
+worker-frames in the window, framed by the 5,028,480 B display-readback
+flushes): **13.1 flushes per worker-frame × 0.499 ms = 6.53 ms of vk-submit
+work per worker-frame — 1.2% of the 545.9 ms frame** (session totals: 1,156 ms
+submit vs 69,835 ms wait). `submit_ms` brackets the CPU-side record +
+`queue.submit` (context.rs:1730-1739); the GPU executes asynchronously after
+it. So the CPU enqueue is not the bottleneck at any point in the frame — the
+cost structure is the ~13 full submit+wait round-trips per frame (R4), which
+is what R7 (param prefill) and flush batching attack, not the submit call
+itself.
+
 ## 4. What this validates in the perf-targets ranking
 
 - **R1 (zero-copy INPUT — the 10 MB/frame host copy + upload):** confirmed as
