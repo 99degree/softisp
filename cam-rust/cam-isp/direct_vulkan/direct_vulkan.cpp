@@ -723,70 +723,80 @@ Image* get_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height) {
     return &ctx->image_cache.back().image;
 }
 
-// ── Sampled camera input image ─────────────────────────────────────────
-//
 // The camera AHB is imported as a VkImage and read through a sampler by the
 // fused ISP and statistics shaders. Importing it as a VkBuffer is what fails
 // on this driver (`vkAllocateMemory` for every candidate memory type), while
 // the AHB image import is the path the display slot already uses.
+//
+// The view format is whatever the driver reports for the AHB. When it reports
+// neither a VkFormat nor an implementation-defined external format, the
+// explicit 16-bit normalised formats are probed by actually importing them
+// (the same experiment as dv_probe_raw16_image_ahb) instead of guessing: only
+// a format that can be imported is used, and nothing is assumed otherwise.
 
-bool create_sampled_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height,
-                              AhbInputImage* out) {
-    if (!ctx->ahb_supported || !ctx->get_ahb_properties || !ahb || width == 0 || height == 0) {
-        return fail("AHB image import is off on this driver");
+// How a normalised sampled channel maps back to raw sensor counts.
+bool input_scale(VkFormat format, float* scale) {
+    switch (format) {
+        case VK_FORMAT_R16_UNORM:
+            *scale = 65535.0f;
+            return true;
+        case VK_FORMAT_R16_SFLOAT:
+            *scale = 1.0f;
+            return true;
+        default:
+            return false;
     }
-    VkAndroidHardwareBufferFormatPropertiesANDROID format{};
-    format.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
-    VkAndroidHardwareBufferPropertiesANDROID props{};
-    props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
-    props.pNext = &format;
-    DV_CHECK(ctx->get_ahb_properties(ctx->device, static_cast<struct AHardwareBuffer*>(ahb), &props),
-             "vkGetAndroidHardwareBufferPropertiesANDROID(input image)");
+}
 
-    const bool external_format = format.externalFormat != 0;
-    // The sampled channel is normalised, so one unit of the sampled value is
-    // one step of the raw 16-bit range. Only normalised views are accepted: an
-    // integer view would need a usampler and a different shader.
-    if (!external_format && format.format != VK_FORMAT_R16_UNORM) {
-        return fail("camera AHB maps to format %d, expected R16_UNORM or an external format",
-                    (int)format.format);
-    }
-    out->scale = 65535.0f;
-
+// Import `ahb` into a sampled image of `format` (or `external_format` when
+// non-zero) and create its view. Leaves the image unbound to a layout.
+bool import_sampled_image(Context* ctx, void* ahb, uint32_t width, uint32_t height,
+                          VkFormat format, uint64_t external_format, Image* out) {
     VkExternalFormatANDROID external_format_info{};
     external_format_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
-    external_format_info.externalFormat = format.externalFormat;
+    external_format_info.externalFormat = external_format;
     VkExternalMemoryImageCreateInfo external{};
     external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
     external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-    external.pNext = external_format ? &external_format_info : nullptr;
+    external.pNext = external_format != 0 ? &external_format_info : nullptr;
 
     VkImageCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     info.pNext = &external;
     info.imageType = VK_IMAGE_TYPE_2D;
-    info.format = external_format ? VK_FORMAT_UNDEFINED : format.format;
+    info.format = external_format != 0 ? VK_FORMAT_UNDEFINED : format;
     info.extent.width = width;
     info.extent.height = height;
     info.extent.depth = 1;
     info.mipLevels = 1;
     info.arrayLayers = 1;
     info.samples = VK_SAMPLE_COUNT_1_BIT;
-    // An external format can only live on an optimal-tiled image; a plain
+    // An external format can only live on an optimal-tiled image; an explicit
     // format mirrors the display import, which is linear on this driver.
-    info.tiling = external_format ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR;
+    info.tiling = external_format != 0 ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR;
     info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    DV_CHECK(vkCreateImage(ctx->device, &info, nullptr, &out->image.image),
-             "vkCreateImage(AHB input)");
+    if (vkCreateImage(ctx->device, &info, nullptr, &out->image) != VK_SUCCESS) {
+        return fail("vkCreateImage(AHB input) failed: format=%d external=%llu", (int)format,
+                    (unsigned long long)external_format);
+    }
 
     VkImageMemoryRequirementsInfo2 requirements_info{};
     requirements_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
-    requirements_info.image = out->image.image;
+    requirements_info.image = out->image;
     VkMemoryRequirements2 requirements{};
     requirements.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
     ctx->get_image_memory_requirements2(ctx->device, &requirements_info, &requirements);
+
+    VkAndroidHardwareBufferPropertiesANDROID import_props{};
+    import_props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+    if (ctx->get_ahb_properties(ctx->device, static_cast<struct AHardwareBuffer*>(ahb),
+                                &import_props) != VK_SUCCESS) {
+        vkDestroyImage(ctx->device, out->image, nullptr);
+        out->image = VK_NULL_HANDLE;
+        return fail("vkGetAndroidHardwareBufferPropertiesANDROID(input image) failed");
+    }
 
     VkImportAndroidHardwareBufferInfoANDROID import{};
     import.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
@@ -794,55 +804,73 @@ bool create_sampled_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t 
     VkMemoryDedicatedAllocateInfo dedicated{};
     dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
     dedicated.pNext = &import;
-    dedicated.image = out->image.image;
+    dedicated.image = out->image;
     VkMemoryAllocateInfo alloc{};
     alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     alloc.pNext = &dedicated;
     alloc.allocationSize = std::max<VkDeviceSize>(requirements.memoryRequirements.size,
-                                                 props.allocationSize);
-    uint32_t mask = props.memoryTypeBits & requirements.memoryRequirements.memoryTypeBits;
+                                                 import_props.allocationSize);
+    uint32_t mask = import_props.memoryTypeBits & requirements.memoryRequirements.memoryTypeBits;
     bool allocated = false;
     for (uint32_t i = 0; i < 32; ++i) {
         if ((mask & (1u << i)) == 0) {
             continue;
         }
         alloc.memoryTypeIndex = i;
-        if (vkAllocateMemory(ctx->device, &alloc, nullptr, &out->image.memory) == VK_SUCCESS) {
+        if (vkAllocateMemory(ctx->device, &alloc, nullptr, &out->memory) == VK_SUCCESS) {
             allocated = true;
             break;
         }
     }
     if (!allocated) {
-        vkDestroyImage(ctx->device, out->image.image, nullptr);
-        out->image.image = VK_NULL_HANDLE;
-        return fail("AHB input image import failed: ahb=0x%x image=0x%x mask=0x%x",
-                    (unsigned)props.memoryTypeBits,
-                    (unsigned)requirements.memoryRequirements.memoryTypeBits, (unsigned)mask);
+        vkDestroyImage(ctx->device, out->image, nullptr);
+        out->image = VK_NULL_HANDLE;
+        return fail("AHB input image import failed: format=%d external=%llu ahb=0x%x image=0x%x",
+                    (int)format, (unsigned long long)external_format,
+                    (unsigned)import_props.memoryTypeBits,
+                    (unsigned)requirements.memoryRequirements.memoryTypeBits);
     }
     VkBindImageMemoryInfo bind{};
     bind.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
-    bind.image = out->image.image;
-    bind.memory = out->image.memory;
+    bind.image = out->image;
+    bind.memory = out->memory;
     bind.memoryOffset = 0;
-    DV_CHECK(ctx->bind_image_memory2(ctx->device, 1, &bind), "vkBindImageMemory2(AHB input)");
+    if (ctx->bind_image_memory2(ctx->device, 1, &bind) != VK_SUCCESS) {
+        vkFreeMemory(ctx->device, out->memory, nullptr);
+        out->memory = VK_NULL_HANDLE;
+        vkDestroyImage(ctx->device, out->image, nullptr);
+        out->image = VK_NULL_HANDLE;
+        return fail("vkBindImageMemory2(AHB input) failed");
+    }
 
     VkExternalFormatANDROID view_external{};
     view_external.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
-    view_external.externalFormat = format.externalFormat;
+    view_external.externalFormat = external_format;
     VkImageViewCreateInfo view_info{};
     view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    view_info.pNext = external_format ? &view_external : nullptr;
-    view_info.image = out->image.image;
+    view_info.pNext = external_format != 0 ? &view_external : nullptr;
+    view_info.image = out->image;
     view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    view_info.format = external_format ? VK_FORMAT_UNDEFINED : format.format;
+    view_info.format = external_format != 0 ? VK_FORMAT_UNDEFINED : format;
     view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     view_info.subresourceRange.baseMipLevel = 0;
     view_info.subresourceRange.levelCount = 1;
     view_info.subresourceRange.baseArrayLayer = 0;
     view_info.subresourceRange.layerCount = 1;
-    DV_CHECK(vkCreateImageView(ctx->device, &view_info, nullptr, &out->image.view),
-             "vkCreateImageView(AHB input)");
+    if (vkCreateImageView(ctx->device, &view_info, nullptr, &out->view) != VK_SUCCESS) {
+        return fail("vkCreateImageView(AHB input) failed");
+    }
+    out->width = width;
+    out->height = height;
+    return true;
+}
 
+// Sampler for the imported input (with the conversion the driver suggests for
+// an implementation-defined format).
+bool create_input_sampler(Context* ctx,
+                          const VkAndroidHardwareBufferFormatPropertiesANDROID& format,
+                          AhbInputImage* out) {
+    const bool external_format = format.externalFormat != 0;
     if (external_format) {
         if (ctx->create_ycbcr_conversion == nullptr) {
             return fail("external-format AHB input needs vkCreateSamplerYcbcrConversion");
@@ -880,9 +908,12 @@ bool create_sampled_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t 
     sampler_info.maxLod = 0.0f;
     DV_CHECK(vkCreateSampler(ctx->device, &sampler_info, nullptr, &out->sampler),
              "vkCreateSampler(AHB input)");
+    return true;
+}
 
-    // UNDEFINED -> sampled: the AHB contents are owned by the camera, not by a
-    // previous GPU pass in this context.
+// UNDEFINED -> sampled: the AHB contents are owned by the camera, not by a
+// previous GPU pass in this context.
+bool prepare_input_image(Context* ctx, AhbInputImage* out) {
     DV_CHECK(vkResetCommandBuffer(ctx->command_buffer, 0), "vkResetCommandBuffer(input init)");
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -913,10 +944,85 @@ bool create_sampled_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t 
     DV_CHECK(vkQueueSubmit(ctx->queue, 1, &submit_info, ctx->fence), "vkQueueSubmit(input init)");
     DV_CHECK(vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX),
              "vkWaitForFences(input init)");
-
-    out->image.width = width;
-    out->image.height = height;
     return true;
+}
+
+bool create_sampled_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height,
+                              AhbInputImage* out) {
+    if (!ctx->ahb_supported || !ctx->get_ahb_properties || !ahb || width == 0 || height == 0) {
+        return fail("AHB image import is off on this driver");
+    }
+    VkAndroidHardwareBufferFormatPropertiesANDROID format{};
+    format.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
+    VkAndroidHardwareBufferPropertiesANDROID props{};
+    props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+    props.pNext = &format;
+    DV_CHECK(ctx->get_ahb_properties(ctx->device, static_cast<struct AHardwareBuffer*>(ahb), &props),
+             "vkGetAndroidHardwareBufferPropertiesANDROID(input image)");
+    // Decisive device log: what the driver says this AHB is.
+    fprintf(stderr,
+            "direct_vulkan: input AHB format=%d externalFormat=%llu formatFeatures=0x%x "
+            "memoryTypeBits=0x%x allocationSize=%llu\n",
+            (int)format.format, (unsigned long long)format.externalFormat,
+            (unsigned)format.formatFeatures, (unsigned)props.memoryTypeBits,
+            (unsigned long long)props.allocationSize);
+
+    // View formats to try, in order: the driver's own answer first, then - only
+    // when it gives none - the explicit normalised formats that can actually be
+    // imported. An external format is always the driver's answer.
+    struct Candidate {
+        VkFormat format;
+        uint64_t external_format;
+    };
+    std::vector<Candidate> candidates;
+    if (format.externalFormat != 0) {
+        candidates.push_back(Candidate{VK_FORMAT_UNDEFINED, format.externalFormat});
+    } else if (format.format != VK_FORMAT_UNDEFINED) {
+        candidates.push_back(Candidate{format.format, 0});
+    } else {
+        const VkFormat fallbacks[] = {VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SFLOAT};
+        for (VkFormat fallback : fallbacks) {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(ctx->physical, fallback, &fp);
+            const VkFormatFeatureFlags sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            if ((fp.linearTilingFeatures & sampled) == 0 &&
+                (fp.optimalTilingFeatures & sampled) == 0) {
+                continue;
+            }
+            candidates.push_back(Candidate{fallback, 0});
+        }
+    }
+
+    bool imported = false;
+    for (const Candidate& candidate : candidates) {
+        float scale = 0.0f;
+        if (candidate.external_format == 0 && !input_scale(candidate.format, &scale)) {
+            continue;
+        }
+        if (candidate.external_format != 0) {
+            scale = 65535.0f;
+        }
+        if (import_sampled_image(ctx, ahb, width, height, candidate.format,
+                                candidate.external_format, &out->image)) {
+            out->scale = scale;
+            fprintf(stderr,
+                    "direct_vulkan: input AHB imported as format=%d external=%llu scale=%g\n",
+                    (int)candidate.format, (unsigned long long)candidate.external_format,
+                    (double)scale);
+            imported = true;
+            break;
+        }
+    }
+    if (!imported) {
+        return fail("AHB input image unavailable: format=%d externalFormat=%llu "
+                    "memoryTypeBits=0x%x formatFeatures=0x%x",
+                    (int)format.format, (unsigned long long)format.externalFormat,
+                    (unsigned)props.memoryTypeBits, (unsigned)format.formatFeatures);
+    }
+    if (!create_input_sampler(ctx, format, out)) {
+        return false;
+    }
+    return prepare_input_image(ctx, out);
 }
 
 AhbInputImage* get_input_image(Context* ctx, void* ahb, uint32_t width, uint32_t height) {

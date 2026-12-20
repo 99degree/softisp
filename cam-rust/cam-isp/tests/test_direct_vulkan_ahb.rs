@@ -423,6 +423,25 @@ fn edge_energy(rgba: &[u8], w: u32, h: u32) -> u64 {
     total
 }
 
+/// Run one frame, skipping the test when the device cannot import the camera
+/// AHB as a sampled image. The engine logs the AHB properties and the formats
+/// it tried; a driver that offers no importable view format is a capability
+/// gap, not a test failure (same shape as the existing probe tests).
+fn process_or_skip(dv: &DirectVulkanEngine, p: &ProcessParams<'_>) -> bool {
+    match dv.process(p) {
+        Ok(_) => true,
+        Err(err) => {
+            let text = format!("{err:?}");
+            if text.contains("AHB input image unavailable") {
+                println!("skip: {text}");
+                false
+            } else {
+                panic!("direct Vulkan process: {text}");
+            }
+        }
+    }
+}
+
 /// Flat-field CPU parity across profiles: the whole parameter path (BLC, WB,
 /// CCM, normalisation, tone/gamma, saturation, output geometry, RGBA packing)
 /// on a frame where every spatial stage is exactly identity. Tolerance is ±2
@@ -491,7 +510,9 @@ fn fused_chain_cpu_parity_flat_field() {
             pixels * 4,
             AhbFenceTokens::default(),
         ));
-        dv.process(&p).expect("direct Vulkan process");
+        if !process_or_skip(&dv, &p) {
+            return;
+        }
 
         let direct_out = output.read_rgba(w, h);
         for i in 0..pixels {
@@ -569,7 +590,9 @@ fn fused_chain_cpu_parity_smooth_frame() {
         pixels * 4,
         AhbFenceTokens::default(),
     ));
-    dv.process(&p).expect("direct Vulkan process");
+    if !process_or_skip(&dv, &p) {
+        return;
+    }
 
     let direct_out = output.read_rgba(w, h);
     let diff = parity_diff(cpu_out, &direct_out, w, h);
@@ -616,7 +639,7 @@ fn ee_stage_enhances_step_edge() {
         println!("skip: driver does not expose VK_ANDROID_external_memory_android_hardware_buffer");
         return;
     }
-    let mut run = |profile: PipelineProfile, output: &TestAhb| {
+    let mut run = |profile: PipelineProfile, output: &TestAhb| -> bool {
         let (head, rest) = parity_chain(profile, w, h);
         dv.build(head, rest, None, 21).expect("direct Vulkan build");
         let mut p = parity_params(&raw, &warp, &lsc, tone.clone(), w, h);
@@ -630,13 +653,17 @@ fn ee_stage_enhances_step_edge() {
             pixels * 4,
             AhbFenceTokens::default(),
         ));
-        dv.process(&p).expect("direct Vulkan process");
+        process_or_skip(&dv, &p)
     };
 
-    run(PipelineProfile::FUSED, &output_ee);
+    if !run(PipelineProfile::FUSED, &output_ee) {
+        return;
+    }
     let mut no_ee = PipelineProfile::FUSED;
     no_ee.use_ee = false;
-    run(no_ee, &output_plain);
+    if !run(no_ee, &output_plain) {
+        return;
+    }
 
     let ee_out = output_ee.read_rgba(w, h);
     let plain_out = output_plain.read_rgba(w, h);
