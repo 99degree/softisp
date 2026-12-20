@@ -759,13 +759,22 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         }
         // HAL fallback controller (marker-gated): this worker's engine runs
         // with its own stats path off (engine B of the ping-pong pair — see
-        // `HAL_FALLBACK_WORKER`), so the shared controller takes its 3A from
-        // the camera HAL's own decisions instead of engine stats. The HAL
-        // capture result lags the frame by 1-2 frames (noted in
-        // `camera/hal3a.rs`): the fallback is stale by design, acceptable for
-        // tracking the HAL's converged 3A. Malformed values (non-finite or
-        // non-positive) are sanitized into absence by `hal_controller_input`;
-        // an absent or fully-malformed reference feeds nothing.
+        // `HAL_FALLBACK_WORKER`), so the feed adds the camera HAL's 3A
+        // decisions as a SECOND source on the shared controller, alongside
+        // engine A's (worker 0's) stats feed, which keeps running unchanged:
+        // the controller's state is a blend, not a replacement. Dynamics to
+        // keep in mind when reading device runs: AWB is two EMAs toward
+        // different targets at the same alpha (0.15) — a ~50/50 blend; the
+        // CCM is worse than a blend — the HAL write overwrites
+        // `smoothed_ccm` outright, but engine A's next stats frame pulls it
+        // 85% back toward the CCT-derived model, so the vendor CCM survives
+        // only as the EMA's starting point. A flag-on run is therefore NOT a
+        // pure HAL-3A run. The HAL capture result lags the frame by 1-2
+        // frames (noted in `camera/hal3a.rs`): the fallback is stale by
+        // design, acceptable for tracking the HAL's converged 3A. Malformed
+        // values (non-finite or non-positive) are sanitized into absence by
+        // `hal_controller_input`; an absent or fully-malformed reference
+        // feeds nothing.
         if hal_controller && worker == HAL_FALLBACK_WORKER {
             if let Some(hal) = latest_hal3a_ref() {
                 let input = hal_controller_input(&hal);

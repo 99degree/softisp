@@ -2325,8 +2325,9 @@ mod tests {
     /// The same R3 composition on the FUSED chain: the plan must build and
     /// expose no stats outputs. Build-only — the frame-run coverage is the
     /// LITE test above; FUSED exercises the fused-op retargeting path
-    /// (`build` forces `Primitive` on every block), and its stats labels are
-    /// the same four names the LITE plan registers.
+    /// (`build` forces `Primitive` on every block), and its stats labels come
+    /// from the same four-name registration table; FUSED populates all four,
+    /// LITE only two (tone stats and histogram off).
     #[test]
     fn fused_profile_plans_without_the_stats_blocks() {
         let _cpu = CpuPlanGuard::new();
