@@ -325,6 +325,12 @@ impl IspEngine for DirectVulkanEngine {
                     if let Some(tone) = aux.tone_stats {
                         controller.update_tone_stats(&tone);
                     }
+                    if let Some(zones) = aux.zone_stats.as_deref() {
+                        if !controller.zone_stats_enabled {
+                            controller.init_zone_stats(DvStats::ZONE_ROWS, DvStats::ZONE_COLS);
+                        }
+                        controller.update_zone_stats(zones);
+                    }
                     if let Some(histogram) = aux.histogram.as_deref() {
                         controller.update_histogram(histogram);
                     }
@@ -341,17 +347,29 @@ impl IspEngine for DirectVulkanEngine {
 /// Turn one statistics readback into the engine's aux contract.
 ///
 /// The histogram is 16 coarse luma bins (fractions), the channel means are the
-/// folded CFA plane means and the WB gains are the grey-world estimate that
-/// equalises them. `stats_measured` is only true when the pass actually
-/// recorded samples.
+/// folded CFA plane means, the WB gains are the grey-world estimate that
+/// equalises them, the zone stats are the 6x8 interleaved RGB means and the
+/// calibration stats are the quad-level analysis the AF path consumes.
+/// `stats_measured` is only true when the pass actually recorded samples.
 fn aux_from_stats(stats: &DvStats, bayer_pattern: u32, width: u32, height: u32) -> IspAuxOutput {
+    // An unmeasured pass reports nothing: every Option is None, which is what
+    // the aux contract distinguishes from "a tensor failed to read" through
+    // `stats_measured`.
+    if stats.pixels == 0 {
+        return IspAuxOutput {
+            stats_measured: false,
+            ..Default::default()
+        };
+    }
     let histogram = stats.histogram_fractions();
     IspAuxOutput {
         channel_means: Some(stats.channel_means(bayer_pattern, width, height)),
         wb_gains: Some(stats.wb_gains(bayer_pattern, width, height)),
         tone_stats: Some(tone_stats_from_histogram(&histogram)),
         histogram: Some(histogram.to_vec()),
-        stats_measured: stats.pixels > 0,
+        zone_stats: Some(stats.zone_rgb(bayer_pattern)),
+        calibration_stats: Some(stats.calibration(width, height)),
+        stats_measured: true,
         ..Default::default()
     }
 }
@@ -404,6 +422,11 @@ mod tests {
         assert!((histogram[0] - 1.0).abs() < 1e-6);
         assert_eq!(aux.channel_means, Some([0.5, 0.5, 0.5]));
         assert_eq!(aux.wb_gains, Some([1.0, 1.0, 1.0]));
+        assert!(aux
+            .zone_stats
+            .as_ref()
+            .is_some_and(|zones| zones.len() == DvStats::ZONES * 3));
+        assert!(aux.calibration_stats.is_some());
         // Every sample landed in the first bin: mean/min/max are its centre.
         let tone = aux.tone_stats.expect("tone stats");
         assert!((tone[0] - 1.0 / 32.0).abs() < 1e-6);

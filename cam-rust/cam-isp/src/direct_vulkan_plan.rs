@@ -137,29 +137,48 @@ impl DirectVulkanPlan {
             || kind.is_a(BlockKind::Histogram)
             || kind.is_a(BlockKind::ChannelMeans)
             || kind.is_a(BlockKind::ToneStats)
+            || kind.is_a(BlockKind::ZoneStats)
+            || kind.is_a(BlockKind::Calibration)
         {
-            // The stats pass covers the shared pre-pool and its reductions:
-            // the histogram and channel means are the shader's direct
-            // outputs, tone stats are derived from the histogram on the host.
+            // The stats pass covers the shared pre-pool and every reduction the
+            // aux chain asks for: the histogram and channel means are the
+            // shader's direct outputs, and the tone stats, zone means and
+            // calibration statistics are folded from its readback on the host.
             stages.stats = true;
         } else if kind.is_a(BlockKind::Identity) {
             // Statistics taps and elided stage slots: nothing to run.
         } else {
             // The remaining kinds have no direct-Vulkan form yet, each for a
             // concrete reason:
-            //   * ZoneStats - per-zone RGB means need per-zone atomics in the
-            //     stats shader and a wider DvStats FFI layout (device
-            //     validation required).
-            //   * Calibration - quad-level mean/variance/min/max: the stats
-            //     pass only keeps per-plane sums, so variance and extrema need
-            //     more accumulators and a wider DvStats layout.
-            //   * Fcs, Ldci, Bilateral, WaveletDenoise, AutoContrast,
-            //     Colorspace - neighbourhood/global passes with no fused
-            //     shader form (LDCI needs a 9x9 box mean, FCS a 3x5 edge
-            //     kernel, bilateral/wavelet are iterative filters).
-            //   * Rotate, Warp, HdrMerge - geometry and multi-frame stages;
-            //     rotate/warp need per-frame parameters the chain does not
-            //     expose to the plan.
+            //   * Fcs - the MNN block is Mul(gain)+Add(bias) with runtime
+            //     tensors (CCM diagonal and tone brightness), and the direct
+            //     shader already applies CCM and brightness; a second pass
+            //     would double-apply them. The CPU engine's chroma
+            //     suppression is a different algorithm entirely.
+            //   * Ldci - the reference is a 9x9 box mean per pixel; in a
+            //     single fused dispatch that is 81 isp_color() evaluations
+            //     per output pixel, far past the EE pass's four.
+            //   * Bilateral - a range-weighted neighbourhood filter, so it
+            //     needs a neighbourhood of full ISP evaluations (9-25) per
+            //     pixel and a range sigma the push-constant block has no
+            //     room for.
+            //   * WaveletDenoise - a multi-level DWT is several dependent
+            //     dispatches over intermediate buffers; this engine has one
+            //     dispatch and no intermediate.
+            //   * AutoContrast - needs the frame's global min/max before the
+            //     per-pixel pass; the statistics dispatch runs after the ISP
+            //     in the same command buffer, so there is no pre-pass to
+            //     feed it.
+            //   * Colorspace - `rgb_to_hsv` leaves the frame in HSV, and
+            //     every later stage (tone, display) then interprets it as
+            //     RGB; replicating that faithfully is possible but it is an
+            //     experimental block, not a correctness gap.
+            //   * Rotate - the rotate mode lives on the block, and IspBlock
+            //     exposes no downcast, so the plan cannot read it.
+            //   * Warp - needs the per-frame warp grid as a runtime input
+            //     buffer; the direct path has no grid upload.
+            //   * HdrMerge - merges several exposures; the direct engine
+            //     processes one frame at a time.
             let label = format!("{kind:?}");
             if !self.unsupported.contains(&label) {
                 self.unsupported.push(label);
@@ -296,18 +315,11 @@ mod tests {
         // FUSED runs `isp.ee`; the shader now applies the same unsharp kernel.
         assert!(plan.stages.ee);
         assert!(!plan.unsupported.contains(&"Ee".to_string()));
-        // The statistics pass covers the histogram, channel means and the
-        // tone stats derived from the histogram; zone and calibration stats
-        // need a wider readback and are reported rather than silently dropped.
+        // Every aux block the FUSED chain builds has a direct form now: the
+        // histogram, channel means, tone stats, zone means and calibration
+        // statistics all come from the one stats pass.
         assert!(plan.stages.stats);
-        assert!(!plan.unsupported.contains(&"ToneStats".to_string()));
-        for missing in ["ZoneStats", "Calibration"] {
-            assert!(
-                plan.unsupported.contains(&missing.to_string()),
-                "{missing}: {:?}",
-                plan.unsupported
-            );
-        }
+        assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
     }
 
     #[test]
@@ -317,12 +329,12 @@ mod tests {
         assert!(plan.stages.demosaic);
         assert!(plan.stages.display);
         assert!(!plan.stages.lsc);
-        // LITE measures channel means but not the histogram; zone stats stay
-        // unsupported.
+        // LITE measures zone and channel means but no histogram; all of them
+        // are served by the one stats pass.
         assert!(plan.stages.stats);
-        assert!(plan.unsupported.contains(&"ZoneStats".to_string()));
         assert!(!plan.unsupported.contains(&"Histogram".to_string()));
         assert!(!plan.unsupported.contains(&"ChannelMeans".to_string()));
+        assert!(!plan.unsupported.contains(&"ZoneStats".to_string()));
     }
 
     #[test]

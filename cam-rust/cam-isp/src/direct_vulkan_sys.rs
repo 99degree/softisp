@@ -202,20 +202,50 @@ impl DvIspParams {
 /// Mirrors the C++ `DvStats` in `direct_vulkan/direct_vulkan.cpp`.
 /// `plane_sum` holds 12-bit fixed-point sums per CFA plane (TL, TR, BL, BR),
 /// so a plane mean is `plane_sum[p] / (plane_samples(p) * SUM_SCALE)`.
+/// `zone_plane_sum` uses the same fixed point per zone (6 rows × 8 columns),
+/// `plane_sq_sum` is the unscaled sum of squared normalised samples and
+/// `plane_min`/`plane_max` are the normalised extrema.
+///
+/// LAYOUT: the struct is an FFI contract with the C++ twin; both sides assert
+/// the same size and the layout change needs device validation.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DvStats {
     pub histogram: [u32; 16],
     pub plane_sum: [u32; 4],
     pub pixels: u32,
+    pub zone_plane_sum: [[u32; 4]; 48],
+    pub zone_samples: [[u32; 4]; 48],
+    pub plane_sq_sum: [f32; 4],
+    pub plane_min: [f32; 4],
+    pub plane_max: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<DvStats>() == 84);
+impl Default for DvStats {
+    fn default() -> Self {
+        Self {
+            histogram: [0; 16],
+            plane_sum: [0; 4],
+            pixels: 0,
+            zone_plane_sum: [[0; 4]; 48],
+            zone_samples: [[0; 4]; 48],
+            plane_sq_sum: [0.0; 4],
+            plane_min: [0.0; 4],
+            plane_max: [0.0; 4],
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<DvStats>() == 1668);
 
 impl DvStats {
     pub const HISTOGRAM_BINS: usize = 16;
     /// Fixed-point scale the shader stores plane sums with.
     pub const SUM_SCALE: f32 = 4095.0;
+    /// Zone grid the statistics pass accumulates on.
+    pub const ZONE_ROWS: usize = 6;
+    pub const ZONE_COLS: usize = 8;
+    pub const ZONES: usize = Self::ZONE_ROWS * Self::ZONE_COLS;
 
     /// Number of CFA samples per plane for a `width`×`height` Bayer frame.
     pub fn plane_samples(width: u32, height: u32) -> [u64; 4] {
@@ -267,6 +297,63 @@ impl DvStats {
         let means = self.channel_means(bayer_pattern, width, height);
         let g = means[1].max(1e-4);
         [g / means[0].max(1e-4), 1.0, g / means[2].max(1e-4)]
+    }
+
+    /// Per-zone `[R, G, B]` means, interleaved row-major (the aux contract's
+    /// layout): `zone[(row * ZONE_COLS + col) * 3 + channel]`.
+    pub fn zone_rgb(&self, bayer_pattern: u32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(Self::ZONES * 3);
+        for zone in 0..Self::ZONES {
+            let mut planes = [0.0f32; 4];
+            for (plane, value) in planes.iter_mut().enumerate() {
+                let samples = self.zone_samples[zone][plane];
+                if samples > 0 {
+                    *value = self.zone_plane_sum[zone][plane] as f32
+                        / (samples as f32 * Self::SUM_SCALE);
+                }
+            }
+            out.extend_from_slice(&crate::bayer_planes::planes_to_rgb(
+                &planes,
+                bayer_pattern as i32,
+            ));
+        }
+        out
+    }
+
+    /// The `[24]` calibration statistics the aux contract carries, assembled
+    /// exactly like `calibration::compute_calibration_stats`:
+    /// means, variances, mins, maxes, ranges, frame luma/noise/min/max.
+    pub fn calibration(&self, width: u32, height: u32) -> [f32; 24] {
+        let samples = Self::plane_samples(width, height);
+        let means = self.plane_means(width, height);
+        let mut vars = [0.0f32; 4];
+        for (plane, &n) in samples.iter().enumerate() {
+            if n > 0 {
+                let e2 = self.plane_sq_sum[plane] / n as f32;
+                vars[plane] = (e2 - means[plane] * means[plane]).max(0.0);
+            }
+        }
+        let mins = self.plane_min;
+        let maxs = self.plane_max;
+        let mut ranges = [0.0f32; 4];
+        for (range, (&max, &min)) in ranges.iter_mut().zip(maxs.iter().zip(mins.iter())) {
+            *range = if max > 0.0 { (max - min) / max } else { 0.0 };
+        }
+        let frame_lum: f32 = means.iter().sum::<f32>() / 4.0;
+        let frame_noise: f32 = vars.iter().sum::<f32>() / 4.0;
+        let frame_min = mins.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let frame_max = maxs.iter().fold(f32::MIN, |a, &b| a.max(b));
+        let mut data = [0.0f32; 24];
+        data[0..4].copy_from_slice(&means);
+        data[4..8].copy_from_slice(&vars);
+        data[8..12].copy_from_slice(&mins);
+        data[12..16].copy_from_slice(&maxs);
+        data[16..20].copy_from_slice(&ranges);
+        data[20] = frame_lum;
+        data[21] = frame_noise;
+        data[22] = frame_min;
+        data[23] = frame_max;
+        data
     }
 }
 
@@ -703,8 +790,12 @@ mod tests {
 
     #[test]
     fn stats_layout_matches_the_cpp_struct() {
-        // histogram[16] + plane_sum[4] + pixels, all u32.
-        assert_eq!(std::mem::size_of::<DvStats>(), 16 * 4 + 4 * 4 + 4);
+        // histogram[16] + plane_sum[4] + pixels + zone_plane_sum[48][4] +
+        // zone_samples[48][4] + plane_sq_sum[4] + plane_min[4] + plane_max[4].
+        assert_eq!(
+            std::mem::size_of::<DvStats>(),
+            16 * 4 + 4 * 4 + 4 + 48 * 4 * 4 + 48 * 4 * 4 + 4 * 4 + 4 * 4 + 4 * 4
+        );
     }
 
     #[test]
@@ -739,6 +830,106 @@ mod tests {
         for mean in stats.plane_means(w, h) {
             assert!((mean - 0.25).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn zone_rgb_folds_plane_sums_and_keeps_the_interleaved_layout() {
+        let mut stats = DvStats::default();
+        // Zone 0: one sample per plane, every plane at a quarter.
+        stats.zone_samples[0] = [1; 4];
+        stats.zone_plane_sum[0] = [(DvStats::SUM_SCALE * 0.25) as u32; 4];
+        let zones = stats.zone_rgb(0);
+        assert_eq!(zones.len(), DvStats::ZONES * 3);
+        for value in &zones[0..3] {
+            assert!((value - 0.25).abs() < 1e-4);
+        }
+        // A zone with no samples stays neutral rather than dividing by zero.
+        assert_eq!(&zones[3..6], &[0.0f32; 3][..]);
+    }
+
+    #[test]
+    fn zone_rgb_uses_each_planes_own_count() {
+        let mut stats = DvStats::default();
+        // Zone 0: red seen once at 0.5, both green planes twice at 0.25, blue
+        // never.
+        stats.zone_samples[0] = [1, 2, 2, 0];
+        stats.zone_plane_sum[0] = [
+            (DvStats::SUM_SCALE * 0.5) as u32,
+            (2.0 * DvStats::SUM_SCALE * 0.25) as u32,
+            (2.0 * DvStats::SUM_SCALE * 0.25) as u32,
+            0,
+        ];
+        let zones = stats.zone_rgb(0);
+        assert!((zones[0] - 0.5).abs() < 1e-4);
+        assert!((zones[1] - 0.25).abs() < 1e-4);
+        assert!((zones[2] - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn calibration_matches_the_reference_block_on_the_same_quads() {
+        let (w, h) = (6u32, 4u32);
+        let cfa: Vec<f32> = (0..(w * h) as usize)
+            .map(|i| (i as f32 + 1.0) / 64.0)
+            .collect();
+        // The block's view: the CFA quad at H/2 x W/2.
+        let quads = crate::demosaic::bayer_to_quads(&cfa, w as usize, h as usize);
+        let reference = crate::calibration::compute_calibration_stats(
+            &quads,
+            4,
+            (h as usize).div_ceil(2),
+            (w as usize).div_ceil(2),
+            cam_types::BayerPattern::Rggb,
+        );
+        // The shader's accumulators, filled the way stats.comp fills them.
+        let mut stats = DvStats {
+            plane_min: [f32::MAX; 4],
+            ..Default::default()
+        };
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let plane = (y & 1) * 2 + (x & 1);
+                let n = cfa[y * w as usize + x];
+                stats.plane_sum[plane] += (n * DvStats::SUM_SCALE) as u32;
+                stats.plane_sq_sum[plane] += n * n;
+                stats.plane_min[plane] = stats.plane_min[plane].min(n);
+                stats.plane_max[plane] = stats.plane_max[plane].max(n);
+            }
+        }
+        let direct = stats.calibration(w, h);
+        for i in 0..24 {
+            assert!(
+                (direct[i] - reference.0[i]).abs() < 2e-3,
+                "field {i}: direct={} reference={}",
+                direct[i],
+                reference.0[i]
+            );
+        }
+    }
+
+    #[test]
+    fn calibration_matches_the_reference_quad_analysis() {
+        let (w, h) = (4u32, 4u32);
+        let mut stats = DvStats::default();
+        for plane in 0..4 {
+            stats.plane_sum[plane] = (4.0 * DvStats::SUM_SCALE * 0.5) as u32;
+            stats.plane_sq_sum[plane] = 4.0 * 0.25;
+            stats.plane_min[plane] = 0.5;
+            stats.plane_max[plane] = 0.5;
+        }
+        let calib = stats.calibration(w, h);
+        for mean in &calib[0..4] {
+            assert!((mean - 0.5).abs() < 1e-4);
+        }
+        for var in &calib[4..8] {
+            assert!(var.abs() < 1e-4);
+        }
+        assert_eq!(&calib[8..12], &[0.5f32; 4][..]);
+        assert_eq!(&calib[12..16], &[0.5f32; 4][..]);
+        assert_eq!(&calib[16..20], &[0.0f32; 4][..]);
+        assert!((calib[20] - 0.5).abs() < 1e-4);
+        assert!(calib[21].abs() < 1e-4);
+        assert!((calib[22] - 0.5).abs() < 1e-4);
+        assert!((calib[23] - 0.5).abs() < 1e-4);
     }
 
     #[test]

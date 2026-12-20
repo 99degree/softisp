@@ -4,13 +4,19 @@
 //
 // Same measurement as stats.comp - head black level and normalisation at the
 // `aux_hook_src` tap, 16-bin luma histogram, per-workgroup per-CFA-plane sums,
-// sample count - but the input is a sampled image, not a storage buffer. The
-// normalised sample is scaled back to sensor counts with `config.w` (a float
-// bit pattern set by the C++ entry point from the imported format).
+// per-zone sums, calibration accumulators and the sample count - but the
+// input is a sampled image, not a storage buffer. The normalised sample is
+// scaled back to sensor counts with `config.w` (a float bit pattern set by
+// the C++ entry point from the imported format).
 //
 //   data[0..16)                16-bin luma histogram (global atomics)
 //   data[16..16+4*SLOTS)        per-workgroup, per-CFA-plane sums
 //   data[16+4*SLOTS]           number of samples measured
+//   data[.. ..+4*48)           per-zone, per-CFA-plane sums (6 rows x 8 cols)
+//   data[.. ..+4*48)           per-zone, per-CFA-plane sample counts
+//   data[.. ..+4*SLOTS)        per-workgroup, per-CFA-plane sums of squares
+//   data[.. ..+4)              per-CFA-plane minima (fixed point)
+//   data[.. ..+4)              per-CFA-plane maxima (fixed point)
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -41,6 +47,13 @@ const uint HIST_BINS = 16u;
 const uint SLOTS = 4096u;
 const uint SUM_BASE = HIST_BINS;
 const uint PIXELS_INDEX = SUM_BASE + 4u * SLOTS;
+const uint ZONE_ROWS = 6u;
+const uint ZONE_COLS = 8u;
+const uint ZONE_BASE = PIXELS_INDEX + 1u;
+const uint ZONE_SAMPLES_BASE = ZONE_BASE + ZONE_ROWS * ZONE_COLS * 4u;
+const uint SQ_BASE = ZONE_SAMPLES_BASE + ZONE_ROWS * ZONE_COLS * 4u;
+const uint MIN_BASE = SQ_BASE + 4u * SLOTS;
+const uint MAX_BASE = MIN_BASE + 4u;
 const float SUM_SCALE = 4095.0;
 
 float sample_at(uint x, uint y) {
@@ -64,11 +77,25 @@ void main() {
     // before lens shading and white balance.
     float v = sample_at(x, y);
     float n = clamp((v - params.blc[site]) / max(params.sensor_max, 1.0), 0.0, 1.0);
+    uint q = uint(n * SUM_SCALE + 0.5);
 
     uint bin = min(uint(n * float(HIST_BINS)), HIST_BINS - 1u);
     atomicAdd(stats.data[bin], 1u);
 
     uint slot = gl_WorkGroupID.x % SLOTS;
-    atomicAdd(stats.data[SUM_BASE + slot * 4u + site], uint(n * SUM_SCALE + 0.5));
+    atomicAdd(stats.data[SUM_BASE + slot * 4u + site], q);
     atomicAdd(stats.data[PIXELS_INDEX], 1u);
+
+    // Zone statistics: per-zone, per-plane sums and a sample count. The host
+    // folds each zone into its [R, G, B] mean.
+    uint zone_row = min(y * ZONE_ROWS / params.size.y, ZONE_ROWS - 1u);
+    uint zone_col = min(x * ZONE_COLS / params.size.x, ZONE_COLS - 1u);
+    uint zone = zone_row * ZONE_COLS + zone_col;
+    atomicAdd(stats.data[ZONE_BASE + zone * 4u + site], q);
+    atomicAdd(stats.data[ZONE_SAMPLES_BASE + zone * 4u + site], 1u);
+
+    // Calibration statistics (AF): per-plane sum of squares and extrema.
+    atomicAdd(stats.data[SQ_BASE + slot * 4u + site], uint(n * n * SUM_SCALE + 0.5));
+    atomicMin(stats.data[MIN_BASE + site], q);
+    atomicMax(stats.data[MAX_BASE + site], q);
 }

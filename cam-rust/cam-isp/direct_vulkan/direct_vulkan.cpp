@@ -65,22 +65,44 @@ struct DvIspParams {
 static_assert(sizeof(DvIspParams) == 128, "DvIspParams must stay at 128 bytes");
 
 // Statistics readback shared with cam-isp/src/direct_vulkan_sys.rs. The shader
-// writes per-workgroup plane sums; this is the folded result the host reads.
+// writes per-workgroup plane sums, per-zone sums and calibration accumulators;
+// this is the folded result the host reads.
+//
+// LAYOUT CHANGE (device validation needed): the struct grew from 84 bytes
+// (histogram + plane sums + count) to carry the zone and calibration data the
+// aux contract needs. The Rust twin in direct_vulkan_sys.rs must assert the
+// same size.
 struct DvStats {
     uint32_t histogram[16];
     uint32_t plane_sum[4];
     uint32_t pixels;
+    // [zone][CFA plane], fixed point (DV_STATS_SUM_SCALE).
+    uint32_t zone_plane_sum[48][4];
+    uint32_t zone_samples[48][4];
+    // Sum of the squared normalised samples, per CFA plane (unscaled).
+    float plane_sq_sum[4];
+    float plane_min[4];
+    float plane_max[4];
 };
 
-static_assert(sizeof(DvStats) == 84, "DvStats layout must match the Rust DvStats");
+static_assert(sizeof(DvStats) == 1668, "DvStats layout must match the Rust DvStats");
 
 // Statistics buffer layout written by stats.comp: 16 histogram bins, one sum
-// per CFA plane for each of DV_STATS_SLOTS workgroup slots, then the sample
-// count.
+// per CFA plane for each of DV_STATS_SLOTS workgroup slots, the sample count,
+// then the zone sums/counts and the calibration accumulators.
 constexpr uint32_t DV_STATS_HIST_BINS = 16u;
 constexpr uint32_t DV_STATS_SLOTS = 4096u;
-constexpr uint32_t DV_STATS_WORDS = DV_STATS_HIST_BINS + 4u * DV_STATS_SLOTS + 1u;
+constexpr uint32_t DV_STATS_ZONE_ROWS = 6u;
+constexpr uint32_t DV_STATS_ZONE_COLS = 8u;
+constexpr uint32_t DV_STATS_ZONES = DV_STATS_ZONE_ROWS * DV_STATS_ZONE_COLS;
+constexpr uint32_t DV_STATS_ZONE_BASE = DV_STATS_HIST_BINS + 4u * DV_STATS_SLOTS + 1u;
+constexpr uint32_t DV_STATS_ZONE_SAMPLES_BASE = DV_STATS_ZONE_BASE + DV_STATS_ZONES * 4u;
+constexpr uint32_t DV_STATS_SQ_BASE = DV_STATS_ZONE_SAMPLES_BASE + DV_STATS_ZONES * 4u;
+constexpr uint32_t DV_STATS_MIN_BASE = DV_STATS_SQ_BASE + 4u * DV_STATS_SLOTS;
+constexpr uint32_t DV_STATS_MAX_BASE = DV_STATS_MIN_BASE + 4u;
+constexpr uint32_t DV_STATS_WORDS = DV_STATS_MAX_BASE + 4u;
 constexpr VkDeviceSize DV_STATS_BYTES = DV_STATS_WORDS * sizeof(uint32_t);
+constexpr float DV_STATS_SUM_SCALE = 4095.0f;
 
 // `flags` bits, mirrored by DirectVulkanFlags in direct_vulkan_sys.rs.
 constexpr uint32_t DV_FLAG_ISP = 1u;      // run the fused ISP instead of the grey preview
@@ -1052,13 +1074,23 @@ void destroy_input_image(Context* ctx, AhbInputImage* input) {
     destroy_image(ctx, &input->image);
 }
 
+// Clear the statistics buffer for a fresh dispatch. `atomicMin` needs the
+// plane minima at their maximum sentinel (a zeroed buffer would keep them 0).
+void clear_stats(Context* ctx) {
+    memset(ctx->stats_map, 0, (size_t)DV_STATS_BYTES);
+    uint32_t* words = static_cast<uint32_t*>(ctx->stats_map);
+    for (uint32_t plane = 0; plane < 4; ++plane) {
+        words[DV_STATS_MIN_BASE + plane] = UINT32_MAX;
+    }
+}
+
 // Record the statistics dispatch after the ISP dispatch. The host-side clear is
 // safe because every submit waits on its fence before returning.
 void record_stats_dispatch(Context* ctx, const Buffer& input, const DvIspParams& p) {
     if (ctx->stats_map == nullptr || ctx->stats_pipeline == VK_NULL_HANDLE) {
         return;
     }
-    memset(ctx->stats_map, 0, (size_t)DV_STATS_BYTES);
+    clear_stats(ctx);
 
     VkDescriptorBufferInfo in_info{};
     in_info.buffer = input.buffer;
@@ -1098,7 +1130,7 @@ void record_stats_dispatch(Context* ctx, const Buffer& input, const DvIspParams&
     vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
 }
 
-// Fold the shader's per-workgroup plane sums and copy the result to the caller.
+// Fold the statistics buffer into the caller's struct.
 void read_stats(Context* ctx, DvStats* out) {
     if (out == nullptr || ctx->stats_map == nullptr) {
         return;
@@ -1109,15 +1141,34 @@ void read_stats(Context* ctx, DvStats* out) {
         result.histogram[i] = words[i];
     }
     uint64_t sums[4] = {0, 0, 0, 0};
+    uint64_t squares[4] = {0, 0, 0, 0};
     for (uint32_t slot = 0; slot < DV_STATS_SLOTS; ++slot) {
         for (uint32_t plane = 0; plane < 4; ++plane) {
             sums[plane] += words[DV_STATS_HIST_BINS + slot * 4u + plane];
+            squares[plane] += words[DV_STATS_SQ_BASE + slot * 4u + plane];
         }
     }
     for (uint32_t plane = 0; plane < 4; ++plane) {
         result.plane_sum[plane] = (uint32_t)std::min<uint64_t>(sums[plane], UINT32_MAX);
+        // Fixed point back to the sum of squared normalised samples.
+        result.plane_sq_sum[plane] =
+            (float)((double)squares[plane] /
+                    ((double)DV_STATS_SUM_SCALE * (double)DV_STATS_SUM_SCALE));
+        uint32_t lo = words[DV_STATS_MIN_BASE + plane];
+        result.plane_min[plane] =
+            lo == UINT32_MAX ? 0.0f : (float)lo / DV_STATS_SUM_SCALE;
+        result.plane_max[plane] = (float)words[DV_STATS_MAX_BASE + plane] / DV_STATS_SUM_SCALE;
     }
     result.pixels = words[DV_STATS_HIST_BINS + 4u * DV_STATS_SLOTS];
+    for (uint32_t zone = 0; zone < DV_STATS_ZONES; ++zone) {
+        for (uint32_t plane = 0; plane < 4; ++plane) {
+            result.zone_plane_sum[zone][plane] = words[DV_STATS_ZONE_BASE + zone * 4u + plane];
+        }
+        for (uint32_t plane = 0; plane < 4; ++plane) {
+            result.zone_samples[zone][plane] =
+                words[DV_STATS_ZONE_SAMPLES_BASE + zone * 4u + plane];
+        }
+    }
     *out = result;
 }
 
@@ -1129,7 +1180,7 @@ void record_stats_dispatch_image(Context* ctx, const AhbInputImage& input,
     if (ctx->stats_map == nullptr || ctx->stats_in_pipeline == VK_NULL_HANDLE) {
         return;
     }
-    memset(ctx->stats_map, 0, (size_t)DV_STATS_BYTES);
+    clear_stats(ctx);
 
     VkDescriptorImageInfo in_info{};
     in_info.imageView = input.image.view;
