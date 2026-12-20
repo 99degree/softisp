@@ -474,12 +474,15 @@ impl SurfacePresenter {
         &mut self,
         view: &AhbView,
         lease: AhbLease,
-        width: u32,
-        height: u32,
-        rotate: i32,
-        generation: u64,
-        rgba: bool,
+        frame: PresentFrame,
     ) -> Result<bool, String> {
+        let PresentFrame {
+            width,
+            height,
+            rotate,
+            generation,
+            rgba,
+        } = frame;
         let mut lease = PresentLease::new(lease);
         if width == 0 || height == 0 {
             return Err("empty display frame".into());
@@ -1048,6 +1051,23 @@ pub(crate) fn in_flight() -> bool {
 }
 
 /// A packed AHB handed to the presenter thread.
+/// Per-frame geometry + format policy for one synchronous
+/// [`SurfacePresenter::present`] call.
+///
+/// The async sibling [`PresentJob`] carries these fields plus the queue id;
+/// the presenter thread bundles them here once the job is dequeued, which
+/// keeps `present`'s arity within the lint threshold.
+struct PresentFrame {
+    width: u32,
+    height: u32,
+    rotate: i32,
+    generation: u64,
+    /// The engine wrote native RGBA through a GPU image pass (no R/B swap
+    /// and a `COLOR_TARGET` initial layout on the import); `false` = the
+    /// shader swizzles BGRA.
+    rgba: bool,
+}
+
 struct PresentJob {
     /// Unique id: only the job that owns `IN_FLIGHT` may clear it.
     id: u64,
@@ -1458,7 +1478,17 @@ fn present_job(state: &mut PresentState, job: PresentJob) -> Result<bool, String
             );
         }
     }
-    presenter.present(&view, lease, width, height, rotate, generation, rgba)
+    presenter.present(
+        &view,
+        lease,
+        PresentFrame {
+            width,
+            height,
+            rotate,
+            generation,
+            rgba,
+        },
+    )
 }
 
 /// Whether the coordinate proof pattern is requested.
