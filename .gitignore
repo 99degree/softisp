@@ -168,3 +168,9 @@ docs/architecture/PIPELINE_BLOCKS.md.bak
 
 # Tool-call transcript written by logged.sh
 log.txt
+
+# Sensor corpus — captured imagery never enters git (AGENTS.md §6).
+# Only the .gitkeep placeholder is tracked; corpus contents (properties.json,
+# *.raw, sidecars) stay outside the repo or are ignored here.
+fuzz/testdata/sensors/*
+!fuzz/testdata/sensors/.gitkeep

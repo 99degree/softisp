@@ -1,0 +1,3 @@
+# Placeholder: captured sensor corpora (imagery) are never committed.
+# Drop <sensor>/properties.json + <sensor>/gradient.raw here (or point
+# SOFTISP_SENSOR_CORPUS elsewhere); git ignores everything except this file.
