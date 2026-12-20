@@ -70,6 +70,7 @@ fn main() {
             inp_shape.len() as i32,
             out_buf.as_mut_ptr() as *mut f32,
             3,
+            0,
         )
     };
 

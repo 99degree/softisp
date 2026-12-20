@@ -358,6 +358,7 @@ fn run_add(
             shape.len() as i32,
             output.as_mut_ptr() as *mut f32,
             output.len() as i32,
+            0,
         )
     };
     assert_eq!(n, ELEMS as i32);

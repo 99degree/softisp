@@ -81,6 +81,7 @@ fn test_cast(to_type: i64, elem_type: i32, label: &str) {
             inp_shape.len() as i32,
             out_f32.as_mut_ptr(),
             out_f32.len() as i32,
+            0,
         )
     };
     println!("Elements returned: {}", n);

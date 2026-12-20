@@ -156,6 +156,12 @@ extern "C" {
         out_bits: *mut c_int,
     ) -> c_int;
 
+    /// Run inference into a caller buffer.
+    ///
+    /// `row_stride` is the destination mapping's row pitch in bytes
+    /// (`AhbBinding::row_stride`); `0` means tightly packed. A padded pitch
+    /// makes the output copy write each row at `dst + y * row_stride` instead
+    /// of shearing the picture with a flat copy.
     pub fn mnn_run_true_zero_copy(
         interpreter: *mut c_void,
         session: *mut c_void,
@@ -168,6 +174,7 @@ extern "C" {
         in_ndim: c_int,
         out_data: *mut c_float,
         max_out: c_int,
+        row_stride: c_int,
     ) -> c_int;
 
     /// Import an Android `AHardwareBuffer` as Vulkan device memory so MNN's

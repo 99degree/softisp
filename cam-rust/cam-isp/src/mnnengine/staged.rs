@@ -718,6 +718,10 @@ impl MnnEngine {
         let t_infer_start = Instant::now();
         let t_infer_end: Instant;
         let mut n: i32;
+        // The display AHB mapping is gralloc-padded; pass its row pitch so the
+        // C++ output copy writes rows at the real stride instead of shearing
+        // the picture. `0` keeps the tight path byte-identical.
+        let output_row_stride = p.output_ahb.map_or(0, |binding| binding.row_stride) as i32;
         unsafe {
             if meta.zero_copy {
                 // A camera AHB was rebound above when its pointer changed; a
@@ -788,6 +792,7 @@ impl MnnEngine {
                             input_shape.len() as i32,
                             out_ptr,
                             max_out,
+                            output_row_stride,
                         );
                     }
                 } else {
@@ -803,6 +808,7 @@ impl MnnEngine {
                         input_shape.len() as i32,
                         out_ptr,
                         max_out,
+                        output_row_stride,
                     );
                 }
                 // Input AHB stays bound for the worker lifetime (bound before

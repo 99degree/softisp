@@ -930,6 +930,64 @@ extern "C" int mnn_set_input_float(
 
 // ── True zero-copy inference ──────────────────────────────────────────────────
 
+// Copy a session output into the caller's buffer, honoring a padded row pitch.
+//
+// The destination is often the CPU mapping of a gralloc-backed AHB whose rows
+// are padded (a 600-pixel RGBA slot reports a 2560-byte stride against 2400
+// tight), so a flat `copyToHostTensor` shears the picture. `row_stride` is that
+// mapping's row pitch in bytes (0 = tightly packed). The row extent comes from
+// the tensor's own shape/type, never a hardcoded pixel format, and a tight
+// destination keeps the original single-copy path byte for byte.
+static bool copy_output_to_buffer(MNN::Tensor* output, const std::vector<int>& shape,
+                                  void* out_data, int max_out, int row_stride) {
+    const auto type = output->getType();
+    const size_t elem = type.bytes();
+    size_t total = 1;
+    for (auto d : shape) total *= static_cast<size_t>(d);
+    const size_t flat_bytes = total * elem;
+    // A single-channel tensor is the only one whose rows are contiguous in the
+    // host copy: with C > 1 a NCHW plane's next row is another channel's, not
+    // the next row of the same one, so a per-row pitch would need to know the
+    // destination's channel packing -- which this layer must not guess.
+    const int rows = output->dimensions() == 4 && output->channel() == 1
+        ? output->batch() * output->height()
+        : 0;
+    const size_t row_bytes = rows > 0 ? static_cast<size_t>(output->width()) * elem : 0;
+    // Split rows only when the destination is pitched wider than one row and
+    // the whole strided span fits the caller's buffer; otherwise keep the flat
+    // copy, so `row_stride == 0` (and a tight `width * bytes_per_pixel`) is the
+    // exact old behavior. The row decomposition must account for every byte.
+    if (row_stride > 0 && rows > 0 &&
+        static_cast<size_t>(rows) * row_bytes == flat_bytes &&
+        static_cast<size_t>(row_stride) > row_bytes &&
+        static_cast<size_t>(row_stride) * (rows - 1) + row_bytes <=
+            static_cast<size_t>(max_out) * 4) {
+        std::vector<uint8_t> staging(flat_bytes);
+        auto* host = MNN::Tensor::create(shape, type, staging.data(), MNN::Tensor::CAFFE);
+        if (!host) return false;
+        output->copyToHostTensor(host);
+        delete host;
+        auto* dst = static_cast<uint8_t*>(out_data);
+        for (int y = 0; y < rows; y++) {
+            memcpy(dst + static_cast<size_t>(y) * row_stride,
+                   staging.data() + static_cast<size_t>(y) * row_bytes, row_bytes);
+        }
+        return true;
+    }
+    auto* host = MNN::Tensor::create(shape, type, out_data, MNN::Tensor::CAFFE);
+    if (!host) return false;
+    output->copyToHostTensor(host);
+    delete host;
+    return true;
+}
+
+/**
+ * Zero-copy inference into a caller buffer.
+ *
+ * `row_stride` is the destination mapping's row pitch in bytes (0 = tight).
+ * A padded pitch writes each row to `dst + y * row_stride` instead of
+ * shearing the picture with a flat copy.
+ */
 extern "C" int mnn_run_true_zero_copy(
     MnnInterpreter interpreter,
     MnnSession session,
@@ -941,7 +999,8 @@ extern "C" int mnn_run_true_zero_copy(
     const int* in_shape,
     int in_ndim,
     float* out_data,
-    int max_out
+    int max_out,
+    int row_stride
 ) {
     auto* net = reinterpret_cast<MNN::Interpreter*>(interpreter);
     auto* sess = reinterpret_cast<MNN::Session*>(session);
@@ -1032,11 +1091,9 @@ extern "C" int mnn_run_true_zero_copy(
         set_last_error("output has %d elements, caller buffer holds %d", out_total, max_out);
         return -9;
     }
-    auto* host_out = MNN::Tensor::create(out_shape, output->getType(), out_data,
-                                         MNN::Tensor::CAFFE);
-    if (!host_out) return -3;
-    output->copyToHostTensor(host_out);
-    delete host_out;
+    if (!copy_output_to_buffer(output, out_shape, out_data, max_out, row_stride)) {
+        return -3;
+    }
     return out_total;
 }
 
