@@ -2967,6 +2967,10 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
 > variants + an `IspIoBuffer.mapping` field) was removed by the fd-only
 > refactor; do not rebase or rework it. Rework of the zero-copy API/client on
 > the new fd-only base is the user's call; B2b stays PAUSED.
+> **RESUMED for fix-ups (user 2026-12-20):** "ok the upstream have
+> revised zerocopy api. now can based on the code for fix ups" - rework on the
+> fd-only base, not the old draft. The layout extent/format precedence is in
+> progress on `agent-io-extent`.
 
 - **PENDING — tract zero-copy + unified zero-copy API** (user directive 2026-12-20: "should add todo tract engine zero copy input output" + "a common unification code for zero copy input output ... make the zero copy api not ahb based but support ahb the best so non android path can have a same api ... as follow up todo").
   - **Dependencies (prereq order — AGENTS.md §11 "Tasks carry their
