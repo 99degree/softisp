@@ -151,6 +151,19 @@ pub fn default_tone_params() -> ToneParams {
     }
 }
 
+// TODO(zero-copy-api): FOLLOW-UP (user, 2026-12-20) — ONE common zero-copy
+// API for input + output, used by every path (zero-copy and non-zero-copy
+// where possible). Deliberately NOT AHB-based: platform-agnostic so V4L2
+// dma-buf / host buffers share the same API, with AHB as the best-effort
+// Android backend (the camera AHB is vendor-owned). Natural home is this
+// boundary: `ProcessParams` (input_buffer/input_ahb/
+// output_buffer/output_ahb) + `IspEngine::process` -> `IspFrame`
+// (`FrameBytes`); cam-isp owns the API shape, cam-types owns `AhbBinding`/
+// `FrameBytes`, anw owns AHB allocation. Deferred to implementation — no
+// API change here. Same zero-copy vision as the burn input TODO (ROADMAP
+// tail, 2026-12-20): each engine marks its own seam; this is the shared
+// unification point.
+///
 /// Unified parameter bundle for ISP pipeline processing.
 /// Instead of passing 15 positional args to process(), construct this once.
 pub struct ProcessParams<'a> {

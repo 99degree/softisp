@@ -1158,10 +1158,21 @@ impl IspEngine for TractEngine {
         // so lock/hand/unlock is the slot busy/free protocol, not a GPU gate.
         // The slot is freed only on pipeline destroy (`AhbOutputSlot::Drop`):
         // a pooled, persistent output buffer. `frame_from_output` (engine.rs:
-        // 1490) still decodes to a host `Vec<u8>` today; it must cooperate
+        // 1525) still decodes to a host `Vec<u8>` today; it must cooperate
         // with the presenter logic (user syncing soon); the DISPLAY HALF is
         // intentionally not implemented here. The display/output readback
         // (~2.5-5 MB) decoded above remains time-critical — never deferred.
+        //
+        // TODO(zero-copy): output blocker — device-validated: gralloc rejects
+        // the dual-purpose AHB (`GPU_DATA_BUFFER|GPU_SAMPLED_IMAGE|GPU_FRAMEBUFFER`
+        // on RGBA → rc=1 BAD_PARAMETER; `ahb-output-probe` usage matrix +
+        // `gralloc_dual_purpose_usage` test in anw/src/ahb_output_probe.rs),
+        // so one dual-purpose AHB for "GPU packs + presenter imports" is
+        // BLOCKED on this device (design docs/isp/20261220-tract-ahb-zero-copy-feasibility.md
+        // §9; probe docs/isp/20261220-ahb-output-zero-copy-probe.md). Remaining
+        // options: keep the CPU output window (status quo; `frame_from_output`
+        // readback, engine.rs:~1501) or GPU-blit into a separate data-buffer
+        // AHB (zero HOST copy, a GPU copy remains).
         //
         // Mechanism: `feed_stats` used to read this frame's stats and block
         // on a fresh device→host readback every frame. Now `process()` feeds
@@ -1370,6 +1381,19 @@ fn datum_from_onnx(elem: i64) -> IspResult<DatumType> {
     })
 }
 
+// TODO(zero-copy): INPUT — the camera RAW16 AHB (~10 MB/frame) is copied to
+// host then uploaded to the GPU every frame (`upload_bytes=10057068`).
+// `frame_tensor` below reads `p.buf` and memcpy's it into an owned INT32
+// `[1,1,H,W/2]` tensor; `run_plan` (engine.rs:~605) then uploads via
+// tract-wgpu. Goal: feed the AHB directly — wgpu/Vulkan AHB import
+// preferred (docs/isp/20261219-zero-copy-architecture.md §4 item 4,
+// direct wgpu/vulkan AHB import); last resort: mmap'd AHB addr wrapped via
+// `wrap_external_tensor` as verbatim INT32 [1,1,H,W/2], no tract fork
+// (vendored tract-wgpu exotic-storage passthrough). Status: B2b PAUSED by
+// the user; design recorded. Gate: Adreno external-memory AHB import
+// device validation (wgpu_ahb::import_ahb_buffer on a camera RAW16 AHB;
+// docs/isp/20261220-tract-ahb-zero-copy-feasibility.md §6 Step 0).
+///
 /// Build the frame input tensor from the raw sensor buffer.
 fn frame_tensor(layout: FrameLayout, datum: DatumType, p: &ProcessParams) -> IspResult<Tensor> {
     let width = p.width as usize;
