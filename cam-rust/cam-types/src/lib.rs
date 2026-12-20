@@ -431,6 +431,12 @@ pub struct AhbBinding {
     /// consumer then assumes tightly packed rows). Gralloc pads image rows,
     /// so a tight write into a padded mapping shears the picture.
     pub row_stride: u32,
+    /// Allocation width in pixels (`0` = unknown). Image-shaped AHBs need the
+    /// allocation extent, not the frame extent: a transposed frame is
+    /// indistinguishable from `len` alone.
+    pub width: u32,
+    /// Allocation height in pixels (`0` = unknown).
+    pub height: u32,
 }
 
 impl AhbBinding {
@@ -440,12 +446,21 @@ impl AhbBinding {
             len,
             fences,
             row_stride: 0,
+            width: 0,
+            height: 0,
         }
     }
 
     /// Attach the mapping's row stride (bytes). `0` keeps the tight default.
     pub fn with_row_stride(mut self, row_stride: u32) -> Self {
         self.row_stride = row_stride;
+        self
+    }
+
+    /// Attach the allocation extent (pixels). `0, 0` keeps it unknown.
+    pub fn with_extent(mut self, width: u32, height: u32) -> Self {
+        self.width = width;
+        self.height = height;
         self
     }
 
@@ -462,7 +477,13 @@ mod tests {
     fn ahb_binding_row_stride_is_additive() {
         let binding = AhbBinding::new(std::ptr::null_mut(), 16, AhbFenceTokens::default());
         assert_eq!(binding.row_stride, 0);
+        assert_eq!(binding.width, 0);
+        assert_eq!(binding.height, 0);
         assert_eq!(binding.with_row_stride(64).row_stride, 64);
+        let sized = binding.with_extent(1920, 1080);
+        assert_eq!((sized.width, sized.height), (1920, 1080));
+        // The extent is independent of the stride.
+        assert_eq!(sized.row_stride, 0);
     }
 
     #[test]
