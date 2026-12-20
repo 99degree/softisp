@@ -581,6 +581,13 @@ impl AhbOutputSlot {
         self.height
     }
 
+    /// Whether a presenter still owns this slot. A slot is only safe to drop
+    /// once this is false: views handed out to the presenter hold a raw AHB
+    /// handle, not a reference that keeps the allocation alive.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
     pub(crate) fn mark_busy(&self) {
         self.busy.store(true, Ordering::Release);
     }

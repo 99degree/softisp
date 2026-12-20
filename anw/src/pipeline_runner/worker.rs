@@ -6,7 +6,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Loop-carried state of one pipeline worker.
 struct WorkerState<'a> {
+    /// Capture geometry of the camera frame: the input tensor extent.
     geometry: Option<(u32, u32)>,
+    /// Presented extent, latched from finished frames (see [`OutputExtent`]).
+    /// The output AHB is sized from this, never from the capture geometry.
+    output_extent: Option<OutputExtent>,
+    /// Slots replaced by an extent change. Kept alive because `AhbView` hands
+    /// the presenter a raw AHB handle (and the preview holds the last
+    /// presented view for repaints), so freeing on swap would be a
+    /// use-after-free. See [`RETIRED_OUTPUT_SLOTS`].
+    retired_slots: Vec<AhbOutputSlot>,
     prepared: Option<PreparedFrame<'a>>,
     ahb_slot: Option<AhbOutputSlot>,
     input_ahb_slot: Option<AhbInputSlot>,
@@ -31,32 +40,141 @@ struct WorkerState<'a> {
     gpu_input_warned: bool,
 }
 
-/// Keep the worker's output AHB slot in sync with the wanted geometry.
+/// Superseded output slots kept alive after an extent change.
 ///
-/// One AHB per worker, allocated once the geometry is known and reused for the
-/// session lifetime. Rebinding would leave MNN's imported VkBuffer pointing at
-/// the old buffer, so a size change drops and recreates the slot (and
-/// invalidates any staged prepare). The slot is always an `R8G8B8A8` image AHB
-/// (displayable by SurfaceFlinger, importable as a texture by the presenter),
-/// whatever the present path.
-fn refresh_output_slot(state: &mut WorkerState<'_>, ahb_wanted: bool) {
-    if !ahb_wanted {
-        state.ahb_slot = None;
+/// `AhbView` gives the presenter a raw AHB handle, and the preview keeps the
+/// last presented view for repaints, so a slot cannot be freed the moment its
+/// extent changes. Extent changes are rare (sensor mode / profile / rotation),
+/// so retaining a few old allocations costs little next to a use-after-free;
+/// by the time this many newer extents have retired the oldest, every view of
+/// it is long gone.
+const RETIRED_OUTPUT_SLOTS: usize = 4;
+
+/// Presented extent latched from a finished frame, plus the capture extent it
+/// was derived from.
+///
+/// The engine applies rotation and the RGB tail downscale before returning, so
+/// its output extent is what the presenter shows and what the output AHB must
+/// hold. Keeping the capture extent alongside it lets a resolution change be
+/// told apart from a transient error (see [`output_slot_extent`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutputExtent {
+    presented: (u32, u32),
+    capture: (u32, u32),
+}
+
+/// Next latched output extent after one frame.
+///
+/// A frame that reached the presenter is authoritative: `presented` replaces
+/// the latch (rotation and the RGB tail are already applied). A failed frame
+/// presented nothing and keeps the latch; [`output_slot_extent`] notices a
+/// capture change on its own.
+fn next_output_extent(
+    latched: Option<OutputExtent>,
+    presented: Option<(u32, u32)>,
+    capture: (u32, u32),
+) -> Option<OutputExtent> {
+    presented.map_or(latched, |presented| {
+        Some(OutputExtent { presented, capture })
+    })
+}
+
+/// Extent the output AHB should have right now.
+///
+/// The latched presented extent while it belongs to the current capture
+/// geometry. Right after a capture change the latch is stale (the output may
+/// have grown past the slot), so the capture extent - an upper bound for the
+/// pipeline output - stands in until the next successful frame re-latches.
+/// Before the first frame there is nothing but the capture extent.
+fn output_slot_extent(
+    latch: Option<OutputExtent>,
+    capture: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    match (latch, capture) {
+        (Some(latch), Some(capture)) if latch.capture != capture => Some(capture),
+        (Some(latch), _) => Some(latch.presented),
+        (None, capture) => capture,
+    }
+}
+
+/// Record the extent of a finished frame on the worker state.
+///
+/// `presented` is the extent handed to the presenter (`None` for a failed
+/// frame) and `capture` the camera frame it came from. See
+/// [`next_output_extent`] for the policy.
+fn latch_output(
+    state: &mut WorkerState<'_>,
+    worker: usize,
+    presented: Option<(u32, u32)>,
+    capture: (u32, u32),
+) {
+    let next = next_output_extent(state.output_extent, presented, capture);
+    if next == state.output_extent {
         return;
     }
-    let Some((w, h)) = state.geometry else { return };
+    if let Some(latch) = next {
+        log::info!(
+            "worker {worker}: output extent {}x{} (capture {}x{})",
+            latch.presented.0,
+            latch.presented.1,
+            latch.capture.0,
+            latch.capture.1
+        );
+    }
+    state.output_extent = next;
+}
+
+/// Keep a replaced slot alive until its views are gone.
+/// See [`RETIRED_OUTPUT_SLOTS`].
+fn retire_slot(state: &mut WorkerState<'_>, slot: AhbOutputSlot) {
+    state.retired_slots.push(slot);
+    if state.retired_slots.len() > RETIRED_OUTPUT_SLOTS {
+        state.retired_slots.remove(0);
+    }
+}
+
+/// Keep the worker's output AHB slot in sync with the presented extent.
+///
+/// One AHB per worker, reused while the extent is stable and recreated when it
+/// changes (sensor mode, profile or rotation), so every resolution is
+/// presented 1:1. The extent comes from [`output_slot_extent`]: the latched
+/// presented size while it is current, otherwise the capture geometry (before
+/// the first frame or right after a capture change). Rebinding would leave
+/// MNN's imported VkBuffer pointing at the old buffer, so a size change drops
+/// and recreates the slot (and invalidates any staged prepare). The slot is
+/// always an `R8G8B8A8` image AHB (displayable by SurfaceFlinger, importable as
+/// a texture by the presenter), whatever the present path.
+fn refresh_output_slot(state: &mut WorkerState<'_>, ahb_wanted: bool) {
+    if !ahb_wanted {
+        if let Some(slot) = state.ahb_slot.take() {
+            retire_slot(state, slot);
+        }
+        return;
+    }
+    let Some((w, h)) = output_slot_extent(state.output_extent, state.geometry) else {
+        return;
+    };
     let stale = state
         .ahb_slot
         .as_ref()
         .is_none_or(|s| s.width() != w || s.height() != h);
-    if stale {
-        match AhbOutputSlot::new(w, h, 0) {
-            Ok(slot) => {
-                state.ahb_slot = Some(slot);
-                state.prepared = None;
+    if !stale {
+        return;
+    }
+    // While the presenter still owns the slot, keep it and retry after the
+    // handoff: swapping now would leave the staged prepare bound to a slot
+    // that is no longer current.
+    if state.ahb_slot.as_ref().is_some_and(AhbOutputSlot::is_busy) {
+        return;
+    }
+    match AhbOutputSlot::new(w, h, 0) {
+        Ok(slot) => {
+            if let Some(old) = state.ahb_slot.replace(slot) {
+                retire_slot(state, old);
             }
-            Err(e) => log::warn!("AHB output slot unavailable: {e}"),
+            state.prepared = None;
         }
+        Err(e) => log::warn!("AHB output slot unavailable: {e}"),
     }
 }
 
@@ -403,6 +521,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
 
     let mut state = WorkerState {
         geometry: None,
+        output_extent: None,
+        retired_slots: Vec::new(),
         prepared: None,
         ahb_slot: None,
         input_ahb_slot: None,
@@ -483,6 +603,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // MNN caches the imported AHB for a tensor/state.geometry, so the input slot
         // must stay stable until the state.geometry changes. A new slot invalidates
         // the state.prepared session; the binding is reinstalled before its resize.
+        // The output slot follows the presented extent and obeys the same rule:
+        // `refresh_output_slot` above clears `state.prepared` whenever it swaps in
+        // a slot of a different size.
         //
         // The camera AHB import is opt-in for MNN because its acquire fence is
         // not waited and MNN skips the host upload when the input tensor is
@@ -1096,6 +1219,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         } else {
                             FrameKind::Bgra
                         };
+                        latch_output(
+                            &mut state,
+                            worker,
+                            Some((out.width, out.height)),
+                            (frame.width, frame.height),
+                        );
                         let done = Done {
                             seq: s,
                             worker,
@@ -1187,6 +1316,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     };
                     // Extract engine-internal phase timings from the returned frame.
                     let pixels_in_ahb = out.external_data.is_some();
+                    latch_output(
+                        &mut state,
+                        worker,
+                        Some((out.width, out.height)),
+                        (frame.width, frame.height),
+                    );
                     let done = Done {
                         seq: s,
                         worker,
@@ -1338,6 +1473,16 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 }
             }
         };
+        // The presenter's extent is the engine output (rotation and the RGB
+        // tail applied), not the capture geometry. Latch it so the output AHB
+        // follows every resolution; `refresh_output_slot` picks the change up
+        // on the next iteration and invalidates the staged prepare.
+        latch_output(
+            &mut state,
+            worker,
+            error.is_none().then_some((width, height)),
+            (frame.width, frame.height),
+        );
         // Inference is done: release the camera AHB before the frame is handed
         // to the presenter. Keep post-inference work minimal here so the AHB is
         // returned to the camera/reader as early as possible (backpressure).
@@ -1421,5 +1566,72 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         if stop.load(Ordering::Acquire) {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_extent_latches_the_presented_size() {
+        // The engine output is authoritative: rotation and the RGB tail
+        // downscale are already applied, so a 1600x1200 capture presenting
+        // 600x800 must size the AHB to 600x800.
+        let latch = next_output_extent(None, Some((600, 800)), (1600, 1200));
+        assert_eq!(
+            latch,
+            Some(OutputExtent {
+                presented: (600, 800),
+                capture: (1600, 1200),
+            })
+        );
+    }
+
+    #[test]
+    fn output_extent_follows_every_resolution_change() {
+        let first = next_output_extent(None, Some((600, 800)), (1600, 1200));
+        // A new sensor mode presents a different extent: the latch replaces
+        // the old one instead of keeping the first resolution forever.
+        let second = next_output_extent(first, Some((1200, 1600)), (3200, 2400));
+        assert_eq!(second.map(|latch| latch.presented), Some((1200, 1600)));
+        // And it can shrink again.
+        let third = next_output_extent(second, Some((320, 240)), (1600, 1200));
+        assert_eq!(third.map(|latch| latch.presented), Some((320, 240)));
+    }
+
+    #[test]
+    fn output_extent_survives_an_error_at_the_same_capture_size() {
+        // A transient inference failure presents nothing and must not churn
+        // the slot: the capture geometry is unchanged, so the latch stays.
+        let latch = next_output_extent(None, Some((600, 800)), (1600, 1200));
+        let after = next_output_extent(latch, None, (1600, 1200));
+        assert_eq!(after, latch);
+    }
+
+    #[test]
+    fn output_slot_falls_back_to_capture_after_a_capture_change() {
+        // While the capture geometry matches the latch, the presented extent
+        // sizes the slot (1:1).
+        let latch = next_output_extent(None, Some((600, 800)), (1600, 1200));
+        assert_eq!(
+            output_slot_extent(latch, Some((1600, 1200))),
+            Some((600, 800))
+        );
+        // A new sensor mode leaves the latch stale: the capture extent is a
+        // safe upper bound until the next successful frame re-latches.
+        assert_eq!(
+            output_slot_extent(latch, Some((3200, 2400))),
+            Some((3200, 2400))
+        );
+    }
+
+    #[test]
+    fn output_slot_is_the_capture_extent_before_the_first_frame() {
+        assert_eq!(
+            output_slot_extent(None, Some((1600, 1200))),
+            Some((1600, 1200))
+        );
+        assert_eq!(output_slot_extent(None, None), None);
     }
 }

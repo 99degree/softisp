@@ -13,8 +13,8 @@
 //! device froze the workers' next submits. The engine writes the frame into
 //! the output AHB (its CPU window), the presenter imports that AHB on its own
 //! device as a `VkImage` texture (the AHB is an `R8G8B8A8` image allocation,
-//! see [`crate::ahb_output`]) and renders it into the swapchain image with
-//! letterbox + rotation, so the only data crossing the boundary is the AHB.
+//! see [`crate::ahb_output`]) and renders it into the swapchain image 1:1 (no
+//! scaling; see [`layout`]), so the only data crossing the boundary is the AHB.
 
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,9 +73,9 @@ fn bounded_poll(device: &wgpu::Device) {
     }
 }
 
-/// Uniform: display size plus the letterbox transform computed on the host.
+/// Uniform: display size plus the 1:1 placement computed on the host.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct Dims {
     display: [u32; 2],
     rotate: u32,
@@ -86,25 +86,25 @@ struct Dims {
     _pad1: f32,
 }
 
-/// Fit the (possibly rotated) display frame into the surface, centered.
+/// Place the (possibly rotated) display frame in the surface at 1:1.
 ///
-/// The frame keeps its aspect ratio: the limiting axis fills the surface and
-/// the other axis gets equal bars on both sides - letterbox (bars above and
-/// below) when the frame is wider than the window, pillarbox (bars left and
-/// right) when it is taller. `rotate` 1 and 3 transpose the frame first, so
+/// 1:1 contract: one display pixel maps to exactly one surface pixel
+/// (`scale == 1.0`), so a screen capture can be compared directly against the
+/// engine's output frame. The frame is centred when it is smaller than the
+/// surface and centre-cropped when it is larger; offsets are whole pixels so
+/// texel centres stay aligned. `rotate` 1 and 3 transpose the frame first, so
 /// they swap the roles of the two axes.
 fn layout(surface_w: f32, surface_h: f32, width: u32, height: u32, rotate: i32) -> Dims {
     let swapped = rotate == 1 || rotate == 3;
-    let dst_w = if swapped { height } else { width };
-    let dst_h = if swapped { width } else { height };
-    let scale = (surface_w / dst_w as f32).min(surface_h / dst_h as f32);
+    let placed_w = if swapped { height } else { width };
+    let placed_h = if swapped { width } else { height };
     Dims {
         display: [width, height],
         rotate: rotate.max(0) as u32,
         test: 0,
-        scale,
-        off_x: (surface_w - dst_w as f32 * scale) * 0.5,
-        off_y: (surface_h - dst_h as f32 * scale) * 0.5,
+        scale: 1.0,
+        off_x: ((surface_w - placed_w as f32) * 0.5).floor(),
+        off_y: ((surface_h - placed_h as f32) * 0.5).floor(),
         _pad1: 0.0,
     }
 }
@@ -187,11 +187,12 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             1.0,
         );
     }
-    // Bilinear via the sampler. Pixel centres map at (p + 0.5) / scale - 0.5,
-    // clamped to the frame, so an unscaled present is an exact copy and a
-    // scaled one is smooth instead of nearest-neighbour.
-    let fx = clamp((p.x + 0.5) / dims.scale - 0.5, 0.0, f32(dst_w) - 1.0);
-    let fy = clamp((p.y + 0.5) / dims.scale - 0.5, 0.0, f32(dst_h) - 1.0);
+    // 1:1 contract: one display pixel per surface pixel. `dx`/`dy` are the
+    // destination pixel indices, which are also the source texel indices, so
+    // sampling at their centres is an exact copy (the linear sampler returns
+    // that texel). `source_uv` applies the rotation to the indices.
+    let fx = clamp(f32(dx), 0.0, f32(dst_w) - 1.0);
+    let fy = clamp(f32(dy), 0.0, f32(dst_h) - 1.0);
     let uv = source_uv(fx, fy, w, h, dims.rotate);
     let c = textureSample(src_tex, src_samp, uv);
     // TODO(ahb-image-followup): the display pack (OutputFormat::PackedRgb)
@@ -412,8 +413,8 @@ impl SurfacePresenter {
         }
     }
 
-    /// Render the AHB image into the next swapchain image (letterbox + the
-    /// rotation the engine did not apply).
+    /// Render the AHB image into the next swapchain image at 1:1 (centred;
+    /// see [`layout`]).
     ///
     /// Returns `Ok(false)` when the surface is not ready (timeout, occluded,
     /// outdated); the caller keeps the previous frame. The worker's AHB slot is
@@ -698,10 +699,10 @@ impl SurfacePresenter {
     /// Verify the mapping for the live geometry and for uneven aspect ratios.
     ///
     /// The device window only exercises one geometry, and its aspect happens
-    /// to produce a letterbox. A frame taller than the window (or a rotation
-    /// that transposes it) must pillarbox instead, so the same GPU check runs
+    /// to produce a margin. A frame taller than the window (or a rotation
+    /// that transposes it) must be cropped instead, so the same GPU check runs
     /// for synthetic display sizes as well: the proof pattern depends only on
-    /// the letterbox transform, never on the source tensor, so the real
+    /// the placement transform, never on the source tensor, so the real
     /// imported image stays bound for every case.
     fn verify_layouts(&self, live: Dims, src: &wgpu::Texture) {
         let surface_w = self.config.width as f32;
@@ -872,12 +873,15 @@ impl SurfacePresenter {
         for &(fx, fy) in &[(0.25f32, 0.25f32), (0.5, 0.5), (0.75, 0.75)] {
             let dx = (dst_w as f32 * fx) as u32;
             let dy = (dst_h as f32 * fy) as u32;
-            let px = (dims.off_x + (dx as f32 + 0.5) * dims.scale) as u32;
-            let py = (dims.off_y + (dy as f32 + 0.5) * dims.scale) as u32;
-            if px >= width || py >= height {
-                failures += 1;
+            let px_f = dims.off_x + (dx as f32 + 0.5) * dims.scale;
+            let py_f = dims.off_y + (dy as f32 + 0.5) * dims.scale;
+            if px_f < 0.0 || py_f < 0.0 || px_f >= width as f32 || py_f >= height as f32 {
+                // A 1:1 frame larger than the surface is centre-cropped, so
+                // this sample's pixel centre is simply not visible.
                 continue;
             }
+            let px = px_f as u32;
+            let py = py_f as u32;
             let index = (py * padded + px * bytes_per_pixel) as usize;
             let (r, g, b) = if bgra {
                 (data[index + 2], data[index + 1], data[index])
@@ -1413,5 +1417,49 @@ mod tests {
     #[test]
     fn block_on_drives_a_ready_future() {
         assert_eq!(block_on(async { 42u32 }), 42);
+    }
+
+    #[test]
+    fn layout_presents_one_to_one_and_centred() {
+        // 1:1 contract: the frame keeps its pixel size whatever the window
+        // size, so a screen capture compares directly with the output frame.
+        // A 600x800 frame in a 1080x2400 window is centred, not scaled.
+        let dims = layout(1080.0, 2400.0, 600, 800, 0);
+        assert_eq!(dims.scale, 1.0);
+        assert_eq!((dims.off_x, dims.off_y), (240.0, 800.0));
+        assert_eq!(dims.display, [600, 800]);
+    }
+
+    #[test]
+    fn layout_crops_a_frame_larger_than_the_window() {
+        // Still 1:1: a frame bigger than the window is centre-cropped, never
+        // squeezed into it.
+        let dims = layout(1080.0, 2400.0, 1600, 1200, 0);
+        assert_eq!(dims.scale, 1.0);
+        assert_eq!((dims.off_x, dims.off_y), (-260.0, 600.0));
+    }
+
+    #[test]
+    fn layout_transposes_before_centring_on_rotation() {
+        // Rotate mode 1/3 swaps the placed extent, so the centring offsets
+        // follow the rotated frame, not the stored one.
+        let dims = layout(1080.0, 2400.0, 800, 600, 1);
+        assert_eq!(dims.scale, 1.0);
+        assert_eq!((dims.off_x, dims.off_y), (240.0, 800.0));
+    }
+
+    #[test]
+    fn layout_offsets_stay_on_whole_pixels() {
+        // Texel centres only line up when the centring offset is integral;
+        // an odd size difference would otherwise land the sample between
+        // two texels and blend them.
+        for (surface, frame) in [
+            ((1001.0f32, 1001.0f32), (600u32, 800u32)),
+            ((1080.0, 2400.0), (601, 401)),
+        ] {
+            let dims = layout(surface.0, surface.1, frame.0, frame.1, 0);
+            assert_eq!(dims.off_x.fract(), 0.0, "{dims:?}");
+            assert_eq!(dims.off_y.fract(), 0.0, "{dims:?}");
+        }
     }
 }
