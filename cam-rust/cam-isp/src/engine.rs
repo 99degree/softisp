@@ -240,6 +240,12 @@ pub struct ProcessParams<'a> {
     /// backend binds the AHB fd as device memory and writes directly to GPU
     /// memory, eliminating the device→host copy on Vulkan. The release fence
     /// is owned by the caller until the display has consumed it.
+    ///
+    /// With no `output_buffer`, the AHB is handed over unlocked and the engine
+    /// owns it until the frame handoff: the Burn wgpu backend imports it as a
+    /// `VkImage` and renders the display frame into it on the GPU (no CPU
+    /// mapping is opened for the write). `AhbBinding::width`/`height` carry the
+    /// allocation extent the image must be created with.
     pub output_ahb: Option<AhbBinding>,
     /// Output format: PackedInt32 (raw) or Bgra (converted).
     pub output_format: OutputFormat,
@@ -751,6 +757,14 @@ pub trait GpuEngine: Send + Sync {
 
     /// Release the display tensor staged by [`GpuEngine::take_gpu_display`].
     fn drop_gpu_display(&self) {}
+
+    /// Whether the last frame was written into the output AHB on the GPU,
+    /// with no host mapping of it. Consumes the flag: a caller that gets
+    /// `true` owns the AHB contents and must hand the buffer to a GPU
+    /// consumer (or wait for one) before reusing the memory.
+    fn take_gpu_ahb_written(&self) -> bool {
+        false
+    }
 }
 
 /// Global registry of engine factories.

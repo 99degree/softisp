@@ -32,6 +32,9 @@ use cam_types::tensor_names::{
     TONE_INV_GAMMA_ALIASES,
 };
 
+#[cfg(feature = "wgpu")]
+use crate::ahb_image::GpuOutput;
+
 // burn-onnx emits one positional argument per ONNX input. The generated code is
 // machine-written, so its arity is outside the project's normal style rules.
 mod chain;
@@ -121,6 +124,15 @@ pub(crate) struct BurnPipeline {
     /// Whether the caller staged [`Self::gpu_input`] for the next run.
     #[cfg(feature = "wgpu")]
     gpu_input_pending: std::sync::atomic::AtomicBool,
+    /// The Burn device's wgpu runtime plus the imported display AHB images
+    /// and their pack pipeline. Set once by the engine build; `None` keeps
+    /// every output on the host path.
+    #[cfg(feature = "wgpu")]
+    gpu_output: Mutex<Option<GpuOutput>>,
+    /// Set when the decode wrote the display frame into the output AHB on the
+    /// GPU; consumed by the worker through [`cam_isp::engine::GpuEngine`].
+    #[cfg(feature = "wgpu")]
+    gpu_ahb_written: AtomicBool,
     /// Run the statistics readback only every `stats_stride`-th frame
     /// (1 = every frame, the default). The graph still computes the stats
     /// branch; only the host readback is skipped. A frame the 3A controller
