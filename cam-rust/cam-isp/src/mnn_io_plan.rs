@@ -234,12 +234,20 @@ fn output_format_of(format: FrameFormat) -> Option<OutputFormat> {
 /// `input_buffer` is overwritten with the handle's binding (io wins, the same
 /// direction Burn's fold takes), so a caller-supplied legacy `input_buffer`
 /// can never shadow the handle.
-pub fn fold_params<'a>(
-    p: &ProcessParams<'_>,
+///
+/// `'b: 'a`: the borrowed fields that ride through from `p` (`lsc_gains`,
+/// `warp_grid`, `warp_shading`) must outlive the new `buf` — in practice the
+/// frame params outlive the host-copy/mapping buffer the executor folds in,
+/// but the bound is stated, not assumed.
+pub fn fold_params<'a, 'b>(
+    p: &ProcessParams<'b>,
     buf: &'a [u8],
     input_buffer: Option<(*mut u8, usize)>,
     output_format: OutputFormat,
-) -> ProcessParams<'a> {
+) -> ProcessParams<'a>
+where
+    'b: 'a,
+{
     ProcessParams {
         width: p.width,
         height: p.height,
@@ -306,6 +314,7 @@ pub fn repack_tight_rows(
 /// `IoFdMapping`: the fd-only API hands the engine an fd; the legacy host path
 /// needs a pointer, so the fd is mapped for the frame and the mapping is owned
 /// by the `process_with_io` call that consumes it).
+#[derive(Debug)]
 pub struct IoFdMapping {
     /// The mapping's base. Raw so callers can derive slices without borrowing
     /// the guard — the guard moves into the executor's option slot.
