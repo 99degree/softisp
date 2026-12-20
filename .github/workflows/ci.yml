@@ -322,6 +322,12 @@ jobs:
         # docs/isp/20261220-engine-agnostic-test-pilot-design.md §7.
         run: cargo test -p cam-isp --jobs $CARGO_TEST_JOBS --tests --no-run --features "rectifier"
 
+      - name: Run engine-agnostic pilot tests (CPU arms)
+        working-directory: ./cam-rust
+        # Hermetic CPU arms of the engine-agnostic pilot (design §7.2); the
+        # mnn_vulkan arms are #[ignore]d (no Vulkan device on runners).
+        run: cargo test -p cam-isp --jobs $CARGO_TEST_JOBS --test pipeline_test --features "rectifier"
+
       - name: Run doc tests
         working-directory: ./cam-rust
         # No external deps in this job. The mnn feature compiles

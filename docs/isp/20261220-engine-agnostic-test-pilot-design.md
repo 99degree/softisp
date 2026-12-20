@@ -2,10 +2,12 @@
 
 > **Provenance:** read-only design analysis (subagent, 2026-12-20) at tip
 > `7ecfa3d3`; 97 entries under `cam-rust/cam-isp/tests/`. No code changed.
-> Every claim cites file:line read in the checkout. **Status: design complete,
-> implementation pending** (see "Parent decisions" at the end). Companion
-> ROADMAP entries: "make the MNN-centric cam-isp tests engine-agnostic…" +
-> the discovered follow-ups recorded the same day.
+> Every claim cites file:line read in the checkout. **Status: P1/P4 pilot
+> LANDED** (2026-12-20, `d38ce612` + `888103ab`) — helpers + `engine_probe!`
+> macro + `probe_stats_reduce`/`pipeline_test` refactors; P2/P3 bulk phase
+> pending. See "Parent decisions" at the end. Companion ROADMAP entries:
+> "make the MNN-centric cam-isp tests engine-agnostic…" + the discovered
+> follow-ups recorded the same day.
 
 **Scope:** read-only design analysis of `cam-rust/cam-isp/tests/`. No code changed, no cargo run. Every claim below cites file:line read in the main checkout.
 
@@ -237,3 +239,4 @@ Five slots; per-test effort assumes one implementation subagent + central verifi
 6. **Sequencing:** `common/params.rs` lands BEFORE any zero-copy `ProcessParams` change (recorded as a dependency in ROADMAP).
 7. **Warp:** no warp pilot; a new CpuEngine warp smoke test is optional later (deferred).
 8. **Implementation scope for the first pilot run (minimum-green):** `tests/common/{engines,frames,params}.rs` + `engine_probe!` macro + P1 (`probe_stats_reduce`) + P4 (`pipeline_test`) only; P2/P3 follow as a second run after the helpers are verified. ci.yml steps are added by the parent at landing time (after the gating branch lands), not by the pilot.
+9. **Macro shape evolved during implementation (landed form):** `need:` is a **per-engine-arm typed closure** (`need: { |spec: &common::engines::EngineSpec| spec.stats_aux }`), not the §3 sketch's top-level ident list — a metavariable bound outside the engine repetition cannot drive a transcriber group nested inside it (repetition-count mismatch), so the per-arm binding mirrors `ignore:`. Run-closure parameters carry **explicit types** (inference does not flow through the macro's immediate-call position). The `<name>__<engine>` family shape requires `#[allow(non_snake_case)]` on the generated fns. Function arguments do not auto-deref: passing a `Box<dyn IspEngine>` to a `&mut dyn IspEngine` parameter needs an explicit `&mut *engine`.
