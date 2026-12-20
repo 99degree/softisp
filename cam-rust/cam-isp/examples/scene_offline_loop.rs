@@ -397,7 +397,7 @@ fn main() {
     println!(
         "scene_offline_loop: {} frame(s) | avg {:?}/frame | warnings {}{}",
         frames,
-        u64::from(total_wall) / frames.max(1),
+        total_wall / frames.max(1) as u32,
         warns,
         if jsonl.is_some() {
             " | metrics appended to SCENE_OUT"
