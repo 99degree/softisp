@@ -7,6 +7,20 @@
 
 use crate::controller::IspController;
 
+/// Largest per-frame ratio change of `exposure_gain` (either direction).
+///
+/// A scene change raises the smoothing alpha to 1, so without a limit the AE
+/// gain snaps between its 0.5x and 8x clamps on adjacent frames when the
+/// stats alternate bright/dark. 1.25 caps one frame at +25% / −20% (≈0.3 EV);
+/// a full 0.5x↔8x move then takes ~13 frames (≈0.4 s at 30 fps). Tunable on
+/// device.
+const EXPOSURE_SLEW_RATIO: f32 = 1.25;
+
+/// Clamp `value` to at most a `max_ratio` move away from `prev`.
+fn slew_limit(value: f32, prev: f32, max_ratio: f32) -> f32 {
+    value.clamp(prev / max_ratio, prev * max_ratio)
+}
+
 impl IspController {
     // ── Smoothing ──
 
@@ -24,6 +38,9 @@ impl IspController {
     ///
     /// `tone_stats` = [mean_luminance, min_luminance, max_luminance]
     pub fn update_tone_stats(&mut self, tone_stats: &[f32; 3]) {
+        // Entry gain (already sanitized to the tone range) bounds this frame's move.
+        let prev_exposure_gain = self.exposure_gain.clamp(0.5, 8.0);
+
         // A scene change raises the alpha so tone coefficients follow the cut
         // on the same frame instead of easing in at the steady-state rate.
         let alpha = self.response_alpha(self.tone_alpha());
@@ -119,6 +136,12 @@ impl IspController {
         // Clamp everything
         self.sanitize_tone("tone");
 
+        // Slew-limit last: no alpha (scene change = 1 included) may swing the
+        // gain by more than EXPOSURE_SLEW_RATIO between adjacent frames. Both
+        // operands are in [0.5, 8.0], so the result stays in range too.
+        self.exposure_gain =
+            slew_limit(self.exposure_gain, prev_exposure_gain, EXPOSURE_SLEW_RATIO);
+
         // Scene luminance for display
         self.scene_luminance = self.avg_lum_mean;
     }
@@ -174,5 +197,88 @@ impl IspController {
 
     pub fn set_manual_contrast(&mut self, contrast: f32) {
         self.tone_contrast = contrast.clamp(0.5, 2.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EXPOSURE_SLEW_RATIO;
+    use crate::controller::IspController;
+
+    fn assert_within_slew(prev: f32, gain: f32) {
+        assert!(
+            gain <= prev * EXPOSURE_SLEW_RATIO + 1e-6,
+            "gain rose {prev} -> {gain}, above the slew limit"
+        );
+        assert!(
+            gain >= prev / EXPOSURE_SLEW_RATIO - 1e-6,
+            "gain fell {prev} -> {gain}, below the slew limit"
+        );
+    }
+
+    #[test]
+    fn scene_cut_cannot_swing_exposure_gain_in_one_frame() {
+        let mut ctrl = IspController::new();
+        // Settle at the floor on a bright, flat scene.
+        for _ in 0..30 {
+            ctrl.update_tone_stats(&[0.5, 0.3, 0.8]);
+        }
+        let before = ctrl.exposure_gain;
+        assert!(
+            before < 0.7,
+            "bright scene should sit near the floor: {before}"
+        );
+
+        // A cut: alpha jumps to 1 and the frame is suddenly dark. Unbounded,
+        // the two AE pulls inside update_tone_stats take the gain from 0.5 to
+        // 8 and back to 1.0 in one call.
+        ctrl.scene_change = 1.0;
+        ctrl.update_tone_stats(&[0.001, 0.0, 0.01]);
+        let after = ctrl.exposure_gain;
+        assert_within_slew(before, after);
+        assert!(
+            (after - before * EXPOSURE_SLEW_RATIO).abs() < 1e-6,
+            "the step should be held exactly at the slew limit: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn alternating_stats_stay_within_the_slew_limit() {
+        let mut ctrl = IspController::new();
+        ctrl.exposure_gain = 2.0;
+        let mut prev = ctrl.exposure_gain;
+        for i in 0..20 {
+            // The bright/dark alternation a bad stats tap feeds, with the
+            // scene-change alpha pinned high on every frame.
+            ctrl.scene_change = 1.0;
+            if i % 2 == 0 {
+                ctrl.update_tone_stats(&[0.001, 0.0, 0.01]);
+            } else {
+                ctrl.update_tone_stats(&[0.9, 0.5, 1.0]);
+            }
+            let gain = ctrl.exposure_gain;
+            assert_within_slew(prev, gain);
+            prev = gain;
+        }
+    }
+
+    #[test]
+    fn slew_limit_still_converges_without_a_cut() {
+        let mut ctrl = IspController::new();
+        for _ in 0..50 {
+            ctrl.update_tone_stats(&[0.1, 0.05, 0.3]);
+        }
+        let settled = ctrl.exposure_gain;
+        assert!(settled > 1.2, "dim frames should raise the gain: {settled}");
+
+        // The limit only caps the step size; the loop still settles.
+        for _ in 0..10 {
+            ctrl.update_tone_stats(&[0.1, 0.05, 0.3]);
+        }
+        assert!(
+            (ctrl.exposure_gain - settled).abs() < 0.01,
+            "gain should settle under the slew limit: {settled} -> {}",
+            ctrl.exposure_gain
+        );
     }
 }
