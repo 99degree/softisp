@@ -3,7 +3,9 @@
 //! The window buffer is locked, filled with the ISP's BGRA output, and posted.
 //! Scaling is nearest-neighbour: preview is a live view, and a nearest-neighbour
 //! blit costs a fraction of a resample while staying trivially correct for
-//! arbitrary aspect ratios.
+//! arbitrary aspect ratios. When the source's channel order already matches
+//! the locked window format the pixels are copied word-wise instead of
+//! converted (see [`PixelOrder`]).
 
 use android_activity::ndk::hardware_buffer_format::HardwareBufferFormat;
 use android_activity::ndk::native_window::NativeWindow;
@@ -14,6 +16,99 @@ type Rect = android_activity::ndk_sys::ARect;
 
 /// Bytes per pixel in the `R8G8B8A8_UNORM` buffer the window is configured for.
 const BYTES_PER_PIXEL: usize = 4;
+
+/// Byte order of one 4-byte RGB display pixel.
+///
+/// `AHardwareBuffer` has no BGRA format: an `R8G8B8A8_UNORM` allocation is
+/// always `R,G,B,A` in memory. The ISP display pack, however, emits
+/// little-endian BGRA words, so the source order belongs to the producer, not
+/// to the buffer it lands in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelOrder {
+    /// Bytes `R,G,B,A`.
+    Rgba,
+    /// Bytes `B,G,R,A`.
+    Bgra,
+}
+
+/// What the blit does to one source pixel before it lands in the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PixelCopy {
+    /// Source and window share a byte order: copy the 4-byte word unchanged.
+    SameOrder,
+    /// BGRA source into an RGBA window: swap R and B, force opaque alpha.
+    SwapRedBlue,
+    /// The window format is not a 4-byte RGBA-order format: keep the legacy
+    /// byte-wise RGBA write.
+    Unknown,
+}
+
+/// Decide the per-pixel copy from the source order and the locked window
+/// format.
+///
+/// The window is configured `R8G8B8A8_UNORM`, but the locked format is the
+/// platform's answer, and only the source can be BGRA. `Unknown` keeps the
+/// legacy byte path for every format this decision does not understand, so a
+/// device that ignores the geometry request behaves exactly as before.
+fn pixel_copy(src: PixelOrder, dst: HardwareBufferFormat) -> PixelCopy {
+    match dst {
+        HardwareBufferFormat::R8G8B8A8_UNORM | HardwareBufferFormat::R8G8B8X8_UNORM => match src {
+            PixelOrder::Rgba => PixelCopy::SameOrder,
+            PixelOrder::Bgra => PixelCopy::SwapRedBlue,
+        },
+        _ => PixelCopy::Unknown,
+    }
+}
+
+/// One destination word for a little-endian source word under `copy`.
+fn convert_word(word: u32, copy: PixelCopy) -> u32 {
+    const OPAQUE: u32 = 0xFF00_0000;
+    match copy {
+        // No conversion at all: the caller declared the source already in the
+        // window's order, alpha included.
+        PixelCopy::SameOrder => word,
+        // word is A,R,G,B from the most significant byte down.
+        PixelCopy::SwapRedBlue => {
+            OPAQUE
+                | (word & 0x0000_FF00)
+                | ((word >> 16) & 0x0000_00FF)
+                | ((word & 0x0000_00FF) << 16)
+        }
+        PixelCopy::Unknown => word,
+    }
+}
+
+/// Nearest-neighbour source index, stepped without a per-pixel division.
+///
+/// Yields exactly `floor(i * src_len / dst_len)` for `i = 0..dst_len`, the
+/// mapping the blit used to recompute with a multiply and a divide per pixel.
+struct NearestIndex {
+    index: usize,
+    acc: usize,
+    src_len: usize,
+    dst_len: usize,
+}
+
+impl NearestIndex {
+    fn new(src_len: usize, dst_len: usize) -> Self {
+        Self {
+            index: 0,
+            acc: 0,
+            src_len,
+            dst_len,
+        }
+    }
+
+    fn next_index(&mut self) -> usize {
+        let index = self.index;
+        self.acc += self.src_len;
+        while self.acc >= self.dst_len {
+            self.acc -= self.dst_len;
+            self.index += 1;
+        }
+        index
+    }
+}
 
 /// A window configured for RGBA8888 buffers.
 pub struct WindowTarget<'a> {
@@ -195,6 +290,26 @@ impl<'a> WindowTarget<'a> {
     ///
     /// Returns the number of destination pixels written.
     pub fn present(&self, src: &[u8], src_w: u32, src_h: u32) -> Result<usize, String> {
+        self.present_with_order(src, src_w, src_h, PixelOrder::Bgra)
+    }
+
+    /// Blit `src` (`src_w`×`src_h`, 4-byte pixels in `order`) into the window.
+    ///
+    /// The locked window format decides whether the channel order has to
+    /// change ([`pixel_copy`]): when it already matches, whole 4-byte words
+    /// are copied unchanged (one row `memcpy` at 1:1) instead of converting
+    /// every pixel. The production pack emits BGRA, so [`Self::present`]
+    /// passes [`PixelOrder::Bgra`]; an RGBA-native pack passes
+    /// [`PixelOrder::Rgba`] here and pays no conversion at all.
+    ///
+    /// Returns the number of destination pixels written.
+    pub fn present_with_order(
+        &self,
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        order: PixelOrder,
+    ) -> Result<usize, String> {
         let src_w = src_w as usize;
         let src_h = src_h as usize;
         if src_w == 0 || src_h == 0 {
@@ -203,7 +318,7 @@ impl<'a> WindowTarget<'a> {
         let needed = src_w * src_h * BYTES_PER_PIXEL;
         if src.len() < needed {
             return Err(format!(
-                "source frame too small: {} bytes for {src_w}x{src_h} BGRA, need {needed}",
+                "source frame too small: {} bytes for {src_w}x{src_h} {order:?}, need {needed}",
                 src.len()
             ));
         }
@@ -229,6 +344,7 @@ impl<'a> WindowTarget<'a> {
                 "window buffer unusable: {dst_w}x{dst_h} stride {stride}"
             ));
         }
+        let format = guard.format();
         let bits = guard.bits() as *mut u8;
         if bits.is_null() {
             return Err("window buffer has a null pixel pointer".into());
@@ -239,6 +355,28 @@ impl<'a> WindowTarget<'a> {
             return Ok(0);
         }
 
+        match pixel_copy(order, format) {
+            PixelCopy::Unknown => Self::blit_bytes(bits, stride, src, src_w, src_h, viewport),
+            copy => Self::blit_words(bits, stride, src, src_w, src_h, viewport, copy),
+        }
+
+        let bars = dst_w * dst_h - viewport.area();
+        if bars > 0 {
+            self.paint_bars(bits, stride, dst_w, dst_h, viewport);
+        }
+        Ok(viewport.area())
+    }
+
+    /// Byte-wise BGRA→RGBA conversion: the legacy path, kept for window
+    /// formats [`pixel_copy`] does not understand.
+    fn blit_bytes(
+        bits: *mut u8,
+        stride: usize,
+        src: &[u8],
+        src_w: usize,
+        src_h: usize,
+        viewport: Viewport,
+    ) {
         for y in viewport.top..viewport.bottom() {
             let sy = (y - viewport.top) * src_h / viewport.height;
             let src_row = sy * src_w * BYTES_PER_PIXEL;
@@ -256,12 +394,50 @@ impl<'a> WindowTarget<'a> {
                 }
             }
         }
+    }
 
-        let bars = dst_w * dst_h - viewport.area();
-        if bars > 0 {
-            self.paint_bars(bits, stride, dst_w, dst_h, viewport);
+    /// Word-wise blit: one 4-byte load and store per pixel, with the source x
+    /// index stepped instead of divided. At 1:1 with no conversion the inner
+    /// loop is a single row `memcpy`.
+    fn blit_words(
+        bits: *mut u8,
+        stride: usize,
+        src: &[u8],
+        src_w: usize,
+        src_h: usize,
+        viewport: Viewport,
+        copy: PixelCopy,
+    ) {
+        let row_bytes = src_w * BYTES_PER_PIXEL;
+        for y in viewport.top..viewport.bottom() {
+            let sy = (y - viewport.top) * src_h / viewport.height;
+            let src_row = &src[sy * row_bytes..];
+            let dst_row = unsafe { bits.add(y * stride * BYTES_PER_PIXEL) };
+            if copy == PixelCopy::SameOrder && viewport.width == src_w {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_row.as_ptr(),
+                        dst_row.add(viewport.left * BYTES_PER_PIXEL),
+                        row_bytes,
+                    );
+                }
+                continue;
+            }
+            let mut x_map = NearestIndex::new(src_w, viewport.width);
+            for x in viewport.left..viewport.right() {
+                let s = x_map.next_index() * BYTES_PER_PIXEL;
+                let word = u32::from_le_bytes([
+                    src_row[s],
+                    src_row[s + 1],
+                    src_row[s + 2],
+                    src_row[s + 3],
+                ]);
+                let out = convert_word(word, copy).to_le();
+                unsafe {
+                    (dst_row.add(x * BYTES_PER_PIXEL) as *mut u32).write_unaligned(out);
+                }
+            }
         }
-        Ok(viewport.area())
     }
 
     /// Fill the area outside `viewport` with opaque black.
@@ -322,6 +498,155 @@ mod tests {
     fn geometry_accepts_positive_edges() {
         assert!(WindowTarget::geometry_check(1, 1).is_ok());
         assert!(WindowTarget::geometry_check(1920, 1080).is_ok());
+    }
+
+    #[test]
+    fn pixel_copy_swaps_only_a_bgra_source_in_an_rgba_window() {
+        use HardwareBufferFormat::{R5G6B5_UNORM, R8G8B8A8_UNORM, R8G8B8X8_UNORM};
+        assert_eq!(
+            pixel_copy(PixelOrder::Bgra, R8G8B8A8_UNORM),
+            PixelCopy::SwapRedBlue
+        );
+        assert_eq!(
+            pixel_copy(PixelOrder::Rgba, R8G8B8A8_UNORM),
+            PixelCopy::SameOrder
+        );
+        // The X variant has the same byte order; only alpha is ignored.
+        assert_eq!(
+            pixel_copy(PixelOrder::Bgra, R8G8B8X8_UNORM),
+            PixelCopy::SwapRedBlue
+        );
+        assert_eq!(
+            pixel_copy(PixelOrder::Rgba, R8G8B8X8_UNORM),
+            PixelCopy::SameOrder
+        );
+        // Formats the blit does not understand keep the legacy byte path.
+        assert_eq!(
+            pixel_copy(PixelOrder::Bgra, R5G6B5_UNORM),
+            PixelCopy::Unknown
+        );
+        assert_eq!(
+            pixel_copy(PixelOrder::Bgra, HardwareBufferFormat::__Unknown(5)),
+            PixelCopy::Unknown
+        );
+    }
+
+    #[test]
+    fn convert_word_swaps_red_and_blue_and_forces_opaque() {
+        // Source BGRA [B=1,G=2,R=3,A=4] -> window RGBA [R=3,G=2,B=1,A=255].
+        let bgra = u32::from_le_bytes([1, 2, 3, 4]);
+        assert_eq!(
+            convert_word(bgra, PixelCopy::SwapRedBlue).to_le_bytes(),
+            [3, 2, 1, 255]
+        );
+        // Same order copies the bytes untouched (alpha included).
+        let rgba = u32::from_le_bytes([1, 2, 3, 4]);
+        assert_eq!(
+            convert_word(rgba, PixelCopy::SameOrder).to_le_bytes(),
+            [1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn word_blit_keeps_the_legacy_bytes() {
+        // The word path must be byte-identical to the byte path it replaces
+        // for the production BGRA source.
+        let src: Vec<u8> = (0..8 * 4 * 4).map(|b| (b * 37) as u8).collect();
+        let viewport = Viewport::fit(12, 9, 8, 4);
+        let mut legacy = vec![0u8; 12 * 9 * 4];
+        let mut words = vec![0u8; 12 * 9 * 4];
+        WindowTarget::blit_bytes(legacy.as_mut_ptr(), 12, &src, 8, 4, viewport);
+        WindowTarget::blit_words(
+            words.as_mut_ptr(),
+            12,
+            &src,
+            8,
+            4,
+            viewport,
+            PixelCopy::SwapRedBlue,
+        );
+        assert_eq!(legacy, words);
+    }
+
+    #[test]
+    fn blit_words_swaps_bgra_and_scales_nearest() {
+        // 2x2 BGRA source into a 4x4 window: each source pixel covers 2x2.
+        let src = [
+            1u8, 2, 3, 4, 5, 6, 7, 8, // row 0
+            9, 10, 11, 12, 13, 14, 15, 16, // row 1
+        ];
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        let viewport = Viewport::fit(4, 4, 2, 2);
+        WindowTarget::blit_words(
+            dst.as_mut_ptr(),
+            4,
+            &src,
+            2,
+            2,
+            viewport,
+            PixelCopy::SwapRedBlue,
+        );
+        for y in 0..4 {
+            for x in 0..4 {
+                let s = (y / 2 * 2 + x / 2) * 4;
+                let d = (y * 4 + x) * 4;
+                assert_eq!(
+                    &dst[d..d + 4],
+                    &[src[s + 2], src[s + 1], src[s], 255],
+                    "({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blit_words_memcpys_a_matching_source_into_the_letterbox() {
+        // 4x4 RGBA source centred in an 8x4 window: whole rows are copied
+        // into the left offset and the side bars stay untouched.
+        let src: Vec<u8> = (0..4 * 4 * 4).map(|b| b as u8).collect();
+        let mut dst = vec![0xAAu8; 8 * 4 * 4];
+        let viewport = Viewport::fit(8, 4, 4, 4);
+        assert_eq!((viewport.left, viewport.width, viewport.height), (2, 4, 4));
+        WindowTarget::blit_words(
+            dst.as_mut_ptr(),
+            8,
+            &src,
+            4,
+            4,
+            viewport,
+            PixelCopy::SameOrder,
+        );
+        for y in 0..4 {
+            let row = y * 8 * 4;
+            assert_eq!(
+                &dst[row + 8..row + 24],
+                &src[y * 16..(y + 1) * 16],
+                "row {y}"
+            );
+            assert!(dst[row..row + 8].iter().all(|&b| b == 0xAA));
+            assert!(dst[row + 24..row + 32].iter().all(|&b| b == 0xAA));
+        }
+    }
+
+    #[test]
+    fn nearest_index_matches_the_per_pixel_division() {
+        for (src_len, dst_len) in [
+            (1usize, 1usize),
+            (1, 1080),
+            (970, 808),
+            (1296, 1080),
+            (4000, 1080),
+            (1080, 2264),
+        ] {
+            let mut map = NearestIndex::new(src_len, dst_len);
+            for i in 0..dst_len {
+                assert_eq!(
+                    map.next_index(),
+                    i * src_len / dst_len,
+                    "{src_len}->{dst_len} at {i}"
+                );
+            }
+        }
     }
 }
 
