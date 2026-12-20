@@ -26,6 +26,9 @@ cubecl = { version = "0.11.4", optional = true, default-features = false }
 onnx-ir = { version = "0.22", optional = true }
 onnx-ir-burn-ir = { path = "../onnx-ir-burn-ir", optional = true }
 burn-ir = { version = "0.22", optional = true }
+# Same ash the wgpu-hal inside burn-wgpu links: the AHB image import reaches the
+# raw Vulkan device through `as_hal`, so the ash types must be one crate.
+ash = { version = "0.38", optional = true }
 
 [build-dependencies]
 burn-onnx = { version = "0.22.0", optional = true }
@@ -51,7 +54,7 @@ vulkan = ["burn/vulkan"]
 # and it turns on the SPIR-V compiler: `burn-wgpu/vulkan` -> `cubecl/vulkan`
 # -> `cubecl-wgpu/spirv`, so kernels are assembled to SPIR-V and handed to
 # the driver instead of being translated from WGSL by naga first.
-wgpu = ["burn/wgpu", "burn/vulkan", "burn/extension", "dep:burn-wgpu", "dep:burn-dispatch", "dep:cubecl"]
+wgpu = ["burn/wgpu", "burn/vulkan", "burn/extension", "dep:burn-wgpu", "dep:burn-dispatch", "dep:cubecl", "dep:ash"]
 
 [dev-dependencies]
 env_logger = { workspace = true }

@@ -4,6 +4,8 @@
 //! committed as generated Rust plus embedded BurnPack weights, so normal builds
 //! do not need the ONNX importer toolchain.
 
+#[cfg(feature = "wgpu")]
+mod ahb_image;
 pub mod engine;
 pub mod error;
 pub mod features;

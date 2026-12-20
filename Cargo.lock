@@ -1326,6 +1326,7 @@ dependencies = [
 name = "cam-burn"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "burn",
  "burn-dispatch",
  "burn-ir",
