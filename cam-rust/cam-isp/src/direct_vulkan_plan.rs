@@ -36,6 +36,20 @@ pub struct DirectVulkanStages {
     pub white_balance: bool,
     /// Colour-correction matrix.
     pub ccm: bool,
+    /// False Color Suppression (`FcsBlock`).
+    ///
+    /// The chain block is `Mul(gain)+Add(bias)` with runtime tensors, and the
+    /// engine feeds `gain` = the CCM diagonal and `bias` = the tone brightness
+    /// (`mnnengine/tensors/defaults.rs`, `write_isp_overrides`). The fused
+    /// shader's CCM stage already applies the full matrix — whose diagonal is
+    /// exactly that gain — and its tone stage applies that brightness once, so
+    /// the CCM + tone stages ARE the direct form of FCS. A second pass would
+    /// double-apply the diagonal and the brightness; this flag records that
+    /// the chain's FCS slot is satisfied, not that the shader runs an extra
+    /// stage. (The `CpuEngine`'s fixed pipeline runs a different algorithm —
+    /// edge-aware chroma suppression, `isp_ops::apply_fcs` — which the fused
+    /// engine does not replicate; the parity tolerances document that gap.)
+    pub fcs: bool,
     /// Tone curve and gamma encode.
     pub tone: bool,
     /// Edge enhancement: the unsharp laplacian on the tone-mapped colour.
@@ -60,6 +74,7 @@ impl DirectVulkanStages {
         demosaic: true,
         white_balance: true,
         ccm: true,
+        fcs: true,
         tone: true,
         ee: true,
         saturation: true,
@@ -127,6 +142,13 @@ impl DirectVulkanPlan {
             stages.white_balance = true;
         } else if kind.is_a(BlockKind::Ccm) {
             stages.ccm = true;
+        } else if kind.is_a(BlockKind::Fcs) {
+            // Covered by the CCM + tone stages: the block's runtime gain is
+            // the CCM diagonal and its bias is the tone brightness, both of
+            // which the fused shader already applies once (see
+            // `DirectVulkanStages::fcs`). No extra pass — that would
+            // double-apply them.
+            stages.fcs = true;
         } else if kind.is_a(BlockKind::Tone) || kind.is_a(BlockKind::Gamma) {
             stages.tone = true;
         } else if kind.is_a(BlockKind::Ee) || kind.is_a(BlockKind::Sharpen) {
@@ -155,12 +177,9 @@ impl DirectVulkanPlan {
             // Statistics taps and elided stage slots: nothing to run.
         } else {
             // The remaining kinds have no direct-Vulkan form yet, each for a
-            // concrete reason:
-            //   * Fcs - the MNN block is Mul(gain)+Add(bias) with runtime
-            //     tensors (CCM diagonal and tone brightness), and the direct
-            //     shader already applies CCM and brightness; a second pass
-            //     would double-apply them. The CPU engine's chroma
-            //     suppression is a different algorithm entirely.
+            // concrete reason (Fcs is no longer here: its gain/bias are the
+            // CCM diagonal and the tone brightness, which the fused CCM +
+            // tone stages already apply — see `DirectVulkanStages::fcs`):
             //   * Ldci - the reference is a 9x9 box mean per pixel; in a
             //     single fused dispatch that is 81 isp_color() evaluations
             //     per output pixel, far past the EE pass's four.
@@ -434,6 +453,18 @@ mod tests {
         let raw = vec![0u8; 16 * 8 * 2];
         let params = plan.params(&ProcessParams::new(16, 8, &raw), None);
         assert_eq!(params.flags & DV_FLAG_EE, DV_FLAG_EE);
+    }
+
+    #[test]
+    fn fcs_is_covered_by_the_ccm_and_tone_stages() {
+        // The chain's FcsBlock is Mul(gain)+Add(bias) with the engine feeding
+        // the CCM diagonal and the tone brightness; the fused shader applies
+        // both once inside its CCM + tone stages, so the slot is satisfied
+        // without a second pass (which would double-apply them).
+        let head = crate::blocks::FcsBlock::new();
+        let plan = DirectVulkanPlan::from_blocks(&head, &[]);
+        assert!(plan.stages.fcs);
+        assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
     }
 
     #[test]
