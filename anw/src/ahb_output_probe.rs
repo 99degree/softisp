@@ -152,8 +152,7 @@ fn probe(width: u32, height: u32) -> Result<(), String> {
              GPU_DATA_BUFFER|GPU_SAMPLED_IMAGE|GPU_FRAMEBUFFER: FAIL \
              (gralloc rejected the combined usage, rc={rc})",
             width,
-            height,
-            rc
+            height
         );
         log::info!("ahb-output-probe: (b) GPU write: SKIPPED (dual-purpose allocation failed)");
         log::info!(
@@ -269,7 +268,7 @@ fn probe_gpu_write(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Buffer(count_buf.as_entire_binding()),
+                resource: count_buf.as_entire_binding(),
             },
         ],
     });
@@ -431,11 +430,11 @@ fn probe_texture_import(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Buffer(count_buf.as_entire_binding()),
+                resource: count_buf.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::Buffer(pattern_buf.as_entire_binding()),
+                resource: pattern_buf.as_entire_binding(),
             },
         ],
     });
@@ -589,11 +588,11 @@ fn probe_texture_import(
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::Buffer(out_buf.as_entire_binding()),
+                resource: out_buf.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: wgpu::BindingResource::Buffer(dims_buf.as_entire_binding()),
+                resource: dims_buf.as_entire_binding(),
             },
         ],
     });
@@ -702,8 +701,8 @@ fn readback_u32s(
         .map_err(|e| format!("get_mapped_range: {e:?}"))?;
     let count = (size / 4) as usize;
     let mut out = Vec::with_capacity(count);
-    for chunk in data.chunks_exact(4) {
-        out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for chunk in data.as_chunks::<4>().0 {
+        out.push(u32::from_le_bytes(*chunk));
     }
     drop(data);
     staging.unmap();

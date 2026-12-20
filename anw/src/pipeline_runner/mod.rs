@@ -172,7 +172,7 @@ impl PipelineRunner {
         // for the dual-purpose usage, engine-context import + GPU write, and
         // texture-import visibility questions. Probe failure is never fatal.
         let (probe_w, probe_h) = crate::ahb_output_probe::probe_geometry();
-        let _ = crate::ahb_output_probe::run_probe(probe_w, probe_h);
+        crate::ahb_output_probe::run_probe(probe_w, probe_h);
         // A rebuilt pipeline starts unfrozen even if the previous one was.
         crate::debug_capture::reset();
         // Debug loop: arm the paired capture a fixed delay after the pipeline
