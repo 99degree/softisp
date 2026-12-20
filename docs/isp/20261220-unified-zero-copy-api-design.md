@@ -204,6 +204,18 @@ as device memory). This is a backend-*selection* policy layered on
 gap (an `Fd` may need to carry the mmap address too, for the rung-1→rung-2
 transition). Tracked in the ROADMAP (fd-universal backend policy PENDING).
 
+**Unification principle (user 2026-12-20):** memfd belongs to the same fd-based
+handle family as dma-buf — a dma-buf-shaped fd *minus the dma-buf ioctls*. So
+for the host fallback we **choose memfd over a bare anon mmap**, keeping ONE
+fd-based handle (`IoMem::Fd`): mmap becomes an internal CPU-access step on the
+fd, not a separate API variant — thus memfd, dma-buf, and even the mmap case
+all ride the same API (bare `IoMem::Ptr` anon-mmap remains only the low-level
+last resort). **Caveat:** a memfd does NOT carry dma-buf semantics — the
+dma-buf ioctls (import/export/sync, `VK_EXT_external_memory_dma_buf`) do not
+apply and must not be attempted on it. The engine distinguishes by `IoBacking`
+(`Device` = dma-buf → GPU import; `Host` = memfd → mmap for CPU, never dma-buf
+ioctls). That is fine and intended: memfd is CPU/mmap-only by design.
+
 ### Cross-.so caveat — how the API avoids it
 
 Tract runs in dlopen'd `libcam_tract.so` (engine_loader.rs:41) with its own wgpu
