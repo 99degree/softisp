@@ -10,6 +10,11 @@ use crate::ccm_engine::{self, select_ccm};
 use crate::controller::IspController;
 use crate::scene::SceneCategory;
 
+/// Largest alpha a single scene-change measurement may set on the AWB/CCM
+/// loop. The change is derived from one stats pair, so an uncapped floor lets
+/// one noisy pair turn smoothing off entirely.
+const SCENE_CHANGE_ALPHA_CAP: f32 = 0.5;
+
 impl IspController {
     // ── Smoothing ──
 
@@ -29,6 +34,17 @@ impl IspController {
     /// easing into it at the steady-state rate.
     pub(crate) fn response_alpha(&self, base: f32) -> f32 {
         base.max(self.scene_change).clamp(0.0, 1.0)
+    }
+
+    /// [`response_alpha`] for the AWB/CCM loop, with a capped scene-change
+    /// floor.
+    ///
+    /// `scene_change` comes from a single pair of stats frames; without a cap
+    /// one noisy pair pins the alpha at 1 and disables smoothing for the frame
+    /// that feeds the CCM. A real cut still converges fast at the cap.
+    pub(crate) fn color_response_alpha(&self, base: f32) -> f32 {
+        base.max(self.scene_change.min(SCENE_CHANGE_ALPHA_CAP))
+            .clamp(0.0, 1.0)
     }
 
     // ── Prior CCT estimation ──
@@ -99,7 +115,7 @@ impl IspController {
         self.frame_count += 1;
 
         // Running averages
-        let alpha = self.response_alpha(1.0 / self.frame_count.min(30) as f32);
+        let alpha = self.color_response_alpha(1.0 / self.frame_count.min(30) as f32);
         self.avg_r += (r - self.avg_r) * alpha;
         self.avg_g += (g - self.avg_g) * alpha;
         self.avg_b += (b - self.avg_b) * alpha;
@@ -109,7 +125,7 @@ impl IspController {
         let b_gain = (g * self.target_b / b).clamp(0.5, 3.0);
 
         // Exponential smoothing
-        let alpha_awb = self.response_alpha(self.awb_alpha());
+        let alpha_awb = self.color_response_alpha(self.awb_alpha());
         self.awb_gains[0] += (r_gain - self.awb_gains[0]) * alpha_awb;
         self.awb_gains[2] += (b_gain - self.awb_gains[2]) * alpha_awb;
 
@@ -256,6 +272,21 @@ mod tests {
     /// Dark means keep `cct_lum_threshold` from re-estimating CCT, so the
     /// reaction's reset (or its absence) is observable afterwards.
     const DARK: [f32; 3] = [0.001, 0.001, 0.001];
+
+    #[test]
+    fn scene_change_alpha_floor_is_capped_for_color() {
+        let mut ctrl = IspController::new();
+        ctrl.scene_change = 1.0;
+        // A single stats pair can raise the color alpha only to the cap ...
+        assert_eq!(ctrl.color_response_alpha(0.15), SCENE_CHANGE_ALPHA_CAP);
+        // ... while the uncapped response (still used by tone) saturates.
+        assert_eq!(ctrl.response_alpha(0.15), 1.0);
+        // A base above the cap is never lowered.
+        assert_eq!(ctrl.color_response_alpha(0.9), 0.9);
+        // Below the cap the scene floor still applies.
+        ctrl.scene_change = 0.2;
+        assert_eq!(ctrl.color_response_alpha(0.15), 0.2);
+    }
 
     #[test]
     fn awb_clamp_reaction_fires_for_reaction_flags() {
