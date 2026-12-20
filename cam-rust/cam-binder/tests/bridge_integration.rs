@@ -286,7 +286,7 @@ fn test_hwb_bridge_multi_format_acquire() {
 #[cfg(feature = "mnn")]
 fn test_isp_service_set_and_capture() {
     // Build a CameraIspService backed by the CPU engine pipeline
-    let isp = match cam_isp::integration::CameraIspService::new("cpu", 1023.0, 0) {
+    let isp = match cam_mnn::integration::CameraIspService::new("cpu", 1023.0, 0) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("ISP init skipped ({}), test requires MNN libs", e);

@@ -52,8 +52,12 @@ pub mod onnx;
 pub mod postprocess;
 // MNN-dependent modules (only compiled when `mnn` feature is enabled)
 pub mod hdr;
+/// Pool-only residual after the C1 split: the CMA/memfd stack moved to
+/// `cam-mnn` (`cam_mnn::buffer`). `OutputBufferPool` stays because
+/// `mnnengine` imports it via `crate::mnn_buffer::OutputBufferPool`; C2 moves
+/// it with the engine stack (a `cam-isp → cam-mnn` import mid-cut would be
+/// the forbidden cycle edge).
 #[cfg(feature = "mnn")]
-#[cfg(feature = "mnn_buffer")]
 pub mod mnn_buffer;
 #[cfg(feature = "mnn")]
 pub mod mnn_converter;
@@ -96,8 +100,6 @@ pub mod eis;
 pub mod format_convert;
 pub mod genetic;
 pub mod gpu_watchdog;
-#[cfg(feature = "mnn_buffer")]
-pub mod integration;
 pub mod isp_ops;
 pub mod r#match;
 pub mod npu;

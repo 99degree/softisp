@@ -3,8 +3,8 @@
 //! Demonstrates zero-copy MNN inference using memfd buffers.
 //! Uses the Rust API directly (not the C FFI).
 
-use cam_isp::mnn_buffer::MemfdAlignment;
-use cam_isp::mnn_buffer::MemfdBuffer;
+use cam_mnn::buffer::MemfdAlignment;
+use cam_mnn::buffer::MemfdBuffer;
 
 fn main() {
     println!("=== MNN memfd Buffer Test ===\n");

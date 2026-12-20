@@ -6,10 +6,10 @@
 //! - Memory Management (CMA / ION / memfd / CMA)
 //! - Zero-copy buffer passing
 
-use crate::engine::{select_engine, select_engine_by_name, IspEngine, ProcessParams};
-use crate::mnn_buffer::cma_buffer::{
+use crate::buffer::cma_buffer::{
     BufferAlignment, BufferUsage, CMAAllocator, CMABuffer, CMABufferManager,
 };
+use cam_isp::engine::{select_engine, select_engine_by_name, IspEngine, ProcessParams};
 use log::{error, info, warn};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -28,7 +28,7 @@ pub struct CameraInputBuffer {
     pub width: u32,
     pub height: u32,
     pub bits_per_pixel: u8,
-    pub cma_buffer: Option<Arc<crate::mnn_buffer::cma_buffer::CMABuffer>>,
+    pub cma_buffer: Option<Arc<crate::buffer::cma_buffer::CMABuffer>>,
 }
 
 /// ISP output buffer (processed RGB/YUV)
@@ -39,7 +39,7 @@ pub struct IspOutputBuffer {
     pub width: u32,
     pub height: u32,
     pub format: i32, // HAL_PIXEL_FORMAT_*
-    pub cma_buffer: Option<Arc<crate::mnn_buffer::cma_buffer::CMABuffer>>,
+    pub cma_buffer: Option<Arc<crate::buffer::cma_buffer::CMABuffer>>,
 }
 
 /// Zero-copy buffer manager for camera ↔ ISP ↔ MNN
@@ -174,15 +174,15 @@ impl CameraIspService {
             if let Some(cpu_engine) = service
                 .engine
                 .as_any_mut()
-                .downcast_mut::<crate::cpu::CpuEngine>()
+                .downcast_mut::<cam_isp::cpu::CpuEngine>()
             {
-                use crate::blocks::{
+                use cam_isp::blocks::{
                     BayerWbBlock, BlcBlock, CcmBlock, CfaBlock, DemosaicBlock, DisplayBlock,
                     NormalizeBlock, RawInputBlock, ToneBlock, ToneLutBlock,
                 };
-                use crate::pipeline::IspBlock;
+                use cam_isp::pipeline::IspBlock;
 
-                let mut blocks: Vec<Box<dyn crate::pipeline::IspBlock>> = vec![
+                let mut blocks: Vec<Box<dyn cam_isp::pipeline::IspBlock>> = vec![
                     Box::new(RawInputBlock::new()),
                     Box::new(NormalizeBlock::new()),
                     Box::new(CfaBlock::new()),
@@ -212,7 +212,7 @@ impl CameraIspService {
         height: u32,
         bayer_pattern: i32,
     ) -> Result<Vec<u8>, String> {
-        let mut params = crate::engine::ProcessParams::new(width, height, raw_data);
+        let mut params = cam_isp::engine::ProcessParams::new(width, height, raw_data);
         params.sensor_max = self.config.sensor_max;
         params.bayer_pattern = bayer_pattern;
         params.timestamp_ns = SystemTime::now()
@@ -231,7 +231,8 @@ impl CameraIspService {
         output: &mut IspOutputBuffer,
     ) -> Result<(), String> {
         let input_slice = unsafe { std::slice::from_raw_parts(input.ptr, input.size) };
-        let mut params = crate::engine::ProcessParams::new(input.width, input.height, input_slice);
+        let mut params =
+            cam_isp::engine::ProcessParams::new(input.width, input.height, input_slice);
         params.sensor_max = self.config.sensor_max;
         params.bayer_pattern = self.config.bayer_pattern;
         params.timestamp_ns = SystemTime::now()
@@ -477,8 +478,8 @@ mod tests {
 
     #[test]
     fn test_cpu_engine_select() {
-        crate::init();
-        match crate::engine::select_engine_by_name("cpu") {
+        cam_isp::init();
+        match cam_isp::engine::select_engine_by_name("cpu") {
             Some(e) => println!("CPU engine found: {}", e.backend_name()),
             None => panic!("CPU engine NOT found"),
         }
@@ -486,7 +487,7 @@ mod tests {
 
     #[test]
     fn test_camera_isp_service_creation() {
-        crate::init();
+        cam_isp::init();
         let service = CameraIspService::new("cpu", 1023.0, 0);
         match service {
             Ok(_) => println!("Service created OK"),
@@ -496,7 +497,7 @@ mod tests {
 
     #[test]
     fn test_camera_isp_service_process() {
-        crate::init();
+        cam_isp::init();
         let service = CameraIspService::new("cpu", 1023.0, 0).unwrap();
         let data = vec![128u8; 64 * 48 * 2];
         let result = service.process_raw_frame(&data, 64, 48, 0);
@@ -525,7 +526,7 @@ mod tests {
 
     #[test]
     fn test_android_hal_bridge() {
-        crate::init();
+        cam_isp::init();
         let bridge = AndroidHalIspBridge::new();
         bridge.init("cpu", 1023.0, 0).unwrap();
 
@@ -536,7 +537,7 @@ mod tests {
 
     #[test]
     fn test_v4l2_bridge() {
-        crate::init();
+        cam_isp::init();
         let bridge = V4l2IspBridge::new();
         bridge.set_sensor(SensorSpec {
             name: "test".into(),

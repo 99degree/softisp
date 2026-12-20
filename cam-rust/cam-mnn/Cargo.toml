@@ -14,3 +14,8 @@ crate-type = ["rlib", "cdylib"]
 cam-isp = { path = "../cam-isp", features = ["mnn"] }
 cam-types = { path = "../cam-types" }
 log = { workspace = true }
+# memfd/CMA/mmap syscalls in the buffer stack moved from cam-isp (C1).
+libc = "0.2"
+# Non-Linux fallback in `buffer::memfd` (anonymous temp file); mirrors
+# cam-isp's dependency so the moved code keeps its cross-platform posture.
+tempfile = "3.8"

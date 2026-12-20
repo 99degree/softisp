@@ -121,9 +121,9 @@ pub struct V4l2AidlBridge {
     process_us_sum: AtomicU64,
     /// Optional ISP pipeline for raw Bayer → RGB conversion.
     /// When set, replaces the fallback `bayer_to_rgb_quick()`.
-    /// Requires `mnn` feature on cam-isp for `CameraIspService`.
+    /// Requires the `mnn` feature (`cam-mnn`) for `CameraIspService`.
     #[cfg(feature = "mnn")]
-    isp_service: Mutex<Option<cam_isp::integration::CameraIspService>>,
+    isp_service: Mutex<Option<cam_mnn::integration::CameraIspService>>,
 }
 
 impl V4l2AidlBridge {
@@ -147,9 +147,9 @@ impl V4l2AidlBridge {
 
     /// Attach an ISP service for real raw→RGB conversion.
     /// When set, `bayer_to_rgb_quick()` fallback is only used on ISP failure.
-    /// Requires `mnn` feature on cam-isp for `CameraIspService`.
+    /// Requires the `mnn` feature (`cam-mnn`) for `CameraIspService`.
     #[cfg(feature = "mnn")]
-    pub fn set_isp_service(&self, service: cam_isp::integration::CameraIspService) {
+    pub fn set_isp_service(&self, service: cam_mnn::integration::CameraIspService) {
         *self.isp_service.lock().unwrap() = Some(service);
     }
 
