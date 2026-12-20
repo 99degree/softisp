@@ -212,30 +212,56 @@ fn clamp_shape(m: &mut [f32; 9]) -> (bool, bool) {
     (changed, diagonal_extreme)
 }
 
-/// Normalize row `r` to sum to one, falling back to the identity row when the
-/// sum is unusable. Returns `true` when the row changed, and sets
-/// `hard_fallback` when the row had to be replaced outright.
+/// Smallest row sum the sanitizer will normalize.
+///
+/// Normalizing divides by the sum, so the amplification is `1/sum`; below
+/// this bound a row is first projected toward its identity row.
+const MIN_ROW_SUM: f32 = 0.5;
+
+/// Normalize row `r` to sum to one.
+///
+/// A row whose sum is below [`MIN_ROW_SUM`] is blended with its identity row
+/// just enough to reach it. The blend is continuous in the input, unlike the
+/// identity replacement it supersedes: with a hard replacement a tiny change
+/// in a model output flips the whole row, and this matrix feeds the CCM/CCT
+/// control loop.
+///
+/// Returns `true` when the row changed. `hard_fallback` is set only for a
+/// non-finite sum, where the row is still replaced outright.
 ///
 /// Unlike the first-pass normalization this never skips a row: a diagonal-only
 /// `[0, 0.5, 0]` left behind by the clamps is exactly the case that must be
 /// repaired to `[0, 1, 0]`.
 fn normalize_row(m: &mut [f32; 9], r: usize, hard_fallback: &mut bool) -> bool {
     let base = r * 3;
-    let row_sum: f32 = m[base..base + 3].iter().sum();
+    let mut row_sum: f32 = m[base..base + 3].iter().sum();
     if row_sum.is_finite() && (row_sum - 1.0).abs() <= 0.0001 {
         return false;
     }
-    if row_sum.is_finite() && row_sum >= 0.5 {
-        let inv = 1.0 / row_sum;
-        for c in 0..3 {
-            m[base + c] *= inv;
-        }
-    } else {
+    if !row_sum.is_finite() {
         m[base] = 0.0;
         m[base + 1] = 0.0;
         m[base + 2] = 0.0;
         m[base + r] = 1.0;
         *hard_fallback = true;
+        return true;
+    }
+    if row_sum < MIN_ROW_SUM {
+        // The identity row sums to one, so the blended sum is
+        // (1 - t) * row_sum + t: solve for a sum of MIN_ROW_SUM.
+        let t = ((MIN_ROW_SUM - row_sum) / (1.0 - row_sum)).clamp(0.0, 1.0);
+        for c in 0..3 {
+            let identity = if c == r { 1.0 } else { 0.0 };
+            m[base + c] = m[base + c] * (1.0 - t) + identity * t;
+        }
+        row_sum = m[base..base + 3].iter().sum();
+        if !row_sum.is_finite() || row_sum < MIN_ROW_SUM {
+            row_sum = MIN_ROW_SUM;
+        }
+    }
+    let inv = 1.0 / row_sum;
+    for c in 0..3 {
+        m[base + c] *= inv;
     }
     true
 }
@@ -325,11 +351,11 @@ pub fn sanitize_ccm(
 
     // ── 1. Row-normalize ──
     // Renormalizing divides by the row sum, so the amplification factor is
-    // 1/row_sum: bound it at 2× (row_sum >= 0.5) and fall back to the
-    // identity row below that — a collapsed sum is cancellation garbage
-    // (raw model rows can hold large entries that cancel), which scaling
-    // would only blow up. Diagonal-only rows are left for step 4 to bound
-    // their gain, then normalized in step 6.
+    // 1/row_sum: bound it at 2× (row_sum >= 0.5) and project the row toward
+    // identity below that (see `normalize_row`) — a collapsed sum is usually
+    // cancellation garbage (raw model rows can hold large entries that
+    // cancel), and scaling it directly would blow the matrix up. Diagonal-only
+    // rows are left for step 4 to bound their gain, then normalized in step 6.
     for r in 0..3 {
         let base = r * 3;
         let row_sum: f32 = matrix[base..base + 3].iter().sum();
@@ -340,21 +366,8 @@ pub fn sanitize_ccm(
                 // Diagonal-only row — step 4 clamps the gain into range.
                 continue;
             }
-            if row_sum.is_finite() && row_sum >= 0.5 {
-                let inv = 1.0 / row_sum;
-                for c in 0..3 {
-                    matrix[base + c] *= inv;
-                }
+            if normalize_row(matrix, r, &mut hard_fallback) {
                 clamped = true;
-            } else {
-                // Degenerate row (zero, negative, or collapsed sum): fall
-                // back to identity row.
-                matrix[base] = 0.0;
-                matrix[base + 1] = 0.0;
-                matrix[base + 2] = 0.0;
-                matrix[base + r] = 1.0;
-                clamped = true;
-                hard_fallback = true;
             }
         }
     }
@@ -396,8 +409,8 @@ pub fn sanitize_ccm(
     // The clamps in steps 3-4 can collapse a row's sum (a healthy row loses
     // its positive off-diagonals to step 3 and its diagonal to the 0.5
     // floor), so re-apply step 1's rule here: normalize when the sum is
-    // sane, identity-fall-back when it is not, and never skip a row — the
-    // row-sum-1 invariant is what keeps neutral input neutral.
+    // sane, project toward identity when it is not, and never skip a row —
+    // the row-sum-1 invariant is what keeps neutral input neutral.
     for r in 0..3 {
         normalize_row(matrix, r, &mut hard_fallback);
     }
@@ -659,11 +672,11 @@ mod tests {
     }
 
     #[test]
-    fn test_sanitize_bounds_collapsed_row() {
+    fn test_sanitize_repairs_collapsed_row_without_blowup() {
         // First frame observed on device: the B row loses its positive
-        // off-diagonal and hits the 0.5 diagonal floor, collapsing its sum
-        // to ~0.013. Step 6 used to divide by that sum and emit
-        // [-37.8, 0, 38.8]; it must fall back to the identity row instead.
+        // off-diagonal and hits the 0.5 diagonal floor. Step 6 used to divide
+        // by that collapsed sum and emit [-37.8, 0, 38.8]; the continuous
+        // repair must keep the row bounded and neutral instead.
         let mut ccm = [
             1.7807, -0.6055, -1.2246, //
             0.9823, 0.0921, -0.1428, //
@@ -671,9 +684,6 @@ mod tests {
         ];
         sanitize_ccm(&mut ccm, 5500, "test", None, None);
         assert_neutral_and_bounded(&ccm, "collapsed row");
-        assert_eq!(ccm[6], 0.0, "B row must fall back to identity: {ccm:?}");
-        assert_eq!(ccm[7], 0.0);
-        assert_eq!(ccm[8], 1.0);
     }
 
     #[test]
@@ -693,18 +703,58 @@ mod tests {
     }
 
     #[test]
-    fn test_sanitize_rejects_cancellation_row() {
-        // Raw model rows can hold large entries that cancel to a small
-        // sum; renormalizing those (up to 1000x) explodes the matrix, so a
-        // sub-0.5 sum must fall back to identity at step 1.
-        let mut ccm = [
+    fn test_sanitize_projects_cancellation_row_continuously() {
+        // Raw model rows can hold large entries that cancel to a small sum.
+        // A hard identity replacement flips the whole row on a tiny input
+        // change, and this matrix feeds the CCM/CCT loop; the repair must
+        // move continuously with the input while staying in family.
+        let mut base = [
             5.0, -4.8, 0.1, //
             0.0, 1.0, 0.0, //
             0.0, 0.0, 1.0,
         ];
-        sanitize_ccm(&mut ccm, 5500, "test", None, None);
-        assert_neutral_and_bounded(&ccm, "cancellation row");
-        assert_eq!(ccm[0], 1.0, "R row must fall back to identity: {ccm:?}");
+        let mut nudged = base;
+        nudged[1] -= 1e-4;
+        sanitize_ccm(&mut base, 5500, "test", None, None);
+        sanitize_ccm(&mut nudged, 5500, "test", None, None);
+        assert_neutral_and_bounded(&base, "cancellation row");
+        let max_diff = base
+            .iter()
+            .zip(nudged.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            max_diff < 1e-2,
+            "repair jumped by {max_diff} on a 1e-4 input change: {base:?} vs {nudged:?}"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_row_repair_is_continuous_at_the_bound() {
+        // A row just below the normalizable bound must land next to the same
+        // row just above it, not at the identity row.
+        let case = |third: f32| {
+            [
+                0.2, 0.2, third, //
+                0.0, 1.0, 0.0, //
+                0.0, 0.0, 1.0,
+            ]
+        };
+        let mut below = case(0.0999); // sum 0.4999
+        let mut above = case(0.1001); // sum 0.5001
+        sanitize_ccm(&mut below, 5500, "test", None, None);
+        sanitize_ccm(&mut above, 5500, "test", None, None);
+        assert_neutral_and_bounded(&below, "below the bound");
+        assert_neutral_and_bounded(&above, "above the bound");
+        let max_diff = below
+            .iter()
+            .zip(above.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            max_diff < 1e-2,
+            "boundary jumped by {max_diff}: {below:?} vs {above:?}"
+        );
     }
 
     #[test]
