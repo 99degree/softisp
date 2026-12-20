@@ -83,7 +83,13 @@ pub(super) fn decode_rgb(
     // Pack it on the GPU so the readback is 4 bytes/pixel instead of the
     // 12 bytes/pixel of the three f32 planes.
     if format == OutputFormat::PackedRgb {
-        let words = pack_display_words(tensor).into_data();
+        let packed = pack_display_words(tensor);
+        let readback = telemetry::bracket();
+        let words = packed.into_data();
+        if let Some(start) = readback {
+            // One i32 BGRA word per pixel: 4 B/px readback.
+            telemetry::note_display(start.elapsed().as_nanos() as u64, (plane * 4) as u64);
+        }
         let values = words.as_slice::<i32>().map_err(|error| {
             IspError::Unsupported(format!("Burn packed display output is not i32: {error}"))
         })?;
@@ -161,7 +167,12 @@ pub(super) fn decode_rgb(
             .clamp(0.0, 255.0)
             .floor()
             .cast(IntDType::U8);
+        let readback = telemetry::bracket();
         let data = quantized.into_data();
+        if let Some(start) = readback {
+            // u8 handoff: 1 B per element across the three planes.
+            telemetry::note_display(start.elapsed().as_nanos() as u64, (plane * 3) as u64);
+        }
         let values = data.as_slice::<u8>().map_err(|error| {
             IspError::Unsupported(format!("Burn RGB pipeline output is not u8: {error}"))
         })?;
@@ -209,7 +220,12 @@ pub(super) fn decode_rgb(
         return Ok((bytes, None, width, height, written));
     }
 
+    let readback = telemetry::bracket();
     let data = tensor.into_data();
+    if let Some(start) = readback {
+        // Three f32 planes: 12 B/pixel readback.
+        telemetry::note_display(start.elapsed().as_nanos() as u64, (plane * 3 * 4) as u64);
+    }
     let values = data.as_slice::<f32>().map_err(|error| {
         IspError::Unsupported(format!("Burn RGB pipeline output is not f32: {error}"))
     })?;

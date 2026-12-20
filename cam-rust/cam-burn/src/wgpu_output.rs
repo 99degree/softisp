@@ -10,6 +10,8 @@ use burn_dispatch::DispatchKindConversion;
 use burn_wgpu::{CubeTensor, WgpuRuntime};
 use cubecl::__private::Runtime;
 
+use crate::telemetry;
+
 /// The wgpu buffer holding a tensor's pixels, with the byte range it uses.
 pub struct WgpuTensorBuffer {
     /// A boxed `wgpu::Buffer` clone. The receiver owns it and must reclaim it
@@ -22,8 +24,15 @@ pub struct WgpuTensorBuffer {
 fn cube_buffer(cube: CubeTensor) -> Option<WgpuTensorBuffer> {
     // Submit anything the scheduler still holds for this tensor's stream.
     // Callers read the buffer on the same queue without a readback, and
-    // unsubmitted work would leave it zeroed (a black frame).
-    cube.client.flush().ok()?;
+    // unsubmitted work would leave it zeroed (a black frame). The flush wall
+    // is the phase-1 submit proxy: it folds into `fwd_ms` (design §2.3 —
+    // cam-burn has no single submit call to time).
+    let flush = telemetry::bracket();
+    let flushed = cube.client.flush();
+    if let Some(start) = flush {
+        telemetry::note_flush(start.elapsed().as_nanos() as u64);
+    }
+    flushed.ok()?;
     let resource = cube
         .client
         .get_resource::<<WgpuRuntime as Runtime>::Server>(cube.handle.clone())

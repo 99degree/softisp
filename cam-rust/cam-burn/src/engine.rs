@@ -20,6 +20,7 @@ use crate::error::BurnEngineError;
 use crate::features::RectifierFeatures;
 use crate::model::{IspRectifier, RectifierConfig, RectifierOutput};
 use crate::pipeline::{BurnPipeline, PipelineStats};
+use crate::telemetry;
 
 /// Selection priority when the Burn factories are registered.
 ///
@@ -152,6 +153,24 @@ fn runtime_graph_enabled() -> bool {
         Some(value) => Flag::is_enabled(Some(&value)),
         None => true,
     }
+}
+
+/// The `SOFTISP_VK_TIMING` telemetry switch: env `SOFTISP_VK_TIMING`, then
+/// the Android property `debug.softisp.vk_timing`, then the
+/// `/sdcard/download/softisp-vk-timing` marker. The same switch drives the
+/// tract-wgpu queue timing, so one marker profiles both engines in one device
+/// session (design `docs/performance/20261220-burn-telemetry-design.md` §3).
+const VK_TIMING: Flag = Flag::new(
+    "SOFTISP_VK_TIMING",
+    "debug.softisp.vk_timing",
+    Some("/sdcard/download/softisp-vk-timing"),
+);
+
+/// Whether the per-frame GPU sync telemetry is enabled. Read once per
+/// [`BurnEngine::build`] and latched into [`crate::telemetry`]; every hook is
+/// then one relaxed load, so execution is byte-identical when off.
+fn burn_vk_timing() -> bool {
+    VK_TIMING.enabled()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -878,6 +897,27 @@ impl BurnEngine {
         let prep_ns = (run_started - started).as_nanos() as u64;
         let total_ns = started.elapsed().as_nanos() as u64;
         let phases = pipeline.last_phase_ns();
+        // End-of-frame drain (telemetry-only): wait for everything this frame
+        // submitted. A measurement probe, not production work — it forces the
+        // CPU to wait for work the production path may overlap with the next
+        // frame's upload (the stats worker is deliberately off the critical
+        // path), so `drain_ms` reads as "cost if fully drained", not production
+        // latency. Gated OFF by default; needs a device A/B (fps + `burn phases`
+        // with/without the marker) before any default-on discussion (design §6
+        // risk 1).
+        #[cfg(feature = "wgpu")]
+        if telemetry::enabled() {
+            if let Some((_, setup)) = self.wgpu.as_ref() {
+                let drain_started = Instant::now();
+                if let Err(error) = setup
+                    .device
+                    .poll(burn_wgpu::wgpu::PollType::wait_indefinitely())
+                {
+                    log::warn!("burn telemetry drain poll failed: {error}");
+                }
+                telemetry::note_drain(drain_started.elapsed().as_nanos() as u64);
+            }
+        }
         static PHASE_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = PHASE_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
         if seq < 3 || seq.is_multiple_of(10) {
@@ -908,6 +948,33 @@ impl BurnEngine {
                 ms(phases[0]),
                 ms(phases[1]),
                 ms(phases[2]),
+            );
+        }
+        // Per-frame GPU sync telemetry (gated by `SOFTISP_VK_TIMING`, default
+        // off): per-source columns, NOT folded — `stats_ms` stays its own
+        // column so the deferred readback's frame skew stays visible (design §6
+        // risk 5); compare like with tract as `wait_ms + display_ms + stats_ms +
+        // rect_ms` vs tract's `wait_ms` (design §6 risk 6b). `fwd_ms` is the
+        // phase-1 submit proxy: forward wall + `cube.client.flush()` wall.
+        if telemetry::enabled() {
+            let snapshot = telemetry::take_frame();
+            let ms = |ns: u64| ns as f64 / 1e6;
+            log::info!(
+                "burn-wgpu timing: fwd_ms={:.3} wait_ms={:.3} drain_ms={:.3} \
+                 display_ms={:.3} stats_ms={:.3} rect_ms={:.3} dispatches≈{} \
+                 upload_bytes={} readback_bytes={} sync_points={} gpu_input={} gpu_display={}",
+                ms(snapshot.fwd_ns),
+                ms(snapshot.wait_ns),
+                ms(snapshot.drain_ns),
+                ms(snapshot.display_ns),
+                ms(snapshot.stats_ns),
+                ms(snapshot.rect_ns),
+                snapshot.dispatches,
+                snapshot.upload_bytes,
+                snapshot.readback_bytes,
+                snapshot.sync_points,
+                snapshot.gpu_input as u8,
+                snapshot.gpu_display as u8,
             );
         }
 
@@ -1030,6 +1097,14 @@ impl IspEngine for BurnEngine {
             log::warn!(
                 "Burn IR-IR runtime graph feature not compiled; using generated model fallback (maintenance-only)"
             );
+        }
+        // Latch the telemetry switch once per build, only-on like tract's
+        // `set_queue_timing`: the flag is fixed for the process lifetime, so a
+        // later engine rebuild never turns a running session off. Latched
+        // before `BurnPipeline::new` because the runtime-graph session build
+        // already records the telemetry dispatch bound.
+        if burn_vk_timing() {
+            telemetry::set_enabled(true);
         }
         let pipeline = BurnPipeline::new(
             pipeline_head.as_ref(),
@@ -1724,6 +1799,26 @@ mod tests {
         assert!(!frame.data.is_empty());
         assert!(frame.params.wb.r.is_finite());
         assert!((1.0..=4.0).contains(&frame.params.zoom));
+    }
+
+    /// `burn_vk_timing` is driven by `SOFTISP_VK_TIMING` (the marker file is
+    /// device-only, so the hermetic test exercises the env-var branch), and
+    /// the gate latches into `crate::telemetry::enabled`. Mirrors tract's
+    /// `vk_timing_follows_env_var` (the accumulator test in `telemetry.rs`
+    /// drives a local `VkTiming`, so it never touches this process-wide gate).
+    #[test]
+    fn vk_timing_follows_env_var() {
+        let prior = std::env::var_os("SOFTISP_VK_TIMING");
+        std::env::set_var("SOFTISP_VK_TIMING", "1");
+        telemetry::set_enabled(burn_vk_timing());
+        assert!(telemetry::enabled());
+        std::env::set_var("SOFTISP_VK_TIMING", "0");
+        telemetry::set_enabled(burn_vk_timing());
+        assert!(!telemetry::enabled());
+        match prior {
+            Some(value) => std::env::set_var("SOFTISP_VK_TIMING", value),
+            None => std::env::remove_var("SOFTISP_VK_TIMING"),
+        }
     }
 
     #[test]

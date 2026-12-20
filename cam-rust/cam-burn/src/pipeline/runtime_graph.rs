@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use crate::telemetry;
 use burn::prelude::{Bool, Device, Int, Tensor};
 use burn::tensor::{DType, TensorData};
 use burn_ir::{
@@ -978,6 +979,11 @@ impl RuntimeSession {
         lowered: std::sync::Arc<LoweredGraph>,
         device: Device,
     ) -> IspResult<Self> {
+        // The telemetry dispatch upper bound: the runtime graph replays this
+        // same op list every frame, so the op count is the per-frame dispatch
+        // bound (an upper bound — it includes non-dispatch metadata ops; design
+        // §6 risk 2). Stored once per session build, not accumulated.
+        telemetry::note_dispatch(lowered.graph.operations.len() as u64);
         let mut initializers = HashMap::new();
         for init in &lowered.initializers {
             initializers.insert(init.tensor.id, from_data(&init.data, &device)?);
@@ -1013,6 +1019,10 @@ impl RuntimeSession {
                     )));
                 }
                 let data = spec_data(spec, &binding.tensor)?;
+                // The per-frame param-tensor upload (the runtime graph's only
+                // host→device traffic besides the staged frame): elements ×
+                // dtype size.
+                telemetry::note_upload(data.num_elements() as u64 * data.dtype().size() as u64);
                 from_data(&data, &self.device)?
             };
             interpreter.insert(&binding.tensor, value);

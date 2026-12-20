@@ -25,6 +25,8 @@ impl RuntimeInputs<'_> {
         }
         let dims = shape::<D>(&spec.dims, spec.f32_values.len())
             .map_err(|error| IspError::Unsupported(format!("Burn tensor `{name}`: {error}")))?;
+        // Per-frame param-tensor upload: f32 values, 4 B/element.
+        telemetry::note_upload(spec.f32_values.len() as u64 * 4);
         Ok(Tensor::from_data(
             TensorData::new(spec.f32_values.clone(), dims),
             self.device,
@@ -40,6 +42,9 @@ impl RuntimeInputs<'_> {
         }
         let dims = shape::<D>(&spec.dims, spec.int_values.len())
             .map_err(|error| IspError::Unsupported(format!("Burn tensor `{name}`: {error}")))?;
+        // Per-frame param-tensor upload: the `Int` tensor is i32 on the device
+        // (4 B/element) even though the host spec carries i64 values.
+        telemetry::note_upload(spec.int_values.len() as u64 * 4);
         Ok(Tensor::from_data(
             TensorData::new(spec.int_values.clone(), dims),
             self.device,

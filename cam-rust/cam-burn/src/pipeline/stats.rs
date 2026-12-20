@@ -109,7 +109,14 @@ pub(super) fn parse_stats(pending: PendingStats) -> IspResult<PipelineStats> {
         layout,
         input,
     } = pending;
+    let readback = telemetry::bracket();
     let data = tensor.into_data();
+    if let Some(start) = readback {
+        // The batched f32 stats tensor: `layout.total` elements × 4 B. Runs on
+        // the reader thread — the atomics carry the numbers back to the frame
+        // log, and `stats_ms` stays its own column (frame skew visible).
+        telemetry::note_stats(start.elapsed().as_nanos() as u64, (layout.total * 4) as u64);
+    }
     let values = data
         .as_slice::<f32>()
         .map_err(|error| IspError::Unsupported(format!("Burn stats tensor is not f32: {error}")))?;

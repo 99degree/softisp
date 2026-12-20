@@ -432,10 +432,11 @@ impl BurnPipeline {
             }
         };
 
-        self.last_forward_ns.store(
-            forward_started.elapsed().as_nanos() as u64,
-            Ordering::Relaxed,
-        );
+        let forward_ns = forward_started.elapsed().as_nanos() as u64;
+        self.last_forward_ns.store(forward_ns, Ordering::Relaxed);
+        // The forward wall bridges into the telemetry `fwd_ms` (the phase-1
+        // submit proxy, together with the `cube.client.flush()` wall).
+        telemetry::note_forward(forward_ns);
         let decode_started = Instant::now();
         let output = self.decode(tensors, rgb, params);
         self.last_decode_ns.store(
@@ -534,6 +535,9 @@ impl BurnPipeline {
             height: height as u32,
             rotate: self.rotate_mode.unwrap_or(0),
         });
+        // The display tensor stays on the GPU: zero readback bytes this frame,
+        // flagged so the timing line stays comparable across display paths.
+        telemetry::note_gpu_display();
         Ok((FrameBytes::default(), None, width, height, None))
     }
 
@@ -577,8 +581,15 @@ impl BurnPipeline {
             };
             let tensor = Tensor::<4, Int>::zeros(shape, &self.device);
             // Materialise the allocation now: a fill left queued behind the
-            // caller's pass would run after it and overwrite the frame.
+            // caller's pass would run after it and overwrite the frame. The
+            // readback is a blocking sync point (only on the first frame /
+            // resolution change; later frames reuse the staged tensor).
+            let materialize = telemetry::bracket();
             let _ = tensor.clone().into_data();
+            if let Some(start) = materialize {
+                telemetry::note_wait(start.elapsed().as_nanos() as u64);
+                telemetry::note_readback(shape.iter().product::<usize>() as u64 * 4);
+            }
             *slot = Some(GpuInput {
                 tensor,
                 width,
@@ -741,6 +752,10 @@ impl BurnPipeline {
         if self.gpu_input_pending.swap(false, Ordering::Relaxed) {
             if let Ok(slot) = self.gpu_input.lock() {
                 if let Some(input) = slot.as_ref() {
+                    // The app filled the persistent tensor on the GPU: no host
+                    // upload this frame, flagged so the timing line stays
+                    // comparable across input paths.
+                    telemetry::note_gpu_input();
                     return Ok(input.tensor.clone());
                 }
             }
@@ -836,6 +851,8 @@ impl BurnPipeline {
                 ))
             },
         )?;
+        // The frame-tensor host upload: i32 staging planes, 4 B/element.
+        telemetry::note_upload(data.num_elements() as u64 * 4);
         Ok(Tensor::from_data(data, &self.device))
     }
 

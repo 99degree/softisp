@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use crate::telemetry;
 use burn::prelude::{Device, Int, Tensor};
 use burn::tensor::{IntDType, TensorData};
 use cam_engine_common::bayer::{gains_by_plane, planes_to_rgb};

@@ -13,6 +13,7 @@ pub mod model_source;
 pub mod onnx_compat;
 mod pipeline;
 pub(crate) mod pipeline_support;
+pub mod telemetry;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_output;
 

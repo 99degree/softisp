@@ -10,6 +10,7 @@ use cam_types::ToneParams as ProcessToneParams;
 
 use crate::error::BurnEngineError;
 use crate::features::RectifierFeatures;
+use crate::telemetry;
 
 #[path = "generated/fusedispcontroller_light.rs"]
 pub mod fusedispcontroller_light;
@@ -143,9 +144,13 @@ impl IspRectifier {
         }
         let ccm_end = OUTPUT_WB_LEN + OUTPUT_CCM_LEN;
         let tone_end = ccm_end + OUTPUT_TONE_LEN;
-        self.first_read_ns
-            .store(read_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let read_ns = read_started.elapsed().as_nanos() as u64;
+        self.first_read_ns.store(read_ns, Ordering::Relaxed);
         self.rest_read_ns.store(0, Ordering::Relaxed);
+        // The rectifier read wall, bridged from `first_read_ns` (the design's
+        // "already timed" readback): 20 f32 = 80 B payload. Runs on the
+        // rectifier worker thread (inline on the first frame).
+        telemetry::note_rect(read_ns, (total * 4) as u64);
 
         RectifierOutput::from_raw(
             &values[..OUTPUT_WB_LEN],
