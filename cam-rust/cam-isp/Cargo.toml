@@ -76,6 +76,150 @@ required-features = ["mnn"]
 name = "test_conv_pack"
 required-features = ["mnn"]
 
+[[example]]
+name = "bench_formats"
+required-features = ["mnn"]
+
+[[example]]
+name = "bench_fused_pipeline"
+required-features = ["mnn"]
+
+[[example]]
+name = "bench_heavy_bisect"
+required-features = ["mnn"]
+
+[[example]]
+name = "bench_heavy_debug"
+required-features = ["mnn"]
+
+[[example]]
+name = "bench_heavy_formats"
+required-features = ["mnn"]
+
+[[example]]
+name = "bench_neural_e2e"
+required-features = ["mnn"]
+
+[[example]]
+name = "bench_native"
+required-features = ["mnn"]
+
+[[example]]
+name = "bench_opt"
+required-features = ["mnn"]
+
+[[example]]
+name = "bench_profiles"
+required-features = ["mnn"]
+
+[[example]]
+name = "bench_unified_full"
+required-features = ["mnn"]
+
+[[example]]
+name = "bench_workgroup"
+required-features = ["mnn"]
+
+[[example]]
+name = "compare_fusion"
+required-features = ["mnn"]
+
+[[example]]
+name = "dump_mnn_ops"
+required-features = ["mnn"]
+
+[[example]]
+name = "final_bench"
+required-features = ["mnn"]
+
+[[example]]
+name = "profile_timing"
+required-features = ["mnn"]
+
+[[example]]
+name = "probe_convert_eq"
+required-features = ["mnn"]
+
+[[example]]
+name = "runtime_params"
+required-features = ["mnn"]
+
+[[example]]
+name = "stress_unified_profile"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_argb_convert"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_cast_int32"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_conv_only"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_ee_detect"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_heavy_debug2"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_heavy_debug3"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_heavy_debug4"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_heavy_fusion"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_heavy_output"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_heavy_simple"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_heavy_unfused"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_isp_unified_4k_fhd"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_opt0"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_preserve"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_simple_shape"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_unified_profile"
+required-features = ["mnn"]
+
+[[example]]
+name = "test_vulkan_small"
+required-features = ["mnn"]
+
+[[example]]
+name = "verify_argb"
+required-features = ["mnn"]
+
 [features]
 # Direct Vulkan engine (`DirectVulkanEngine`): pulls in the Android AHB
 # bindings from `cam-native-android`.
