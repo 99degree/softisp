@@ -531,6 +531,19 @@ impl BurnEngine {
         // diagonal clamp must not drive the reset.
         let mut output = raw;
         let cct = controller.estimated_cct.unwrap_or(5500);
+        // Validate the model's RAW matrix first: sanitize_ccm repairs any
+        // matrix into a neutral-preserving one, so a check after it (the
+        // `validated_ccm` gate in tuned_params) can no longer tell a good
+        // prediction from a repaired one. An unusable CCM keeps the
+        // controller's (already sanitized) matrix.
+        if !is_usable_ccm(&output.ccm) && neural_ccm_warn_due() {
+            log::warn!(
+                "neural CCM {:?} is not usable; keeping the controller CCM",
+                output.ccm
+            );
+        }
+        let repaired = usable_ccm_or(&output.ccm, &controller.get_ccm());
+        output.ccm = repaired;
         let mut flags = 0;
         let mut cct_ref = cct;
         cam_isp::ccm_engine::sanitize_ccm(
@@ -561,14 +574,25 @@ impl BurnEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // Apply EMA smoothing to neural predictions so rapid frame-to-frame
-        // changes are limited (same running-contract EMA as the ONNX path's
-        // set_onnx_awb_gains). WB and CCM come straight from the model with no
-        // smoothing otherwise; tone contrast/brightness/gamma already come
-        // from the controller's parametric tone which is smoothed elsewhere.
+        // Validate before feeding the EMA state: an unusable neural CCM must
+        // neither poison `smoothed_ccm` nor overwrite the controller CCM that
+        // the fallback branch keeps. `predict` already validates the raw
+        // output; this rejects direct callers that bypass it.
+        let neural = if rectifier_disabled() {
+            None
+        } else {
+            validated_ccm(&predicted.ccm)
+        };
+        // Apply EMA smoothing to the usable neural predictions so rapid
+        // frame-to-frame changes are limited (same running-contract EMA as the
+        // ONNX path's set_onnx_awb_gains). Tone contrast/brightness/gamma
+        // already come from the controller's parametric tone, smoothed
+        // elsewhere.
         let ctrl: &mut cam_isp::controller::IspController = &mut controller;
-        ctrl.set_onnx_awb_gains(&predicted.wb, 0.3);
-        ctrl.set_onnx_ccm(&predicted.ccm, 0.3);
+        if let Some(ccm) = neural {
+            ctrl.set_onnx_awb_gains(&predicted.wb, 0.3);
+            ctrl.set_onnx_ccm(&ccm, 0.3);
+        }
 
         let (controller_ccm, controller_awb, controller_tone, controller_scene) = (
             controller.get_ccm(),
@@ -580,11 +604,6 @@ impl BurnEngine {
         let mut tuned_isp = predicted.to_isp_params(isp_params);
         // The bypass switch feeds the controller branch below, which replaces
         // the predicted CCM, AWB and tone with the rule-based ones.
-        let neural = if rectifier_disabled() {
-            None
-        } else {
-            validated_ccm(&predicted.ccm)
-        };
         let (ccm, wb, process_tone) = match neural {
             Some(ccm) => {
                 // Keep the controller's parametric tone, mirroring the
@@ -1550,6 +1569,33 @@ fn validated_ccm(predicted: &[f32; 9]) -> Option<[f32; 9]> {
     Some(ccm)
 }
 
+/// The neural CCM when it is usable, else the controller's (already
+/// sanitized) matrix.
+fn usable_ccm_or(neural: &[f32; 9], controller: &[f32; 9]) -> [f32; 9] {
+    if is_usable_ccm(neural) {
+        *neural
+    } else {
+        *controller
+    }
+}
+
+/// One-line-per-second throttle for the neural-CCM rejection warning.
+fn neural_ccm_warn_due() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 1_000 {
+        return false;
+    }
+    LAST_MS.store(now, Ordering::Relaxed);
+    true
+}
+
 /// Relative movement between two rectifier outputs, in `0..=1`.
 ///
 /// Uses the largest relative change across the WB gains and CCM coefficients -
@@ -2365,6 +2411,43 @@ mod tests {
                 .expect("moved output");
         // (2.0 - 1.0) / 1.0, clamped to the 0..=1 range.
         assert_eq!(rectifier_change(&base, &moved), 1.0);
+    }
+
+    #[test]
+    fn sanitize_cannot_hide_an_unusable_neural_ccm() {
+        // The committed rectifier's current output is rejected raw ...
+        let raw = [
+            0.037, -0.290, -0.352, //
+            -0.093, -0.230, 0.263, //
+            -0.614, 0.479, -0.149,
+        ];
+        assert!(!is_usable_ccm(&raw));
+        // ... but sanitize_ccm repairs it into one the post-sanitize gate
+        // accepts, which is exactly why the raw matrix must be validated
+        // before sanitizing.
+        let mut repaired = raw;
+        cam_isp::ccm_engine::sanitize_ccm(&mut repaired, 5500, "test", None, None);
+        assert!(
+            validated_ccm(&repaired).is_some(),
+            "sanitize laundered the CCM: {repaired:?}"
+        );
+    }
+
+    #[test]
+    fn unusable_neural_ccm_keeps_the_controller_ccm() {
+        let controller = [
+            1.2, -0.2, 0.0, //
+            -0.1, 1.1, 0.0, //
+            0.0, -0.3, 1.3,
+        ];
+        let unusable = [
+            0.037, -0.290, -0.352, //
+            -0.093, -0.230, 0.263, //
+            -0.614, 0.479, -0.149,
+        ];
+        assert_eq!(usable_ccm_or(&unusable, &controller), controller);
+        let usable = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert_eq!(usable_ccm_or(&usable, &controller), usable);
     }
 
     #[test]
