@@ -7,6 +7,9 @@
 
 use cam_isp::pipeline::IspFrame;
 
+// Re-exported so probes share one import path; not every test binary that
+// includes `common` uses every generator, hence the allow.
+#[allow(unused_imports)]
 pub use cam_isp::synth_bayer::{
     bayer_color_diffuse, bayer_constant, bayer_maze, bayer_rainbow, bayer_stress,
 };

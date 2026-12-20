@@ -4,17 +4,72 @@
 //! is exact under that filter, and min/max/masks of a smooth frame barely move — so
 //! the question is whether the numbers survive and what the traversal saves.
 //!
+//! The extent-monotonicity invariant runs engine-free (no engine, no feature
+//! gate). The render half is engine-agnostic via `engine_probe!`: the CPU arm
+//! runs hermetically at a small default size; the mnn_vulkan arm needs a
+//! device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_stats_reduce --features mnn -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_stats_reduce --features rectifier
+//!   # device session (MNN arm):
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_stats_reduce \
+//!       --features mnn -- --ignored --nocapture --test-threads=1
+//!
+//! Overrides:
+//!   STATS_W / STATS_H   frame size (default 256x192 — keep the CPU arm
+//!                       CI-fast; the original probe ran 1296x970)
 
-#![cfg(feature = "mnn")]
+#[macro_use]
+mod common;
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
-use cam_isp::mnnengine::{MnnBackend, MnnEngine};
+use cam_isp::engine::{IspEngine, OutputFormat};
+use cam_isp::pipeline::{GraphComposer, IspBlock};
 use cam_isp::profile::PipelineProfile;
 
-const W: u32 = 1296;
-const H: u32 = 970;
+fn env_u32(key: &str, default: u32) -> u32 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn stats_sizes() -> (u32, u32) {
+    (env_u32("STATS_W", 256), env_u32("STATS_H", 192))
+}
+
+/// The stats variants under test: full resolution, half edge, quarter edge —
+/// the original 1296x970 probe's [0, 648, 324], derived from the current
+/// width so they stay meaningful at any override size.
+fn stats_variants(width: u32) -> [u32; 3] {
+    [0, width / 2, width / 4]
+}
+
+/// The shared statistics downscale must never grow the chain: every stats
+/// block reads the one pooled tensor at or below the source extents.
+/// Engine-free and ungated — the graph geometry alone carries the invariant.
+#[test]
+fn stats_reduce_extents_monotonic() {
+    let (w, h) = stats_sizes();
+    for stats_max in stats_variants(w) {
+        let mut profile = PipelineProfile::FUSED;
+        profile.opset_mode = 2;
+        profile.stats_downscale_max = stats_max;
+
+        let mut blocks = profile.build_blocks(w, h, 2);
+        let head = blocks.remove(0);
+        let aux = profile.build_aux_blocks(h as i64, w as i64);
+
+        let refs: Vec<&dyn IspBlock> = std::iter::once(head.as_ref())
+            .chain(blocks.iter().map(|b| b.as_ref()))
+            .chain(aux.iter().map(|b| b.as_ref()))
+            .collect();
+        let issues = GraphComposer::check_extent_monotonicity(&refs);
+        assert!(
+            issues.is_empty(),
+            "stats_max={stats_max}: extent violations: {issues:?}"
+        );
+    }
+}
 
 struct Out {
     ms: f64,
@@ -23,114 +78,102 @@ struct Out {
     calib: Option<[f32; 24]>,
 }
 
-fn run(stats_max: u32) -> Option<Out> {
-    let mut p = PipelineProfile::FUSED;
-    p.output_format = OutputFormat::FloatRgb;
-    p.opset_mode = 2;
-    p.stats_downscale_max = stats_max;
+fn run_one(
+    engine: &mut dyn IspEngine,
+    w: u32,
+    h: u32,
+    stats_max: u32,
+    raw: &[u8],
+) -> cam_isp::error::IspResult<Out> {
+    let mut profile = PipelineProfile::FUSED;
+    profile.output_format = OutputFormat::FloatRgb;
+    profile.opset_mode = 2;
+    profile.stats_downscale_max = stats_max;
 
-    let mut blocks = p.build_blocks(W, H, 2);
+    let mut blocks = profile.build_blocks(w, h, 2);
     let head = blocks.remove(0);
-    let aux = p.build_aux_blocks(H as i64, W as i64);
+    let aux = profile.build_aux_blocks(h as i64, w as i64);
     blocks.extend(aux);
+    engine.build(head, blocks, None, 21)?;
 
-    let mut engine = MnnEngine::with_pool_size(MnnBackend::Vulkan, 2);
-    engine.build(head, blocks, None, 21).ok()?;
-
-    let raw = cam_isp::synth_bayer::bayer_color_diffuse(W, H);
-    let params = ProcessParams {
-        width: W,
-        height: H,
-        stride_width: W,
-        input_row_stride: (W) * 2,
-        buf: &raw,
-        sensor_max: 1023.0,
-        target_width: W,
-        target_height: H,
-        ccm_matrix: None,
-        tone_params: cam_isp::engine::default_tone_params(),
-        bayer_gains: None,
-        awb_gains: None,
-        bayer_pattern: 2,
-        analog_gain: 1.0,
-        scene_change: 0.0,
-        lsc_gains: None,
-        blc_values: None,
-        warp_grid: None,
-        warp_shading: None,
-        output_format: OutputFormat::FloatRgb,
-        timestamp_ns: 0,
-        isp_params: None,
-        input_buffer: None,
-        output_buffer: None,
-        input_ahb: None,
-        output_ahb: None,
-    };
+    let params = common::params::Builder::new(w, h, raw)
+        .with_output_format(OutputFormat::FloatRgb)
+        .with_bayer_pattern(2)
+        .build();
 
     for _ in 0..8 {
-        engine.process(&params).ok()?;
+        engine.process(&params)?;
     }
-    let mut t = Vec::new();
+    let mut timings = Vec::new();
     let mut last = None;
     for _ in 0..11 {
-        let f = engine.process(&params).ok()?;
-        t.push(f.inference_duration_ns as f64 / 1e6);
-        last = Some(f);
+        let frame = engine.process(&params)?;
+        timings.push(frame.total_duration_ns as f64 / 1e6);
+        last = Some(frame);
     }
-    let f = last?;
-    t.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let vals: Vec<f32> = f
-        .data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
-    let mean = vals.iter().map(|v| *v as f64).sum::<f64>() / vals.len().max(1) as f64;
-    let aux = f.aux.as_ref();
-    Some(Out {
-        ms: t[t.len() / 2],
-        mean,
+    let frame = last.expect("eleven frames were just pushed");
+    timings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let aux = frame.aux.as_ref();
+    Ok(Out {
+        ms: timings[timings.len() / 2],
+        mean: common::frames::frame_mean(&frame).unwrap_or(f64::NAN),
         measured: aux.map(|a| a.stats_measured).unwrap_or(false),
         calib: aux.and_then(|a| a.calibration_stats),
     })
 }
 
-#[test]
-#[ignore]
-fn stats_reduce_cost() {
-    let _ = env_logger::builder()
-        .filter_level(log::LevelFilter::Warn)
-        .is_test(false)
-        .try_init();
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: stats_reduce__cpu, need: { |spec: &common::engines::EngineSpec| spec.stats_aux } },
+        { engine: mnn_vulkan, test: stats_reduce__mnn_vulkan, need: { |spec: &common::engines::EngineSpec| spec.stats_aux }, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|engine: Box<dyn cam_isp::engine::IspEngine>, spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let _ = env_logger::builder()
+            .filter_level(log::LevelFilter::Warn)
+            .is_test(false)
+            .try_init();
 
-    eprintln!(
-        "\n{:<14} {:>9} {:>8}  {:>9}  {}",
-        "stats", "ms", "frame", "measured", "calibration[0..3]"
-    );
-    for stats_max in [0u32, 648, 324] {
-        let tag = if stats_max == 0 {
-            "full".to_string()
-        } else {
-            format!("{stats_max} edge")
-        };
-        match run(stats_max) {
-            Some(o) => eprintln!(
+        let (w, h) = stats_sizes();
+        let raw = cam_isp::synth_bayer::bayer_color_diffuse(w, h);
+
+        eprintln!(
+            "\n{:<14} {:>9} {:>8}  {:>9}  {}",
+            "stats", "ms", "frame", "measured", "calibration[0..3]"
+        );
+        let mut current = Some(engine);
+        for stats_max in stats_variants(w) {
+            // One engine per graph: stats_downscale_max changes the stats
+            // subgraph, and MNN sessions are not rebuilt in place.
+            let mut engine = current.take().unwrap_or_else(|| {
+                common::engines::make_engine(spec.name)
+                    .expect("engine_probe resolved this engine; the registry is static")
+            });
+            let out = run_one(&mut *engine, w, h, stats_max, &raw)?;
+            assert!(
+                out.measured,
+                "{}: stats_measured must be true for every frame",
+                spec.name
+            );
+            let tag = if stats_max == 0 {
+                "full".to_string()
+            } else {
+                format!("{stats_max} edge")
+            };
+            eprintln!(
                 "{tag:<14} {:>9.1} {:>8.4}  {:>9}  {}",
-                o.ms,
-                o.mean,
-                o.measured,
-                match o.calib {
+                out.ms,
+                out.mean,
+                out.measured,
+                match out.calib {
                     Some(c) => format!("[{:.4},{:.4},{:.4}]", c[0], c[1], c[2]),
                     None => "none".to_string(),
                 }
-            ),
-            None => eprintln!("{tag:<14} FAILED"),
+            );
         }
-    }
-    eprintln!(
-        "\n`frame` is the displayed picture and must not move: only the statistics\n\
-         source changes. The means are what the controller consumes."
-    );
+        eprintln!(
+            "\n`frame` is the displayed picture and must not move: only the statistics\n\
+             source changes. The means are what the controller consumes."
+        );
+        Ok(())
+    });
 }

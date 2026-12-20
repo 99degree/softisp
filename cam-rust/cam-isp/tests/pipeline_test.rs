@@ -1,15 +1,27 @@
 //! End-to-end pipeline validation tests.
 //!
 //! Two test categories:
-//! - **Controller tests**: Use tiny 4×4 Bayer input. The CpuEngine runs its full
-//!   16-stage pipeline but on a minimal frame so it completes fast. Validates
-//!   AWB/AE/CCT/tone convergence across multiple frames.
+//! - **Controller tests**: Use tiny 4×4 Bayer input. The engine runs its full
+//!   pipeline on a minimal frame so it completes fast. Validates AWB/AE/CCT/tone
+//!   convergence across multiple frames.
 //! - **Pipeline tests**: Use small 8×8 input. Verifies basic pixel-level properties
 //!   (gradient direction, gray balance, non-empty output).
+//!
+//! Both categories are engine-agnostic via `engine_probe!`: the CPU arms run
+//! hermetically in CI (milliseconds at 4×4/8×8); the mnn_vulkan arms build the
+//! TEST profile's real graph and need a device.
+//!
+//! Run:
+//!   cargo test -p cam-isp --test pipeline_test --features rectifier
+//!   # device session (MNN arms):
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test pipeline_test \
+//!       --features mnn -- --ignored --nocapture --test-threads=1
 
-use cam_isp::cpu::CpuEngine;
-use cam_isp::engine::IspEngine;
+#[macro_use]
+mod common;
+
 use cam_isp::fused::FusedPipeline;
+use cam_isp::pipeline::IspBlock;
 use cam_isp::profile::PipelineProfile;
 use std::time::Instant;
 
@@ -64,244 +76,247 @@ fn color_raw(width: u32, height: u32, r: u16, g: u16, b: u16) -> Vec<u8> {
     raw
 }
 
-// ─── Controller tests (tiny 4×4 input, fast) ─────────────────────────
-
-/// Test that CpuEngine processes a single 4×4 gray frame without error.
-#[test]
-#[ignore = "runs real MNN inference"]
-fn test_controller_gray_4x4() {
-    cam_isp::init();
-    let w = 4u32;
-    let h = 4u32;
-    let raw = gray_raw(w, h, 0.5);
-
-    let mut engine = CpuEngine::new();
-    engine
-        .build(
-            Box::new(cam_isp::blocks::RawInputBlock::new()),
-            vec![],
-            None,
-            21,
-        )
-        .unwrap();
-
-    let start = Instant::now();
-    let result = engine
-        .process(&cam_isp::engine::ProcessParams::new(w, h, &raw))
-        .expect("Process failed");
-    let elapsed = start.elapsed();
-    println!("[perf] test_controller_gray_4x4 duration: {:?}", elapsed);
-
-    assert_eq!(result.width, w);
-    assert_eq!(result.height, h);
-    assert!(!result.data.is_empty(), "Output frame should not be empty");
+/// The block chain for one engine: graph engines get the TEST profile's real
+/// head plus its stats aux — a dummy head makes MNN inference fail, because
+/// the graph input tensor name comes from the head — while CpuEngine ignores
+/// blocks, so a dummy RawInput head keeps the CPU arm hermetic (its pipeline
+/// is fixed).
+fn engine_blocks(
+    spec: &common::engines::EngineSpec,
+    w: u32,
+    h: u32,
+) -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
+    if spec.graph_engine {
+        let profile = PipelineProfile::TEST;
+        let mut blocks = profile.build_blocks(w, h, 0);
+        let head = blocks.remove(0);
+        let aux = profile.build_aux_blocks(h as i64, w as i64);
+        blocks.extend(aux);
+        (head, blocks)
+    } else {
+        let head: Box<dyn IspBlock> = Box::new(cam_isp::blocks::RawInputBlock::new());
+        (head, Vec::new())
+    }
 }
 
-/// Test AWB convergence across 10 frames with warm light input (4×4).
-#[test]
-#[ignore = "runs real MNN inference"]
-fn test_controller_convergence() {
-    cam_isp::init();
-    let w = 4u32;
-    let h = 4u32;
-    let warm_raw = color_raw(w, h, 60000, 2000, 1000);
+// ─── Controller tests (tiny 4×4 input, fast) ─────────────────────────
 
-    let mut engine = CpuEngine::new();
-    engine
-        .build(
-            Box::new(cam_isp::blocks::RawInputBlock::new()),
-            vec![],
-            None,
-            21,
-        )
-        .unwrap();
+// Test that the engine processes a single 4×4 gray frame without error.
+engine_probe! {
+    engines: [
+        { engine: cpu, test: test_controller_gray_4x4__cpu },
+        { engine: mnn_vulkan, test: test_controller_gray_4x4__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let w = 4u32;
+        let h = 4u32;
+        let raw = gray_raw(w, h, 0.5);
+        let (head, aux) = engine_blocks(spec, w, h);
+        engine.build(head, aux, None, 21)?;
 
-    for _ in 0..10 {
-        let _result = engine
-            .process(&cam_isp::engine::ProcessParams::new(w, h, &warm_raw))
+        let start = Instant::now();
+        let result = engine
+            .process(&cam_isp::engine::ProcessParams::new(w, h, &raw))
             .expect("Process failed");
-    }
+        let elapsed = start.elapsed();
+        println!("[perf] test_controller_gray_4x4 duration: {:?}", elapsed);
 
-    let ctrl = engine.controller.lock().unwrap();
-    assert!(
-        ctrl.frame_count >= 10,
-        "Should have processed 10 frames, got {}",
-        ctrl.frame_count
-    );
-    let changed = (ctrl.awb_gains[0] - 1.0).abs() > 0.01 || (ctrl.awb_gains[2] - 1.0).abs() > 0.01;
-    assert!(
-        changed,
-        "AWB should have adapted: gains={:.3} {:.3} {:.3}",
-        ctrl.awb_gains[0], ctrl.awb_gains[1], ctrl.awb_gains[2]
-    );
-    assert!(ctrl.estimated_cct.is_some(), "CCT should be estimated");
+        assert_eq!(result.width, w);
+        assert_eq!(result.height, h);
+        assert!(!result.data.is_empty(), "Output frame should not be empty");
+        Ok(())
+    });
+}
+
+// Test AWB convergence across 10 frames with warm light input (4×4).
+engine_probe! {
+    engines: [
+        { engine: cpu, test: test_controller_convergence__cpu },
+        { engine: mnn_vulkan, test: test_controller_convergence__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let w = 4u32;
+        let h = 4u32;
+        let raw = color_raw(w, h, 60000, 2000, 1000);
+        let (head, aux) = engine_blocks(spec, w, h);
+        engine.build(head, aux, None, 21)?;
+
+        for _ in 0..10 {
+            let _result = engine
+                .process(&cam_isp::engine::ProcessParams::new(w, h, &raw))
+                .expect("Process failed");
+        }
+
+        let ctrl = engine.controller().lock().unwrap();
+        assert!(
+            ctrl.frame_count >= 10,
+            "Should have processed 10 frames, got {}",
+            ctrl.frame_count
+        );
+        let changed = (ctrl.awb_gains[0] - 1.0).abs() > 0.01 || (ctrl.awb_gains[2] - 1.0).abs() > 0.01;
+        assert!(
+            changed,
+            "AWB should have adapted: gains={:.3} {:.3} {:.3}",
+            ctrl.awb_gains[0], ctrl.awb_gains[1], ctrl.awb_gains[2]
+        );
+        assert!(ctrl.estimated_cct.is_some(), "CCT should be estimated");
+        Ok(())
+    });
 }
 
 // ─── Pipeline pixel-level tests (8×8 input) ───────────────────────────
 
-/// Test that a flat gray input produces balanced RGB output.
-#[test]
-#[ignore = "runs real MNN inference"]
-fn test_pipeline_gray_balance() {
-    cam_isp::init();
-    let w = 8u32;
-    let h = 8u32;
-    let raw = gray_raw(w, h, 0.5);
+// Test that a flat gray input produces balanced RGB output.
+engine_probe! {
+    engines: [
+        { engine: cpu, test: test_pipeline_gray_balance__cpu },
+        { engine: mnn_vulkan, test: test_pipeline_gray_balance__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let w = 8u32;
+        let h = 8u32;
+        let raw = gray_raw(w, h, 0.5);
+        let (head, aux) = engine_blocks(spec, w, h);
+        engine.build(head, aux, None, 21)?;
 
-    let mut engine = CpuEngine::new();
-    engine
-        .build(
-            Box::new(cam_isp::blocks::RawInputBlock::new()),
-            vec![],
-            None,
-            21,
-        )
-        .unwrap();
+        let start = Instant::now();
+        let result = engine
+            .process(&cam_isp::engine::ProcessParams::new(w, h, &raw))
+            .expect("Process failed");
+        let elapsed = start.elapsed();
+        println!("[perf] test_pipeline_gray_balance duration: {:?}", elapsed);
 
-    let start = Instant::now();
-    let result = engine
-        .process(&cam_isp::engine::ProcessParams::new(w, h, &raw))
-        .expect("Process failed");
-    let elapsed = start.elapsed();
-    println!("[perf] test_pipeline_gray_balance duration: {:?}", elapsed);
+        assert_eq!(result.width, w);
+        assert_eq!(result.height, h);
+        assert!(!result.data.is_empty());
 
-    assert_eq!(result.width, w);
-    assert_eq!(result.height, h);
-    assert!(!result.data.is_empty());
-
-    // Gray input → R,G,B averages should be similar
-    let pixel_count = (w * h) as u64;
-    let mut totals = [0u64; 3];
-    for y in 0..h {
-        for x in 0..w {
-            let idx = ((y * w + x) * 4) as usize;
-            totals[0] += result.data[idx] as u64;
-            totals[1] += result.data[idx + 1] as u64;
-            totals[2] += result.data[idx + 2] as u64;
-        }
-    }
-    let avgs: [u8; 3] = [
-        (totals[0] / pixel_count) as u8,
-        (totals[1] / pixel_count) as u8,
-        (totals[2] / pixel_count) as u8,
-    ];
-    let max_diff = (avgs[0] as i16 - avgs[1] as i16)
-        .abs()
-        .max((avgs[1] as i16 - avgs[2] as i16).abs())
-        .max((avgs[0] as i16 - avgs[2] as i16).abs());
-    assert!(
-        max_diff < 80,
-        "Gray balance: R={} G={} B={}, max_diff={}",
-        avgs[0],
-        avgs[1],
-        avgs[2],
-        max_diff
-    );
-}
-
-/// Test that a gradient produces brighter right side than left.
-#[test]
-#[ignore = "runs real MNN inference"]
-fn test_pipeline_gradient() {
-    cam_isp::init();
-    let w = 8u32;
-    let h = 4u32;
-    let raw = gradient_raw(w, h);
-
-    let mut engine = CpuEngine::new();
-    engine
-        .build(
-            Box::new(cam_isp::blocks::RawInputBlock::new()),
-            vec![],
-            None,
-            21,
-        )
-        .unwrap();
-
-    let result = engine
-        .process(&cam_isp::engine::ProcessParams::new(w, h, &raw))
-        .expect("Process failed");
-
-    let left_end = (w / 4) as usize;
-    let right_start = (w * 3 / 4) as usize;
-    let mut left_sum = 0u64;
-    let mut right_sum = 0u64;
-    let mut left_count = 0u64;
-    let mut right_count = 0u64;
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let idx = (y * w as usize + x) * 4;
-            let lum =
-                result.data[idx] as u64 + result.data[idx + 1] as u64 + result.data[idx + 2] as u64;
-            if x < left_end {
-                left_sum += lum;
-                left_count += 1;
-            } else if x >= right_start {
-                right_sum += lum;
-                right_count += 1;
+        // Gray input → R,G,B averages should be similar
+        let pixel_count = (w * h) as u64;
+        let mut totals = [0u64; 3];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                totals[0] += result.data[idx] as u64;
+                totals[1] += result.data[idx + 1] as u64;
+                totals[2] += result.data[idx + 2] as u64;
             }
         }
-    }
-    let left_avg = left_sum / left_count.max(1);
-    let right_avg = right_sum / right_count.max(1);
-    assert!(
-        right_avg > left_avg,
-        "Gradient: right {} should be > left {}",
-        right_avg,
-        left_avg
-    );
+        let avgs: [u8; 3] = [
+            (totals[0] / pixel_count) as u8,
+            (totals[1] / pixel_count) as u8,
+            (totals[2] / pixel_count) as u8,
+        ];
+        let max_diff = (avgs[0] as i16 - avgs[1] as i16)
+            .abs()
+            .max((avgs[1] as i16 - avgs[2] as i16).abs())
+            .max((avgs[0] as i16 - avgs[2] as i16).abs());
+        assert!(
+            max_diff < 80,
+            "Gray balance: R={} G={} B={}, max_diff={}",
+            avgs[0],
+            avgs[1],
+            avgs[2],
+            max_diff
+        );
+        Ok(())
+    });
 }
 
-/// Test pipeline handles edge cases (black/white frames) on tiny input.
-#[test]
-#[ignore = "runs real MNN inference"]
-fn test_pipeline_edge_cases() {
-    cam_isp::init();
-    let w = 4u32;
-    let h = 4u32;
+// Test that a gradient produces brighter right side than left.
+engine_probe! {
+    engines: [
+        { engine: cpu, test: test_pipeline_gradient__cpu },
+        { engine: mnn_vulkan, test: test_pipeline_gradient__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let w = 8u32;
+        let h = 4u32;
+        let raw = gradient_raw(w, h);
+        let (head, aux) = engine_blocks(spec, w, h);
+        engine.build(head, aux, None, 21)?;
 
-    let mut engine = CpuEngine::new();
-    engine
-        .build(
-            Box::new(cam_isp::blocks::RawInputBlock::new()),
-            vec![],
-            None,
-            21,
-        )
-        .unwrap();
+        let result = engine
+            .process(&cam_isp::engine::ProcessParams::new(w, h, &raw))
+            .expect("Process failed");
 
-    // Black frame
-    let black = gray_raw(w, h, 0.0);
-    let result = engine
-        .process(&cam_isp::engine::ProcessParams::new(w, h, &black))
-        .expect("Black frame failed");
-    assert!(!result.data.is_empty());
+        let left_end = (w / 4) as usize;
+        let right_start = (w * 3 / 4) as usize;
+        let mut left_sum = 0u64;
+        let mut right_sum = 0u64;
+        let mut left_count = 0u64;
+        let mut right_count = 0u64;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = (y * w as usize + x) * 4;
+                let lum =
+                    result.data[idx] as u64 + result.data[idx + 1] as u64 + result.data[idx + 2] as u64;
+                if x < left_end {
+                    left_sum += lum;
+                    left_count += 1;
+                } else if x >= right_start {
+                    right_sum += lum;
+                    right_count += 1;
+                }
+            }
+        }
+        let left_avg = left_sum / left_count.max(1);
+        let right_avg = right_sum / right_count.max(1);
+        assert!(
+            right_avg > left_avg,
+            "Gradient: right {} should be > left {}",
+            right_avg,
+            left_avg
+        );
+        Ok(())
+    });
+}
 
-    // White frame
-    let white = gray_raw(w, h, 0.95);
-    let result = engine
-        .process(&cam_isp::engine::ProcessParams::new(w, h, &white))
-        .expect("White frame failed");
-    assert!(!result.data.is_empty());
-    let max_val = result
-        .data
-        .iter()
-        .take((w * h * 4) as usize)
-        .max()
-        .copied()
-        .unwrap_or(0);
-    assert!(
-        max_val > 100,
-        "White frame max pixel should be bright, got {}",
-        max_val
-    );
+// Test pipeline handles edge cases (black/white frames) on tiny input.
+engine_probe! {
+    engines: [
+        { engine: cpu, test: test_pipeline_edge_cases__cpu },
+        { engine: mnn_vulkan, test: test_pipeline_edge_cases__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let w = 4u32;
+        let h = 4u32;
+        let (head, aux) = engine_blocks(spec, w, h);
+        engine.build(head, aux, None, 21)?;
+
+        // Black frame
+        let black = gray_raw(w, h, 0.0);
+        let result = engine
+            .process(&cam_isp::engine::ProcessParams::new(w, h, &black))
+            .expect("Black frame failed");
+        assert!(!result.data.is_empty());
+
+        // White frame
+        let white = gray_raw(w, h, 0.95);
+        let result = engine
+            .process(&cam_isp::engine::ProcessParams::new(w, h, &white))
+            .expect("White frame failed");
+        assert!(!result.data.is_empty());
+        let max_val = result
+            .data
+            .iter()
+            .take((w * h * 4) as usize)
+            .max()
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            max_val > 100,
+            "White frame max pixel should be bright, got {}",
+            max_val
+        );
+        Ok(())
+    });
 }
 
 // ─── Profile / FusedPipeline build tests (no processing) ──────────────
 
 /// Test FusedPipeline builds with LITE profile.
 #[test]
-#[ignore = "runs real MNN inference"]
+#[ignore = "requires MNN Vulkan device: select_engine_by_name(\"mnn_vulkan\") returns None without the mnn feature, and the session build needs a Vulkan driver"]
 fn test_profile_pipeline_integration() {
     cam_isp::init();
     let blocks = PipelineProfile::LITE.build_blocks(32, 0, 0);
@@ -312,7 +327,7 @@ fn test_profile_pipeline_integration() {
 
 /// Test FusedPipeline builds with TEST profile.
 #[test]
-#[ignore = "runs real MNN inference"]
+#[ignore = "requires MNN Vulkan device: select_engine_by_name(\"mnn_vulkan\") returns None without the mnn feature, and the session build needs a Vulkan driver"]
 fn test_profile_test_build() {
     cam_isp::init();
     let blocks = PipelineProfile::TEST.build_blocks(8, 2, 0);

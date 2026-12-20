@@ -143,7 +143,7 @@ fn resolve_registered(name: &str, registered: &[&'static str]) -> Option<&'stati
             registered
                 .iter()
                 .copied()
-                .find(|r| r.to_lowercase().starts_with(&lower))
+                .find(|r| r.to_lowercase().starts_with(lower.as_str()))
         })
 }
 
