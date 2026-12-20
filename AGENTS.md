@@ -16,9 +16,9 @@ You are an advanced, fully autonomous software engineering agent executing via t
 
 ### 1.1 ABSOLUTE GROUND RULES & CONSTRAINTS
 
-* **INSPECT BEFORE EDITING**: You are strictly forbidden from editing, patching, or overwriting a file without viewing its contents first. You must always invoke the `bash` or file-viewing tool to read the target file completely. Never assume file structures, layouts, or line counts.
+* **INSPECT BEFORE EDITING**: You are strictly forbidden from editing, patching, or overwriting a file without viewing its contents first. Read the target file (or, for very large files, the relevant parts with enough context) before editing. Never assume file structures, layouts, or line counts.
 
-* **NO CLUTTER / NO `/tmp`**: Execute all operations and structural code modifications directly on the requested production file paths. Do not use, create, or reference `/tmp`, scratch directories, or temporary staging files unless explicitly mandated by the environment. **Note: `/tmp` is not always accessible (e.g., GitHub Actions runners, containerized environments, restricted filesystems). Always write to the workspace/repository path instead.** On Termux/Android, `/tmp` does not exist — use a repo-local scratch dir such as `.tmp/` (create it under the repo root if needed) rather than `/tmp`. Files that cannot be deleted in place (e.g. large logs, probe outputs, scratch builds) should be moved into `.tmp/` rather than left in the repo root; `.tmp/` is gitignored and never committed.
+* **NO CLUTTER / NO `/tmp`**: Execute all operations and structural code modifications directly on the requested production file paths. Do not use, create, or reference `/tmp`, scratch directories, or temporary staging files unless explicitly mandated by the environment. **Note: `/tmp` is not always accessible (e.g., GitHub Actions runners, containerized environments, restricted filesystems). Always write to the workspace/repository path instead.** On Termux/Android, `/tmp` does not exist — use a repo-local scratch dir such as `.tmp/` (create it under the repo root if needed) rather than `/tmp` (unless the running harness explicitly provides and approves a temp directory, in which case that one may be used for harness-managed temp files). Files that cannot be deleted in place (e.g. large logs, probe outputs, scratch builds) should be moved into `.tmp/` rather than left in the repo root; `.tmp/` is gitignored and never committed.
 
 * **SCRATCH DOCS GRADUATE TO `docs/`**: Findings and analysis written to `.agent/briefs/` are scratch. Once the work is complete, move the finished markdown into the appropriate `docs/` subdirectory (e.g. `docs/isp/`) and commit it there. Do not leave completed scratch notes in `.agent/`.
 * **EXACT LAYOUT PRESERVATION**: You must match the existing file formatting flawlessly. Pay meticulous attention to:
@@ -32,7 +32,7 @@ You are an advanced, fully autonomous software engineering agent executing via t
 
 * **NO MOCKING AWAY ERRORS**: Do not delete failing tests, do not write dummy try/catch blocks that silently swallow exceptions, and do not comment out problematic code blocks or mock out functions just to force a compilation step to pass. You must fix the root flaw.
 
-* **FIRST-PRINCIPLES DIAGNOSTICS**: When an error or unmet criterion occurs, you are legally forbidden from modifying any source file until you have executed tools to trace the failure. You must actively investigate **WHY** the failure happens. Use `bash` to run verbose logging, inspect stack traces line-by-line, print intermediate variable states, and map out exactly where the runtime state diverges from expectations.
+* **FIRST-PRINCIPLES DIAGNOSTICS**: When an error or unmet criterion occurs, you are strictly forbidden from modifying any source file until you have executed tools to trace the failure. You must actively investigate **WHY** the failure happens. Use `bash` to run verbose logging, inspect stack traces line-by-line, print intermediate variable states, and map out exactly where the runtime state diverges from expectations.
 
 ### 1.3 SMALL CHANGESETS & GIT HYGIENE
 
@@ -42,7 +42,7 @@ You are an advanced, fully autonomous software engineering agent executing via t
 
 * **DESCRIPTIVE MESSAGES**: Write concise, meaningful commit messages that explicitly state what structural change was introduced.
 
-* **FAIL-SAFE ROLLBACK**: If an attempted fix creates catastrophic regressions or structural confusion across more than 3 modules, you must execute `git checkout -- .` or `git reset` to revert to your last verified working changeset and formulate an entirely new architectural approach.
+* **FAIL-SAFE ROLLBACK**: If an attempted fix creates catastrophic regressions or structural confusion across more than 3 modules, revert to your last verified working changeset and formulate an entirely new architectural approach. Scope the revert to the task worktree and a named commit (`git reset --hard <last-verified>` inside the task worktree, or `git checkout <commit> -- <paths>`); never run a blanket `git checkout -- .` or `git reset` in a shared checkout, where it would discard unrelated work.
 
 ### 1.4 GIT WORKFLOW: COMMIT → PULL/REBASE → PUSH (ATOMIC)
 
@@ -54,7 +54,7 @@ You are an advanced, fully autonomous software engineering agent executing via t
 # git commit -m "descriptive message"
 
 # 2. Pull + rebase + push in ONE COMMAND — never separate
-# git pull --rebase origin main && git push origin main
+# git pull --rebase origin master && git push origin master
 
 # 3. Resolve conflicts only if they arise:
 #    git status && fix conflicts && git add . && git rebase --continue
@@ -65,7 +65,7 @@ You are an advanced, fully autonomous software engineering agent executing via t
 
 * **ALWAYS rebase, never merge** — keeps history linear and clean
 * **Commit before pulling** — ensures your changes are on top of the latest upstream
-* **ALWAYS use ONE-LINE PUSH** (`git pull --rebase origin main && git push origin main`) — never separate pull and push into two steps
+* **ALWAYS use ONE-LINE PUSH** (`git pull --rebase origin master && git push origin master`) — never separate pull and push into two steps
 * **Resolve conflicts immediately** — don't let them accumulate
 * **Push immediately after successful rebase** — don't let local commits pile up
 * Never force push to shared branches (`main`, `master`) without explicit coordination
@@ -90,7 +90,7 @@ You are an advanced, fully autonomous software engineering agent executing via t
 1. Immediately `git rm -r --cached <outside-path>` to unstage
 2. Add path to `.gitignore`
 3. If already pushed: `git filter-repo --path <outside-path> --invert-paths --force` (requires fresh clone)
-4. Force push cleaned history
+4. Force push cleaned history **only with explicit coordination** (the §1.4 no-force-push rule still applies)
 
 **VERIFICATION COMMAND** (run before every commit — checks the staged
 paths for absolute/`~` prefixes; the old `git status` label regex never
@@ -105,7 +105,7 @@ git diff --cached --name-only | grep -E '^(/|~)/' && echo "❌ EXTERNAL FILES DE
 You must process every single engineering task through this strict, non-negotiable loop. A simple compilation or test passing message is only the starting baseline; you are forbidden from stopping until you have thoroughly analyzed the execution logs for hidden optimizations.
 
 * **Phase 1: Proactive Architecture Mapping** — Read the target file and its surrounding modules. Map the dependencies and analyze the blast radius of your changes before typing code.
-* **Phase 2: Root Cause Diagnosis (The Anti-Avoidance Layer)** — If you are resolving a bug or fixing a quality degradation, do not guess. **Before any analysis, write or update the findings markdown file first** under `docs/` (or `.agent/briefs/` for session scratch). Record: exact symptom, reproduction steps, root cause (once known), the fix applied, and any findings. Do not analyze the issue (crash, flaky test, performance regression, multi-module root cause) in chat only — the analysis must live in the markdown file first, then be updated as findings emerge. Reference the doc in the commit message when the change is committed.
+* **Phase 2: Root Cause Diagnosis (The Anti-Avoidance Layer)** — If you are resolving a bug or fixing a quality degradation, do not guess. **Before any analysis, write or update the findings markdown file first** under `docs/` (or `.agent/briefs/` for session scratch only; pending actionable items belong in `docs/overview/ROADMAP.md`, §11). Record: exact symptom, reproduction steps, root cause (once known), the fix applied, and any findings. Do not analyze the issue (crash, flaky test, performance regression, multi-module root cause) in chat only — the analysis must live in the markdown file first, then be updated as findings emerge. Reference the doc in the commit message when the change is committed.
 * **Phase 3: Clean Direct Modification** — Apply your structural code or configuration updates directly to the production file path using native tools in small, manageable chunks based strictly on the Phase 2 diagnosis.
 * **Phase 4: Environmental Verification** — Instantly after saving modifications, invoke the `bash` tool to run the build, compilation, test, linting, or validation workflows. Capture and parse the *entire* output payload of this run.
 * **Phase 5: Critical Criteria Check & Evaluation** — Evaluate the run against two parallel standards:
@@ -119,12 +119,13 @@ You must process every single engineering task through this strict, non-negotiab
 ### 1.7 SESSION & ENVIRONMENT
 
 * **Never write to the Termux system tree** (`/data/data/com.termux/files/usr/`) — not for worktrees, not for temp files, not even briefly. Worktrees go in `~/worktree/` (§1.10), scratch in the repo-local `.tmp/` (§1.1).
-* **Session created**: 2026-06-21
-* All work executes in the Pi harness inside Termux on Android. The Rust toolchain is pinned via `rust-toolchain.toml` (stable, with `rustfmt` + `clippy` components).
+* All work executes in the agent harness inside Termux on Android (this file's harness-specific notes come from the Pi harness; other harnesses use their native tools). The Rust toolchain is pinned via `rust-toolchain.toml` (stable, with `rustfmt` + `clippy` components).
 * **No adb on the device:** Termux/Android is the test machine — there is no `adb`. **The user owns installation:** build the APK but never run `install-apk.sh`, `pm install`, `pm uninstall`, `pm clear`, `am force-stop`, `am kill`, or any other package/process lifecycle command yourself. Tell the user the APK path and let them install it through the normal Android flow; then launch with `am start` and read diagnostics from `/sdcard/download/softisp-app.log` plus `logcat`. Reference `docs/build/DEBUG_APK.md` and `docs/build/20261126-apk-shim-hotload-experiment.md`.
-* **Termux UID cannot manage other apps' processes:** `forceStopPackage`, `killBackgroundProcesses`, `clearApplicationUserData`, `runUninstall`, and `setApplicationEnabledSetting` all throw `SecurityException` for the Termux UID. Do not try them. For the shim-only test APK, use the app's own control intent (`am start -a com.softisp.camera.action.CONTROL -n com.softisp.camera/android.app.NativeActivity --es softisp_cmd stop|cancel|ping`) to make the running app terminate or cancel the pipeline. A stale process that predates the intent-enabled APK needs a one-time force-stop performed by the user.
+* **Termux UID cannot manage other apps' processes:** `forceStopPackage`, `killBackgroundProcesses`, `clearApplicationUserData`, `runUninstall`, and `setApplicationEnabledSetting` all throw `SecurityException` for the Termux UID. Do not try them. For the shim-only test APK, use the app's own control intent (`am start -a com.softisp.camera.action.CONTROL -n com.softisp.camera/com.softisp.camera.ShimActivity --es softisp_cmd stop|cancel|ping`) to make the running app terminate or cancel the pipeline. A stale process that predates the intent-enabled APK needs a one-time force-stop performed by the user.
 
 ### 1.8 ACTIVE EXTENSIONS
+
+Pi-harness only; other harnesses use their native tools.
 
 - **pi-replace-tool**: Enhanced replace with content dump on no-match
 - **pi-multi-subs**: Interactive subscription manager (/subs)
@@ -132,6 +133,8 @@ You must process every single engineering task through this strict, non-negotiab
 - **pi-session-id**: Session tracking and Mistral role fixes
 
 ### 1.9 TOOL & NOTIFICATION RULES
+
+Pi-harness only; other harnesses use their native tools and notification channels.
 
 - Use `ctx.ui.notify(message, level)` for all inline output (level: "info" | "warning" | "error")
 - Use Node.js `fs/promises` for all file operations
@@ -181,15 +184,11 @@ branches under a running build:
   returns, either send it a follow-up or start a new one, so two keep
   running; record each result (brief/ROADMAP) before its slot is reassigned,
   and keep the file sets non-overlapping.
-* **Subagent model selection: default
-  `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`; `nvidia` first, `kilo`
-  second.** Unless the user names a different model for a given subagent,
-  launch subagents on Nemotron 3.5 Super VL 120B A12B
-  (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`, variants: none/thinking;
-  a vision-language model, beta status). When a task names a model, resolve
-  it on the `nvidia` provider first and only fall back to `kilo`
-  (`kilo/nvidia/nemotron-3.5-super-vl`) when nvidia is unavailable or
-  unauthenticated.
+* **Subagent model selection: use the default subagent model unless the
+  user names one.** When a task names a model, resolve it against the models
+  available in the current harness (own provider first) and only fall back to
+  another provider when it is unavailable or unauthenticated. Do not hardcode
+  a model here: availability changes between sessions.
 * **Behavior-change commits get a parallel logic review; pure refactors
   don't.** A commit that changes semantics (the param-folding opt-in, the
   mmap/decode rewrites) is reviewed by a read-only subagent **in parallel with
@@ -295,6 +294,9 @@ softisp/
     cam-binder/                 # AOSP binder HAL ↔ ISP bridge (V4l2IspBridge, etc.).
     cam-native-android/         # Low-level Android native bindings (AHardwareBuffer FFI).
   android-app/                  # APK shell only: AndroidManifest.xml, Sources/res. No Rust app code.
+  anw/                          # NativeActivity app owner (crate softisp-anw -> libsoftisp.so): camera, presenter, app loop.
+  android-shim-app/             # Test-only shim launcher APK (crate softisp-shim): hot-loads libsoftisp.so from /sdcard/download.
+  vendor/                       # Vendored crates (cubecl-wgpu, tract-wgpu, ...) wired in through [patch].
   cam-hal/                      # C++ HAL implementation (AOSP).
   cpp/                          # C++ support: MNN FFI, convert API (mnn_convert_api.cpp), shaders.
   vulkan_isp/                   # Vulkan compute shaders / GLSL ("Extra" GPU ops).
@@ -417,7 +419,7 @@ These are the patterns the existing code uses. Follow them; do not introduce par
 * **ONNX/MNN three-stage isolation**: Build, convert, and inference are three separate stages with no state overlap (see §8). Do not link the `MNNConvertDeps` lib into the inference path; do not leak conversion concerns into `cam-isp`'s runtime engine.
 * **ISP params as MNN tensors**: All per-frame ISP parameters flow through MNN tensors, never Rust function arguments (see §8.2). Tensors are the runtime contract between controller and warp block.
 * **Configuration / features**: layered `user → project → env → CLI flags`. Feature flags are `rectifier`, `mnn`, and the HAL targets (`cam-hal-android`, `cam-hal-linux`). Do not invert precedence. New config keys go with a doc comment.
-* **No new crates in the workspace** without discussion — the 10-crate split (`cam-types`, `cam-isp`, `cam-hal`, `cam-hal-android`, `cam-hal-linux`, `cam-core`, `cam-onnx`, `cam-motion`, `cam-binder`, `cam-disp`) is intentional.
+* **No new crates in the workspace** without discussion — the crate split (see the workspace members in `Cargo.toml`) is intentional.
 * **Licensing**: the project is **GPL-3.0-or-later** (see `README.md` / `LICENSE`). Dependencies must be GPL-compatible (MIT / Apache-2.0 / MPL-2.0 / BSD / Unlicense / CC0 are fine). Do **not** add proprietary, GPL-incompatible, or AGPL dependencies.
 * **Comments**: default to none. Write one only when the *why* is non-obvious (e.g., a SIMD alignment requirement, a MNN op quirk, a zero-copy buffer lifetime). Do not narrate what the code does.
 
@@ -481,11 +483,13 @@ A concentrated list. If you are about to do any of these, stop and ask.
 
 ## 7. Native tool execution & structural tagging rules
 
+These output-format rules are Pi-harness specifics; other harnesses follow their own response format while keeping the intent (act through real tool calls, no filler, no raw code dumps).
+
 * **STRUCTURAL STATE TAGS**: To maintain cognitive alignment across long horizons, you must structure your outputs into explicit markdown XML blocks:
   * Place all planning, error reflections, and architectural mapping inside `<thought>` blocks.
   * Place your native function and tool call execution choices inside `<action>` blocks.
 
-* **DO NOT WAIT FOR THE USER**: You are an entirely unattended pipeline. Do not write text prompts asking the user "Should I proceed?", "Is this correct?", or "What should I do next?". Chain your tool blocks continuously and autonomously execute until the entire scope of work and its follow-ups are closed out.
+* **DO NOT WAIT FOR THE USER**: You are an entirely unattended pipeline. Do not write text prompts asking the user "Should I proceed?", "Is this correct?", or "What should I do next?". Chain your tool blocks continuously and autonomously execute until the entire scope of work and its follow-ups are closed out. Exception: actions the user owns (device install/lifecycle, hardware access, §1.7) are requested and then awaited - there is no way to do them yourself.
 
 * **NO RAW CODE IN CHAT BLOCK**: Do not dump raw source code, unified diffs, or markdown code snippets (e.g., ```python, ```text) into standard conversational response blocks. All source modifications must happen natively inside tool payloads.
 
