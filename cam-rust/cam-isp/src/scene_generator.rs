@@ -96,8 +96,13 @@ impl SynthKind {
 
 /// How a captured base frame is located and described.
 ///
-/// Two layouts are supported, tried in this order per corpus root:
+/// Three locations are supported, checked in this order:
 ///
+/// 0. **Direct file**: `file` is set → that exact path is read, no corpus
+///    search. Geometry must come from `width`/`height` (required), `bits` and
+///    `bayer` are optional (defaults 10 / RGGB). This is the M2 device-capture
+///    shape: a `/sdcard/download/capture_bayer_<sensor>.bin` the user points
+///    the loop at directly.
 /// 1. **Golden-test layout** (what `tests/test_golden_image.rs` consumes):
 ///    `<root>/<name>/properties.json` + `<root>/<name>/gradient.raw`.
 /// 2. **Simple layout**: `<root>/<name>.raw` with an optional
@@ -113,6 +118,9 @@ pub struct CapturedSpec {
     /// Sensor/corpus name (e.g. `imx586`): a subdirectory name in the
     /// golden-test layout, or a file stem in the simple layout.
     pub name: String,
+    /// Direct path to a packed-LE-u16 raw file; when set, bypasses the
+    /// corpus-root search entirely (see the layout list above).
+    pub file: Option<PathBuf>,
     /// Corpus root override. `None` → `SOFTISP_SENSOR_CORPUS` env → the
     /// default relative search (see [`corpus_roots`]).
     pub dir: Option<PathBuf>,
@@ -593,8 +601,10 @@ impl SceneGenerator {
                 // gamma == 1.0 skips powf entirely — powf(x, 1.0) is not
                 // guaranteed exact across libms, and the identity path
                 // (static scene config) must reproduce the base bytes.
+                // Epsilon compare instead of `==` so the float-equality lint
+                // stays quiet; a static-scene gamma is exactly 1.0.
                 let n = (v2 / max).clamp(0.0, 1.0);
-                v2 = if gamma == 1.0 {
+                v2 = if (gamma - 1.0).abs() < f64::EPSILON {
                     max * n
                 } else {
                     max * n.powf(gamma)
