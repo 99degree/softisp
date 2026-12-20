@@ -228,10 +228,11 @@ fn lsc_refresh_state_updates_the_stored_bucket_on_rebuild() {
 /// into `MnnEngine::process` and the Host fold/mmap run ahead of inference.
 /// No GPU and no MNN inference at runtime — `prepare()` checks `initialized`
 /// before it touches the pool/interpreter; the test binary still needs the
-/// `mnn` feature to link (CI `rust-test-mnn` is the compile gate). The full
+/// `mnn` feature to link (compilable locally against `~/MNN` since
+/// 2026-12-20; CI `rust-test-mnn` remains the runtime gate). The full
 /// device-side round trip (MNN writes the frame, the engine pwrites it into
 /// the caller's memfd) stays device-gated: it needs the MNN libs + a Vulkan
-/// device, and the host has no MNN tree (`MNN_generated.h` missing).
+/// device.
 #[test]
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn process_with_io_unbuilt_engine_fails_before_inference() {
@@ -241,8 +242,10 @@ fn process_with_io_unbuilt_engine_fails_before_inference() {
     let data = vec![0u8; 8 * 8 * 2];
     let params = ProcessParams::new(8, 8, &data);
     let io_data: Vec<u8> = (0..128u32).map(|i| (i * 7 % 251) as u8).collect();
+    let input_buffer = IspIoBuffer::memfd(&io_data, IoLayout::default()).expect("input memfd");
+    let input_fd = input_buffer.fd;
     let io = IspIo {
-        input: Some(IspIoBuffer::memfd(&io_data, IoLayout::default()).expect("input memfd")),
+        input: Some(input_buffer),
         output: None,
     };
 
@@ -253,4 +256,6 @@ fn process_with_io_unbuilt_engine_fails_before_inference() {
         matches!(error, crate::error::IspError::Config(_)),
         "got {error:?}"
     );
+    // SAFETY: the test owns the fd.
+    unsafe { libc::close(input_fd) };
 }

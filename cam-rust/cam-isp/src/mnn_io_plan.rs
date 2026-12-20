@@ -72,6 +72,12 @@ pub struct IoMappingPlan {
 /// The pure half of the consumer: no fd is mapped, no byte is copied. The
 /// `mnn`-gated executor (`mnnengine::io`) turns the plan into the legacy
 /// `ProcessParams` fields via [`fold_params`].
+///
+/// The input side assumes RAW16 rows (`width * 2` bytes, from the params'
+/// dims): the handle's `layout.format`/`width`/`height` are not consulted —
+/// phase B builds handles from the camera's RAW16 frames, and a handle whose
+/// layout disagrees is the caller's bug (rejected only if its extent is short
+/// or its fd backs less than it claims).
 pub fn plan_io_mapping(p: &ProcessParams<'_>, io: &IspIo) -> IspResult<IoMappingPlan> {
     let mut input = None;
     let mut output = None;
@@ -142,6 +148,14 @@ pub fn plan_io_mapping(p: &ProcessParams<'_>, io: &IspIo) -> IspResult<IoMapping
                     .into(),
             ));
         }
+        if p.output_ahb.is_some() {
+            return Err(IspError::InvalidInput(
+                "mnn: cannot mix io.output with the legacy output_ahb field — the AHB \
+                 binding would receive no pixels and no release-fence signal while the \
+                 call still returns Ok; pass one or the other"
+                    .into(),
+            ));
+        }
         // Burn's fold rule: fill `output_format` only from the default and only
         // for exact `FrameFormat` counterparts.
         if p.output_format == OutputFormat::default() {
@@ -175,8 +189,10 @@ fn reject_device_side(side: &str, buffer: &IspIoBuffer) -> IspResult<()> {
     Ok(())
 }
 
-/// A handle that cannot be live (empty extent or a default/placeholder fd) is
-/// rejected before any fd is mapped — the same guards Burn's `map_io_fd` uses.
+/// A handle that cannot be live (empty extent, a default/placeholder fd, or a
+/// claimed length past what the fd actually backs) is rejected before any fd
+/// is mapped — the same guards Burn's `map_io_fd` uses: a mapping past the
+/// object's end SIGBUSes on first touch.
 fn reject_dead_handle(side: &str, buffer: &IspIoBuffer) -> IspResult<()> {
     if buffer.len == 0 {
         return Err(IspError::InvalidInput(format!(
@@ -189,7 +205,28 @@ fn reject_dead_handle(side: &str, buffer: &IspIoBuffer) -> IspResult<()> {
             buffer.fd
         )));
     }
+    if let Some(size) = fd_size(buffer.fd) {
+        if size > 0 && buffer.len as u64 > size {
+            return Err(IspError::InvalidInput(format!(
+                "mnn: io {side} buffer is {} bytes but fd {} backs only {size}",
+                buffer.len, buffer.fd
+            )));
+        }
+    }
     Ok(())
+}
+
+/// The size the fd backs per `fstat`; `None` when the fd cannot be stat'd
+/// (closed/invalid) — the extent guard then stays out of the way and the
+/// other dead-handle guards (empty extent, default fd) still apply.
+fn fd_size(fd: i32) -> Option<u64> {
+    // SAFETY: `fstat` only writes into `stat`; any fd value is valid input.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    u64::try_from(stat.st_size).ok()
 }
 
 /// MNN's host path has no fence-wait FFI (even the legacy AHB path only warns
@@ -633,6 +670,44 @@ mod tests {
         )
         .expect_err("the AHB import would silently win over the handle");
         assert!(matches!(error, IspError::InvalidInput(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn legacy_output_ahb_mix_rejected() {
+        let data = vec![0u8; 128];
+        let mut p = params(8, 8, &data);
+        p.output_ahb = Some(cam_types::AhbBinding::new(
+            std::ptr::null_mut(),
+            64,
+            cam_types::AhbFenceTokens::default(),
+        ));
+        // A real, live memfd (so the dead-handle/fd-size guards pass and the
+        // conflict check is what must reject the mix — the AHB binding would
+        // otherwise receive no pixels and no release-fence signal while the
+        // call still returns Ok).
+        let live = IspIoBuffer::memfd(&vec![0u8; 512], IoLayout::default()).expect("memfd");
+        let fd = live.fd;
+        let error = plan_io_mapping(&p, &io(None, Some(live)))
+            .expect_err("the io output and the legacy AHB output conflict");
+        assert!(matches!(error, IspError::InvalidInput(_)), "got {error:?}");
+        // SAFETY: the test owns the fd.
+        unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn handle_larger_than_its_fd_is_rejected() {
+        // A real 64-byte memfd behind a handle claiming 256 bytes: a mapping
+        // past the object's end SIGBUSes on first touch, so the extent guard
+        // rejects it before any map (the same guard Burn's `map_io_fd` uses).
+        let buffer = IspIoBuffer::memfd(&vec![0u8; 64], IoLayout::default()).expect("memfd");
+        let fd = buffer.fd;
+        let lying = handle(fd, 256, 0, FrameFormat::RawSensor);
+        let data = vec![0u8; 128];
+        let error = plan_io_mapping(&params(8, 8, &data), &io(Some(lying), None))
+            .expect_err("a handle past the object's end must not be mapped");
+        assert!(matches!(error, IspError::InvalidInput(_)), "got {error:?}");
+        // SAFETY: the test owns the fd.
+        unsafe { libc::close(fd) };
     }
 
     #[test]

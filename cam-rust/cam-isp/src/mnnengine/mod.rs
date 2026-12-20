@@ -867,22 +867,6 @@ impl MnnEngine {
             .collect()
     }
 
-    /// Write extra input tensors (CCM, tone, gains) into the MNN session
-    /// BEFORE inference.  Must be called AFTER resizeSession so tensor
-    /// host buffers are valid for writing.
-    #[cfg(feature = "mnn")]
-    /// Set runtime-overridable extra inputs for the MNN session.
-    ///
-    /// Called AFTER `resizeSession()` but BEFORE inference.
-    /// Writes controller-computed params (CCM, tone, WB gains) directly
-    /// into MNN host tensors for zero-copy override of initializer values.
-    ///
-    /// # Bayer pattern codes
-    /// - 0 = RGGB (default)
-    /// - 1 = BGGR
-    /// - 2 = GRBG
-    /// - 3 = GBRG
-
     /// Resize + fill the vignetting gain map extra input for the current
     /// pipeline size (post-demosaic dims `h/2 × w/2`). Must run BEFORE
     /// `resizeSession` so the Mul broadcast check sees consistent shapes; on

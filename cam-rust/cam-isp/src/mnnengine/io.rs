@@ -21,7 +21,7 @@ use std::sync::Once;
 
 /// The host fallback copies bytes (the input mapping is read through the
 /// legacy host path; the finished frame is pwritten into the output memfd).
-/// The policy ladder wants the copy visible — say so once per engine lifetime,
+/// The policy ladder wants the copy visible — say so once per process,
 /// mirroring the boundary copy log in `IspIoBuffer::memfd`.
 static HOST_COPY_LOGGED: Once = Once::new();
 
@@ -137,6 +137,13 @@ impl MnnEngine {
                 }
             }
         }
+        // The keep-alive guards drop at function end, exactly as the implicit
+        // scope drop would — made explicit so the keepalive for the fold's
+        // borrowed bytes is visible to the reader. Neither the frame nor the
+        // writeback references the mapping (the frame owns its `FrameBytes`
+        // from the pool path), so nothing below `process` touches the bytes.
+        drop(input_mapping);
+        drop(repacked);
         Ok(frame)
     }
 }
