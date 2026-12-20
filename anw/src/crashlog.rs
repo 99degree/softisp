@@ -676,6 +676,92 @@ fn write_line_deduped(level: &str, tag: &str, msg: &str, dedupe: bool) {
     }
 }
 
+/// Lib-crate names of this workspace — the `module_path!()` roots whose
+/// DEBUG/TRACE records survive the verbose-mode filter in [`install_logger`].
+///
+/// Verbose mode (`SOFTISP_VERBOSE` / the `softisp-verbose` marker) lifts the
+/// logger's max level to Debug so per-frame pipeline diagnostics are captured,
+/// but third-party DEBUG is pure noise: `naga::front::wgsl::lower`
+/// WGSL-lowering lines alone fill the 512 KiB log within ~86 s and rotate away
+/// the startup diagnostics verbose mode exists to capture. INFO and above from
+/// every crate still pass — the filter only narrows DEBUG/TRACE.
+///
+/// Entries are exact lib-crate names (package names with `-` replaced by `_`,
+/// or the `[lib] name` when overridden): `softisp` is the anw lib (package
+/// `softisp-anw`), `softisp_shim` the shim APK's lib. A record matches when
+/// its module path equals the entry exactly or continues at a `::` boundary
+/// (`cam_isp::...` matches; a hypothetical `cam_isp_fake::...` does not).
+///
+/// Today only a handful of these actually emit DEBUG (`cam_isp` MNN profiling
+/// and tensor cache, `cam_burn` stats readback, `cam_hal_android` HAL3
+/// callbacks, `softisp` presenter/engine-loader/AHB diagnostics); the rest are
+/// listed so the whitelist defines the workspace boundary, not today's call
+/// sites. The vendored `tract_wgpu` / `cubecl_wgpu` backends are deliberately
+/// absent: tract-wgpu's timing telemetry is `log::info!` (it passes the INFO
+/// floor) and it has no DEBUG call sites; cubecl's DEBUG is driver/feature
+/// noise. The `burn*`/`tract*` registry crates are third-party: workspace
+/// diagnostics flow through `cam_burn`/`cam_tract`, never through them.
+///
+/// To extend: when a new workspace crate needs DEBUG visibility, add its lib
+/// crate name here — the `module_path!()` root, i.e. the name other crates
+/// `use` it by.
+const WORKSPACE_MODULES: &[&str] = &[
+    // App crates: the anw lib is `softisp` (package softisp-anw); the shim
+    // APK hot-loads it and its own lib is `softisp_shim`.
+    "softisp",
+    "softisp_shim",
+    // cam-rust engine crates.
+    "cam_isp",
+    "cam_types",
+    "cam_engine_common",
+    "cam_core",
+    "cam_hal",
+    "cam_hal_android",
+    "cam_hal_linux",
+    "cam_onnx",
+    "cam_motion",
+    "cam_binder",
+    "cam_native_android",
+    "cam_disp",
+    "cam_ipa",
+    "cam_burn",
+    "cam_tract",
+    "cam_mnn",
+    "cam_cpu",
+    "cam_vulkan",
+    "cam_rectifier",
+    "onnx_ir_burn_ir",
+    // Remaining workspace members.
+    "libcamera_ipa",
+    "cam_ipa_sk",
+    "isp_rectifier",
+];
+
+/// Whether `module_path` belongs to a workspace crate (see [`WORKSPACE_MODULES`]).
+///
+/// The match is exact-crate or `::`-prefixed: `cam_isp` and
+/// `cam_isp::control::ae` match the `cam_isp` entry, `cam_isp_fake::noise`
+/// does not. An empty path matches nothing; hand-built records without a
+/// module path are rejected by the caller (`None` → not verifiable → noise).
+fn is_workspace_module(module_path: &str) -> bool {
+    WORKSPACE_MODULES.iter().any(|&name| {
+        module_path == name
+            || module_path
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with("::"))
+    })
+}
+
+/// Whether a record at `level` from `module_path` survives the logger's module
+/// filter. Only DEBUG/TRACE are narrowed; INFO/WARN/ERROR from any crate pass
+/// (tract-wgpu timing, engine rev stamps, camera diagnostics). The max-level
+/// gate in [`install_logger`] still applies on top: non-verbose runs never see
+/// DEBUG records at all, so this filter is inert there.
+fn record_passes_filter(level: log::Level, module_path: Option<&str>) -> bool {
+    !matches!(level, log::Level::Debug | log::Level::Trace)
+        || module_path.is_some_and(is_workspace_module)
+}
+
 /// Install the `log` logger: Android logcat **plus** this file.
 ///
 /// Without the file half, the whole diagnostic trail is invisible whenever
@@ -686,16 +772,30 @@ fn write_line_deduped(level: &str, tag: &str, msg: &str, dedupe: bool) {
 /// those `log::` records.
 ///
 /// Records are forwarded with [`write_line_deduped`] so a per-frame message
-/// cannot rotate the file out from under the startup diagnostics.
+/// cannot rotate the file out from under the startup diagnostics. In verbose
+/// mode the max level is Debug, but DEBUG/TRACE records from outside
+/// [`WORKSPACE_MODULES`] are dropped before either sink sees them:
+/// third-party DEBUG (naga's WGSL lowering) would otherwise flood logcat and
+/// the file alike.
 pub fn install_logger() {
     struct FileLogger;
 
     impl log::Log for FileLogger {
         fn enabled(&self, _meta: &log::Metadata<'_>) -> bool {
+            // The `log!` macro path never consults this (its level gate is the
+            // static max level set in install_logger), so the module filter
+            // lives in log() where both sinks share one decision.
             true
         }
 
         fn log(&self, record: &log::Record<'_>) {
+            // One decision point for both sinks: third-party DEBUG would
+            // rotate the 512 KiB file away before the startup diagnostics are
+            // read, and logcat keeps the same narrowed view.
+            if !record_passes_filter(record.level(), record.module_path()) {
+                return;
+            }
+
             // logcat first: it keeps the structured view (pace, tag filters)
             // that file grep cannot replace.
             #[cfg(target_os = "android")]
@@ -884,5 +984,98 @@ mod tests {
             "rotation must preserve the shim's pre-core log lines"
         );
         let _ = std::fs::remove_file(&rotated);
+    }
+
+    #[test]
+    fn workspace_crates_keep_their_debug_records() {
+        // Real module-path shapes from the DEBUG call sites: anw's lib is
+        // `softisp`, cam-isp/cam-burn/cam-hal-android emit via bare `debug!`
+        // or `log::debug!`, cam-core's hal_bridge uses `log::trace!`.
+        for path in [
+            "softisp",
+            "softisp::ahb_output",
+            "softisp::engine_loader",
+            "softisp::pipeline_runner::worker",
+            "softisp_shim",
+            "cam_isp",
+            "cam_isp::mnnengine::staged",
+            "cam_burn::pipeline::exec",
+            "cam_hal_android",
+            "cam_core::hal_bridge",
+            "cam_types",
+        ] {
+            assert!(is_workspace_module(path), "{path} must keep DEBUG");
+        }
+    }
+
+    #[test]
+    fn third_party_crates_are_rejected() {
+        for path in [
+            // The verbose-flood culprit: naga's WGSL lowering front.
+            "naga::front::wgsl::lower",
+            "naga::front::atomic_upgrade",
+            "wgpu::core::context",
+            "wgpu_hal::vulkan",
+            "cubecl_wgpu::backend::vulkan",
+            // Vendored backends stay out: tract-wgpu telemetry is INFO-only.
+            "tract_wgpu::context",
+            // Third-party registry crates.
+            "tract_core::optim",
+            "burn_core::module",
+            "ash::extensions::khr",
+            "hologram::parser",
+            "prost::encoding",
+        ] {
+            assert!(!is_workspace_module(path), "{path} is third-party noise");
+        }
+    }
+
+    #[test]
+    fn workspace_match_respects_the_crate_boundary() {
+        // Exact crate name and `::`-prefixed submodules match...
+        assert!(is_workspace_module("cam_isp"));
+        assert!(is_workspace_module("cam_isp::control::ae"));
+        // ...but a longer crate name sharing the prefix does not.
+        assert!(!is_workspace_module("cam_isp_fake::noise"));
+        assert!(!is_workspace_module("cam_ispx"));
+        // softisp vs softisp_shim are distinct entries: no prefix bleed either
+        // way.
+        assert!(is_workspace_module("softisp_shim::loader"));
+        assert!(!is_workspace_module("softisp_extra::noise"));
+        // Case-sensitive: Rust crate names are lowercase.
+        assert!(!is_workspace_module("CAM_ISP::control"));
+        // Unknown/empty origins match nothing.
+        assert!(!is_workspace_module(""));
+    }
+
+    #[test]
+    fn filter_keeps_info_and_above_and_narrows_debug_to_workspace() {
+        // Third-party DEBUG/TRACE dropped...
+        assert!(!record_passes_filter(
+            log::Level::Debug,
+            Some("naga::front::wgsl::lower")
+        ));
+        assert!(!record_passes_filter(log::Level::Trace, Some("wgpu::core")));
+        // ...workspace DEBUG/TRACE kept.
+        assert!(record_passes_filter(
+            log::Level::Debug,
+            Some("cam_isp::mnn_sys")
+        ));
+        assert!(record_passes_filter(
+            log::Level::Trace,
+            Some("cam_core::hal_bridge")
+        ));
+        // ...INFO and above pass regardless of crate.
+        for level in [log::Level::Info, log::Level::Warn, log::Level::Error] {
+            assert!(record_passes_filter(
+                level,
+                Some("naga::front::wgsl::lower")
+            ));
+            assert!(record_passes_filter(level, Some("tract_wgpu::context")));
+            assert!(record_passes_filter(level, None));
+        }
+        // A hand-built record without a module path is unverifiable: its
+        // DEBUG is dropped like third-party noise.
+        assert!(!record_passes_filter(log::Level::Debug, None));
     }
 }
