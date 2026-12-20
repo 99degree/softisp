@@ -110,10 +110,10 @@ fn extreme_config_saturates_without_leaving_u16() {
         let f = g.next_frame(idx);
         assert_eq!(f.len(), (W * H * 2) as usize);
         for v in pixels(&f) {
-            // u16 by construction; the real check is that the transform's
-            // clamp engaged (values pinned at the rails) rather than the
-            // f32 math overflowing somewhere.
-            assert!(v <= 65535);
+            // The saturation check is the rail detection below — a u16 upper
+            // bound is vacuous by construction; what matters is that the
+            // transform's clamp engages (values pin at the rails) rather than
+            // the f32 math overflowing somewhere.
             if v == 65535 {
                 saw_saturation = true;
             }
