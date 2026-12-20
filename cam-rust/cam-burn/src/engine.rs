@@ -553,7 +553,11 @@ impl BurnEngine {
             Some(&mut flags),
             Some(&mut cct_ref),
         );
-        controller.clamp_flags |= cam_isp::ccm_engine::neural_reaction_flags(flags);
+        let reaction = cam_isp::ccm_engine::neural_reaction_flags(flags);
+        if reaction != 0 {
+            controller.clamp_flags |= reaction;
+            controller.clamp_cct_ref = cct;
+        }
         // Same last gatekeeper for WB: reference G=1, register range,
         // CCT-capped B — the invariants the rule-based path maintains.
         output.wb = cam_isp::controller::guard_awb_gains(

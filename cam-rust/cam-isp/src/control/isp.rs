@@ -376,7 +376,11 @@ impl IspController {
             Some(&mut flags),
             Some(&mut cct_ref),
         );
-        self.clamp_flags |= ccm_engine::neural_reaction_flags(flags);
+        let reaction = ccm_engine::neural_reaction_flags(flags);
+        if reaction != 0 {
+            self.clamp_flags |= reaction;
+            self.clamp_cct_ref = cct;
+        }
     }
 
     /// Apply neural tone params with EMA smoothing into `tone_*`.
