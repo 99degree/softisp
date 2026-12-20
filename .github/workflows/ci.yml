@@ -238,10 +238,14 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: |
           ERRORS=0
-          for crate in cam-types cam-engine-common cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android cam-rectifier; do
+          for crate in cam-types cam-engine-common cam-hal cam-hal-android cam-hal-linux cam-isp cam-mnn cam-core cam-onnx cam-motion cam-binder cam-native-android cam-rectifier; do
             echo "=== clippy lib: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
-              cargo clippy -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier mnn" -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
+              # C2 (2026-12-21): the `mnn` feature is gone from cam-isp — the
+              # engine stack lives in cam-mnn (its own crate, no features); the
+              # MNN env vars above feed cam-mnn's build.rs the same way they
+              # fed cam-isp's span before the cut.
+              cargo clippy -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier" -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
             else
               cargo clippy -p "$crate" --jobs $CARGO_BUILD_JOBS --lib -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
             fi
@@ -545,7 +549,7 @@ jobs:
             exit 1
           fi
 
-      - name: Run cam-isp tests with MNN feature
+      - name: Run cam-isp tests (rectifier; the MNN-side tests run in the cam-mnn step below)
         working-directory: ./cam-rust
         env:
           LD_LIBRARY_PATH: /usr/local/lib
@@ -553,7 +557,7 @@ jobs:
           MNN_DIR: /tmp/MNN
           MNN_LIB_DIR: /usr/local/lib
           MNN_CONVERT_DIR: /usr/local/lib
-        run: cargo test -p cam-isp --jobs $CARGO_TEST_JOBS --lib --features "rectifier mnn" --no-fail-fast
+        run: cargo test -p cam-isp --jobs $CARGO_TEST_JOBS --lib --features "rectifier" --no-fail-fast
 
       - name: Run cam-mnn library tests
         working-directory: ./cam-rust
@@ -849,10 +853,12 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-mnn cam-core cam-onnx cam-motion cam-binder cam-native-android; do
             echo "=== build lib debug: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
-              cargo build -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier mnn" 2>&1 || ERRORS=$((ERRORS+1))
+              # C2 (2026-12-21): cam-isp lost the `mnn` feature — the engine
+              # stack builds as cam-mnn (no features) in this loop now.
+              cargo build -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier" 2>&1 || ERRORS=$((ERRORS+1))
             else
               cargo build -p "$crate" --jobs $CARGO_BUILD_JOBS --lib 2>&1 || ERRORS=$((ERRORS+1))
             fi
