@@ -8,7 +8,7 @@ use burn::prelude::Device;
 use cam_engine_common::bayer::gains_by_plane;
 use cam_isp::contracts::{
     register_engine, BlockOpsetMode, EngineFactory, IspBlock, IspController, IspEngine, IspError,
-    IspResult, ProcessParams,
+    IspResult, OutputFormat, ProcessParams,
 };
 use cam_types::frame::{FramePhaseTimings, IspAuxOutput, IspFrame};
 use cam_types::frame_bytes::FrameBytes;
@@ -1122,10 +1122,7 @@ impl IspEngine for BurnEngine {
 /// `input_buffer`/`output_buffer`/`input_ahb`/`output_ahb` fields the pipeline
 /// already consumes. Fields `io` does not set stay as the caller supplied them.
 ///
-/// `IspIoBuffer::layout.stride` (bytes per row) rides on the AHB bindings as
-/// [`AhbBinding::row_stride`], the extent the CPU-window decode honors.
-///
-/// The handles are fd-only now (the flat `IspIoBuffer`: a dma-buf fd or a
+/// The handles are fd-only (the flat `IspIoBuffer`: a dma-buf fd or a
 /// memfd — no `Ptr`/`Fd` enum): each fd is mapped for the duration of the
 /// frame (`mappings`, munmap on drop) — the CPU-access step on the fd — and
 /// the mapping pointer feeds the legacy fields: `Host` (memfd) →
@@ -1134,10 +1131,15 @@ impl IspEngine for BurnEngine {
 /// zero-copy import and the exec.rs input_buffer pairing stay the pipeline's
 /// documented limits).
 ///
-/// TODO(zero-copy-api): the remaining layout fields (`width`/`height`/
-/// `format`) are not folded in yet: they map to `width`/`height`/
-/// `output_format` once the extent contract lands (step 1 of
-/// docs/isp/20261220-burn-zero-copy-output-audit.md).
+/// The layout fields are folded in:
+/// - **Extent:** `layout.width`/`height` fill `width`/`height` only when the
+///   caller left them zero, input handle first then output; a non-zero param
+///   always wins.
+/// - **Format:** on the output side `layout.format` fills `output_format` only
+///   when the caller left the default (`Bgra`) and the format has an exact
+///   `OutputFormat` counterpart (see [`output_format_of`]).
+/// - `layout.stride` (bytes per row) rides on the AHB bindings as
+///   [`AhbBinding::row_stride`], the extent the CPU-window decode honors.
 fn io_mapped_params<'a>(
     params: &ProcessParams<'a>,
     io: &IspIo,
@@ -1147,6 +1149,21 @@ fn io_mapped_params<'a>(
     let mut output_buffer = params.output_buffer;
     let mut input_ahb = params.input_ahb;
     let mut output_ahb = params.output_ahb;
+    let mut width = params.width;
+    let mut height = params.height;
+    let mut output_format = params.output_format;
+
+    for buffer in [io.input.as_ref(), io.output.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if width == 0 {
+            width = buffer.layout.width;
+        }
+        if height == 0 {
+            height = buffer.layout.height;
+        }
+    }
 
     if let Some(buffer) = io.input.as_ref() {
         let mapping = map_io_fd(buffer, "input")?;
@@ -1175,11 +1192,14 @@ fn io_mapped_params<'a>(
             }
         }
         mappings.output = Some(mapping);
+        if output_format == OutputFormat::default() {
+            output_format = output_format_of(buffer.layout.format).unwrap_or(output_format);
+        }
     }
 
     Ok(ProcessParams {
-        width: params.width,
-        height: params.height,
+        width,
+        height,
         stride_width: params.stride_width,
         input_row_stride: params.input_row_stride,
         buf: params.buf,
@@ -1201,10 +1221,30 @@ fn io_mapped_params<'a>(
         output_buffer,
         input_ahb,
         output_ahb,
-        output_format: params.output_format,
+        output_format,
         timestamp_ns: params.timestamp_ns,
         isp_params: params.isp_params.clone(),
     })
+}
+
+/// Exact `FrameFormat` -> `OutputFormat` counterparts for the output side.
+///
+/// Only the u8 display encodings have a lossless match: `Rgba8888` -> `Rgba`
+/// and `Rgb888` -> `Rgb`. The rest have none: `Yuv420888` has no YUV
+/// `OutputFormat`; `NchwFloat` is a tensor layout, not a pixel packing (the
+/// `Float*` formats are f32 planar RGB/BGRA, not NCHW); `RawSensor`/`Raw10`/
+/// `Raw12` describe Bayer *input*, and `PackedRgb` is INT32-packed RGB, not raw
+/// Bayer. Conversely `FrameFormat` has no BGRA/ARGB/ABGR/f16 variants.
+fn output_format_of(format: FrameFormat) -> Option<OutputFormat> {
+    match format {
+        FrameFormat::Rgba8888 => Some(OutputFormat::Rgba),
+        FrameFormat::Rgb888 => Some(OutputFormat::Rgb),
+        FrameFormat::Yuv420888
+        | FrameFormat::NchwFloat
+        | FrameFormat::RawSensor
+        | FrameFormat::Raw10
+        | FrameFormat::Raw12 => None,
+    }
 }
 
 /// Map one io fd for the duration of a frame (the CPU-access step on the
@@ -1464,6 +1504,7 @@ mod tests {
     use super::*;
     use cam_isp::contracts::select_engine_by_name;
     use cam_isp::profile::PipelineProfile;
+    use cam_types::isp_io::IoLayout;
     use cam_types::SyncFenceToken;
 
     fn primitive_chain(profile: PipelineProfile) -> (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>) {
@@ -1679,6 +1720,144 @@ mod tests {
         };
 
         assert!(matches!(error, IspError::InvalidInput(_)), "got {error:?}");
+    }
+
+    /// Extent precedence: the layout width/height fill only zero params, the
+    /// input handle first and the output handle only as the fallback.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn io_mapping_layout_extent_fills_only_zero_dimensions() {
+        let data = vec![0u8; 64];
+        let handle = |layout: IoLayout| IspIoBuffer::memfd(&[0u8; 16], layout).expect("memfd");
+        let wide = IoLayout {
+            width: 640,
+            height: 480,
+            ..Default::default()
+        };
+        let small = IoLayout {
+            width: 320,
+            height: 240,
+            ..Default::default()
+        };
+
+        // A set param always wins over the layout extent.
+        let params = ProcessParams::new(8, 8, &data);
+        let io = IspIo {
+            input: Some(handle(wide)),
+            output: Some(handle(small)),
+        };
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("layout maps");
+        assert_eq!((mapped.width, mapped.height), (8, 8));
+
+        // Zero params are unset: the input layout fills them, output is a
+        // fallback only when the input carries no extent.
+        let mut params = ProcessParams::new(8, 8, &data);
+        params.width = 0;
+        params.height = 0;
+        let io = IspIo {
+            input: Some(handle(wide)),
+            output: Some(handle(small)),
+        };
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("layout maps");
+        assert_eq!((mapped.width, mapped.height), (640, 480));
+
+        let io = IspIo {
+            input: None,
+            output: Some(handle(small)),
+        };
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("layout maps");
+        assert_eq!((mapped.width, mapped.height), (320, 240));
+
+        // Each dimension fills independently: a set height stays.
+        let mut params = ProcessParams::new(8, 8, &data);
+        params.width = 0;
+        let io = IspIo {
+            input: Some(handle(wide)),
+            output: None,
+        };
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("layout maps");
+        assert_eq!((mapped.width, mapped.height), (640, 8));
+    }
+
+    /// Format precedence: the output layout's format fills `output_format`
+    /// only when the caller left the default and an exact counterpart exists.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn io_mapping_layout_format_fills_only_the_default_output_format() {
+        let data = vec![0u8; 64];
+        let params = ProcessParams::new(8, 8, &data);
+        let output_io = |format: FrameFormat| IspIo {
+            input: None,
+            output: Some(
+                IspIoBuffer::memfd(
+                    &[0u8; 16],
+                    IoLayout {
+                        format,
+                        ..Default::default()
+                    },
+                )
+                .expect("memfd"),
+            ),
+        };
+
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &output_io(FrameFormat::Rgba8888), &mut mappings)
+            .expect("maps");
+        assert_eq!(mapped.output_format, OutputFormat::Rgba);
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &output_io(FrameFormat::Rgb888), &mut mappings)
+            .expect("maps");
+        assert_eq!(mapped.output_format, OutputFormat::Rgb);
+
+        // A caller's non-default format wins over the layout hint.
+        let mut params = ProcessParams::new(8, 8, &data);
+        params.output_format = OutputFormat::Argb;
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &output_io(FrameFormat::Rgba8888), &mut mappings)
+            .expect("maps");
+        assert_eq!(mapped.output_format, OutputFormat::Argb);
+
+        // A format with no exact counterpart leaves the default untouched.
+        let params = ProcessParams::new(8, 8, &data);
+        for format in [
+            FrameFormat::Yuv420888,
+            FrameFormat::NchwFloat,
+            FrameFormat::RawSensor,
+            FrameFormat::Raw10,
+            FrameFormat::Raw12,
+        ] {
+            let mut mappings = IoFdMappings::default();
+            let mapped =
+                io_mapped_params(&params, &output_io(format), &mut mappings).expect("maps");
+            assert_eq!(
+                mapped.output_format,
+                OutputFormat::default(),
+                "{format:?} has no exact OutputFormat counterpart"
+            );
+        }
+
+        // Only the output side is a format source: an input handle's layout
+        // never changes the display format.
+        let input_only = IspIo {
+            input: Some(
+                IspIoBuffer::memfd(
+                    &[0u8; 16],
+                    IoLayout {
+                        format: FrameFormat::Rgba8888,
+                        ..Default::default()
+                    },
+                )
+                .expect("memfd"),
+            ),
+            output: None,
+        };
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &input_only, &mut mappings).expect("maps");
+        assert_eq!(mapped.output_format, OutputFormat::default());
     }
 
     /// End-to-end byte identity of the host (memfd) path: a `Host`-backed
