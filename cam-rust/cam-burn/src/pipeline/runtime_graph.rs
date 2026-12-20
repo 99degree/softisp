@@ -1466,4 +1466,286 @@ mod tests {
             .try_to_vec::<f32>()
             .expect("f32 data")
     }
+
+    /// Read back any held tensor's device bytes (any rank/kind). Used to prove
+    /// a memoized input tensor was not mutated between frames.
+    fn value_data(value: &Value) -> TensorData {
+        match value {
+            Value::Float1(t) => t.to_data(),
+            Value::Float2(t) => t.to_data(),
+            Value::Float3(t) => t.to_data(),
+            Value::Float4(t) => t.to_data(),
+            Value::Int1(t) => t.to_data(),
+            Value::Int2(t) => t.to_data(),
+            Value::Int3(t) => t.to_data(),
+            Value::Int4(t) => t.to_data(),
+            Value::Bool1(t) => t.to_data(),
+            Value::Bool2(t) => t.to_data(),
+            Value::Bool3(t) => t.to_data(),
+            Value::Bool4(t) => t.to_data(),
+        }
+    }
+
+    /// Every input slot's cached host payload (the cache key), in
+    /// `lowered.inputs` order. `None` = the slot is not memoized (the frame
+    /// binding is staged per frame and never cached).
+    fn cache_host_payloads(session: &RuntimeSession) -> Vec<Option<TensorData>> {
+        let cache = session.input_cache.lock().expect("input cache lock");
+        cache
+            .iter()
+            .map(|slot| slot.as_ref().map(|cached| cached.data.clone()))
+            .collect()
+    }
+
+    /// Every input slot's cached device tensor read back from the device, in
+    /// `lowered.inputs` order. Reading the memoized tensors back lets a test
+    /// prove they were not mutated between frames.
+    fn cache_device_payloads(session: &RuntimeSession) -> Vec<Option<TensorData>> {
+        let cache = session.input_cache.lock().expect("input cache lock");
+        cache
+            .iter()
+            .map(|slot| slot.as_ref().map(|cached| value_data(&cached.value)))
+            .collect()
+    }
+
+    /// Compare two per-slot payload snapshots with a compact (index-only)
+    /// failure message instead of dumping every cached tensor's bytes.
+    fn assert_cache_slots_unchanged(
+        what: &str,
+        before: &[Option<TensorData>],
+        after: &[Option<TensorData>],
+    ) {
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "{what}: cache slot count changed"
+        );
+        for (index, (b, a)) in before.iter().zip(after).enumerate() {
+            assert!(b == a, "{what}: cache slot {index} changed");
+        }
+    }
+
+    /// Assert two output tensors are byte-identical (shape + dtype + raw
+    /// bytes), with a compact, locatable failure message.
+    fn assert_bytes_identical(what: &str, first: &TensorData, second: &TensorData) {
+        assert_eq!(
+            first.shape().as_slice(),
+            second.shape().as_slice(),
+            "{what}: output shape differs"
+        );
+        assert_eq!(
+            first.dtype(),
+            second.dtype(),
+            "{what}: output dtype differs"
+        );
+        let a = first.as_bytes();
+        let b = second.as_bytes();
+        assert_eq!(a.len(), b.len(), "{what}: output byte length differs");
+        for (offset, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(
+                x, y,
+                "{what}: output byte {offset} differs between the two runs"
+            );
+        }
+    }
+
+    /// Build the memoization rig: the canonical block chain, a BurnPipeline,
+    /// one RuntimeSession (the input cache lives on the session and persists
+    /// across runs), the frame params and the controller. `raw` outlives the
+    /// returned params (which borrow it).
+    fn memoization_rig<'a>(
+        kind: PipelineKind,
+        width: u32,
+        height: u32,
+        device: Device,
+        lsc_strength: f32,
+        raw: &'a [u8],
+    ) -> (
+        BurnPipeline,
+        RuntimeSession,
+        ProcessParams<'a>,
+        Mutex<IspController>,
+    ) {
+        let mut blocks = canonical_blocks_at(kind, width, height);
+        let head = blocks.remove(0);
+        let pipeline = BurnPipeline::new(head.as_ref(), &blocks, device.clone(), 21, false, false)
+            .expect("pipeline");
+        let mut composed_blocks = canonical_blocks_at(kind, width, height);
+        let composed_head = composed_blocks.remove(0);
+        let mut all: Vec<Box<dyn cam_isp::contracts::IspBlock>> = vec![composed_head];
+        all.extend(composed_blocks);
+        let refs: Vec<&dyn cam_isp::contracts::IspBlock> =
+            all.iter().map(|block| block.as_ref()).collect();
+        let program =
+            RuntimeSession::from_blocks(kind, &refs, 21, device).expect("runtime session");
+
+        let mut params = ProcessParams::new(width, height, raw);
+        params.sensor_max = 4095.0;
+        params.output_format = OutputFormat::FloatRgb;
+        let controller = Mutex::new(IspController::new());
+        controller.lock().expect("controller").lsc_strength = lsc_strength;
+        (pipeline, program, params, controller)
+    }
+
+    /// Derive the runtime inputs for the current controller state (the
+    /// runtime-graph form: the LSC gain map is computed in-graph from the
+    /// strength scalar, so no host gain map is built).
+    fn memoization_inputs(
+        pipeline: &BurnPipeline,
+        params: &ProcessParams<'_>,
+        controller: &Mutex<IspController>,
+    ) -> Inputs {
+        let context = pipeline
+            .context(params, &IspParams::identity(), controller)
+            .expect("context");
+        let mut inputs = pipeline.inputs.clone();
+        apply_runtime_inputs(&mut inputs, &context, true);
+        inputs
+    }
+
+    /// Run the same session twice over byte-identical inputs and pin the
+    /// input-upload memoization: the second run must take the cache-HIT path
+    /// (every parameter binding reuses its cached device tensor) and produce a
+    /// byte-identical output — the direct check that a cached tensor was not
+    /// mutated between frames. Returns the first output's bytes and the cache
+    /// state after the cold run, for callers that go on to exercise the
+    /// changed-input (re-upload) path.
+    fn assert_input_memoization_core(
+        program: &RuntimeSession,
+        frame: &Tensor<4, Int>,
+        inputs: &Inputs,
+        kind: PipelineKind,
+    ) -> (TensorData, Vec<Option<TensorData>>, Vec<Option<TensorData>>) {
+        // Run 1 (cold): uploads every parameter binding into the session cache.
+        let (_tensors1, rgb1) = program.run(frame.clone(), inputs).expect("runtime run 1");
+        let out1 = rgb1.into_data();
+
+        // Structural cache contract after the cold run: the frame binding is
+        // staged per frame (never memoized); every parameter binding is cached.
+        let frame_index = program
+            .lowered
+            .inputs
+            .iter()
+            .position(|binding| binding.name == kind.frame_input())
+            .expect("frame input binding");
+        let host_after_run1 = cache_host_payloads(program);
+        let device_after_run1 = cache_device_payloads(program);
+        assert!(
+            host_after_run1[frame_index].is_none(),
+            "the frame binding is staged per frame and must never be memoized"
+        );
+        for (index, slot) in host_after_run1.iter().enumerate() {
+            if index != frame_index {
+                assert!(
+                    slot.is_some(),
+                    "parameter binding {index} must be cached after the first run"
+                );
+            }
+        }
+
+        // Run 2 (identical inputs): every parameter binding is a cache hit.
+        let (_tensors2, rgb2) = program.run(frame.clone(), inputs).expect("runtime run 2");
+        let out2 = rgb2.into_data();
+
+        // Core: byte-identical output. If a cached input tensor had been
+        // mutated between frames (or reuse corrupted state), run 2 would differ.
+        assert_bytes_identical("double run", &out1, &out2);
+
+        // The cache keys are stable across the hit (the hit path does not
+        // rewrite them), and the cached device tensors are unchanged: the
+        // direct "not mutated between frames" check.
+        let host_after_run2 = cache_host_payloads(program);
+        let device_after_run2 = cache_device_payloads(program);
+        assert_cache_slots_unchanged("cache key", &host_after_run1, &host_after_run2);
+        assert_cache_slots_unchanged(
+            "cached input tensor",
+            &device_after_run1,
+            &device_after_run2,
+        );
+
+        (out1, host_after_run1, device_after_run1)
+    }
+
+    /// The gap-filler for the input-upload memoization: one session run twice
+    /// over byte-identical inputs. The second run must reuse the cached input
+    /// tensors (cache hit) and produce a byte-identical frame; a third run over
+    /// a changed parameter input (LSC strength) must re-upload and produce a
+    /// different frame — the cache never serves stale data. Hermetic ndarray
+    /// backend.
+    #[test]
+    fn runtime_graph_input_memoization_is_byte_stable_across_identical_runs() {
+        let device = ndarray();
+        let kind = PipelineKind::Heavy;
+        let raw = raw_frame();
+        let (pipeline, program, params, controller) =
+            memoization_rig(kind, WIDTH, HEIGHT, device, 0.5, &raw);
+
+        let inputs = memoization_inputs(&pipeline, &params, &controller);
+        let frame = pipeline.frame_tensor(&params).expect("frame");
+
+        let (out1, host_after_run1, _device_after_run1) =
+            assert_input_memoization_core(&program, &frame, &inputs, kind);
+
+        // Inverse check: change a cached parameter input (LSC strength) and
+        // re-run. The changed binding must re-upload (cache miss) and the
+        // output must differ — the cache never serves the stale run-1 output.
+        controller.lock().expect("controller").lsc_strength = 0.0;
+        let changed_inputs = memoization_inputs(&pipeline, &params, &controller);
+        let (_tensors3, rgb3) = program
+            .run(frame.clone(), &changed_inputs)
+            .expect("runtime run 3");
+        let out3 = rgb3.into_data();
+        assert!(
+            out1 != out3,
+            "a changed input must not return the stale cached output"
+        );
+
+        let first: Vec<f32> = out1
+            .clone()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("f32 data");
+        let third: Vec<f32> = out3
+            .clone()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("f32 data");
+        let worst = first
+            .iter()
+            .zip(&third)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst > 1e-4,
+            "LSC strength 0.0 must visibly differ from 0.5; worst diff {worst:?}"
+        );
+
+        let host_after_run3 = cache_host_payloads(&program);
+        let reuploaded = host_after_run3
+            .iter()
+            .zip(&host_after_run1)
+            .any(|(a, b)| a != b);
+        assert!(
+            reuploaded,
+            "the changed input must re-upload (a cache key must move)"
+        );
+    }
+
+    /// The same double-run byte-identity on the Vulkan-pinned wgpu backend the
+    /// device runs: the cache-hit path must also produce byte-identical output
+    /// there. FUSED is the on-device default the existing wgpu parity tests
+    /// exercise.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn runtime_graph_input_memoization_is_byte_stable_on_wgpu() {
+        let device = wgpu_device();
+        let kind = PipelineKind::Fused;
+        let raw = raw_frame_at(128, 96);
+        let (pipeline, program, params, controller) =
+            memoization_rig(kind, 128, 96, device, 0.5, &raw);
+        let inputs = memoization_inputs(&pipeline, &params, &controller);
+        let frame = pipeline.frame_tensor(&params).expect("frame");
+        let (_out1, _host1, _device1) =
+            assert_input_memoization_core(&program, &frame, &inputs, kind);
+    }
 }
