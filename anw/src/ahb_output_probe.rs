@@ -558,6 +558,7 @@ fn probe_texture_import(
             width,
             height,
             wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUses::UNINITIALIZED,
         )
     } {
         Ok(t) => {
