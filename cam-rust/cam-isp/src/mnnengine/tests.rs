@@ -222,3 +222,35 @@ fn lsc_refresh_state_updates_the_stored_bucket_on_rebuild() {
     // A different session keeps its own state (pool slots are independent).
     assert_eq!(applied.get(&(sess + 1)).copied(), None);
 }
+
+/// The io path reaches the staged engine before any device work: an unbuilt
+/// engine must fail honestly (`Config`), proving `process_with_io` is wired
+/// into `MnnEngine::process` and the Host fold/mmap run ahead of inference.
+/// No GPU and no MNN inference at runtime — `prepare()` checks `initialized`
+/// before it touches the pool/interpreter; the test binary still needs the
+/// `mnn` feature to link (CI `rust-test-mnn` is the compile gate). The full
+/// device-side round trip (MNN writes the frame, the engine pwrites it into
+/// the caller's memfd) stays device-gated: it needs the MNN libs + a Vulkan
+/// device, and the host has no MNN tree (`MNN_generated.h` missing).
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_with_io_unbuilt_engine_fails_before_inference() {
+    use cam_types::isp_io::{IoLayout, IspIoBuffer};
+
+    let engine = MnnEngine::new(MnnBackend::Vulkan);
+    let data = vec![0u8; 8 * 8 * 2];
+    let params = ProcessParams::new(8, 8, &data);
+    let io_data: Vec<u8> = (0..128u32).map(|i| (i * 7 % 251) as u8).collect();
+    let io = IspIo {
+        input: Some(IspIoBuffer::memfd(&io_data, IoLayout::default()).expect("input memfd")),
+        output: None,
+    };
+
+    let error = engine
+        .process_with_io(&params, &io)
+        .expect_err("an unbuilt engine must not claim a frame");
+    assert!(
+        matches!(error, crate::error::IspError::Config(_)),
+        "got {error:?}"
+    );
+}

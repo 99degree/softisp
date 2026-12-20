@@ -74,6 +74,7 @@ use crate::engine::{IspEngine, OutputFormat, ProcessParams};
 use crate::pipeline::{ExternalBuffer, FramePhaseTimings, IspAuxOutput, IspBlock, IspFrame};
 use crate::tensor_names;
 use crate::upload_cache::{cache_enabled, trace_enabled, UploadCache};
+use cam_types::isp_io::IspIo;
 use cam_types::{FrameFormat, ToneParams};
 
 #[cfg(feature = "mnn")]
@@ -116,6 +117,7 @@ impl MnnBackend {
 pub(crate) use crate::mnn_session_pool::SessionGuard;
 pub(crate) use crate::mnn_session_pool::SessionPool;
 
+mod io;
 mod layout;
 use layout::*;
 mod output;
@@ -1028,27 +1030,39 @@ impl IspEngine for MnnEngine {
         self.build_session(head, aux, _warp, opset)
     }
 
-    // TODO(zero-copy-api): INPUT frame binding — `process` delegates to
-    // `MnnEngine::process` (mnnengine/staged.rs:1343) -> `prepare`/
-    // `run_prepared`, where `p.buf`/`p.input_buffer` bind the input tensor
-    // (staged.rs:662-704 RawInt/split staging; AHB import at :86-101). Adopt
-    // `IspIoBuffer` (cam-types/src/isp_io.rs; design
-    // docs/isp/20261220-unified-zero-copy-api-design.md) with `IoBacking::
-    // Device` to bind the camera AHB/dma-buf directly. Pass as
-    // `Option<IspIoBuffer>` input_io alongside `ProcessParams` — do NOT edit
-    // its exhaustive struct literals (61-site blast radius).
+    // Phase A of the unified zero-copy API landed (design
+    // docs/isp/20261220-unified-zero-copy-api-design.md): `process_with_io`
+    // below consumes the fd-based `IspIo` handles. `Host` (memfd) takes the
+    // logged host-copy fallback (`crate::mnn_io_plan` routes, `mnnengine::io`
+    // executes: the input fd is mapped for the frame and folded into
+    // `p.buf`/`p.input_buffer`; the finished frame is pwritten into the output
+    // fd). `Device` (dma-buf) is explicitly rejected — MNN's device-memory
+    // import (`mnn_import_ahb_as_device_memory`, mnn_sys/mnn_wrapper.cpp:1217)
+    // takes an `AHardwareBuffer*` and the fd-only handle carries no AHB pointer,
+    // and MNN's FFI surface has no dma-buf fd import. The legacy
+    // `input_ahb`/`output_ahb` fields stay the production zero-copy path until
+    // the handle carries the AHB pointer or MNN grows an fd import (the AHB
+    // handle gap). `ProcessParams` stays untouched (61-site exhaustive literals).
     fn process(&self, p: &ProcessParams) -> crate::error::IspResult<IspFrame> {
         MnnEngine::process(self, p)
     }
 
+    /// The unified zero-copy consumer (phase A). An empty `io` delegates to
+    /// [`IspEngine::process`]; a `Host` handle takes the logged host-copy
+    /// fallback; a `Device` handle is rejected with `Unsupported` (see the note
+    /// above) — never a silent no-op.
+    fn process_with_io(&self, p: &ProcessParams, io: &IspIo) -> crate::error::IspResult<IspFrame> {
+        MnnEngine::process_with_io(self, p, io)
+    }
+
     // TODO(zero-copy-api): OUTPUT frame production — `run_prepared`
     // (mnnengine/staged.rs:1097-1109) builds the `IspFrame` from the staged
-    // output (caller `output_buffer` external or host copy). Adopt
-    // `IspIoBuffer` (cam-types/src/isp_io.rs; design
-    // docs/isp/20261220-unified-zero-copy-api-design.md) so the display AHB
-    // is written in place — no host readback — and its `release` fence
-    // signalled. Pass as `Option<IspIoBuffer>` output_io alongside
-    // `ProcessParams` (do NOT edit its exhaustive struct literals — 61 sites).
+    // output (caller `output_buffer` external or host copy). The phase-A
+    // `process_with_io` writes a `Host` output handle back with a pwrite of the
+    // finished frame (the logged host-copy fallback); the remaining gap is the
+    // AHB-resident output (no host readback + `release` fence signal), which
+    // needs the AHB handle the fd-only API does not carry. Do NOT edit
+    // `ProcessParams`' exhaustive struct literals (61 sites).
     fn share_controller(&mut self, controller: &std::sync::Arc<Mutex<IspController>>) {
         MnnEngine::share_controller(self, controller)
     }
