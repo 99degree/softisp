@@ -132,7 +132,7 @@ impl IspIoBuffer {
 
         let name = c"softisp";
         // SAFETY: `name` is NUL-terminated; the kernel copies it.
-        let fd = unsafe { libc::memfd_create(name.as_ptr(), MFD_CLOEXEC) };
+        let fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -178,6 +178,31 @@ impl IspIoBuffer {
             release: SyncFenceToken::NONE,
         })
     }
+}
+
+/// `memfd_create` preferring the C library's exported symbol, falling back to
+/// the raw syscall.
+///
+/// A direct `libc::memfd_create` link reference fails on Android API<30 stubs
+/// (bionic exports it only from API 30) even though the device kernel has the
+/// syscall, which breaks every test binary that touches this module. Resolving
+/// the symbol at runtime keeps bionic's implementation when it is present
+/// while still linking everywhere; the syscall (Linux >= 3.17) is the fallback.
+///
+/// # Safety
+/// `name` must be a valid NUL-terminated string for the duration of the call.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe fn memfd_create(name: *const libc::c_char, flags: libc::c_uint) -> libc::c_int {
+    type MemfdCreate = unsafe extern "C" fn(*const libc::c_char, libc::c_uint) -> libc::c_int;
+    // SAFETY: RTLD_DEFAULT searches the already-loaded objects for the symbol;
+    // a non-null result is a function with the libc signature.
+    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"memfd_create".as_ptr()) };
+    if !symbol.is_null() {
+        let create: MemfdCreate = unsafe { std::mem::transmute(symbol) };
+        return unsafe { create(name, flags) };
+    }
+    // SAFETY: the kernel reads the NUL-terminated name during the call only.
+    unsafe { libc::syscall(libc::SYS_memfd_create, name, flags) as libc::c_int }
 }
 
 /// The input/output pair of [`IspIoBuffer`] handles for one frame.
