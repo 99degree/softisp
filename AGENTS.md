@@ -796,11 +796,15 @@ When starting a new task, consult `docs/overview/ROADMAP.md` first and keep it i
   prerequisite task that must be done before the actual task can carry on (a
   device-validation gate before the implementation it gates; a foundation/API
   landing before the consumer that builds on it; a design decision before the
-  code that assumes it). Every task entry MUST record its dependency info — the
-  prerequisite task(s) that must land first and/or the task it unblocks,
-  referenced by ROADMAP entry/short name — so ordering is never ambiguous and a
-  task is never started before its prereqs are satisfied. A task blocked on a
-  prereq is marked PENDING/blocked-with-prereq, not started.
+  code that assumes it). Every PENDING/actionable task entry MUST record its
+  dependency info when it is added or updated — the prerequisite task(s) that
+  must land first and/or the task it unblocks, referenced by ROADMAP
+  entry/short name — so ordering is never ambiguous and a task is never started
+  before its prereqs are satisfied. "None known yet" is a valid minimal entry at
+  creation; fill it in as soon as the ordering is known, and when a prereq
+  lands, update the dependent entry in the same doc update. A task blocked on a
+  prereq is marked PENDING/blocked-with-prereq, not started. Landed/historical
+  entries are not retrofitted.
 - **Outstanding priorities / pending-actionable items live in
   `docs/overview/ROADMAP.md`, not here** — this file holds GENERAL rules only
   (process, conventions, workflows). Project-specific work items (priorities,
