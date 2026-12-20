@@ -998,7 +998,7 @@ mod tests {
             "softisp::pipeline_runner::worker",
             "softisp_shim",
             "cam_isp",
-            "cam_isp::mnnengine::staged",
+            "cam_mnn::engine::staged",
             "cam_burn::pipeline::exec",
             "cam_hal_android",
             "cam_core::hal_bridge",
@@ -1059,7 +1059,7 @@ mod tests {
         // ...workspace DEBUG/TRACE kept.
         assert!(record_passes_filter(
             log::Level::Debug,
-            Some("cam_isp::mnn_sys")
+            Some("cam_mnn::sys")
         ));
         assert!(record_passes_filter(
             log::Level::Trace,

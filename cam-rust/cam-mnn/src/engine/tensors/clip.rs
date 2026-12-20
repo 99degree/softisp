@@ -17,7 +17,7 @@ impl MnnEngine {
         // it (the fused RAW heads work in raw counts).
         if input_scale != 1.0 {
             let one = input_scale;
-            for name in crate::tensor_names::CLIP_ONE_ALIASES {
+            for name in cam_isp::tensor_names::CLIP_ONE_ALIASES {
                 binder.write_f32(name, one);
             }
             for ns in [
@@ -29,7 +29,7 @@ impl MnnEngine {
                 binder.write_f32(&format!("{ns}/one"), one);
             }
         } else {
-            for name in crate::tensor_names::CLIP_ONE_ALIASES {
+            for name in cam_isp::tensor_names::CLIP_ONE_ALIASES {
                 binder.write_f32(name, 1.0);
             }
             for ns in [
@@ -41,7 +41,7 @@ impl MnnEngine {
                 binder.write_f32(&format!("{ns}/one"), 1.0);
             }
         }
-        for name in crate::tensor_names::CLIP_ZERO_ALIASES {
+        for name in cam_isp::tensor_names::CLIP_ZERO_ALIASES {
             binder.write_f32(name, 0.0);
         }
         for ns in [

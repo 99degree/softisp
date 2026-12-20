@@ -29,7 +29,7 @@ use worker::*;
 use cam_isp::direct_vulkan::DirectVulkanEngine;
 use cam_isp::engine::{IspEngine, PrepareParams};
 #[cfg(feature = "mnn")]
-use cam_isp::mnnengine::{MnnEngine, PreparedFrame};
+use cam_mnn::engine::{MnnEngine, PreparedFrame};
 use cam_types::frame_bytes::FrameBytes;
 
 /// Without the MNN feature the engine only exists in `libcam_mnn.so`, so the

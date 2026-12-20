@@ -43,34 +43,6 @@ impl DeshakeGpuPipeline {
     }
 }
 
-/// Build MNN model for deshake operations.
-#[cfg(feature = "mnn")]
-pub fn build_mnn_model(width: u32, height: u32) -> Result<Vec<u8>, String> {
-    use crate::onnx::proto::Proto;
-    // Create a simple identity model for deshake
-    let input_shape = vec![
-        Proto::tensor_dim_value(1),
-        Proto::tensor_dim_value(3),
-        Proto::tensor_dim_value(height as i64),
-        Proto::tensor_dim_value(width as i64),
-    ];
-    let output_shape = input_shape.clone();
-
-    let input_vi = Proto::value_info("input", &input_shape, 1); // 1 = FLOAT
-    let output_vi = Proto::value_info("output", &output_shape, 1);
-
-    let node = Proto::node("Identity", &["input"], &["output"], &[]);
-
-    Ok(Proto::graph(
-        "deshake",
-        &[node],
-        &[input_vi],
-        &[output_vi],
-        &[],
-        &[],
-    ))
-}
-
 /// Build warp grid ONNX for GridSampler.
 pub fn build_warp_grid(width: u32, height: u32) -> Vec<f32> {
     let mut grid = vec![0.0f32; (width * height * 2) as usize];
@@ -82,14 +54,4 @@ pub fn build_warp_grid(width: u32, height: u32) -> Vec<f32> {
         }
     }
     grid
-}
-
-/// Write warp ONNX model to file.
-#[cfg(feature = "mnn")]
-pub fn write_warp_onnx(path: &str, width: u32, height: u32) -> Result<usize, String> {
-    use std::io::Write;
-    let bytes = build_mnn_model(width, height)?;
-    let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    f.write_all(&bytes).map_err(|e| e.to_string())?;
-    Ok(bytes.len())
 }

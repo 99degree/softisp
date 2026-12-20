@@ -6,7 +6,6 @@ use super::*;
 ///
 /// Derived in `prepare()` so `run_prepared()` does not pay for another tensor
 /// lookup, FFI shape read or packing decision on the visible path.
-#[cfg(any(feature = "mnn", test))]
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OutputLayout {
     pub(super) out_type: i32,
@@ -21,7 +20,6 @@ pub(super) struct OutputLayout {
     pub(super) channel_mismatch: bool,
 }
 
-#[cfg(feature = "mnn")]
 pub(crate) struct PreparedMeta {
     pub(super) w: u32,
     pub(super) h: u32,
@@ -52,7 +50,6 @@ pub(crate) struct PreparedMeta {
 }
 
 /// Where a finished frame's pixels can be read from.
-#[cfg(feature = "mnn")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OutputHome {
     /// The GPU wrote the frame into the caller's AHB; host memory is empty.
@@ -64,7 +61,6 @@ pub(super) enum OutputHome {
     PoolBuffer,
 }
 
-#[cfg(feature = "mnn")]
 pub(super) fn output_home(output_ahb: bool, caller_buffer: bool) -> OutputHome {
     match (output_ahb, caller_buffer) {
         (true, _) => OutputHome::Ahb,
@@ -105,7 +101,6 @@ pub(super) enum InputMode {
 // (unpack.rs:7-10, mnnengine/mod.rs:220-222). Settle with a device run of LITE+use_gpu_split_head
 // through mnn before selecting mnn. See docs/isp/20261219-engine-profile-matrix.md
 impl MnnEngine {
-    #[cfg(any(feature = "mnn", test))]
     pub(super) fn derive_output_layout(
         shape: &[i32],
         out_type: i32,

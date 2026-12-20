@@ -236,7 +236,7 @@ fn bench_backends() {
 
     #[cfg(feature = "mnn")]
     {
-        use cam_isp::mnnengine::{MnnBackend, MnnEngine};
+        use cam_mnn::engine::{MnnBackend, MnnEngine};
         let mut engine: Box<dyn IspEngine> = Box::new(MnnEngine::new(MnnBackend::Vulkan));
         // Mirror the app's engine-A setup so stats cost is comparable to the
         // burn chains, which always run their aux blocks.

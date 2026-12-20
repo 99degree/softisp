@@ -11,9 +11,10 @@
 //! int softisp_compose_onnx(int width, int height, const char* profile,
 //!                          uint8_t** out_bytes, size_t* out_len);
 //!
-//! // Compose ONNX→MNN (requires `mnn` feature).
-//! int softisp_compose_mnn(int width, int height, const char* profile,
-//!                         uint8_t** out_bytes, size_t* out_len);
+//! // (The ONNX→MNN compose entry points were deleted in backend extraction
+//! // C2 — decision D3: the `cabi` feature has no enabler and the converter
+//! // moved to `cam-mnn`, which can grow its own C ABI when a C consumer
+//! // exists.)
 //!
 //! // Set custom opset mode for ONNX emission.
 //! int softisp_set_opset_mode(int mode);  // 0=primitive, 1=custom
@@ -536,62 +537,6 @@ pub unsafe extern "C" fn softisp_compose_onnx_with_profile(
     SOFTISP_OK
 }
 
-/// Compose an ONNX→MNN model using a custom pipeline profile.
-///
-/// Requires the `mnn` feature at build time.
-///
-/// # Safety
-///
-/// Same as softisp_compose_onnx_with_profile.
-#[cfg(feature = "mnn")]
-#[no_mangle]
-pub unsafe extern "C" fn softisp_compose_mnn_with_profile(
-    width: i32,
-    height: i32,
-    profile: *const SoftispProfile,
-    out_bytes: *mut *mut u8,
-    out_len: *mut usize,
-) -> i32 {
-    if profile.is_null() || out_bytes.is_null() || out_len.is_null() {
-        return SOFTISP_ERR_INVALID_INPUT;
-    }
-
-    if width <= 0 || height <= 0 {
-        return SOFTISP_ERR_INVALID_INPUT;
-    }
-
-    let w = width as u32;
-    let h = height as u32;
-    let custom = *profile;
-    let pipeline_profile: PipelineProfile = custom.into();
-
-    let force_mode = *GLOBAL_OPSET_MODE.lock().unwrap();
-
-    let onnx = match compose_pipeline_with_mode(w, h, pipeline_profile, force_mode) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("[softisp] compose_from_vec failed: {}", e);
-            return SOFTISP_ERR_COMPOSE_FAILED;
-        }
-    };
-
-    let mnn = match crate::mnn_converter::convert_onnx_buffer(&onnx) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("[softisp] onnx→mnn convert failed: {}", e);
-            return SOFTISP_ERR_CONVERT_FAILED;
-        }
-    };
-
-    let len = mnn.len();
-    let ptr = mnn.as_ptr();
-    std::mem::forget(mnn);
-
-    *out_bytes = ptr as *mut u8;
-    *out_len = len;
-    SOFTISP_OK
-}
-
 // ── C ABI: existing composition ───────────────────────────────────────────
 
 /// Resolve a profile string to a PipelineProfile.
@@ -665,69 +610,6 @@ pub unsafe extern "C" fn softisp_compose_onnx(
     SOFTISP_OK
 }
 
-/// Compose an ONNX→MNN model for the given profile + resolution.
-///
-/// Requires the `mnn` feature at build time.
-///
-/// # Safety
-///
-/// Same as `softisp_compose_onnx`.
-#[cfg(feature = "mnn")]
-#[no_mangle]
-pub unsafe extern "C" fn softisp_compose_mnn(
-    width: i32,
-    height: i32,
-    profile: *const c_char,
-    out_bytes: *mut *mut u8,
-    out_len: *mut usize,
-) -> i32 {
-    if profile.is_null() || out_bytes.is_null() || out_len.is_null() {
-        return SOFTISP_ERR_INVALID_INPUT;
-    }
-
-    let profile_str = match CStr::from_ptr(profile).to_str() {
-        Ok(s) => s,
-        Err(_) => return SOFTISP_ERR_INVALID_INPUT,
-    };
-
-    if width <= 0 || height <= 0 {
-        return SOFTISP_ERR_INVALID_INPUT;
-    }
-
-    let w = width as u32;
-    let h = height as u32;
-    let profile_enum = match parse_profile_builtin(profile_str) {
-        Some(p) => p,
-        None => return SOFTISP_ERR_UNKNOWN_PROFILE,
-    };
-
-    let force_mode = *GLOBAL_OPSET_MODE.lock().unwrap();
-
-    let onnx = match compose_pipeline_with_mode(w, h, profile_enum, force_mode) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("[softisp] compose_from_vec failed: {}", e);
-            return SOFTISP_ERR_COMPOSE_FAILED;
-        }
-    };
-
-    let mnn = match crate::mnn_converter::convert_onnx_buffer(&onnx) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("[softisp] onnx→mnn convert failed: {}", e);
-            return SOFTISP_ERR_CONVERT_FAILED;
-        }
-    };
-
-    let len = mnn.len();
-    let ptr = mnn.as_ptr();
-    std::mem::forget(mnn);
-
-    *out_bytes = ptr as *mut u8;
-    *out_len = len;
-    SOFTISP_OK
-}
-
 // ── C ABI: opset mode ─────────────────────────────────────────────────────
 
 /// Set the global opset mode for ONNX emission.
@@ -786,7 +668,7 @@ pub extern "C" fn softisp_release_native_window() {
 
 // ── C ABI: memory & info ──────────────────────────────────────────────────
 
-/// Free a buffer returned by `softisp_compose_onnx` or `softisp_compose_mnn`.
+/// Free a buffer returned by a `softisp_compose_*` function.
 ///
 /// # Safety
 ///

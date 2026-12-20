@@ -18,14 +18,14 @@ use binder::{find, trace_name, PendingWrite, TensorBinder};
 impl MnnEngine {
     pub(super) fn set_extra_inputs(
         &self,
-        pool: &[(String, crate::mnn_sys::MnnTensorSafe)],
+        pool: &[(String, crate::sys::MnnTensorSafe)],
         cache: &mut UploadCache,
         ccm: Option<&[f32; 9]>,
         tone: &ToneParams,
         bayer: Option<&[f32; 4]>,
         _awb: Option<&[f32; 3]>,
         bayer_pattern: i32,
-        isp_params: Option<&crate::isp_params::IspParams>,
+        isp_params: Option<&cam_isp::isp_params::IspParams>,
         warp_grid: Option<&[f32]>,
         warp_shading: Option<&[f32]>,
         input_scale: f32,
@@ -133,7 +133,10 @@ impl MnnEngine {
                     curve[0], curve[1], curve[2], curve[3], curve[4], curve[5], curve[6],
                 ];
                 binder.write_f32("ToneLutBlock/y0", points[0]);
-                for (i, slope) in crate::blocks::tone_curve_slopes(&points).iter().enumerate() {
+                for (i, slope) in cam_isp::blocks::tone_curve_slopes(&points)
+                    .iter()
+                    .enumerate()
+                {
                     binder.write_f32(&format!("ToneLutBlock/s{}", i), *slope);
                 }
             }
@@ -193,7 +196,7 @@ impl MnnEngine {
 
 impl TensorBinder<'_> {
     /// Upload every queued tensor once and report the names the session lacks.
-    fn flush(self, pool: &[(String, crate::mnn_sys::MnnTensorSafe)], engine: &MnnEngine) {
+    fn flush(self, pool: &[(String, crate::sys::MnnTensorSafe)], engine: &MnnEngine) {
         // One upload per tensor, using the value that won. A fused/converted
         // graph legitimately lacks many primitive-sink names: warn once per
         // build (with the reason) instead of paying a file write per frame.

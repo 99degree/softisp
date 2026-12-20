@@ -14,13 +14,16 @@
 //! declared — it was an orphaned, never-compiled file in `cam-isp` before the
 //! move (backend extraction C1); wire-or-delete is a pending decision.
 //!
-//! `OutputBufferPool` deliberately stays in `cam-isp` until C2 (the engine
-//! stack imports it via `cam_isp::mnn_buffer::OutputBufferPool`; a
-//! `cam-isp → cam-mnn` import mid-cut is the forbidden cycle edge).
+//! `OutputBufferPool` moved here in backend extraction C2 (it used to wait in
+//! `cam-isp`'s `mnn_buffer` module until the engine stack could move with it;
+//! a `cam-isp → cam-mnn` import mid-cut was the forbidden cycle edge).
 
 pub mod cma_buffer;
 pub mod manager;
 pub mod memfd;
+pub mod pool;
+
+pub use pool::OutputBufferPool;
 
 pub use cma_buffer::{
     BufferAlignment as CMAAlignment, BufferUsage, CMAAllocator, CMABuffer, CMABufferManager,

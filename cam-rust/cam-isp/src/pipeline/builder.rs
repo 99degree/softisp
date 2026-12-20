@@ -949,24 +949,6 @@ impl PipelineBuilder {
         self.blocks.len()
     }
 
-    /// Compose and convert to MNN in one call.
-    #[cfg(feature = "mnn")]
-    pub fn to_mnn(self, output_path: &str) -> Result<(Vec<u8>, String), String> {
-        let mut blocks = self.blocks;
-        GraphComposer::wire_blocks(&mut blocks);
-        let refs: Vec<&dyn IspBlock> = blocks.iter().map(|b| b.as_ref()).collect();
-        let onnx = GraphComposer::compose_from_vec(&refs, &[], 16)?;
-        let mnn_path = if output_path.ends_with(".mnn") {
-            output_path.to_string()
-        } else {
-            format!("{}.mnn", output_path)
-        };
-        let mnn_bytes = crate::mnn_converter::convert_onnx_buffer(&onnx)
-            .map_err(|e| format!("convert: {}", e))?;
-        std::fs::write(&mnn_path, &mnn_bytes).map_err(|e| format!("write mnn: {}", e))?;
-        Ok((onnx, mnn_path))
-    }
-
     /// Create a pipeline from an OptProfile — one-liner pipeline generation.
     ///
     /// ```ignore

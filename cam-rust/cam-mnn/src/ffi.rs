@@ -10,8 +10,8 @@
 //! ([`EngineBox`]); the host rebuilds it with the same compiler and sources,
 //! which is what makes the vtable line up.
 
+use crate::engine::{MnnBackend, MnnEngine};
 use cam_isp::engine::IspEngine;
-use cam_isp::mnnengine::{MnnBackend, MnnEngine};
 use cam_types::dynamic::{
     abi_revision_matches, engine_box, EngineBox, EngineHost, ENGINE_ABI_REVISION,
 };
@@ -41,7 +41,7 @@ pub unsafe extern "C" fn softisp_mnn_register(host: *const EngineHost) -> i32 {
     // session is created. The runtime lives in libMNN_Vulkan.so (preloaded by
     // the shim), so this registration is shared; it is a no-op if it already
     // happened.
-    unsafe { cam_isp::mnn_sys::ensure_mnn_vulkan_registered() };
+    unsafe { crate::sys::ensure_mnn_vulkan_registered() };
     let register = host.register;
     let priority = MnnBackend::Vulkan.priority();
     // Two factories, like the linked path: the app's dual-GPU ping-pong wants

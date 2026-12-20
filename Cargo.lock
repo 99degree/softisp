@@ -1466,8 +1466,10 @@ dependencies = [
 name = "cam-mnn"
 version = "0.1.0"
 dependencies = [
+ "cam-engine-common",
  "cam-isp",
  "cam-types",
+ "cc",
  "libc",
  "log",
  "tempfile",
@@ -6881,6 +6883,7 @@ dependencies = [
  "cam-engine-common",
  "cam-ipa",
  "cam-isp",
+ "cam-mnn",
  "cam-types",
  "env_logger 0.10.2",
  "libc",

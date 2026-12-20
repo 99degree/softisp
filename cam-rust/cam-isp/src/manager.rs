@@ -301,10 +301,14 @@ impl Default for PipelineManager {
 mod tests {
     use super::*;
 
-    /// Whether the MNN Vulkan path can run here: the feature must be compiled
-    /// in *and* a driver must exist to hand out a device.
+    /// Whether the MNN Vulkan path can run here: an `mnn_vulkan*` engine must
+    /// be registered (the `cam-mnn` crate, linked or dlopened — `cam_isp::init()`
+    /// no longer registers it) *and* a driver must exist to hand out a device.
     fn gpu_available() -> bool {
-        cfg!(feature = "mnn") && crate::gpu_probe::vulkan_available()
+        crate::engine::engine_names()
+            .iter()
+            .any(|name| name.starts_with("mnn_vulkan"))
+            && crate::gpu_probe::vulkan_available()
     }
 
     #[test]

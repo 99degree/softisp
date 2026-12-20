@@ -4,18 +4,9 @@ use crate::engine::{IspEngine, OutputFormat as EngineOutputFormat, ProcessParams
 use crate::pipeline::ProcessPipeline;
 use crate::profile::PipelineProfile;
 
-// Allow unused imports/variables when mnn feature is disabled
-// The imports and fields are used when mnn feature is enabled via cfg
-
-// GpuWarpParams is available without MNN feature (stub implementation)
+// GpuWarpParams is the non-MNN params stub (the MNN-session warp engine moved
+// to `cam-mnn`'s `warp` module in backend extraction C2).
 use crate::warp_engine::GpuWarpParams;
-
-// Re-export warp types for external consumers (MNN feature only)
-#[cfg(feature = "mnn")]
-pub use crate::warp_engine::GpuWarpEngine;
-
-#[cfg(feature = "mnn")]
-use crate::format_convert::FormatConvertEngine;
 
 use crate::controller_api::ControllerApi;
 use crate::hdr::{EnhancedFrame, HdrCaptureQueue};
@@ -163,24 +154,6 @@ pub struct UnifiedPipeline {
     initialized: bool,
     controller: Box<dyn ControllerApi>,
     post_pipeline: PostProcessPipeline,
-    #[cfg(feature = "mnn")]
-    #[allow(dead_code)]
-    gpu_warp_engine: Option<GpuWarpEngine>,
-    #[cfg(feature = "mnn")]
-    #[allow(dead_code)]
-    gpu_warp_onnx: Option<Vec<u8>>,
-    #[cfg(feature = "mnn")]
-    #[allow(dead_code)]
-    format_converter: Option<FormatConvertEngine>,
-    #[cfg(not(feature = "mnn"))]
-    #[allow(dead_code)]
-    gpu_warp_engine: Option<()>,
-    #[cfg(not(feature = "mnn"))]
-    #[allow(dead_code)]
-    gpu_warp_onnx: Option<()>,
-    #[cfg(not(feature = "mnn"))]
-    #[allow(dead_code)]
-    format_converter: Option<()>,
     /// HDR capture queue for multi-exposure burst (only if profile has use_hdr)
     hdr_queue: Option<HdrCaptureQueue>,
     /// Accumulated HDR frames for current burst
@@ -238,27 +211,6 @@ impl UnifiedPipeline {
         let post_config = config.post_config.clone();
         let post_pipeline = PostProcessPipeline::new(post_config);
 
-        // Initialize GPU warp engine if enabled (MNN feature only)
-        #[cfg(feature = "mnn")]
-        let (gpu_warp_engine, gpu_warp_onnx) = if config.gpu_warp_enabled {
-            let warp_w = config.target_width;
-            let warp_h = (warp_w * 9 / 16).max(1);
-            match GpuWarpEngine::new(warp_w, warp_h) {
-                Ok(engine) => {
-                    let onnx = Some(GpuWarpEngine::generate_onnx(warp_w, warp_h));
-                    (Some(engine), onnx)
-                }
-                Err(e) => {
-                    warn!("Failed to create GPU warp engine: {:?}", e);
-                    (None, None)
-                }
-            }
-        } else {
-            (None, None)
-        };
-        #[cfg(not(feature = "mnn"))]
-        let (gpu_warp_engine, gpu_warp_onnx): (Option<()>, Option<()>) = (None, None);
-
         let hdr_queue = if config.profile.use_hdr {
             Some(HdrCaptureQueue::new(1))
         } else {
@@ -288,18 +240,6 @@ impl UnifiedPipeline {
             initialized: true,
             controller,
             post_pipeline,
-            #[cfg(feature = "mnn")]
-            gpu_warp_engine,
-            #[cfg(feature = "mnn")]
-            gpu_warp_onnx,
-            #[cfg(feature = "mnn")]
-            format_converter: None,
-            #[cfg(not(feature = "mnn"))]
-            gpu_warp_engine: None,
-            #[cfg(not(feature = "mnn"))]
-            gpu_warp_onnx: None,
-            #[cfg(not(feature = "mnn"))]
-            format_converter: None,
             hdr_queue,
             hdr_frames: Vec::new(),
             vcm_position: 0.0,
@@ -322,9 +262,12 @@ impl UnifiedPipeline {
         self.vcm_position = vcm.clamp(0.0, 1.0);
     }
 
-    /// Process a frame, auto-building warp params from lens calibration + controller zoom/VCM.
+    /// Process a frame, building the warp params slot for `process_with_warp`.
     ///
-    /// Lens GDC coefficients from config, zoom/VCM from controller.
+    /// The params stay identity: the MNN-session warp engine that consumed
+    /// lens calibration + controller zoom/VCM moved to `cam-mnn` (`warp`) in
+    /// backend extraction C2, and this orchestrator's remaining paths do not
+    /// warp. The signature is kept so engine-side callers keep compiling.
     #[allow(unused_variables, dead_code)]
     pub fn process(
         &mut self,
@@ -360,191 +303,17 @@ impl UnifiedPipeline {
             isp_params.vcm_position = self.vcm_position;
         }
 
-        #[cfg(feature = "mnn")]
-        let warp_params = GpuWarpParams::from_isp_params(
-            self.config.lens_gdc_k1,
-            self.config.lens_gdc_k2,
-            self.config.lens_gdc_k3,
-            &isp_params,
-        );
-
-        #[cfg(not(feature = "mnn"))]
-        let warp_params = crate::warp_engine::GpuWarpParams::identity();
+        let warp_params = GpuWarpParams::identity();
 
         self.process_with_warp(raw_data, width, height, &warp_params)
     }
 
-    /// Process with GPU warp parameters (GDC + EIS).
+    /// Process a frame with the (now identity) warp params slot.
     ///
-    /// Uses FloatRgb format internally to avoid RGBA conversion overhead.
-    #[cfg(feature = "mnn")]
-    #[allow(unused_variables, dead_code)]
-    pub fn process_with_warp(
-        &mut self,
-        raw_data: &[u8],
-        width: u32,
-        height: u32,
-        warp_params: &GpuWarpParams,
-    ) -> crate::error::IspResult<IspFrame> {
-        if !self.initialized {
-            return Err(crate::error::IspError::Config(
-                "pipeline not initialized".into(),
-            ));
-        }
-
-        // Check if tiled rendering is enabled for high-resolution output
-        if self.config.profile.use_tiled_rendering {
-            return self.process_tiled(raw_data, width, height, warp_params);
-        }
-
-        // 0. Controller analysis: analyze frame and update parameters
-        let mut frame_for_analysis = crate::pipeline::types::IspFrame {
-            params: crate::isp_params::IspParams::default(),
-            data: cam_types::frame_bytes::FrameBytes::from(raw_data.to_vec()),
-            width,
-            height,
-            format: cam_types::FrameFormat::RawSensor,
-            float_data: None,
-            aux: self.last_aux.clone(),
-            timestamp_ns: 0,
-            prep_duration_ns: 0,
-            inference_duration_ns: 0,
-            post_duration_ns: 0,
-            total_duration_ns: 0,
-            external_data: None,
-        };
-        let isp_params = self.controller.analyze_and_update(&frame_for_analysis);
-        frame_for_analysis.params = isp_params.clone();
-
-        // 1. ISP processing (GPU) — output FloatRgb [1,3,H,W] f32
-        let mut params = ProcessParams::new(width, height, raw_data);
-        params.isp_params = Some(isp_params.clone());
-        params.target_width = self.width;
-        params.target_height = self.height;
-        params.sensor_max = self.config.sensor_max;
-        params.output_format = self.config.output_format;
-
-        let mut isp_output = self.engine.process(&params)?;
-
-        // 2. GPU warp (if enabled) — operates directly on float data
-        #[cfg(feature = "mnn")]
-        if self.config.gpu_warp_enabled && warp_params.needs_warp() {
-            if let Some(ref warp_engine) = self.gpu_warp_engine {
-                if let Some(ref mut float_data) = isp_output.float_data {
-                    let t_warp = Instant::now();
-                    let n = (self.width * self.height * 3) as usize;
-
-                    if float_data.len() >= n {
-                        let mut input_copy = vec![0.0f32; n];
-                        input_copy.copy_from_slice(&float_data[..n]);
-
-                        match warp_engine.run(
-                            &input_copy,
-                            warp_params.effective_k1(),
-                            warp_params.effective_k2(),
-                            warp_params.effective_k3(),
-                            warp_params.zoom,
-                            warp_params.vcm_position,
-                            warp_params.eis_dx,
-                            warp_params.eis_dy,
-                        ) {
-                            Ok(warped) => {
-                                *float_data = warped;
-                                info!("GPU warp (float): zoom={:.2} vcm={:.2} k1={:.3} k2={:.3} k3={:.3} dx={:.3} dy={:.3} ({:.2}ms)",
-                                    warp_params.zoom, warp_params.vcm_position,
-                                    warp_params.gdc_k1, warp_params.gdc_k2, warp_params.gdc_k3,
-                                    warp_params.eis_dx, warp_params.eis_dy,
-                                    t_warp.elapsed().as_secs_f64() * 1000.0);
-                            }
-                            Err(e) => {
-                                warn!("GPU warp failed, falling back to CPU: {:?}", e);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Post-processing (CPU for deshake, temporal denoise, etc.)
-        let post_output = if let Some(ref float_data) = isp_output.float_data {
-            // Float path: use process_float for zero-copy
-            self.post_pipeline
-                .process_float(
-                    float_data,
-                    isp_output.width,
-                    isp_output.height,
-                    isp_output.aux.clone(),
-                    isp_output.timestamp_ns,
-                    Some(isp_output.params.clone()),
-                )
-                .map_err(|e| crate::error::IspError::Pipeline(format!("postprocess: {}", e)))?
-        } else {
-            // u8 path: use process
-            self.post_pipeline
-                .process(&isp_output)
-                .map_err(|e| crate::error::IspError::Pipeline(format!("postprocess: {}", e)))?
-        };
-
-        // Feed this frame's measured statistics back to the controller.
-        remember_frame_aux(&mut self.last_aux, &post_output);
-
-        // GPU format conversion: float→target format via ONNX
-        #[cfg(feature = "mnn")]
-        let post_output = if let Some(ref converter) = self.format_converter {
-            if let Some(ref float_data) = post_output.float_data {
-                let n = (post_output.width * post_output.height * 3) as usize;
-                if float_data.len() >= n {
-                    let t_fmt = Instant::now();
-                    let mut out_buf = vec![
-                        0u8;
-                        post_output.width as usize
-                            * post_output.height as usize
-                            * converter.output_format().bytes_per_pixel()
-                    ];
-                    match converter.convert(&float_data[..n], &mut out_buf) {
-                        Ok(bytes_written) => {
-                            out_buf.truncate(bytes_written);
-                            info!(
-                                "GPU format convert: {:?} ({:.2}ms)",
-                                converter.output_format(),
-                                t_fmt.elapsed().as_secs_f64() * 1000.0
-                            );
-                            IspFrame {
-                                params: post_output.params.clone(),
-                                data: cam_types::frame_bytes::FrameBytes::from(out_buf),
-                                width: post_output.width,
-                                height: post_output.height,
-                                format: post_output.format,
-                                float_data: post_output.float_data,
-                                aux: post_output.aux,
-                                timestamp_ns: post_output.timestamp_ns,
-                                prep_duration_ns: post_output.prep_duration_ns,
-                                inference_duration_ns: post_output.inference_duration_ns,
-                                post_duration_ns: post_output.post_duration_ns,
-                                total_duration_ns: post_output.total_duration_ns,
-                                external_data: None,
-                            }
-                        }
-                        Err(e) => {
-                            warn!("GPU format convert failed, falling back: {:?}", e);
-                            post_output
-                        }
-                    }
-                } else {
-                    post_output
-                }
-            } else {
-                post_output
-            }
-        } else {
-            post_output
-        };
-
-        Ok(post_output)
-    }
-
-    /// Stub implementation when MNN feature is disabled.
-    #[cfg(not(feature = "mnn"))]
+    /// The MNN-era GPU warp + format-conversion path that used to live here
+    /// moved out with the engine stack in backend extraction C2; this is the
+    /// remaining controller → engine → postprocess orchestration. The
+    /// `_warp_params` slot is kept for API compatibility.
     #[allow(unused_variables, dead_code)]
     pub fn process_with_warp(
         &mut self,
@@ -595,7 +364,6 @@ impl UnifiedPipeline {
     /// Process using tiled rendering for high-resolution output (e.g., 4K=>4K).
     /// Splits the input into tiles with overlap, processes each tile independently,
     /// and stitches the results together.
-    #[cfg(feature = "mnn")]
     #[allow(unused_variables, dead_code)]
     pub fn process_tiled(
         &mut self,
@@ -713,31 +481,6 @@ impl UnifiedPipeline {
                 // the main path which overwrites every frame.
                 remember_tile_aux(&mut self.last_aux, &tile_output);
 
-                // Apply GPU warp per-tile if enabled
-                #[cfg(feature = "mnn")]
-                if self.config.gpu_warp_enabled && warp_params.needs_warp() {
-                    if let Some(ref warp_engine) = self.gpu_warp_engine {
-                        if let Some(ref mut float_data) = tile_output.float_data {
-                            let n = (tile_out_w * tile_out_h * 3) as usize;
-                            if float_data.len() >= n {
-                                let mut input_copy = vec![0.0f32; n];
-                                input_copy.copy_from_slice(&float_data[..n]);
-                                let _ = warp_engine.run_into(
-                                    &input_copy,
-                                    warp_params.effective_k1(),
-                                    warp_params.effective_k2(),
-                                    warp_params.effective_k3(),
-                                    warp_params.zoom,
-                                    warp_params.vcm_position,
-                                    warp_params.eis_dx,
-                                    warp_params.eis_dy,
-                                    &mut float_data[..n],
-                                );
-                            }
-                        }
-                    }
-                }
-
                 // Stitch tile float data into output
                 if let Some(ref tile_float) = tile_output.float_data {
                     Self::stitch_tile_f32(
@@ -770,31 +513,6 @@ impl UnifiedPipeline {
             total_duration_ns: 0,
             external_data: None,
         };
-
-        // Apply GPU warp on stitched result if needed
-        #[cfg(feature = "mnn")]
-        if self.config.gpu_warp_enabled && warp_params.needs_warp() {
-            if let Some(ref warp_engine) = self.gpu_warp_engine {
-                if let Some(ref mut float_data) = isp_output.float_data {
-                    let n = (self.width * self.height * 3) as usize;
-                    if float_data.len() >= n {
-                        let mut input_copy = vec![0.0f32; n];
-                        input_copy.copy_from_slice(&float_data[..n]);
-                        let _ = warp_engine.run_into(
-                            &input_copy,
-                            warp_params.effective_k1(),
-                            warp_params.effective_k2(),
-                            warp_params.effective_k3(),
-                            warp_params.zoom,
-                            warp_params.vcm_position,
-                            warp_params.eis_dx,
-                            warp_params.eis_dy,
-                            &mut float_data[..n],
-                        );
-                    }
-                }
-            }
-        }
 
         // Run post-processing on stitched result
         let post_output = if let Some(ref float_data) = isp_output.float_data {
@@ -961,24 +679,15 @@ impl UnifiedPipeline {
         }
     }
 
-    /// Get reference to the GPU warp engine, if initialized.
-    #[cfg(feature = "mnn")]
-    pub fn gpu_warp(&self) -> Option<&GpuWarpEngine> {
-        self.gpu_warp_engine.as_ref()
-    }
-
-    #[cfg(not(feature = "mnn"))]
+    /// GPU warp engine accessor — always `None` since the MNN-session warp
+    /// engine moved to `cam-mnn` (`warp`) in backend extraction C2. Kept as
+    /// an API slot so engine-side callers keep compiling.
     pub fn gpu_warp(&self) -> Option<&()> {
         None
     }
 
-    /// Get reference to the GPU warp ONNX model bytes, if available.
-    #[cfg(feature = "mnn")]
-    pub fn gpu_warp_onnx(&self) -> Option<&Vec<u8>> {
-        self.gpu_warp_onnx.as_ref()
-    }
-
-    #[cfg(not(feature = "mnn"))]
+    /// GPU warp ONNX accessor — always `None` since the MNN-session warp
+    /// engine moved to `cam-mnn` (`warp`) in backend extraction C2.
     pub fn gpu_warp_onnx(&self) -> Option<&()> {
         None
     }
@@ -1044,8 +753,8 @@ impl std::fmt::Display for PipelineInfo {
     }
 }
 
-/// `last_aux` write policy — main paths (`process_with_warp`, mnn and
-/// non-mnn): the post-processed frame's aux replaces the retained value
+/// `last_aux` write policy — main path (`process_with_warp`): the
+/// post-processed frame's aux replaces the retained value
 /// every frame, so a frame whose engine skipped stats (`aux: None` or
 /// `stats_measured == false`) clears the loop instead of feeding the
 /// controller a stale measurement.
@@ -1066,10 +775,14 @@ fn remember_tile_aux(slot: &mut Option<IspAuxOutput>, tile: &IspFrame) {
 mod tests {
     use super::*;
 
-    /// Whether the MNN Vulkan path can run here: the feature must be compiled
-    /// in *and* a driver must exist to hand out a device.
+    /// Whether the MNN Vulkan path can run here: an `mnn_vulkan*` engine must
+    /// be registered (the `cam-mnn` crate, linked or dlopened — `cam_isp::init()`
+    /// no longer registers it) *and* a driver must exist to hand out a device.
     fn gpu_available() -> bool {
-        cfg!(feature = "mnn") && crate::gpu_probe::vulkan_available()
+        crate::engine::engine_names()
+            .iter()
+            .any(|name| name.starts_with("mnn_vulkan"))
+            && crate::gpu_probe::vulkan_available()
     }
 
     #[test]
@@ -1278,13 +991,8 @@ mod tests {
 
     /// FPS benchmark: 4K bayer → FHD ARGB8888, 10 warmup + 20 measured frames.
     #[test]
-    #[ignore]
+    #[ignore = "heavy benchmark: 30 full-pipeline frames; the MNN engine it targeted moved to cam-mnn (C2)"]
     fn bench_4k_fhd_argb8888_fps() {
-        // Benchmark: needs full pipeline (MNN for HEAVY profile) + runs 30 frames.
-        if !cfg!(feature = "mnn") {
-            eprintln!("Skipping — requires `mnn` feature for HEAVY profile");
-            return;
-        }
         crate::init();
         let config = UnifiedConfig {
             profile: PipelineProfile::HEAVY,

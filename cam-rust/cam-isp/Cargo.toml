@@ -221,10 +221,11 @@ required-features = ["mnn"]
 # bindings from `cam-native-android`.
 direct_vulkan = ["dep:cam-native-android"]
 ort = ["dep:ort"]
-# C1 (backend extraction): the `mnn_buffer` feature is gone — the CMA/memfd
-# stack moved to `cam-mnn`; `mnn` now gates only the engine stack, which moves
-# out in C2.
-mnn = []
+# C2 (backend extraction): the `mnn` feature is gone — the engine stack, FFI
+# and build span moved to `cam-mnn` (which has no feature gate: every target
+# there is MNN-side by definition). The `[[example]]`/`[[test]]` entries below
+# still carry `required-features = ["mnn"]` until C3 moves or deletes them;
+# cargo skips those targets with a warning in the meantime.
 # Enable the neural controller code path. The model itself is a runtime
 # plugin (libcam_rectifier.so); without it loaded the controller falls back to
 # the rule-based analyzer.

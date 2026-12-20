@@ -54,9 +54,8 @@ impl Default for MnnConvertOptions {
 /// converter parses the ONNX protobuf from the buffer, runs the full
 /// optimizeLevel=2 pipeline and returns malloc'd MNN bytes. Caller owns the
 /// returned `Vec<u8>`.
-#[cfg(feature = "mnn")]
 pub fn convert_onnx_buffer(onnx_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    use crate::mnn_sys::mnn_convert_onnx_to_mnn_buffer;
+    use crate::sys::mnn_convert_onnx_to_mnn_buffer;
 
     if onnx_bytes.is_empty() {
         return Err("ONNX bytes are empty".into());
@@ -99,9 +98,8 @@ pub fn convert_onnx_buffer(onnx_bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// framework=MNN, which applies IspChainFusion — fusing primitive ops
 /// (Conv/BinaryOp/Pool/...) into isp.* custom ops carrying pre-compiled
 /// SPIR-V. Caller owns the returned `Vec<u8>`.
-#[cfg(feature = "mnn")]
 pub fn convert_mnn_buffer(mnn_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    use crate::mnn_sys::{mnn_convert_mnn_buffer, MnnConvertBufferResult, MnnConvert_FreeBuffer};
+    use crate::sys::{mnn_convert_mnn_buffer, MnnConvertBufferResult, MnnConvert_FreeBuffer};
 
     if mnn_bytes.is_empty() {
         return Err("MNN bytes are empty".into());
@@ -148,9 +146,8 @@ pub fn convert_mnn_buffer(mnn_bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// (serde_json) to build an abstract node graph for Pass0/Pass1
 /// comparison and to verify the B-test constraint: Pass1 MNN contains
 /// ONLY isp.* custom opset operations.
-#[cfg(feature = "mnn")]
 pub fn dump_mnn_to_json(mnn_bytes: &[u8]) -> Result<String, String> {
-    use crate::mnn_sys::{
+    use crate::sys::{
         mnn_dump_mnn_to_json, MnnConvertBufferResult, MnnConvertJsonResult, MnnConvert_FreeBuffer,
     };
 
@@ -338,11 +335,10 @@ mod tests {
     // Build a trivial ONNX model (identity) and verify the pure in-memory
     // buffer conversion returns valid MNN bytes that load as an interpreter —
     // no temp files, no memfd, no /proc/self/fd.
-    #[cfg(feature = "mnn")]
     #[test]
     fn test_convert_onnx_buffer_roundtrip() {
-        use crate::mnn_sys::MnnInterpreterSafe;
-        use crate::onnx::proto::Proto;
+        use crate::sys::MnnInterpreterSafe;
+        use cam_isp::onnx::proto::Proto;
 
         // Minimal real graph: input "x" -> Identity -> output "y" (1 node;
         // empty graphs are rejected by onnx2MNNNet).

@@ -1,10 +1,10 @@
 //! MNN output buffer pool.
 //!
-//! C1 residual of the former `mnn_buffer` module: the CMA/memfd buffer stack
-//! moved to `cam-mnn` (`cam_mnn::buffer`); `OutputBufferPool` stays here
-//! because `mnnengine` imports it via `crate::mnn_buffer::OutputBufferPool`
-//! and a `cam-isp → cam-mnn` import mid-cut would be the forbidden cycle
-//! edge. C2 moves the pool with the engine stack.
+//! The last piece of the former `cam-isp` `mnn_buffer` module: the CMA/memfd
+//! stack moved in backend extraction C1, and this pool followed the engine
+//! stack in C2 (it could not move earlier — `mnnengine` imported it via
+//! `crate::mnn_buffer::OutputBufferPool`, and a `cam-isp → cam-mnn` import
+//! mid-cut would have been the forbidden cycle edge).
 
 /// Pipeline-aligned output buffer pool.
 ///

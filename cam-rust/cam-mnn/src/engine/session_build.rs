@@ -9,12 +9,11 @@ impl MnnEngine {
         aux: Vec<Box<dyn IspBlock>>,
         _warp: Option<Box<dyn IspBlock>>,
         opset: i64,
-    ) -> crate::error::IspResult<()> {
+    ) -> cam_isp::error::IspResult<()> {
         info!("MNN build backend={}", self.backend.id());
 
-        #[cfg(feature = "mnn")]
         {
-            use crate::mnn_converter::{convert_onnx_buffer, MnnConvertOptions};
+            use crate::converter::{convert_onnx_buffer, MnnConvertOptions};
             use std::path::Path;
 
             let mut fp32_required = false;
@@ -36,7 +35,7 @@ impl MnnEngine {
                         .and_then(|n| CString::new(n).ok());
                     let bytes = std::fs::read(p).map_err(|e| {
                         error!("Failed to read MNN model: {}", p);
-                        crate::error::IspError::Io(format!("read {}: {}", p, e))
+                        cam_isp::error::IspError::Io(format!("read {}: {}", p, e))
                     })?;
                     (bytes, None)
                 }
@@ -59,7 +58,8 @@ impl MnnEngine {
                         std::thread::current().id(),
                         refs.len()
                     );
-                    let onnx = crate::pipeline::GraphComposer::compose_from_vec(&refs, &[], opset)?;
+                    let onnx =
+                        cam_isp::pipeline::GraphComposer::compose_from_vec(&refs, &[], opset)?;
                     info!(
                         "ONNX [tid={:?}]: {} bytes for MNN conversion",
                         std::thread::current().id(),
@@ -101,7 +101,7 @@ impl MnnEngine {
                     }
 
                     // Record whether the chain has fused display ops for output decoding.
-                    self.has_fused_display = crate::mnnengine::chain_has_fused_op_for_display(&all);
+                    self.has_fused_display = crate::engine::chain_has_fused_op_for_display(&all);
 
                     // Collect default values for extra inputs from every block
                     // before we discard the block list.  These replace the
@@ -180,7 +180,7 @@ impl MnnEngine {
                         onnx.len()
                     );
                     let bytes = convert_onnx_buffer(&onnx).map_err(|e| {
-                        crate::error::IspError::Conversion(format!("convert: {}", e))
+                        cam_isp::error::IspError::Conversion(format!("convert: {}", e))
                     })?;
                     info!("MNN convert: produced {} bytes", bytes.len());
                     (bytes, Some(block_defaults))
@@ -203,7 +203,9 @@ impl MnnEngine {
 
             if mnn_result.0.is_empty() {
                 error!("MNN model bytes are empty");
-                return Err(crate::error::IspError::Mnn("MNN model bytes empty".into()));
+                return Err(cam_isp::error::IspError::Mnn(
+                    "MNN model bytes empty".into(),
+                ));
             }
             info!(
                 "MNN load: creating interpreter from {} bytes",
@@ -214,14 +216,16 @@ impl MnnEngine {
                     "Failed to load MNN model from buffer ({} bytes)",
                     mnn_result.0.len()
                 );
-                crate::error::IspError::Mnn(format!("load fail ({} bytes)", mnn_result.0.len()))
+                cam_isp::error::IspError::Mnn(format!("load fail ({} bytes)", mnn_result.0.len()))
             })?;
             info!("MNN load: interpreter ready");
 
             // Read declared inputs from the MNN flatbuffer (no Vulkan session).
             let mnn_inputs =
-                crate::mnn_sys::MnnInterpreterSafe::model_inputs_from_buffer_bytes(&mnn_result.0)
-                    .map_err(|e| crate::error::IspError::Mnn(format!("read model inputs: {}", e)))?;
+                crate::sys::MnnInterpreterSafe::model_inputs_from_buffer_bytes(&mnn_result.0)
+                    .map_err(|e| {
+                        cam_isp::error::IspError::Mnn(format!("read model inputs: {}", e))
+                    })?;
 
             let preferred_frame = self.frame_input_name.clone();
             let frame_info = if let Some(ref name) = preferred_frame {
@@ -336,10 +340,6 @@ impl MnnEngine {
             }
         }
 
-        #[cfg(not(feature = "mnn"))]
-        {
-            let _ = (head, aux, opset);
-        }
         self.initialized = true;
         Ok(())
     }

@@ -10,9 +10,22 @@ license = "GPL-3.0-or-later"
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+# The MNN C++ wrapper compilation + linking span moved here with the engine
+# stack in backend extraction C2 (from cam-isp's build.rs).
+[build-dependencies]
+cc = "1"
+
 [dependencies]
-cam-isp = { path = "../cam-isp", features = ["mnn"] }
+# C2 (backend extraction): the engine stack, FFI and build span moved here
+# from `cam-isp`; the `mnn` feature on cam-isp is gone, so this dep carries
+# no features. The edge direction is the legal one — cam-mnn → cam-isp
+# (the engine implements cam-isp's `IspEngine`); a cam-isp → cam-mnn edge
+# would be a cycle.
+cam-isp = { path = "../cam-isp" }
 cam-types = { path = "../cam-types" }
+# Display packing + ONNX folding helpers used by the moved engine stack
+# (`engine/staged.rs`, `engine/tensors/mod.rs`).
+cam-engine-common = { path = "../cam-engine-common" }
 log = { workspace = true }
 # memfd/CMA/mmap syscalls in the buffer stack moved from cam-isp (C1).
 libc = "0.2"

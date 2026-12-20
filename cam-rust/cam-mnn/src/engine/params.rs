@@ -40,7 +40,7 @@ impl FrameParamsBuilder {
         // CFA planes are in physical quad order, so [R,G,B] must be mapped by
         // the sensor pattern; writing them straight would colour-cast GRBG.
         let ctrl_bayer: [f32; 4] = match ctrl {
-            Some(c) => crate::bayer_planes::gains_by_plane(&c.awb, p.bayer_pattern),
+            Some(c) => cam_isp::bayer_planes::gains_by_plane(&c.awb, p.bayer_pattern),
             None => [1.0; 4],
         };
         let bayer_src: [f32; 4] = p.bayer_gains.unwrap_or(ctrl_bayer);
@@ -83,8 +83,10 @@ impl FrameParamsBuilder {
             }
         };
         if let Some(wb) = p.isp_params.as_ref() {
-            isp_plane_gains =
-                crate::bayer_planes::gains_by_plane(&[wb.wb.r, wb.wb.g, wb.wb.b], p.bayer_pattern);
+            isp_plane_gains = cam_isp::bayer_planes::gains_by_plane(
+                &[wb.wb.r, wb.wb.g, wb.wb.b],
+                p.bayer_pattern,
+            );
         }
         let override_bayer = p.isp_params.as_ref().map(|_| isp_plane_gains);
         let ccm = override_ccm.or(ccm_src);

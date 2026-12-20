@@ -4,14 +4,11 @@
 use super::*;
 use cam_types::frame_bytes::FrameBytes;
 // Only the mnn-gated staged path narrows pool bytes into a mapping.
-#[cfg(feature = "mnn")]
 use cam_engine_common::display::f32_to_u8_into;
-#[cfg(feature = "mnn")]
 use cam_types::mmap_buffer::MmapVec;
 
 impl MnnEngine {
-    #[cfg(feature = "mnn")]
-    pub fn prepare(&self, p: &ProcessParams) -> crate::error::IspResult<PreparedFrame<'_>> {
+    pub fn prepare(&self, p: &ProcessParams) -> cam_isp::error::IspResult<PreparedFrame<'_>> {
         let t_prep_start = Instant::now();
         let w = p.width;
         let h = p.height;
@@ -35,13 +32,13 @@ impl MnnEngine {
         .resolve(ctrl.as_ref(), p);
 
         if !self.initialized {
-            return Err(crate::error::IspError::Config("not init".into()));
+            return Err(cam_isp::error::IspError::Config("not init".into()));
         }
 
         let pool = self
             .pool
             .as_ref()
-            .ok_or(crate::error::IspError::Config("no pool".into()))?;
+            .ok_or(cam_isp::error::IspError::Config("no pool".into()))?;
         let mut slot = pool.acquire();
         let interp = &pool.interp;
         let t_start = Instant::now();
@@ -103,7 +100,7 @@ impl MnnEngine {
         {
             let max_out = (buf_len / 4) as i32;
             if max_out <= 0 {
-                return Err(crate::error::IspError::Config(
+                return Err(cam_isp::error::IspError::Config(
                     "output_buffer too small for zero-copy inference".into(),
                 ));
             }
@@ -163,7 +160,7 @@ impl MnnEngine {
                 } else {
                     let binding = p.input_ahb.as_ref().expect("AHB input binding");
                     let rc = unsafe {
-                        crate::mnn_sys::mnn_import_ahb_as_device_memory(
+                        crate::sys::mnn_import_ahb_as_device_memory(
                             interp.as_ptr(),
                             slot.sess.as_ptr(),
                             binding.ptr,
@@ -182,7 +179,7 @@ impl MnnEngine {
             if output_ahb {
                 let binding = p.output_ahb.as_ref().expect("AHB output binding");
                 let rc = unsafe {
-                    crate::mnn_sys::mnn_import_ahb_as_device_memory(
+                    crate::sys::mnn_import_ahb_as_device_memory(
                         interp.as_ptr(),
                         slot.sess.as_ptr(),
                         binding.ptr,
@@ -211,7 +208,7 @@ impl MnnEngine {
                 let _ = t.set_shape(interp.as_ptr(), slot.sess.as_ptr(), &shape);
             }
             if let Err(e) = slot.sess.resize() {
-                return Err(crate::error::IspError::Mnn(format!(
+                return Err(cam_isp::error::IspError::Mnn(format!(
                     "session resize failed for {w}x{h} (mode={mode:?}): {e}. \
                      The graph cannot be resized to this input geometry — check \
                      that every shape-dependent block got concrete_h/concrete_w \
@@ -339,12 +336,11 @@ impl MnnEngine {
     /// The returned
     /// [`PendingStats`] holds the session open for the deferred 3A readback.
     /// Call [`Self::finish`] after the frame has been presented.
-    #[cfg(feature = "mnn")]
     pub fn run_prepared<'a>(
         &self,
         prepared: PreparedFrame<'a>,
         p: &ProcessParams,
-    ) -> crate::error::IspResult<(IspFrame, PendingStats<'a>)> {
+    ) -> cam_isp::error::IspResult<(IspFrame, PendingStats<'a>)> {
         let PreparedFrame {
             mut slot,
             mut meta,
@@ -352,7 +348,7 @@ impl MnnEngine {
             t_prep_end,
         } = prepared;
         if p.width != meta.w || p.height != meta.h {
-            return Err(crate::error::IspError::Config(format!(
+            return Err(cam_isp::error::IspError::Config(format!(
                 "prepared geometry {}x{} does not match frame {}x{}",
                 meta.w, meta.h, p.width, p.height
             )));
@@ -360,7 +356,7 @@ impl MnnEngine {
         if let Some(binding) = p.input_ahb.as_ref() {
             let generation = binding.fences.generation;
             if generation != meta.input_generation {
-                return Err(crate::error::IspError::Config(format!(
+                return Err(cam_isp::error::IspError::Config(format!(
                     "prepared input AHB generation {} does not match frame generation {}",
                     meta.input_generation, generation
                 )));
@@ -376,7 +372,7 @@ impl MnnEngine {
         if let Some(binding) = p.output_ahb.as_ref() {
             let generation = binding.fences.generation;
             if generation != meta.output_generation {
-                return Err(crate::error::IspError::Config(format!(
+                return Err(cam_isp::error::IspError::Config(format!(
                     "prepared output AHB generation {} does not match frame generation {}",
                     meta.output_generation, generation
                 )));
@@ -391,7 +387,7 @@ impl MnnEngine {
         let pool = self
             .pool
             .as_ref()
-            .ok_or(crate::error::IspError::Config("no pool".into()))?;
+            .ok_or(cam_isp::error::IspError::Config("no pool".into()))?;
         let interp = &pool.interp;
         let frame_name_ptr = self
             .frame_input_c
@@ -410,7 +406,7 @@ impl MnnEngine {
                         let needed = required.saturating_mul(4);
                         let mut described = 0u64;
                         let actual = if unsafe {
-                            crate::mnn_sys::mnn_ahb_capacity_bytes(binding.ptr, &mut described)
+                            crate::sys::mnn_ahb_capacity_bytes(binding.ptr, &mut described)
                         } == 0
                         {
                             described as usize
@@ -442,7 +438,7 @@ impl MnnEngine {
                     }
                     Err((rc, detail)) => {
                         if rc == -7 {
-                            return Err(crate::error::IspError::Config(format!(
+                            return Err(cam_isp::error::IspError::Config(format!(
                                 "input AHB rebind left tensor without device memory: {detail}"
                             )));
                         }
@@ -464,7 +460,7 @@ impl MnnEngine {
         if self.ahb_input_rebind && !frame_name_ptr.is_null() && !meta.input_ahb_ptr.is_null() {
             let mut bound_ptr = null_mut();
             let rc = unsafe {
-                crate::mnn_sys::mnn_tensor_ahb_binding(
+                crate::sys::mnn_tensor_ahb_binding(
                     interp.as_ptr(),
                     slot.sess.as_ptr(),
                     frame_name_ptr,
@@ -478,7 +474,7 @@ impl MnnEngine {
                     Ok(()) => slot.refresh_tensors(interp),
                     Err((rc, detail)) => {
                         if rc == -7 {
-                            return Err(crate::error::IspError::Config(format!(
+                            return Err(cam_isp::error::IspError::Config(format!(
                                 "input AHB rebind left tensor without device memory: {detail}"
                             )));
                         }
@@ -495,7 +491,7 @@ impl MnnEngine {
         INPUT_MEMORY.report(|| {
             if !frame_name_ptr.is_null() {
                 let flags = unsafe {
-                    crate::mnn_sys::mnn_input_memory_flags(
+                    crate::sys::mnn_input_memory_flags(
                         interp.as_ptr(),
                         sess.as_ptr(),
                         frame_name_ptr,
@@ -515,17 +511,17 @@ impl MnnEngine {
             }
         });
         if meta.zero_copy {
-            let (ptr, len) = p.output_buffer.ok_or(crate::error::IspError::Config(
+            let (ptr, len) = p.output_buffer.ok_or(cam_isp::error::IspError::Config(
                 "prepared zero-copy frame lost its output buffer".into(),
             ))?;
             if ptr as *mut f32 != meta.out_ptr {
-                return Err(crate::error::IspError::Config(format!(
+                return Err(cam_isp::error::IspError::Config(format!(
                     "prepared output pointer {:p} does not match frame pointer {:p}",
                     meta.out_ptr, ptr
                 )));
             }
             if (len / 4) as i32 != meta.max_out {
-                return Err(crate::error::IspError::Config(format!(
+                return Err(cam_isp::error::IspError::Config(format!(
                     "output buffer {}B does not match prepared capacity {}B",
                     len,
                     meta.max_out.saturating_mul(4)
@@ -539,12 +535,12 @@ impl MnnEngine {
         let out_ptr = if meta.zero_copy {
             meta.out_ptr
         } else {
-            let id = meta.buf_id.ok_or(crate::error::IspError::Config(
+            let id = meta.buf_id.ok_or(cam_isp::error::IspError::Config(
                 "prepared buffer id missing".into(),
             ))?;
             let buf = buf_guard.buffer_mut(id);
             if buf.len() < meta.max_out as usize {
-                return Err(crate::error::IspError::Config(format!(
+                return Err(cam_isp::error::IspError::Config(format!(
                     "output buffer {} shrank below prepared capacity {}",
                     id, meta.max_out
                 )));
@@ -731,7 +727,7 @@ impl MnnEngine {
                     // Without the prepared AHB binding the output tensor owns
                     // its device memory; import per call and copy back below.
                     if let Some(binding) = p.output_ahb.as_ref() {
-                        let rc = crate::mnn_sys::mnn_import_ahb_as_device_memory(
+                        let rc = crate::sys::mnn_import_ahb_as_device_memory(
                             interp.as_ptr(),
                             sess.as_ptr(),
                             binding.ptr as *const c_void,
@@ -751,7 +747,7 @@ impl MnnEngine {
                 if meta.output_ahb {
                     // No copyToHostTensor: the GPU wrote into the caller's AHB.
                     let output_ahb_ptr = p.output_ahb.map_or(std::ptr::null(), |b| b.ptr);
-                    n = crate::mnn_sys::mnn_run_ahb_output(
+                    n = crate::sys::mnn_run_ahb_output(
                         interp.as_ptr(),
                         sess.as_ptr(),
                         frame_name_ptr,
@@ -780,7 +776,7 @@ impl MnnEngine {
                             max_out.saturating_mul(4),
                             meta.output_generation
                         );
-                        n = crate::mnn_sys::mnn_run_true_zero_copy(
+                        n = crate::sys::mnn_run_true_zero_copy(
                             interp.as_ptr(),
                             sess.as_ptr(),
                             frame_name_ptr,
@@ -796,7 +792,7 @@ impl MnnEngine {
                         );
                     }
                 } else {
-                    n = crate::mnn_sys::mnn_run_true_zero_copy(
+                    n = crate::sys::mnn_run_true_zero_copy(
                         interp.as_ptr(),
                         sess.as_ptr(),
                         frame_name_ptr,
@@ -814,7 +810,7 @@ impl MnnEngine {
                 // Input AHB stays bound for the worker lifetime (bound before
                 // resize in prepare()); do not release per frame.
                 if imported_output {
-                    let rc = crate::mnn_sys::mnn_release_ahb_device_memory(
+                    let rc = crate::sys::mnn_release_ahb_device_memory(
                         interp.as_ptr(),
                         sess.as_ptr(),
                         output_name_ptr.as_ptr(),
@@ -827,7 +823,7 @@ impl MnnEngine {
                     }
                 }
             } else {
-                n = crate::mnn_sys::mnn_run_with_output(
+                n = crate::sys::mnn_run_with_output(
                     interp.as_ptr(),
                     sess.as_ptr(),
                     frame_name_ptr,
@@ -842,7 +838,7 @@ impl MnnEngine {
                 );
             }
             t_infer_end = Instant::now();
-            let info_c = crate::mnn_sys::MNN_GetSessionInfoString(sess.as_ptr());
+            let info_c = crate::sys::MNN_GetSessionInfoString(sess.as_ptr());
             if !info_c.is_null() {
                 let info = CStr::from_ptr(info_c).to_string_lossy();
                 debug!("MNN profiling info:\n{}", info);
@@ -866,7 +862,7 @@ impl MnnEngine {
             } else {
                 format!("MNN inference failed: n={n} (input={w}x{h}): {detail}")
             };
-            return Err(crate::error::IspError::Mnn(reason));
+            return Err(cam_isp::error::IspError::Mnn(reason));
         }
         STAGE_PROBE.report(|| {
             // Stage tensors live at the pipeline (input) resolution, which can
@@ -959,7 +955,7 @@ impl MnnEngine {
                 // paid, minus the scudo churn — the mapping's pages return
                 // to the kernel when the frame drops.
                 let mut map = MmapVec::<u8>::zeroed(valid_bytes / 4).map_err(|e| {
-                    crate::error::IspError::Memory(format!("pool output mmap failed: {e}"))
+                    cam_isp::error::IspError::Memory(format!("pool output mmap failed: {e}"))
                 })?;
                 f32_to_u8_into(buf_bytes, map.as_mut_slice());
                 FrameBytes::from_mmap(map)
@@ -975,7 +971,7 @@ impl MnnEngine {
                 // heap `to_vec` paid — and hand the mapping to the frame.
                 MmapVec::<u8>::from_slice(buf_bytes)
                     .map_err(|e| {
-                        crate::error::IspError::Memory(format!("pool output mmap failed: {e}"))
+                        cam_isp::error::IspError::Memory(format!("pool output mmap failed: {e}"))
                     })
                     .map(FrameBytes::from_mmap)?
             }
@@ -1009,7 +1005,7 @@ impl MnnEngine {
                 );
                 for iname in ["DisplayBlock/pack_pair_w", "DisplayBlock/pack_pair_b"] {
                     if let Some(t) = interp.get_input(sess, iname) {
-                        let p = unsafe { crate::mnn_sys::mnn_tensor_get_host_data(t.handle()) };
+                        let p = unsafe { crate::sys::mnn_tensor_get_host_data(t.handle()) };
                         if !p.is_null() {
                             let vals: Vec<String> = (0..8)
                                 .map(|i| format!("{:.0}", unsafe { *p.add(i) }))
@@ -1147,7 +1143,6 @@ impl MnnEngine {
     /// Call after the frame from [`Self::run_prepared`] has been presented. The
     /// returned total includes this phase, so `process()` keeps its old timing
     /// semantics while staged callers see pixels before this GPU→CPU stall.
-    #[cfg(feature = "mnn")]
     pub fn finish(&self, pending: PendingStats<'_>) -> StagedFinish {
         let PendingStats {
             slot,
@@ -1167,8 +1162,8 @@ impl MnnEngine {
             let mut zone_data: Option<ZoneData> = None;
 
             fn read_output_f32(
-                interp: &crate::mnn_sys::MnnInterpreterSafe,
-                sess: &crate::mnn_sys::MnnSessionSafe,
+                interp: &crate::sys::MnnInterpreterSafe,
+                sess: &crate::sys::MnnSessionSafe,
                 name: &str,
                 max_n: usize,
             ) -> Option<Vec<f32>> {
@@ -1195,7 +1190,7 @@ impl MnnEngine {
                 Some(vals) => match vals.len() {
                     4 => {
                         let planes: [f32; 4] = [vals[0], vals[1], vals[2], vals[3]];
-                        let rgb = crate::bayer_planes::planes_to_rgb(&planes, bayer_pattern);
+                        let rgb = cam_isp::bayer_planes::planes_to_rgb(&planes, bayer_pattern);
                         debug!(
                             "stats: planes [{:.4}, {:.4}, {:.4}, {:.4}] (pattern {}) -> rgb [{:.4}, {:.4}, {:.4}]",
                             vals[0], vals[1], vals[2], vals[3], bayer_pattern,
@@ -1231,7 +1226,7 @@ impl MnnEngine {
                 hist[..n].copy_from_slice(&vals[..n]);
                 // The graph emits absolute per-bin counts; update_histogram
                 // expects fractions summing to 1.0.
-                crate::stats::normalize_histogram_counts(&mut hist);
+                cam_isp::stats::normalize_histogram_counts(&mut hist);
                 hist_vals = Some(hist);
             }
             if let Some(vals) = read_output_f32(interp, sess, "CalibrationBlock/frame", 24) {
@@ -1335,35 +1330,24 @@ impl MnnEngine {
     /// The frame is returned only after the 3A readback, preserving the old
     /// `process()` contract. Camera loops that need lower latency should call
     /// [`Self::prepare`], [`Self::run_prepared`] and [`Self::finish`] directly.
-    #[cfg(feature = "mnn")]
     pub fn process_staged(
         &self,
         p: &ProcessParams,
-    ) -> crate::error::IspResult<(IspFrame, PendingStats<'_>)> {
+    ) -> cam_isp::error::IspResult<(IspFrame, PendingStats<'_>)> {
         let prepared = self.prepare(p)?;
         self.run_prepared(prepared, p)
     }
 
-    pub(super) fn process(&self, p: &ProcessParams) -> crate::error::IspResult<IspFrame> {
-        #[cfg(feature = "mnn")]
-        {
-            let (mut frame, pending) = self.process_staged(p)?;
-            let finished = self.finish(pending);
-            if let Some(aux) = frame.aux.as_mut() {
-                aux.calibration_stats = finished.calibration_stats;
-                if let Some(timing) = aux.timing.as_mut() {
-                    timing.readback_ns = finished.readback_ns;
-                }
+    pub(super) fn process(&self, p: &ProcessParams) -> cam_isp::error::IspResult<IspFrame> {
+        let (mut frame, pending) = self.process_staged(p)?;
+        let finished = self.finish(pending);
+        if let Some(aux) = frame.aux.as_mut() {
+            aux.calibration_stats = finished.calibration_stats;
+            if let Some(timing) = aux.timing.as_mut() {
+                timing.readback_ns = finished.readback_ns;
             }
-            frame.total_duration_ns = finished.total_duration_ns;
-            return Ok(frame);
         }
-
-        #[cfg(not(feature = "mnn"))]
-        {
-            let mut frame = IspFrame::new(p.target_width, p.height, FrameFormat::Rgba8888);
-            frame.data = FrameBytes::from(vec![128u8; (p.target_width * p.height * 4) as usize]);
-            Ok(frame)
-        }
+        frame.total_duration_ns = finished.total_duration_ns;
+        Ok(frame)
     }
 }

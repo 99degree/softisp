@@ -45,14 +45,14 @@ fn init_switches() {
     });
 }
 
-pub(crate) fn trace_enabled() -> bool {
+pub fn trace_enabled() -> bool {
     init_switches();
     TRACE.load(Ordering::Relaxed)
 }
 
 /// Whether the last-value dedup may skip an upload. Host scratch reuse is
 /// independent and stays on either way.
-pub(crate) fn cache_enabled() -> bool {
+pub fn cache_enabled() -> bool {
     init_switches();
     ENABLED.load(Ordering::Relaxed)
 }
@@ -65,7 +65,7 @@ enum Value {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct UploadCache {
+pub struct UploadCache {
     values: HashMap<String, Value>,
     f32_scratch: HashMap<String, Vec<f32>>,
     raw_scratch: HashMap<String, Vec<u8>>,
@@ -73,12 +73,12 @@ pub(crate) struct UploadCache {
 
 impl UploadCache {
     /// Whether a rank-0 scalar still needs to be uploaded.
-    pub(crate) fn needs_scalar(&self, name: &str, val: f32) -> bool {
+    pub fn needs_scalar(&self, name: &str, val: f32) -> bool {
         !matches!(self.values.get(name), Some(Value::Scalar(bits)) if *bits == val.to_bits())
     }
 
     /// Whether an f32 array still needs to be uploaded.
-    pub(crate) fn needs_f32(&self, name: &str, vals: &[f32]) -> bool {
+    pub fn needs_f32(&self, name: &str, vals: &[f32]) -> bool {
         match self.values.get(name) {
             Some(Value::F32(bits)) => {
                 bits.len() != vals.len()
@@ -92,35 +92,35 @@ impl UploadCache {
     }
 
     /// Whether raw serialized tensor bytes still need to be uploaded.
-    pub(crate) fn needs_bytes(&self, name: &str, data: &[u8]) -> bool {
+    pub fn needs_bytes(&self, name: &str, data: &[u8]) -> bool {
         !matches!(self.values.get(name), Some(Value::Bytes(old)) if old.as_slice() == data)
     }
 
-    pub(crate) fn record_scalar(&mut self, name: &str, val: f32) {
+    pub fn record_scalar(&mut self, name: &str, val: f32) {
         self.values
             .insert(name.to_owned(), Value::Scalar(val.to_bits()));
     }
 
-    pub(crate) fn record_f32(&mut self, name: &str, vals: &[f32]) {
+    pub fn record_f32(&mut self, name: &str, vals: &[f32]) {
         self.values.insert(
             name.to_owned(),
             Value::F32(vals.iter().map(|v| v.to_bits()).collect()),
         );
     }
 
-    pub(crate) fn record_bytes(&mut self, name: &str, data: &[u8]) {
+    pub fn record_bytes(&mut self, name: &str, data: &[u8]) {
         self.values
             .insert(name.to_owned(), Value::Bytes(data.to_vec()));
     }
 
     /// Invalidate uploaded values after `resizeSession` replaces the buffers.
     /// Scratch is plain host memory, resized on next use, so it is kept.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.values.clear();
     }
 
     /// Borrow a cleared f32 scratch buffer for `name` with room for `len` values.
-    pub(crate) fn take_f32(&mut self, name: &str, len: usize) -> Vec<f32> {
+    pub fn take_f32(&mut self, name: &str, len: usize) -> Vec<f32> {
         let mut buf = self.f32_scratch.remove(name).unwrap_or_default();
         buf.clear();
         buf.reserve(len);
@@ -128,12 +128,12 @@ impl UploadCache {
     }
 
     /// Return an f32 buffer after upload or a cache hit so the next frame reuses it.
-    pub(crate) fn put_f32(&mut self, name: String, buf: Vec<f32>) {
+    pub fn put_f32(&mut self, name: String, buf: Vec<f32>) {
         self.f32_scratch.insert(name, buf);
     }
 
     /// Borrow a cleared byte scratch buffer for `name` with room for `len` bytes.
-    pub(crate) fn take_raw(&mut self, name: &str, len: usize) -> Vec<u8> {
+    pub fn take_raw(&mut self, name: &str, len: usize) -> Vec<u8> {
         let mut buf = self.raw_scratch.remove(name).unwrap_or_default();
         buf.clear();
         buf.reserve(len);
@@ -141,7 +141,7 @@ impl UploadCache {
     }
 
     /// Return a byte buffer after upload or a cache hit so the next frame reuses it.
-    pub(crate) fn put_raw(&mut self, name: String, buf: Vec<u8>) {
+    pub fn put_raw(&mut self, name: String, buf: Vec<u8>) {
         self.raw_scratch.insert(name, buf);
     }
 }

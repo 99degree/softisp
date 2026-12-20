@@ -5,9 +5,9 @@ use super::*;
 
 /// Look up a cached tensor handle by name prefix (fast — no CString alloc).
 pub(super) fn find<'a>(
-    pool: &'a [(String, crate::mnn_sys::MnnTensorSafe)],
+    pool: &'a [(String, crate::sys::MnnTensorSafe)],
     name: &str,
-) -> Option<&'a crate::mnn_sys::MnnTensorSafe> {
+) -> Option<&'a crate::sys::MnnTensorSafe> {
     pool.iter().find(|(n, _)| n == name).map(|(_, t)| t)
 }
 

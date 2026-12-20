@@ -253,7 +253,7 @@ fn process_with_io_unbuilt_engine_fails_before_inference() {
         .process_with_io(&params, &io)
         .expect_err("an unbuilt engine must not claim a frame");
     assert!(
-        matches!(error, crate::error::IspError::Config(_)),
+        matches!(error, cam_isp::error::IspError::Config(_)),
         "got {error:?}"
     );
     // SAFETY: the test owns the fd.

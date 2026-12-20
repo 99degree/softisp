@@ -8,7 +8,7 @@ impl MnnEngine {
     pub(super) fn write_pipeline_coefficients(
         &self,
         binder: &mut TensorBinder,
-        pool: &[(String, crate::mnn_sys::MnnTensorSafe)],
+        pool: &[(String, crate::sys::MnnTensorSafe)],
         white_level: f32,
         bayer: Option<&[f32; 4]>,
         ccm: Option<&[f32; 9]>,
@@ -141,7 +141,7 @@ impl MnnEngine {
         // aliases mirror `BAYER_WB_GAINS_ALIASES` / `DEMOSAIC_CCM_W_ALIASES`
         // so the value reaches whatever namespace the profile's head declares.
         if let Some(blc) = blc_values {
-            for name in crate::tensor_names::BLC_VALS_ALIASES {
+            for name in cam_isp::tensor_names::BLC_VALS_ALIASES {
                 binder.write_array(name, blc);
             }
         }

@@ -17,7 +17,6 @@ pub struct StagedFinish {
 ///
 /// The pixel data is already owned by the returned `IspFrame`; only the 3A
 /// readback remains. Dropping this token skips the controller update.
-#[cfg(feature = "mnn")]
 pub struct PendingStats<'a> {
     pub(crate) slot: SessionGuard<'a>,
     pub(crate) measure_stats: bool,

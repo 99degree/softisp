@@ -33,6 +33,12 @@ pub(super) fn android_main(app: AndroidApp) {
     // matches nothing, and the first frame dies with "no ISP engine matching
     // ...". It is idempotent, so a recreated activity may call it again.
     cam_isp::init();
+    // The statically linked MNN engine registers here when the `mnn` feature
+    // is on (backend extraction C2: `cam_isp::init()` no longer registers it).
+    // Re-registration by name is idempotent, so the dynamic path below may
+    // still replace these factories when the shim staged libcam_mnn.so.
+    #[cfg(feature = "mnn")]
+    cam_mnn::register();
     // Every engine library the shim staged registers here (Burn, tract, MNN
     // when present); the runtime then picks one by name.
     crate::engine_loader::register();

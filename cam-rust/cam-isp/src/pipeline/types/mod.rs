@@ -69,35 +69,6 @@ impl GraphComposer {
         result.into_bytes()
     }
 
-    /// Compose ONNX + convert to MNN in one call.
-    /// Returns (onnx_bytes, mnn_path, stats).
-    #[cfg(feature = "mnn")]
-    pub fn compose_and_convert(
-        blocks: &mut [Box<dyn IspBlock>],
-        aux_blocks: &[&dyn IspBlock],
-        opset_version: i64,
-        mnn_dir: &std::path::Path,
-        name: &str,
-        force_mode: Option<BlockOpsetMode>,
-    ) -> Result<(Vec<u8>, std::path::PathBuf, PipelineStats), String> {
-        let (onnx, stats, issues) =
-            Self::compose_full(blocks, aux_blocks, opset_version, force_mode)?;
-        if !issues.is_empty() {
-            eprintln!("Warning: {} validation issues", issues.len());
-            for issue in &issues {
-                eprintln!("  - {}", issue);
-            }
-        }
-
-        let mnn_path = mnn_dir.join(format!("{}.mnn", name));
-
-        let mnn_bytes = crate::mnn_converter::convert_onnx_buffer(&onnx)
-            .map_err(|e| format!("convert: {}", e))?;
-        std::fs::write(&mnn_path, &mnn_bytes).map_err(|e| format!("write mnn: {}", e))?;
-
-        Ok((onnx, mnn_path, stats))
-    }
-
     /// Benchmark ONNX emission: generate + measure time.
     pub fn compose_benchmark(
         blocks: &mut [Box<dyn IspBlock>],

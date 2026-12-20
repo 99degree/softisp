@@ -9,6 +9,10 @@ license = "MIT OR Apache-2.0"
 cam-engine-common = { path = "../cam-rust/cam-engine-common" }
 cam-ipa = { path = "../cam-rust/cam-ipa" }
 cam-isp = { path = "../cam-rust/cam-isp", features = ["rectifier"] }
+# MNN engine stack (backend extraction C2): the `mnn` feature links it for
+# the on-device benchmark path; the production APK instead ships the same
+# stack as `libcam_mnn.so`, dlopened by the shim (no feature needed).
+cam-mnn = { path = "../cam-rust/cam-mnn", optional = true }
 cam-types = { path = "../cam-rust/cam-types" }
 libc = { workspace = true }
 ndk-sys = { workspace = true, features = ["nativewindow"] }
@@ -39,8 +43,10 @@ default = ["burn-dynamic"]
 
 # Vulkan MNN inference. The libMNN_Vulkan.so backend runs MNN's fused ISP ops
 # on the GPU. The runtime libs are copied into the APK via `runtime_libs`, so
-# no network or device lookup is needed at launch.
-mnn = ["cam-isp/mnn"]
+# no network or device lookup is needed at launch. Re-pointed at `cam-mnn` in
+# backend extraction C2 (cam-isp's `mnn` feature is gone; the engine stack
+# lives in the cam-mnn crate, which carries its own MNN build span).
+mnn = ["dep:cam-mnn"]
 
 # Standalone Vulkan compute path. This bypasses MNN and runs a direct
 # RAW16-word -> packed BGRA compute shader over VkBuffer-backed AHBs.

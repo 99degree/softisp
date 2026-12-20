@@ -57,7 +57,7 @@ impl MnnEngine {
     pub(super) fn write_isp_overrides(
         &self,
         binder: &mut TensorBinder,
-        isp_params: Option<&crate::isp_params::IspParams>,
+        isp_params: Option<&cam_isp::isp_params::IspParams>,
         ccm: Option<&[f32; 9]>,
         input_scale: f32,
         white_level: f32,
@@ -77,7 +77,7 @@ impl MnnEngine {
                 isp.tone.brightness,
                 exposure_gain,
             );
-            for name in crate::tensor_names::TONE_INV_GAMMA_ALIASES {
+            for name in cam_isp::tensor_names::TONE_INV_GAMMA_ALIASES {
                 binder.write_f32(name, scalars.inv_gamma);
             }
             binder.write_f32("Gamma/min", isp.tone.black_crush);
@@ -87,7 +87,7 @@ impl MnnEngine {
             // AutoContrastBlock — lift, half, contrast_w
             binder.write_f32("AutoContrast/lift", isp.tone.black_crush);
             binder.write_f32("AutoContrast/half", 0.5);
-            for name in crate::tensor_names::TONE_CONTRAST_ALIASES {
+            for name in cam_isp::tensor_names::TONE_CONTRAST_ALIASES {
                 binder.write_f32(name, scalars.contrast);
             }
             // SaturationBlock/scale [3] — from saturation.factor. Kept
@@ -115,7 +115,7 @@ impl MnnEngine {
             } else {
                 white_level
             };
-            for name in crate::tensor_names::ISP_WHITE_LEVEL_ALIASES {
+            for name in cam_isp::tensor_names::ISP_WHITE_LEVEL_ALIASES {
                 binder.write_f32(name, divisor.max(1.0));
             }
         }

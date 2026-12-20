@@ -24,7 +24,6 @@ use std::time::Instant;
 ///
 /// Kept opaque: it owns a pool slot and the resolved runtime tensors, so it
 /// must be consumed by `MnnEngine::run_prepared()` on the same thread.
-#[cfg(feature = "mnn")]
 pub struct PreparedFrame<'a> {
     pub(crate) slot: SessionGuard<'a>,
     pub(crate) meta: PreparedMeta,
@@ -32,14 +31,13 @@ pub struct PreparedFrame<'a> {
     pub(crate) t_prep_end: Instant,
 }
 
-#[cfg(feature = "mnn")]
 impl<'a> PreparedFrame<'a> {
     /// Geometry and format this frame was prepared for.
     ///
     /// Callers that prepare ahead of capture must compare this with the
     /// arriving frame and fall back to `process()` on a mismatch.
-    pub fn prepare_params(&self) -> crate::engine::PrepareParams {
-        crate::engine::PrepareParams {
+    pub fn prepare_params(&self) -> cam_isp::engine::PrepareParams {
+        cam_isp::engine::PrepareParams {
             width: self.meta.w,
             height: self.meta.h,
             target_width: self.meta.target_width,
@@ -54,10 +52,9 @@ impl<'a> PreparedFrame<'a> {
 }
 
 /// Read MNN's last C++ error string into an owned value for diagnostics.
-#[cfg(feature = "mnn")]
 fn mnn_last_error_string() -> String {
     unsafe {
-        let p = crate::mnn_sys::mnn_last_error();
+        let p = crate::sys::mnn_last_error();
         if p.is_null() {
             String::new()
         } else {
@@ -69,16 +66,15 @@ fn mnn_last_error_string() -> String {
 /// Zone data: (rows, cols, zone_rgb`[r]``[c]` = `[f32; 3]`)
 type ZoneData = (usize, usize, Vec<Vec<[f32; 3]>>);
 
-use crate::controller::IspController;
-use crate::engine::{IspEngine, OutputFormat, ProcessParams};
-use crate::pipeline::{ExternalBuffer, FramePhaseTimings, IspAuxOutput, IspBlock, IspFrame};
-use crate::tensor_names;
-use crate::upload_cache::{cache_enabled, trace_enabled, UploadCache};
+use cam_isp::controller::IspController;
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::pipeline::{ExternalBuffer, FramePhaseTimings, IspAuxOutput, IspBlock, IspFrame};
+use cam_isp::tensor_names;
+use cam_isp::upload_cache::{cache_enabled, trace_enabled, UploadCache};
 use cam_types::isp_io::IspIo;
 use cam_types::{FrameFormat, ToneParams};
 
-#[cfg(feature = "mnn")]
-pub use crate::mnn_sys::*;
+pub use crate::sys::*;
 
 // BinaryAddToEltwise merge pass registration is provided as a strong
 // C++ definition in mnn_sys/mnn_vulkan_stubs.cpp (with visibility("default"))
@@ -105,7 +101,6 @@ impl MnnBackend {
     pub fn priority(&self) -> i32 {
         99
     }
-    #[cfg(feature = "mnn")]
     fn to_sys(self) -> MnnBackendType {
         MnnBackendType::Vulkan
     }
@@ -113,9 +108,8 @@ impl MnnBackend {
 
 // ── Session Pool (parallel inference) ─────────────────────────────────
 // SessionPool extracted to mnn_session_pool.rs
-#[cfg(feature = "mnn")]
-pub(crate) use crate::mnn_session_pool::SessionGuard;
-pub(crate) use crate::mnn_session_pool::SessionPool;
+pub(crate) use crate::session_pool::SessionGuard;
+pub(crate) use crate::session_pool::SessionPool;
 
 mod io;
 mod layout;
@@ -198,7 +192,6 @@ pub struct MnnEngine {
     /// Number of parallel sessions.
     pool_size: usize,
     /// MNN interpreter + session pool.
-    #[cfg(feature = "mnn")]
     pool: Option<SessionPool>,
     /// Strength bucket the applied LSC gain map holds, per session, keyed by
     /// the session's MNN handle — stable for the session's lifetime, and the
@@ -209,16 +202,14 @@ pub struct MnnEngine {
     /// of `prepare()`, so the applied LSC froze at whatever strength the last
     /// resize saw. Each frame compares the current quantised bucket against
     /// this map and rebuilds the map when the 3A drifts it across a boundary.
-    #[cfg(feature = "mnn")]
     lsc_buckets: Mutex<HashMap<usize, u32>>,
     /// Pipeline-aligned output buffer pool.
     /// Pre-allocated at build(), recycled every frame via acquire/release.
-    #[cfg(feature = "mnn")]
     #[allow(dead_code)]
-    buf_pool: Mutex<crate::mnn_buffer::OutputBufferPool>,
+    buf_pool: Mutex<crate::buffer::OutputBufferPool>,
     /// GPU hang watchdog for fault-tolerant inference.
     /// Triggers CPU fallback when MNN/Vulkan hangs exceed threshold.
-    watchdog: crate::gpu_watchdog::GpuWatchdog,
+    watchdog: cam_isp::gpu_watchdog::GpuWatchdog,
     /// Reused even/odd lane-split buffer for the packed INT32 input path.
     /// MNN's Vulkan backend cannot run integer elementwise ops, so the
     /// engine splits the two u16 lanes on CPU before feeding `[1,2,H,W/2]`.
@@ -234,25 +225,20 @@ pub struct MnnEngine {
     scratch_f32: Mutex<Vec<f32>>,
     /// Cached default values for extra inputs (formerly baked as initializers).
     /// Populated at build() from each block's `extra_input_defaults()`.
-    #[cfg(feature = "mnn")]
     default_inputs: Mutex<Vec<(String, Vec<u8>)>>,
     /// Names whose defaults are not session inputs in this graph. Logged once
     /// per build; emitting a warning every frame costs more than the upload it
     /// describes and hides the tensors that actually carry the value.
-    #[cfg(feature = "mnn")]
     missing_inputs_reported: Mutex<HashSet<String>>,
     /// Whether the chain contains fused `isp.display_*` ops.
     /// Computed at build() and used in process() for output decoding.
-    #[cfg(feature = "mnn")]
     has_fused_display: bool,
     /// Verify and restore the frame input AHB binding before every inference.
     /// MNN can drop the flag during tensor re-acquisition, which would silently
     /// reintroduce a host upload while the caller still expects zero-copy.
-    #[cfg(feature = "mnn")]
     ahb_input_rebind: bool,
 }
 
-#[cfg(feature = "mnn")]
 impl Drop for MnnEngine {
     fn drop(&mut self) {
         // Drop pool (sessions) before interpreter to avoid dangling pointer.
@@ -264,8 +250,11 @@ impl Drop for MnnEngine {
 
 /// `SOFTISP_MNN_AHB_INPUT=0` (or the matching Android property) keeps the
 /// session from rebinding its input tensor to the camera AHB.
-const MNN_AHB_INPUT: crate::runtime_config::Flag =
-    crate::runtime_config::Flag::new("SOFTISP_MNN_AHB_INPUT", "debug.softisp.mnn_ahb_input", None);
+const MNN_AHB_INPUT: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Flag::new(
+    "SOFTISP_MNN_AHB_INPUT",
+    "debug.softisp.mnn_ahb_input",
+    None,
+);
 
 impl MnnEngine {
     /// Get the model input type: (code, bits) or None if not yet built.
@@ -300,31 +289,24 @@ impl MnnEngine {
             expected_input_elements: None,
             controller: Arc::new(Mutex::new(IspController::new())),
             pool_size,
-            #[cfg(feature = "mnn")]
             pool: None,
-            #[cfg(feature = "mnn")]
             lsc_buckets: Mutex::new(HashMap::new()),
-            #[cfg(feature = "mnn")]
             // Each engine owns one worker with at most one frame in flight,
             // so a single recycled output buffer is sufficient. Three fp32
             // buffers at a 5 Mpx fused tail cost 240 MB per engine.
-            buf_pool: Mutex::new(crate::mnn_buffer::OutputBufferPool::new(1, 1)),
-            watchdog: crate::gpu_watchdog::GpuWatchdog::new(
-                crate::gpu_watchdog::WatchdogConfig::default(),
+            buf_pool: Mutex::new(crate::buffer::OutputBufferPool::new(1, 1)),
+            watchdog: cam_isp::gpu_watchdog::GpuWatchdog::new(
+                cam_isp::gpu_watchdog::WatchdogConfig::default(),
             ),
             split_scratch: Mutex::new(Vec::new()),
             split_scratch_i16: Mutex::new(Vec::new()),
             scratch_f32: Mutex::new(Vec::new()),
-            #[cfg(feature = "mnn")]
             default_inputs: Mutex::new(Vec::new()),
-            #[cfg(feature = "mnn")]
             missing_inputs_reported: Mutex::new(HashSet::new()),
-            #[cfg(feature = "mnn")]
             has_fused_display: false,
-            #[cfg(feature = "mnn")]
             ahb_input_rebind: MNN_AHB_INPUT
                 .value()
-                .is_none_or(|value| crate::runtime_config::Flag::is_enabled(Some(&value))),
+                .is_none_or(|value| cam_isp::runtime_config::Flag::is_enabled(Some(&value))),
         }
     }
 
@@ -336,7 +318,7 @@ impl MnnEngine {
     /// Set preferred workgroup size for Vulkan dispatch.
     /// Call after creating session and before inference.
     pub fn set_workgroup_size(&self, session: *mut std::ffi::c_void, size_x: u32, size_y: u32) {
-        use crate::mnn_sys::MNNVulkanSetSessionWorkgroup;
+        use crate::sys::MNNVulkanSetSessionWorkgroup;
         unsafe {
             MNNVulkanSetSessionWorkgroup(session, size_x as i32, size_y as i32);
         }
@@ -344,7 +326,7 @@ impl MnnEngine {
 
     /// Query optimal workgroup size for current GPU.
     pub fn query_optimal_workgroup() -> (u32, u32) {
-        use crate::mnn_sys::MNNVulkanQueryOptimalWorkgroup;
+        use crate::sys::MNNVulkanQueryOptimalWorkgroup;
         let mut wx: i32 = 16;
         let mut wy: i32 = 16;
         unsafe {
@@ -355,7 +337,7 @@ impl MnnEngine {
 
     /// Set workgroup by preset name ("fast_4k", "low_power", "portrait", "universal").
     pub fn set_workgroup_preset(&self, preset: &str) {
-        use crate::mnn_sys::MNNVulkanSetWorkgroupPreset;
+        use crate::sys::MNNVulkanSetWorkgroupPreset;
         use std::ffi::CString;
         let c_name = CString::new(preset).unwrap();
         unsafe {
@@ -371,7 +353,7 @@ impl MnnEngine {
         binding: i32,
         data: &[f32],
     ) {
-        use crate::mnn_sys::MNNVulkanHotSwapConstBuffer;
+        use crate::sys::MNNVulkanHotSwapConstBuffer;
         unsafe {
             MNNVulkanHotSwapConstBuffer(
                 session,
@@ -502,13 +484,14 @@ impl MnnEngine {
     }
 
     /// Get reference to GPU watchdog (for advanced configuration)
-    pub fn watchdog(&self) -> &crate::gpu_watchdog::GpuWatchdog {
+    pub fn watchdog(&self) -> &cam_isp::gpu_watchdog::GpuWatchdog {
         &self.watchdog
     }
 
     /// Register the Vulkan MNN engine factory.
-    /// Called automatically by `cam_isp::init()`.
-    #[cfg(feature = "mnn")]
+    /// Called by [`cam_mnn::register`](crate::register) on the static-link
+    /// path; the dynamic path (`softisp_mnn_register` in `ffi.rs`) pushes the
+    /// same factories into the host registry instead.
     pub fn register_factories() {
         // Skip GPU benchmark — rapid-fire inference can crash Vulkan drivers
         // on some devices. Use static priorities instead.
@@ -516,14 +499,13 @@ impl MnnEngine {
 
         // Ensure Vulkan backend is registered (forces MNNVulkanFuseRegister and
         // manual runtime creator registration). This is a no-op if already called.
-        unsafe { crate::mnn_sys::ensure_mnn_vulkan_registered() };
+        unsafe { crate::sys::ensure_mnn_vulkan_registered() };
     }
 
     /// Fallback: register with static default priorities (no benchmark).
-    #[cfg(feature = "mnn")]
     fn register_with_defaults() {
-        use crate::engine::register_engine;
-        use crate::engine::EngineFactory;
+        use cam_isp::engine::register_engine;
+        use cam_isp::engine::EngineFactory;
         // Vulkan is the only supported MNN backend. Register two factory
         // instances so `select_engine_by_name("mnn_vulkan_a")` and
         // `select_engine_by_name("mnn_vulkan_b")` hand out two independent
@@ -560,10 +542,9 @@ impl MnnEngine {
     ///   → GridSampler(bilinear) → Output `[1,3,H,W]`
     ///
     /// ~2K weights (all Conv), compute scales with H×W.
-    #[cfg(feature = "mnn")]
     pub fn build_bench_model(bench_w: u32, bench_h: u32) -> Result<String, String> {
-        use crate::mnn_converter::convert_onnx_buffer;
-        use crate::onnx::proto::Proto;
+        use crate::converter::convert_onnx_buffer;
+        use cam_isp::onnx::proto::Proto;
 
         let h = bench_h as i64;
         let w = bench_w as i64;
@@ -766,7 +747,6 @@ impl MnnEngine {
     }
 
     /// Helper: fill a tensor with small random values (stddev ~0.01).
-    #[cfg(feature = "mnn")]
     fn rand_weight(n: usize) -> Vec<f32> {
         use std::time::{SystemTime, UNIX_EPOCH};
         // Simple xorshift to avoid std::rand dependency
@@ -788,10 +768,9 @@ impl MnnEngine {
     /// Benchmark one backend at 320×240 in a dedicated thread with 2 s timeout.
     /// Runs as many frames as possible within the budget, returns measured FPS.
     /// If the thread panics or times out, returns 0 fps.
-    #[cfg(feature = "mnn")]
     #[allow(dead_code)]
     fn bench_one(backend: &MnnBackend, mnn_path: &str, w: u32, h: u32) -> Result<f64, String> {
-        use crate::blocks::RawInputBlock;
+        use cam_isp::blocks::RawInputBlock;
 
         let mut engine = MnnEngine::new(*backend);
         engine.set_model_path(mnn_path);
@@ -812,7 +791,7 @@ impl MnnEngine {
         }
 
         // Warmup (1 frame)
-        let _ = engine.process(&crate::engine::ProcessParams::new(w, h, &buf));
+        let _ = engine.process(&cam_isp::engine::ProcessParams::new(w, h, &buf));
 
         let budget = std::time::Duration::from_millis(300);
         let deadline = Instant::now() + budget;
@@ -823,7 +802,7 @@ impl MnnEngine {
             if remaining < std::time::Duration::from_millis(10) {
                 break;
             }
-            match engine.process(&crate::engine::ProcessParams::new(w, h, &buf)) {
+            match engine.process(&cam_isp::engine::ProcessParams::new(w, h, &buf)) {
                 Ok(_) => count += 1,
                 Err(e) => {
                     warn!("bench process error: {}", e);
@@ -873,11 +852,10 @@ impl MnnEngine {
     /// a session already sized for this geometry it re-fills the map in place
     /// through the same host-write path the per-frame tensors use, which is
     /// how the refresh follows the controller's LSC strength.
-    #[cfg(feature = "mnn")]
     fn write_vignetting_gain(
-        pool: &[(String, crate::mnn_sys::MnnTensorSafe)],
-        interp: &crate::mnn_sys::MnnInterpreterSafe,
-        sess: &crate::mnn_sys::MnnSessionSafe,
+        pool: &[(String, crate::sys::MnnTensorSafe)],
+        interp: &crate::sys::MnnInterpreterSafe,
+        sess: &crate::sys::MnnSessionSafe,
         h: u32,
         w: u32,
         lsc_strength: f32,
@@ -900,7 +878,7 @@ impl MnnEngine {
             let gain = if lsc_strength <= 0.001 {
                 vec![1.0f32; (gh * gw) as usize * channels as usize]
             } else {
-                crate::blocks::VignettingBlock::gain_map_channels(
+                cam_isp::blocks::VignettingBlock::gain_map_channels(
                     gh,
                     gw,
                     lsc_strength,
@@ -967,7 +945,7 @@ impl MnnEngine {
 pub fn chain_has_fused_op(chain: &[Box<dyn IspBlock>]) -> bool {
     chain.iter().any(|b| {
         b.custom_op_types().is_some()
-            && b.opset_mode() == crate::pipeline::BlockOpsetMode::MnnIspMin
+            && b.opset_mode() == cam_isp::pipeline::BlockOpsetMode::MnnIspMin
     })
 }
 
@@ -1010,14 +988,14 @@ impl IspEngine for MnnEngine {
         aux: Vec<Box<dyn IspBlock>>,
         _warp: Option<Box<dyn IspBlock>>,
         opset: i64,
-    ) -> crate::error::IspResult<()> {
+    ) -> cam_isp::error::IspResult<()> {
         self.build_session(head, aux, _warp, opset)
     }
 
     // Phase A of the unified zero-copy API landed (design
     // docs/isp/20261220-unified-zero-copy-api-design.md): `process_with_io`
     // below consumes the fd-based `IspIo` handles. `Host` (memfd) takes the
-    // logged host-copy fallback (`crate::mnn_io_plan` routes, `mnnengine::io`
+    // logged host-copy fallback (`cam_isp::mnn_io_plan` routes, `mnnengine::io`
     // executes: the input fd is mapped for the frame and folded into
     // `p.buf`/`p.input_buffer`; the finished frame is pwritten into the output
     // fd). `Device` (dma-buf) is explicitly rejected — MNN's device-memory
@@ -1027,7 +1005,7 @@ impl IspEngine for MnnEngine {
     // `input_ahb`/`output_ahb` fields stay the production zero-copy path until
     // the handle carries the AHB pointer or MNN grows an fd import (the AHB
     // handle gap). `ProcessParams` stays untouched (61-site exhaustive literals).
-    fn process(&self, p: &ProcessParams) -> crate::error::IspResult<IspFrame> {
+    fn process(&self, p: &ProcessParams) -> cam_isp::error::IspResult<IspFrame> {
         MnnEngine::process(self, p)
     }
 
@@ -1035,7 +1013,11 @@ impl IspEngine for MnnEngine {
     /// [`IspEngine::process`]; a `Host` handle takes the logged host-copy
     /// fallback; a `Device` handle is rejected with `Unsupported` (see the note
     /// above) — never a silent no-op.
-    fn process_with_io(&self, p: &ProcessParams, io: &IspIo) -> crate::error::IspResult<IspFrame> {
+    fn process_with_io(
+        &self,
+        p: &ProcessParams,
+        io: &IspIo,
+    ) -> cam_isp::error::IspResult<IspFrame> {
         MnnEngine::process_with_io(self, p, io)
     }
 
@@ -1067,10 +1049,13 @@ macro_rules! register_mnn_engine {
         cam_isp::engine::register_engine(cam_isp::engine::EngineFactory {
             name: $backend.id(),
             priority: $backend.priority(),
-            create_fn: Box::new(|| Box::new(cam_isp::mnnengine::MnnEngine::new($backend))),
+            // `$crate` so the engine type resolves to this crate no matter
+            // which crate invokes the macro (the registry itself stays
+            // cam-isp's — callers always have it in scope).
+            create_fn: Box::new(|| Box::new($crate::engine::MnnEngine::new($backend))),
         });
     };
 }
 
-#[cfg(all(test, feature = "mnn"))]
+#[cfg(test)]
 mod tests;

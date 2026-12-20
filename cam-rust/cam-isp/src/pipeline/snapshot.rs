@@ -1,16 +1,14 @@
 //! PipelineSnapshot — save/restore pipeline state for fast restart.
 //!
-//! Captures the serialized ONNX bytes + MNN model bytes so that
-//! subsequent frames don't need to re-generate or re-convert.
-//! Useful for camera preview where the pipeline topology doesn't change.
+//! Records the serialized ONNX bytes + cached model path so that subsequent
+//! frames don't need to re-generate the model. Useful for camera preview
+//! where the pipeline topology doesn't change.
 //!
-//! Usage:
-//!   let snapshot = PipelineSnapshot::capture(&blocks, &params)?;
-//!   // Later: fast restart without ONNX generation + conversion
-//!   let engine = snapshot.restore_engine()?;
+//! The MNN capture/restore methods (`capture`, `restore_engine`) were deleted
+//! in backend extraction C2 (decision D4): they had zero external users and
+//! the converter/engine they called moved to `cam-mnn`. Re-add the pair there
+//! when a snapshot consumer exists.
 
-#[cfg(feature = "mnn")]
-use std::path::Path;
 use std::path::PathBuf;
 
 pub struct PipelineSnapshot {
@@ -22,40 +20,7 @@ pub struct PipelineSnapshot {
 }
 
 impl PipelineSnapshot {
-    /// Capture pipeline state: generate ONNX + convert to MNN.
-    #[cfg(feature = "mnn")]
-    pub fn capture(
-        onnx_bytes: &[u8],
-        mnn_dir: &Path,
-        width: u32,
-        height: u32,
-        stage_count: usize,
-    ) -> Result<Self, String> {
-        let mnn_path = mnn_dir.join(format!("pipeline_{}x{}.mnn", width, height));
-
-        // In-process buffer conversion — zero disk writes
-        let mnn_bytes = crate::mnn_converter::convert_onnx_buffer(onnx_bytes)
-            .map_err(|e| format!("convert: {}", e))?;
-        std::fs::write(&mnn_path, &mnn_bytes).map_err(|e| format!("write mnn: {}", e))?;
-
-        Ok(Self {
-            onnx_bytes: onnx_bytes.to_vec(),
-            mnn_path,
-            width,
-            height,
-            stage_count,
-        })
-    }
-
-    /// Restore engine from cached MNN model (skips ONNX gen + conversion).
-    #[cfg(feature = "mnn")]
-    pub fn restore_engine(&self) -> Result<crate::mnnengine::MnnEngine, String> {
-        let mut engine = crate::mnnengine::MnnEngine::new(crate::mnnengine::MnnBackend::Vulkan);
-        engine.set_model_path(self.mnn_path.to_string_lossy().to_string());
-        Ok(engine)
-    }
-
-    /// Check if cached MNN model exists.
+    /// Check if the cached model file exists.
     pub fn is_cached(&self) -> bool {
         self.mnn_path.exists()
     }
@@ -119,34 +84,5 @@ mod tests {
         let _ = snap.invalidate();
         // After invalidation, mnn_path should be cleared
         assert!(!snap.is_cached());
-    }
-
-    #[test]
-    #[cfg(feature = "mnn")]
-    fn test_snapshot_capture_empty_fails() {
-        let tmp = std::env::temp_dir().join("softisp_snap_test");
-        std::fs::create_dir_all(&tmp).unwrap();
-        let result = PipelineSnapshot::capture(&[0u8; 100], &tmp, 640, 480, 3);
-        // Empty ONNX bytes should fail conversion
-        assert!(result.is_err());
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    #[cfg(feature = "mnn")]
-    fn test_snapshot_restore_engine_unloaded() {
-        let snap = PipelineSnapshot {
-            onnx_bytes: vec![],
-            mnn_path: PathBuf::from("/nonexistent/path.mnn"),
-            width: 640,
-            height: 480,
-            stage_count: 1,
-        };
-        // No model loaded — restore_engine should return an error
-        let result = snap.restore_engine();
-        if let Ok(engine) = result {
-            // Engine created but model not loaded is acceptable
-            let _engine = engine;
-        }
     }
 }

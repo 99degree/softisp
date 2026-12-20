@@ -53,9 +53,10 @@ fn main() {
     // this crate links. The device's /system/lib64/liblog.so does define
     // LIBLOG, so the reference resolves at load time.
     //
-    // cam-isp/build.rs sets this for cam-isp's own link step, but
-    // `cargo:rustc-link-arg` does not propagate from a dependency's build
-    // script to the final binary, so the flag has to be repeated here.
+    // cam-mnn/build.rs sets this for cam-mnn's own link step (the MNN stack
+    // moved there in backend extraction C2), but `cargo:rustc-link-arg` does
+    // not propagate from a dependency's build script to the final binary, so
+    // the flag has to be repeated here.
     println!("cargo:rustc-link-arg=-Wl,--allow-shlib-undefined");
 
     build_vulkan_loader();

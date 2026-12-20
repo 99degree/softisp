@@ -29,9 +29,9 @@ use std::sync::{
     Mutex,
 };
 
-use crate::controller::IspController;
-use crate::engine::{IspEngine, ProcessParams};
-use crate::pipeline::{IspBlock, IspFrame};
+use cam_isp::controller::IspController;
+use cam_isp::engine::{IspEngine, ProcessParams};
+use cam_isp::pipeline::{IspBlock, IspFrame};
 
 /// Runs two fused `isp.*` engine instances in round-robin order:
 /// frame N -> engine A, frame N+1 -> engine B, frame N+2 -> engine A, ...
@@ -111,8 +111,8 @@ impl IspEngine for DualGpuEngine {
         _aux: Vec<Box<dyn IspBlock>>,
         _warp: Option<Box<dyn IspBlock>>,
         _opset: i64,
-    ) -> crate::error::IspResult<()> {
-        Err(crate::error::IspError::Config(
+    ) -> cam_isp::error::IspResult<()> {
+        Err(cam_isp::error::IspError::Config(
             "DualGpuEngine does not support build(); use DualGpuEngine::new() \
              with two pre-built engines instead"
                 .into(),
@@ -126,7 +126,10 @@ impl IspEngine for DualGpuEngine {
     // docs/isp/20261220-unified-zero-copy-api-design.md); an
     // `Option<IspIoBuffer>` input_io/output_io alongside `ProcessParams` would
     // pass through to the delegate unchanged.
-    fn process(&self, params: &crate::engine::ProcessParams) -> crate::error::IspResult<IspFrame> {
+    fn process(
+        &self,
+        params: &cam_isp::engine::ProcessParams,
+    ) -> cam_isp::error::IspResult<IspFrame> {
         let engine = self.next();
         engine.process(params)
     }
@@ -140,8 +143,8 @@ mod tests {
     fn test_dual_engine_round_robin() {
         // Just verify construction works; full engine test requires MNN libs.
         let _ = DualGpuEngine::new(
-            Box::new(crate::cpu::CpuEngine::new()),
-            Box::new(crate::cpu::CpuEngine::new()),
+            Box::new(cam_isp::cpu::CpuEngine::new()),
+            Box::new(cam_isp::cpu::CpuEngine::new()),
         );
     }
 }

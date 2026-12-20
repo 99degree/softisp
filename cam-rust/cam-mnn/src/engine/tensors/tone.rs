@@ -9,7 +9,7 @@ impl MnnEngine {
     pub(super) fn write_tone_aliases(
         &self,
         binder: &mut TensorBinder,
-        isp_params: Option<&crate::isp_params::IspParams>,
+        isp_params: Option<&cam_isp::isp_params::IspParams>,
         white_level: f32,
         input_scale: f32,
         exposure_gain: f32,
@@ -27,13 +27,13 @@ impl MnnEngine {
                 isp.tone.brightness,
                 exposure_gain,
             );
-            for name in crate::tensor_names::TONE_INV_GAMMA_ALIASES {
+            for name in cam_isp::tensor_names::TONE_INV_GAMMA_ALIASES {
                 binder.write_f32(name, scalars.inv_gamma);
             }
-            for name in crate::tensor_names::TONE_CONTRAST_ALIASES {
+            for name in cam_isp::tensor_names::TONE_CONTRAST_ALIASES {
                 binder.write_f32(name, scalars.contrast);
             }
-            for name in crate::tensor_names::TONE_BRIGHTNESS_ALIASES {
+            for name in cam_isp::tensor_names::TONE_BRIGHTNESS_ALIASES {
                 binder.write_f32(name, scalars.brightness);
             }
             // Kept divergence: the canonical exposure alias stays 1.0 here;
@@ -41,23 +41,23 @@ impl MnnEngine {
             // `ToneBlock/exposure` written in `write_stage_defaults`. Burn
             // writes the gain to every alias (the shared
             // `ToneScalars::exposure`, computed above but not consumed here).
-            for name in crate::tensor_names::TONE_EXPOSURE_ALIASES {
+            for name in cam_isp::tensor_names::TONE_EXPOSURE_ALIASES {
                 binder.write_f32(name, 1.0);
             }
             // White level — sensor full-well value for normalization.
-            for name in crate::tensor_names::ISP_WHITE_LEVEL_ALIASES {
+            for name in cam_isp::tensor_names::ISP_WHITE_LEVEL_ALIASES {
                 binder.write_f32(name, white_level.max(1.0));
             }
             // Clip bounds — shared across BlcBlock/ToneBlock/AutoContrastBlock/
             // DisplayBlock.
-            for name in crate::tensor_names::CLIP_ZERO_ALIASES {
+            for name in cam_isp::tensor_names::CLIP_ZERO_ALIASES {
                 binder.write_f32(name, scalars.clip_zero);
             }
             // Kept divergence: the upper bound follows `input_scale` (the
             // pipeline defers the divide to the display Conv when it is not
             // 1.0). The shared `ToneScalars::clip_one` pins Burn's 1.0; MNN
             // does not adopt it.
-            for name in crate::tensor_names::CLIP_ONE_ALIASES {
+            for name in cam_isp::tensor_names::CLIP_ONE_ALIASES {
                 binder.write_f32(name, if input_scale != 1.0 { input_scale } else { 1.0 });
             }
         }

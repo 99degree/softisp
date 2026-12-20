@@ -13,38 +13,33 @@
 //!         or [1, 3, H, W] f16 Float16RGB [0,1]
 //! ```
 
-#[cfg(feature = "mnn")]
-use crate::engine::OutputFormat;
-#[cfg(feature = "mnn")]
-use crate::onnx::proto::Proto;
+use cam_isp::engine::OutputFormat;
+use cam_isp::onnx::proto::Proto;
 use log::info;
-#[cfg(feature = "mnn")]
 use std::os::unix::io::RawFd;
 
 /// GPU-accelerated format converter.
 ///
 /// Builds a standalone ONNX model from DisplayBlock's conversion pattern
 /// and runs it through MNN Vulkan.
-#[cfg(feature = "mnn")]
 pub struct FormatConvertEngine {
-    interp: crate::mnn::MnnInterpreterSafe,
-    session: crate::mnn::MnnSessionSafe,
+    interp: crate::sys::MnnInterpreterSafe,
+    session: crate::sys::MnnSessionSafe,
     width: u32,
     height: u32,
     output_format: OutputFormat,
     initialized: bool,
 }
 
-#[cfg(feature = "mnn")]
 impl FormatConvertEngine {
     /// Create format converter for given dimensions and output format.
     pub fn new(
         width: u32,
         height: u32,
         output_format: OutputFormat,
-    ) -> crate::error::IspResult<Self> {
-        use crate::mnn_converter::convert_onnx_buffer;
-        use crate::mnnengine::{MnnBackendType, MnnInterpreterSafe};
+    ) -> cam_isp::error::IspResult<Self> {
+        use crate::converter::convert_onnx_buffer;
+        use crate::engine::{MnnBackendType, MnnInterpreterSafe};
 
         info!(
             "FormatConvertEngine: {}×{} → {:?}",
@@ -56,14 +51,15 @@ impl FormatConvertEngine {
 
         // Convert ONNX→MNN fully in memory (no temp files, no memfd) and
         // load the returned flatbuffer directly.
-        let mnn_bytes = convert_onnx_buffer(&onnx)
-            .map_err(|e| crate::error::IspError::Conversion(format!("convert fmt conv: {}", e)))?;
+        let mnn_bytes = convert_onnx_buffer(&onnx).map_err(|e| {
+            cam_isp::error::IspError::Conversion(format!("convert fmt conv: {}", e))
+        })?;
         let interp = MnnInterpreterSafe::from_buffer(&mnn_bytes)
-            .ok_or_else(|| crate::error::IspError::Mnn("fmt conv model load fail".into()))?;
+            .ok_or_else(|| cam_isp::error::IspError::Mnn("fmt conv model load fail".into()))?;
 
         let session = interp
             .create_session(MnnBackendType::Vulkan, 2, true)
-            .ok_or_else(|| crate::error::IspError::Mnn("fmt conv session fail".into()))?;
+            .ok_or_else(|| cam_isp::error::IspError::Mnn("fmt conv session fail".into()))?;
 
         info!("FormatConvertEngine: ready ({} bytes ONNX)", onnx.len());
 
@@ -83,9 +79,9 @@ impl FormatConvertEngine {
     /// `output`: pre-allocated output buffer.
     ///
     /// Returns number of bytes written to output.
-    pub fn convert(&self, input: &[f32], output: &mut [u8]) -> crate::error::IspResult<usize> {
+    pub fn convert(&self, input: &[f32], output: &mut [u8]) -> cam_isp::error::IspResult<usize> {
         if !self.initialized {
-            return Err(crate::error::IspError::Config("fmt conv not init".into()));
+            return Err(cam_isp::error::IspError::Config("fmt conv not init".into()));
         }
 
         let h = self.height as usize;
@@ -114,19 +110,19 @@ impl FormatConvertEngine {
         // Run
         self.session
             .resize()
-            .map_err(|e| crate::error::IspError::Mnn(format!("fmt conv resize: {}", e)))?;
+            .map_err(|e| cam_isp::error::IspError::Mnn(format!("fmt conv resize: {}", e)))?;
         self.session
             .run()
-            .map_err(|e| crate::error::IspError::Mnn(format!("fmt conv run: {}", e)))?;
+            .map_err(|e| cam_isp::error::IspError::Mnn(format!("fmt conv run: {}", e)))?;
 
         // Read output
         let out_tensor = self
             .interp
             .get_first_output(&self.session)
-            .ok_or_else(|| crate::error::IspError::Mnn("fmt conv output missing".into()))?;
+            .ok_or_else(|| cam_isp::error::IspError::Mnn("fmt conv output missing".into()))?;
         let out_bytes = out_tensor
             .as_bytes()
-            .ok_or_else(|| crate::error::IspError::Mnn("fmt conv output null".into()))?;
+            .ok_or_else(|| cam_isp::error::IspError::Mnn("fmt conv output null".into()))?;
 
         let bpp = self.output_format.bytes_per_pixel();
         let expected = n * bpp;
@@ -145,7 +141,6 @@ impl FormatConvertEngine {
 /// Build a standalone ONNX model for format conversion.
 ///
 /// Uses the same Conv(1×1)/Mul/Cast pattern as DisplayBlock.
-#[cfg(feature = "mnn")]
 fn build_format_convert_onnx(w: u32, h: u32, fmt: OutputFormat) -> Vec<u8> {
     use OutputFormat::*;
 
@@ -298,10 +293,10 @@ fn build_format_convert_onnx(w: u32, h: u32, fmt: OutputFormat) -> Vec<u8> {
     Proto::model(11, &opset, "cam_rust_fmt_convert", &graph)
 }
 
-#[cfg(all(test, feature = "mnn"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::OutputFormat;
+    use cam_isp::engine::OutputFormat;
 
     #[test]
     fn test_format_convert_onnx_rgba() {

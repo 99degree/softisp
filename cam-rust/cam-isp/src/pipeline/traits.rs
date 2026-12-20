@@ -51,10 +51,6 @@ pub trait BuildablePipeline {
 pub trait SerializedPipeline {
     /// Get the ONNX bytes for this pipeline.
     fn onnx_bytes(&self) -> Option<&[u8]>;
-
-    /// Get the MNN model path (if cached).
-    #[cfg(feature = "mnn")]
-    fn mnn_path(&self) -> Option<&std::path::Path>;
 }
 
 /// Common configuration for all pipelines.

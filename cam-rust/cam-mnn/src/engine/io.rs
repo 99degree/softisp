@@ -1,9 +1,10 @@
 //! The `IspEngine::process_with_io` body for the MNN engine (phase A of the
 //! unified zero-copy API). Split out of `mnnengine/mod.rs`.
 //!
-//! The routing decision lives in [`crate::mnn_io_plan`] (pure, no MNN
-//! dependency, unit-tested on the rectifier gate); this file is the `mnn`-gated
-//! execution: map the input fd, fold it into the legacy `ProcessParams` fields
+//! The routing decision lives in [`cam_isp::mnn_io_plan`] (pure, no MNN
+//! dependency — it deliberately stayed in `cam-isp` so its unit tests keep
+//! running on the rectifier gate); this file is the execution half: map the
+//! input fd, fold it into the legacy `ProcessParams` fields
 //! the staged path reads, run, then pwrite the finished frame into the output
 //! fd. `Host` (memfd) handles take the logged host-copy fallback; `Device`
 //! (dma-buf) handles never reach here — the plan rejects them because MNN's
@@ -11,8 +12,8 @@
 //! carries no AHB pointer.
 
 use super::*;
-use crate::error::{IspError, IspResult};
-use crate::mnn_io_plan::{
+use cam_isp::error::{IspError, IspResult};
+use cam_isp::mnn_io_plan::{
     fold_params, plan_io_mapping, pwrite_all, repack_tight_rows, IoFdMapping, IoInputRoute,
     IoOutputRoute,
 };
@@ -45,7 +46,6 @@ impl MnnEngine {
     ///   caller's memfd — the logged host-copy fallback. The frame is never
     ///   made to reference the temporary mapping (it would dangle on munmap);
     ///   the caller reads the pixels through its own fd.
-    #[cfg(feature = "mnn")]
     pub(super) fn process_with_io(&self, p: &ProcessParams, io: &IspIo) -> IspResult<IspFrame> {
         if io.is_empty() {
             return MnnEngine::process(self, p);

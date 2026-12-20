@@ -32,54 +32,41 @@ pub mod engine;
 pub mod error;
 pub mod fused;
 pub use cam_types::isp_params;
+pub mod hdr;
 pub mod manager;
+/// Phase-A io plumbing for the MNN engine's unified zero-copy consumer
+/// (`cam_mnn::engine::io`): pure routing decisions, host-copy fallback
+/// machinery, and fd helpers. Deliberately free of any MNN dependency so the
+/// decision logic stays unit-testable on the rectifier gate — that is also
+/// why it did NOT move to `cam-mnn` with the engine stack in backend
+/// extraction C2 (the plan's move table listed it, but the C2 directive
+/// keeps the rectifier test set untouched; the executor imports it through
+/// the legal `cam-mnn → cam-isp` edge). linux/android: the fd helpers use
+/// `mmap`/`pwrite`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod mnn_io_plan;
+pub mod onnx;
 pub mod pipeline;
+pub mod postprocess;
 pub mod profile;
 pub mod profile_builder;
 pub mod rectifier_model;
 pub mod unified_pipeline;
-#[cfg(any(feature = "mnn", test))]
-pub(crate) mod upload_cache;
+/// Last-value cache + host scratch for MNN runtime tensor uploads. The plan's
+/// C2 move table listed it for `cam-mnn`, but it stayed here: its 7 unit tests
+/// run on the rectifier gate (the old `any(mnn, test)` module gate compiled it
+/// under `cfg(test)`), and C2 must not touch the rectifier test set. It is
+/// MNN-free like `mnn_io_plan`, and `cam-mnn` consumes it through the legal
+/// `cam-mnn → cam-isp` edge. The items were `pub(crate)` and are now `pub`
+/// for that consumer; narrowing + moving is a follow-up once the rectifier
+/// baseline is re-anchored in CI (a `cargo test -p cam-mnn --lib` step).
+pub mod upload_cache;
 pub mod warp;
-#[cfg(feature = "mnn")]
-pub mod mnn {
-    pub use super::engine::IspEngine;
-    pub use super::mnn_converter;
-    pub use super::mnn_sys;
-    pub use super::mnnengine::*;
-}
-pub mod onnx;
-pub mod postprocess;
-// MNN-dependent modules (only compiled when `mnn` feature is enabled)
-pub mod hdr;
-/// Pool-only residual after the C1 split: the CMA/memfd stack moved to
-/// `cam-mnn` (`cam_mnn::buffer`). `OutputBufferPool` stays because
-/// `mnnengine` imports it via `crate::mnn_buffer::OutputBufferPool`; C2 moves
-/// it with the engine stack (a `cam-isp → cam-mnn` import mid-cut would be
-/// the forbidden cycle edge).
-#[cfg(feature = "mnn")]
-pub mod mnn_buffer;
-#[cfg(feature = "mnn")]
-pub mod mnn_converter;
-/// Phase-A io plumbing for the MNN engine's unified zero-copy consumer
-/// (`mnnengine::io`): pure routing decisions, host-copy fallback machinery,
-/// and fd helpers. Deliberately free of any MNN dependency (and of the `mnn`
-/// feature) so the decision logic is unit-testable on the rectifier gate; the
-/// `mnn`-gated executor consumes it. linux/android: the fd helpers use
-/// `mmap`/`pwrite`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub mod mnn_io_plan;
-#[cfg(feature = "mnn")]
-pub mod mnn_session_pool;
-#[cfg(feature = "mnn")]
-pub mod mnnengine;
 pub mod warp_engine;
 pub use warp_engine::GpuWarpParams;
 
 pub mod auto_profile;
 
-#[cfg(feature = "mnn")]
-pub mod dual_engine;
 pub mod frame_rate;
 #[cfg(test)]
 pub mod gpu_probe;
@@ -97,7 +84,6 @@ pub mod direct_vulkan_plan;
 #[cfg(feature = "direct_vulkan")]
 pub mod direct_vulkan_sys;
 pub mod eis;
-pub mod format_convert;
 pub mod genetic;
 pub mod gpu_watchdog;
 pub mod isp_ops;
@@ -162,8 +148,11 @@ unsafe fn window_release(_window: *mut c_void) {}
 /// Initialize the ISP library — registers all built-in engines.
 /// Safe to call multiple times.
 ///
-/// Registers CPU, MNN (if `mnn` feature), and ONNX (if `ort` feature)
-/// engines. After calling `init()`, use `engine::select_engine()` or
+/// Registers the CPU, direct-Vulkan (if `direct_vulkan`) and ONNX (if `ort`)
+/// engines. The MNN engine left `cam-isp` in backend extraction C2: link
+/// `cam-mnn` and call `cam_mnn::register()` (static path), or load
+/// `libcam_mnn.so` (dynamic path), to make `mnn_vulkan_a`/`mnn_vulkan_b`
+/// selectable. After calling `init()`, use `engine::select_engine()` or
 /// `engine::select_engine_by_name()` to get an engine instance.
 pub fn init() {
     static INIT: Once = Once::new();
@@ -177,10 +166,6 @@ pub fn init() {
         {
             direct_vulkan::DirectVulkanEngine::register_factories();
         }
-        #[cfg(feature = "mnn")]
-        {
-            mnnengine::MnnEngine::register_factories();
-        }
         #[cfg(feature = "ort")]
         {
             // OnnxEngine is available via engine selection
@@ -189,10 +174,6 @@ pub fn init() {
         blocks::register_builtin_blocks();
     });
 }
-
-// MNN FFI bindings (only compiled when `mnn` feature is enabled)
-#[cfg(feature = "mnn")]
-pub mod mnn_sys;
 
 /// Set the active native window.
 ///

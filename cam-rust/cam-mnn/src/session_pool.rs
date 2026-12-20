@@ -12,11 +12,10 @@ use log::info;
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 
-use crate::mnn_sys::{MnnBackendType, MnnInterpreterSafe, MnnSessionSafe, MnnTensorSafe};
-use crate::upload_cache::UploadCache;
+use crate::sys::{MnnBackendType, MnnInterpreterSafe, MnnSessionSafe, MnnTensorSafe};
+use cam_isp::upload_cache::UploadCache;
 
 /// One session together with its cached extra-input tensor handles.
-#[cfg(feature = "mnn")]
 pub(crate) struct SessionSlot {
     pub(crate) sess: MnnSessionSafe,
     pub(crate) tensor_pool: Vec<(String, MnnTensorSafe)>,
@@ -39,7 +38,6 @@ pub(crate) struct SessionSlot {
 ///
 /// ⚠ Fields are dropped in declaration order. `slots` (sessions) must be
 /// dropped BEFORE `interp` because session release needs the interpreter.
-#[cfg(feature = "mnn")]
 pub(crate) struct SessionPool {
     /// Queue of available slots (dropped first — sessions before interpreter).
     inner: Mutex<VecDeque<SessionSlot>>,
@@ -51,7 +49,6 @@ pub(crate) struct SessionPool {
     tensor_names: Vec<String>,
 }
 
-#[cfg(feature = "mnn")]
 impl SessionPool {
     /// Build a pool of up to `n` sessions sharing `interp`.
     /// `extra_names` are the non-frame input tensors (runtime-fed weights
@@ -90,7 +87,7 @@ impl SessionPool {
                     fp16_storage
                 );
                 let Some(sess) = interp.create_session(backend, num_threads, fp16_storage) else {
-                    let last_err = unsafe { crate::mnn_sys::mnn_last_error() };
+                    let last_err = unsafe { crate::sys::mnn_last_error() };
                     let last_err = if last_err.is_null() {
                         String::new()
                     } else {
@@ -187,13 +184,11 @@ impl SessionPool {
 }
 
 /// RAII guard: automatically returns the slot on drop.
-#[cfg(feature = "mnn")]
 pub(crate) struct SessionGuard<'a> {
     pool: &'a SessionPool,
     slot: Option<SessionSlot>,
 }
 
-#[cfg(feature = "mnn")]
 impl<'a> std::ops::Deref for SessionGuard<'a> {
     type Target = SessionSlot;
     fn deref(&self) -> &Self::Target {
@@ -201,7 +196,6 @@ impl<'a> std::ops::Deref for SessionGuard<'a> {
     }
 }
 
-#[cfg(feature = "mnn")]
 impl<'a> std::ops::DerefMut for SessionGuard<'a> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.slot.as_mut().unwrap()
@@ -239,7 +233,6 @@ impl<'a> SessionGuard<'a> {
     }
 }
 
-#[cfg(feature = "mnn")]
 impl<'a> Drop for SessionGuard<'a> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {

@@ -11,21 +11,12 @@
 //!   - aarch64       (Linux aarch64)
 //!   - x86_64-linux  (Linux x86_64)
 //!
-//! Include priority:
-//!   1. <repo>/third_party/MNN (symlink to the local MNN checkout) when present.
-//!   2. $HOME/MNN (or MNN_DIR) when present — legacy local checkout.
-//!   3. cam-isp/vendor/mnn — checked-in fallback headers.
+//! The whole MNN build span (C++ wrapper compilation, `libMNN*.so` ABI copies,
+//! `MNN_*` env vars, the `MNN_PREBUILT_WRAPPER` fallback) moved to
+//! `cam-mnn/build.rs` in backend extraction C2 — this script keeps only the
+//! ORT link and the `direct_vulkan` C++ wrapper.
 //!
 //! Override with:
-//!   MNN_DIR           — MNN source/build root (default: <repo>/third_party/MNN)
-//!   MNN_INCLUDE_DIR   — MNN include directory (default: $MNN_DIR/include)
-//!   MNN_LIB_DIR       — libMNN.so build directory (default: $MNN_DIR/build_isp)
-//!   MNN_CONVERT_DIR   — libMNNConvertDeps.so build directory (default: $MNN_DIR/build_isp/tools/converter)
-//!   MNN_CONVERT_INCLUDE_DIR — converter headers (default: $MNN_DIR/tools/converter/include)
-//!   MNN_SCHEMA_DIR    — generated flatbuffer headers (default: $MNN_DIR/schema/current)
-//!   MNN_PREBUILT_WRAPPER — prebuilt libmnn_wrapper.a to reuse instead of
-//!                       compiling mnn_wrapper.cpp (for hosts without the MNN
-//!                       source headers; check/clippy only, never for shipping)
 //!   ORT_LIB_DIR       — path to prebuilt libonnxruntime.so directory
 //!   ANDROID_NDK_HOME  — Android NDK root (auto-detected from standard paths)
 
@@ -33,25 +24,12 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     // Emit rerun-if-changed for all env vars that affect the build
-    println!("cargo:rerun-if-env-changed=MNN_DIR");
-    // These were prefixed with `cargo:warning=`, which makes cargo print them
-    // and ignore the directive entirely, so the build never re-ran when the
-    // MNN paths changed.
-    println!("cargo:rerun-if-env-changed=MNN_INCLUDE_DIR");
-    println!("cargo:rerun-if-env-changed=MNN_LIB_DIR");
-    println!("cargo:rerun-if-env-changed=MNN_CONVERT_DIR");
     println!("cargo:rerun-if-env-changed=ANDROID_NDK_HOME");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     eprintln!("[cam-isp] build: main entry for ISP engine (target={target_os})");
 
     #[cfg(feature = "ort")]
     link_onnxruntime();
-
-    #[cfg(feature = "mnn")]
-    {
-        link_mnn();
-        link_mnnconvert();
-    }
 
     #[cfg(feature = "direct_vulkan")]
     link_direct_vulkan();
@@ -83,8 +61,9 @@ fn main() {
     #[cfg(target_os = "android")]
     {
         // Direct Vulkan imports AHardwareBuffer handles through libandroid just
-        // like the MNN/ORT bridges need the NDK runtime libraries.
-        #[cfg(any(feature = "mnn", feature = "ort", feature = "direct_vulkan"))]
+        // like the ORT bridge needs the NDK runtime libraries. (The MNN stack
+        // that also needed these moved to `cam-mnn/build.rs` in C2.)
+        #[cfg(any(feature = "ort", feature = "direct_vulkan"))]
         {
             setup_ndk_linker();
         }
@@ -336,287 +315,6 @@ fn abi_suffix() -> String {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  MNN / converter linking
-// ═══════════════════════════════════════════════════════════════════
-
-#[cfg(feature = "direct_vulkan")]
-fn link_direct_vulkan() {
-    println!("cargo:rerun-if-changed=direct_vulkan/direct_vulkan.cpp");
-    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra.comp");
-    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_spv.inc");
-    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_image.comp");
-    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_image_spv.inc");
-    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided.comp");
-    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided.spv");
-    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided_spv.inc");
-    println!("cargo:rerun-if-changed=direct_vulkan/stats.comp");
-    println!("cargo:rerun-if-changed=direct_vulkan/stats_spv.inc");
-
-    let mut build = cc::Build::new();
-    build
-        .cpp(true)
-        .std("c++17")
-        .file("direct_vulkan/direct_vulkan.cpp");
-    setup_cc_for_android(&mut build);
-    build.compile("direct_vulkan");
-
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os == "android" {
-        // Bind the final cdylib to the project loader. The link-time name is
-        // libsoftisp_vulkan.so (built by anw/build.rs into cam-rust/lib/<abi>)
-        // but its SONAME is vulkan.system.so, so DT_NEEDED records
-        // vulkan.system.so and resolves to the wrapper the shim preselected.
-        // The APK must never DT_NEED the platform loader's name: a bundled
-        // libvulkan.so would shadow /system/lib64/libvulkan.so for the whole
-        // process, and the project loader is what hands off to the Adreno HAL.
-        println!("cargo:rustc-link-search=native={}", abi_dir().display());
-        println!("cargo:rustc-link-lib=softisp_vulkan");
-        println!("cargo:rustc-link-lib=c++_shared");
-        // direct_vulkan.cpp calls AHardwareBuffer_getNativeHandle, exported by
-        // libandroid.so on device. Without this the engine cdylib (libcam_vulkan)
-        // records the symbol as undefined and the loader rejects it at dlopen.
-        println!("cargo:rustc-link-lib=android");
-    } else {
-        // Desktop Linux: link the system loader from libvulkan-dev.
-        println!("cargo:rustc-link-lib=vulkan");
-        println!("cargo:rustc-link-lib=stdc++");
-    }
-}
-
-#[cfg(feature = "ort")]
-fn link_onnxruntime() {
-    let abi_dir = abi_dir();
-    println!(
-        "cargo:rerun-if-changed={}/libonnxruntime.so",
-        abi_dir.display()
-    );
-    let ort_lib_dir = std::env::var_os("ORT_LIB_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| abi_dir.clone());
-    println!("cargo:rustc-link-search=native={}", ort_lib_dir.display());
-    println!("cargo:rustc-link-lib=onnxruntime");
-}
-
-#[cfg(feature = "mnn")]
-fn link_mnn() {
-    let abi_dir = abi_dir();
-    let mnn_include = mnn_include_dir();
-
-    copy_if_newer(&mnn_lib_src().join("libMNN.so"), &abi_dir.join("libMNN.so"));
-    // Also copy companion shared libraries from their build locations
-    let mnn_root = mnn_dir();
-    copy_if_newer(
-        &mnn_root.join("build_isp/libMNN_Vulkan.so"),
-        &abi_dir.join("libMNN_Vulkan.so"),
-    );
-    copy_if_newer(
-        &mnn_root.join("build_isp/libMNN_Express.so"),
-        &abi_dir.join("libMNN_Express.so"),
-    );
-    copy_if_newer(
-        &mnn_root.join("build_isp/tools/converter/libMNNConvertDeps.so"),
-        &abi_dir.join("libMNNConvertDeps.so"),
-    );
-    copy_if_newer(
-        &mnn_lib_src().join("source/backend/vulkan/libMNN_Vulkan.so"),
-        &abi_dir.join("libMNN_Vulkan.so"),
-    );
-
-    let wrapper_src = Path::new("mnn_sys/mnn_wrapper.cpp");
-    let wrapper_hdr = Path::new("mnn_sys/mnn_wrapper.h");
-
-    // Reuse a prebuilt wrapper when the MNN source headers are unavailable.
-    // The wrapper is just FFI glue, so a stale copy still type-checks the Rust
-    // side; it must never be used to produce a shipped library.
-    let prebuilt_wrapper = std::env::var_os("MNN_PREBUILT_WRAPPER")
-        .map(PathBuf::from)
-        .or_else(|| {
-            // No MNN checkout: fall back to the wrapper archived by the last
-            // MNN build, if there is one. The vendored fallback headers are
-            // not enough - the wrapper needs the checkout's generated schema.
-            let archived = abi_dir.join("libmnn_wrapper.a");
-            (!mnn_root.exists() && archived.exists()).then_some(archived)
-        });
-    if let Some(prebuilt) = prebuilt_wrapper {
-        println!("cargo:rerun-if-env-changed=MNN_PREBUILT_WRAPPER");
-        println!(
-            "cargo:warning=reusing prebuilt MNN wrapper {} (check-only; do not ship)",
-            prebuilt.display()
-        );
-        let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-        std::fs::copy(&prebuilt, out_dir.join("libmnn_wrapper.a")).unwrap_or_else(|e| {
-            panic!(
-                "failed to copy MNN_PREBUILT_WRAPPER {}: {e}",
-                prebuilt.display()
-            )
-        });
-        println!("cargo:rustc-link-search=native={}", out_dir.display());
-    } else if wrapper_src.exists() && wrapper_hdr.exists() {
-        println!("cargo:rerun-if-changed=mnn_sys/mnn_wrapper.cpp");
-        println!("cargo:rerun-if-changed=mnn_sys/mnn_wrapper.h");
-
-        let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-        let mut build = cc::Build::new();
-        build
-            .cpp(true)
-            .std("c++17")
-            .file(wrapper_src)
-            .include(&mnn_include)
-            // Backend.hpp / TensorUtils.hpp are private MNN headers; the tensor
-            // re-acquire path needs them to drop and rebuild the cached Vulkan
-            // import without a full session resize. Their includes need the
-            // core, generated schema, and flatbuffers paths.
-            .include(mnn_root.join("source"))
-            .include(mnn_root.join("source/core"))
-            .include(mnn_root.join("schema/current"))
-            .include(mnn_root.join("3rd_party/flatbuffers/include"));
-
-        // Android NDK cross-compilation: set compiler flags
-        setup_cc_for_android(&mut build);
-
-        build.compile("mnn_wrapper");
-
-        std::fs::create_dir_all(&abi_dir).ok();
-        let src = out_dir.join("libmnn_wrapper.a");
-        let dst = abi_dir.join("libmnn_wrapper.a");
-        if src.exists() {
-            std::fs::copy(&src, &dst).ok();
-            println!("cargo:rerun-if-changed={}", dst.display());
-        }
-    }
-
-    // Compile weak Vulkan stubs for official MNN compatibility
-    let stubs_src = Path::new("mnn_sys/mnn_vulkan_stubs.cpp");
-    if stubs_src.exists() {
-        println!("cargo:rerun-if-changed=mnn_sys/mnn_vulkan_stubs.cpp");
-        let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-        let mut build = cc::Build::new();
-        build.cpp(true).std("c++17").file(stubs_src);
-        setup_cc_for_android(&mut build);
-        build.compile("mnn_vulkan_stubs");
-        let src = out_dir.join("libmnn_vulkan_stubs.a");
-        let dst = abi_dir.join("libmnn_vulkan_stubs.a");
-        if src.exists() {
-            std::fs::copy(&src, &dst).ok();
-        }
-    }
-
-    // Compile Vulkan initialization helper to force MNN Vulkan backend registration
-    let vulkan_init_src = Path::new("mnn_sys/mnn_vulkan_init.cpp");
-    if vulkan_init_src.exists() {
-        println!("cargo:rerun-if-changed=mnn_sys/mnn_vulkan_init.cpp");
-        let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-        let mut build = cc::Build::new();
-        build.cpp(true).std("c++17").file(vulkan_init_src);
-        // Add MNN include directory
-        let mnn_include = mnn_include_dir();
-        build.include(&mnn_include);
-        setup_cc_for_android(&mut build);
-        build.compile("mnn_vulkan_init");
-        let src = out_dir.join("libmnn_vulkan_init.a");
-        let dst = abi_dir.join("libmnn_vulkan_init.a");
-        if src.exists() {
-            std::fs::copy(&src, &dst).ok();
-        }
-    }
-
-    println!("cargo:rustc-link-search=native={}", abi_dir.display());
-    // Also search MNN_LIB_DIR directly
-    let mnn_lib = mnn_lib_src();
-    println!("cargo:rustc-link-search=native={}", mnn_lib.display());
-    // Link static libraries with --whole-archive to preserve constructors
-    // Must wrap the static libs with --whole-archive/--no-whole-archive in the link command
-    // Use -Wl,-whole-archive -lmnn_wrapper -Wl,-no-whole-archive pattern
-    println!("cargo:rustc-link-arg=-Wl,--whole-archive");
-    println!("cargo:rustc-link-lib=static=mnn_wrapper");
-    println!("cargo:rustc-link-lib=static=mnn_vulkan_stubs");
-    println!("cargo:rustc-link-lib=static=mnn_vulkan_init");
-    println!("cargo:rustc-link-arg=-Wl,--no-whole-archive");
-    // Export dynamic symbols from static libraries so MNNConvertDeps can find them
-    println!("cargo:rustc-link-arg=-Wl,--export-dynamic");
-    // MNN's prebuilt libraries were built against the platform liblog, so their
-    // undefined symbols are versioned (`__android_log_print@LIBLOG`). The NDK
-    // sysroot ships an *unversioned* stub liblog.so, and lld refuses to leave a
-    // versioned reference unresolved in a shared library by default — the link
-    // fails with "undefined reference: __android_log_print@LIBLOG (disallowed
-    // by --no-allow-shlib-undefined)".
-    //
-    // The runtime is not the problem: the device's /system/lib64/liblog.so does
-    // define LIBLOG, so the reference resolves fine at load time. This only
-    // relaxes the *link-time* check for symbols coming from the prebuilt .so
-    // files; symbols this crate itself needs are still resolved normally.
-    println!("cargo:rustc-link-arg=-Wl,--allow-shlib-undefined");
-    println!("cargo:rustc-link-lib=MNN");
-    println!("cargo:rustc-link-lib=MNN_Vulkan");
-    println!("cargo:rustc-link-lib=MNN_Express");
-    // Link C++ standard library: libc++_shared on Android, libstdc++ on Linux
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os == "android" {
-        println!("cargo:rustc-link-lib=c++_shared");
-    } else {
-        println!("cargo:rustc-link-lib=stdc++");
-    }
-    // rpath is emitted in main() to avoid duplicate entries
-}
-
-/// Link MNNConvertDeps (model conversion support).
-/// Compiles mnn_convert_api.cpp for buffer-based ONNX→MNN conversion.
-/// This is a small C++ wrapper around libMNNConvertDeps.so that provides
-/// memory-to-memory conversion via memfd-backed temp files.
-#[cfg(feature = "mnn")]
-fn link_mnnconvert() {
-    let abi_dir = abi_dir();
-    let mnn_include = mnn_include_dir();
-    let convert_include = mnn_convert_include_dir();
-
-    let conv_src = Path::new("mnn_sys/mnn_convert_api.cpp");
-    if conv_src.exists() {
-        println!("cargo:rerun-if-changed=mnn_sys/mnn_convert_api.cpp");
-
-        let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-        let mut build = cc::Build::new();
-        build
-            .cpp(true)
-            .std("c++17")
-            .file(conv_src)
-            .include(&mnn_include)
-            .include(&convert_include)
-            .include(mnn_schema_dir())
-            .include(vendor_mnn_dir().join("3rd_party/flatbuffers/include"));
-
-        // `MNN_HAS_PRESERVE_INPUT_TYPE` is a *C preprocessor* guard around
-        // `config.preserveInputType` in mnn_convert_api.cpp. Emitting it as
-        // `cargo:rustc-cfg` (what this detection used to do) only sets a Rust
-        // cfg and left the field unwritten, so the converter widened the
-        // INT16 RAW head input to FLOAT32 while `isp.unpack16_blc_normal_cfa`
-        // declares `int16_t in_data[]` — the shader then read float bytes as
-        // int16 and the quad came back as `mantissa halves / sensor_max`.
-        let config_hpp = convert_include.join("config.hpp");
-        println!("cargo:rerun-if-changed={}", config_hpp.display());
-        if let Ok(content) = std::fs::read_to_string(&config_hpp) {
-            if content.contains("preserveInputType") {
-                build.define("MNN_HAS_PRESERVE_INPUT_TYPE", "1");
-            }
-        }
-
-        setup_cc_for_android(&mut build);
-        build.compile("mnn_convert_api");
-
-        let src = out_dir.join("libmnn_convert_api.a");
-        let dst = abi_dir.join("libmnn_convert_api.a");
-        if src.exists() {
-            std::fs::copy(&src, &dst).ok();
-        }
-    }
-
-    println!("cargo:rustc-link-search=native={}", abi_dir.display());
-    println!("cargo:rustc-link-lib=static=mnn_convert_api");
-    // MNNConvertDeps depends on MNN_Express for Eltwise registration symbols
-    println!("cargo:rustc-link-lib=MNN_Express");
-    println!("cargo:rustc-link-lib=MNNConvertDeps");
-}
-
-// ═══════════════════════════════════════════════════════════════════
 //  cc::Build Android cross-compilation setup
 // ═══════════════════════════════════════════════════════════════════
 
@@ -731,115 +429,4 @@ fn repo_root() -> PathBuf {
         .parent()
         .expect("cam-isp must live under repo root")
         .to_path_buf()
-}
-
-#[allow(dead_code)]
-fn mnn_dir() -> PathBuf {
-    if let Ok(path) = std::env::var("MNN_DIR") {
-        PathBuf::from(path)
-    } else {
-        let subproject = repo_root().join("third_party/MNN");
-        if subproject.exists() {
-            subproject
-        } else {
-            let home = std::env::var("HOME").expect("HOME must be set");
-            PathBuf::from(home).join("MNN")
-        }
-    }
-}
-
-#[allow(dead_code)]
-fn vendor_mnn_dir() -> PathBuf {
-    Path::new("vendor/mnn").to_path_buf()
-}
-
-#[allow(dead_code)]
-fn mnn_include_dir() -> PathBuf {
-    std::env::var_os("MNN_INCLUDE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let primary = mnn_dir().join("include");
-            if primary.exists() {
-                primary
-            } else {
-                vendor_mnn_dir().join("include")
-            }
-        })
-}
-
-#[allow(dead_code)]
-fn mnn_convert_include_dir() -> PathBuf {
-    // Prefer the checked-in vendored converter headers: they are pinned to the
-    // ABI of the checked-in libMNNConvertDeps.so (lib/aarch64-v8a). The live
-    // $MNN_DIR/tools/converter/include can drift from that .so (e.g. MNN
-    // upstream removing modelConfig fields), which corrupts the wrapper's
-    // modelConfig layout and crashes in the .so's destructor.
-    std::env::var_os("MNN_CONVERT_INCLUDE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let vendored = vendor_mnn_dir().join("mnnconvert/include/converter");
-            if vendored.exists() {
-                vendored
-            } else {
-                let primary = mnn_dir().join("tools/converter/include");
-                if primary.exists() {
-                    primary
-                } else {
-                    vendor_mnn_dir().join("tools/converter/include")
-                }
-            }
-        })
-}
-
-#[allow(dead_code)]
-fn mnn_schema_dir() -> PathBuf {
-    std::env::var_os("MNN_SCHEMA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let primary = mnn_dir().join("schema/current");
-            if primary.exists() {
-                primary
-            } else {
-                vendor_mnn_dir().join("schema/current")
-            }
-        })
-}
-
-#[allow(dead_code)]
-fn mnn_lib_src() -> PathBuf {
-    std::env::var_os("MNN_LIB_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| mnn_dir().join("build_isp"))
-}
-
-#[allow(dead_code)]
-fn mnn_convert_lib_src() -> PathBuf {
-    std::env::var_os("MNN_CONVERT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| mnn_dir().join("build_isp/tools/converter"))
-}
-
-#[allow(dead_code)]
-fn copy_if_newer(src: &Path, dst: &Path) {
-    if !src.exists() {
-        eprintln!(
-            "warning: MNN artifact not found, leaving existing copy: {}",
-            src.display()
-        );
-        return;
-    }
-    if dst.exists() {
-        let src_time = src.metadata().and_then(|m| m.modified()).ok();
-        let dst_time = dst.metadata().and_then(|m| m.modified()).ok();
-        if let (Some(src_time), Some(dst_time)) = (src_time, dst_time) {
-            if src_time <= dst_time {
-                return;
-            }
-        }
-    }
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    std::fs::copy(src, dst).ok();
-    println!("cargo:rerun-if-changed={}", src.display());
 }
