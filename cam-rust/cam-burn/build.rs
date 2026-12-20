@@ -6,7 +6,11 @@
 //!
 //! With the `onnx-import` feature this script also regenerates the committed
 //! Burn models under `src/generated/` from the ONNX sources; the regeneration
-//! command is documented in `docs/isp/20261128-burn-onnx-engine.md`.
+//! command is documented in `docs/isp/20261128-burn-onnx-engine.md`. Every
+//! artifact is staged under `OUT_DIR` and copied into `src/generated/` only
+//! after ALL profiles have generated and patched cleanly, so a conversion
+//! panic cannot delete or corrupt the committed models (the worktree-
+//! corruption hazard tracked in `docs/overview/ROADMAP.md`).
 //!
 //! Maintenance-only: `src/generated/` is a reference/fallback path. Default
 //! runtime execution uses IR-IR (`burn-runtime-graph`) instead of generated Rust.
@@ -30,20 +34,34 @@ fn main() {
 
     #[cfg(feature = "onnx-import")]
     {
-        ModelGen::new()
-            .input("../../isp-rectifier/models/fusedispcontroller_light.onnx")
-            .out_dir("src/generated")
-            .load_strategy(LoadStrategy::Embedded)
-            .run_from_cli();
-        let source = patch_generated_include("fusedispcontroller_light");
-        std::fs::write(
-            "src/generated/fusedispcontroller_light.rs",
-            strip_clamp_parens(&source),
-        )
-        .expect("patch generated Burn controller");
-
         let out_dir =
             std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set by Cargo"));
+        // Stage every artifact under OUT_DIR; `src/generated/` is only touched
+        // by the final copy below, after ALL profiles generated and patched
+        // cleanly. A conversion panic (e.g. the known pipeline_heavy burn-std
+        // shape failure) then fails the build AS BEFORE but cannot delete or
+        // corrupt the committed models — see the worktree-corruption hazard in
+        // `docs/overview/ROADMAP.md`.
+        let staging_dir = out_dir.join("generated-staging");
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        std::fs::create_dir_all(&staging_dir).expect("create generated staging dir");
+        let staging = staging_dir.to_str().expect("OUT_DIR path is valid UTF-8");
+
+        ModelGen::new()
+            .input("../../isp-rectifier/models/fusedispcontroller_light.onnx")
+            .out_dir(staging)
+            .load_strategy(LoadStrategy::Embedded)
+            .run_from_cli();
+        let controller_rs = staging_dir.join("fusedispcontroller_light.rs");
+        let source = std::fs::read_to_string(&controller_rs).expect("read staged Burn controller");
+        let source = patch_generated_include(
+            "fusedispcontroller_light",
+            &source,
+            &staged_bpk_path(&staging_dir, "fusedispcontroller_light"),
+        );
+        std::fs::write(&controller_rs, strip_clamp_parens(&source))
+            .expect("patch generated Burn controller");
+
         let mut meta = String::from(
             "// Generated from committed Burn pipeline models by build.rs.\n\
              // Keep the input/output order in sync with each generated forward().\n",
@@ -78,19 +96,19 @@ fn main() {
             let onnx_path = out_dir.join(format!("{name}.onnx"));
             std::fs::write(&onnx_path, standard).expect("write pipeline model");
 
-            let _ = std::fs::remove_file(format!("src/generated/{name}.rs"));
-            let _ = std::fs::remove_file(format!("src/generated/{name}.bpk"));
             ModelGen::new()
                 .input(onnx_path.to_string_lossy().as_ref())
-                .out_dir("src/generated")
+                .out_dir(staging)
                 .load_strategy(LoadStrategy::Embedded)
                 .run_from_cli();
-            let source = patch_generated_include(name);
+            let staged_rs = staging_dir.join(format!("{name}.rs"));
+            let source = std::fs::read_to_string(&staged_rs).expect("read staged Burn pipeline");
+            let source =
+                patch_generated_include(name, &source, &staged_bpk_path(&staging_dir, name));
             let source = patch_dynamic_pools(name, &strip_clamp_parens(&source));
             let source = patch_bool_and(&source);
             let source = strip_unused_from_bytes(&source);
-            std::fs::write(format!("src/generated/{name}.rs"), &source)
-                .expect("patch generated Burn pipeline");
+            std::fs::write(&staged_rs, &source).expect("patch generated Burn pipeline");
             let inputs = generated_input_names(&source);
             let outputs =
                 graph_output_names(&std::fs::read(&onnx_path).expect("read pipeline model"))
@@ -105,45 +123,121 @@ fn main() {
                 rust_string_list(&outputs)
             ));
         }
-        std::fs::write("src/generated/pipeline_meta.rs", meta)
+        std::fs::write(staging_dir.join("pipeline_meta.rs"), meta)
             .expect("write generated pipeline metadata");
+
+        // rustfmt and the scalar-rank patch run on the staged copies: same
+        // content and edition, so the formatted bytes match formatting them in
+        // `src/generated/` exactly. Keeping this order (rustfmt before
+        // `patch_scalar_from_data`) preserves the existing post-rustfmt match
+        // on `Tensor::<2usize>::from_data(`.
         format_generated(&[
-            "src/generated/fusedispcontroller_light.rs",
-            "src/generated/pipeline_lite.rs",
-            "src/generated/pipeline_med.rs",
-            "src/generated/pipeline_heavy.rs",
-            "src/generated/pipeline_fused.rs",
-            "src/generated/pipeline_meta.rs",
+            staging_dir.join("fusedispcontroller_light.rs"),
+            staging_dir.join("pipeline_lite.rs"),
+            staging_dir.join("pipeline_med.rs"),
+            staging_dir.join("pipeline_heavy.rs"),
+            staging_dir.join("pipeline_fused.rs"),
+            staging_dir.join("pipeline_meta.rs"),
         ]);
         patch_scalar_from_data(&[
-            "src/generated/pipeline_med.rs",
-            "src/generated/pipeline_heavy.rs",
-            "src/generated/pipeline_fused.rs",
+            staging_dir.join("pipeline_med.rs"),
+            staging_dir.join("pipeline_heavy.rs"),
+            staging_dir.join("pipeline_fused.rs"),
         ]);
+
+        // Everything generated and patched cleanly: this is the only step that
+        // touches `src/generated/`.
+        for file in [
+            "fusedispcontroller_light.rs",
+            "fusedispcontroller_light.bpk",
+            "pipeline_lite.rs",
+            "pipeline_lite.bpk",
+            "pipeline_med.rs",
+            "pipeline_med.bpk",
+            "pipeline_heavy.rs",
+            "pipeline_heavy.bpk",
+            "pipeline_fused.rs",
+            "pipeline_fused.bpk",
+            "pipeline_meta.rs",
+        ] {
+            std::fs::copy(staging_dir.join(file), format!("src/generated/{file}"))
+                .unwrap_or_else(|error| panic!("install staged {file}: {error}"));
+        }
     }
 }
 
 #[cfg(feature = "onnx-import")]
-fn format_generated(files: &[&str]) {
+fn format_generated(files: &[std::path::PathBuf]) {
     let status = std::process::Command::new("rustfmt")
         .arg("--edition")
         .arg("2021")
-        .args(files)
+        .args(files.iter().map(|file| file.as_path()))
         .status()
         .expect("run rustfmt on generated Burn models");
     assert!(status.success(), "rustfmt failed on generated Burn models");
 }
 
 #[cfg(feature = "onnx-import")]
-fn patch_generated_include(name: &str) -> String {
-    let generated = format!("src/generated/{name}.rs");
-    let source = std::fs::read_to_string(&generated).expect("read generated Burn model");
-    let patched = source.replace(
-        &format!("include_bytes!(\"src/generated/{name}.bpk\")"),
-        &format!("include_bytes!(\"{name}.bpk\")"),
+fn patch_generated_include(name: &str, source: &str, embedded: &str) -> String {
+    // burn-onnx bakes the staging `.bpk` path into the generated source twice:
+    // the `include_bytes!` argument and the load-failure panic message. It
+    // renders the include on ONE line for short out_dirs (the old
+    // `src/generated` path) but WRAPS the argument onto its own line when the
+    // path is long (the staging OUT_DIR is) — observed 2026-12-21 — so the
+    // include argument is located positionally (the first quoted `embedded`
+    // that directly follows an `include_bytes!(`, whitespace between ignored)
+    // and replaced whitespace-tolerantly; rustfmt (run later by
+    // `format_generated`) collapses the result back to the committed one-line
+    // form. The remaining occurrence (the panic message) becomes the
+    // committed `src/generated/{name}.bpk` form. Net bytes are identical to
+    // running ModelGen with `src/generated` as its out_dir.
+    let quoted = format!("\"{embedded}\"");
+    let mut patched = source.to_string();
+    let mut search = 0;
+    while let Some(rel) = patched[search..].find("include_bytes!(") {
+        let arg_start = search + rel + "include_bytes!(".len();
+        if let Some(q) = patched[arg_start..].find(&quoted) {
+            if patched[arg_start..arg_start + q].trim().is_empty() {
+                let abs = arg_start + q;
+                patched.replace_range(abs..abs + quoted.len(), &format!("\"{name}.bpk\""));
+                break;
+            }
+        }
+        search = arg_start;
+    }
+    // Every remaining occurrence is the panic message.
+    let patched = patched.replace(&quoted, &format!("\"src/generated/{name}.bpk\""));
+    // Pin the contract: a machine-specific OUT_DIR path must never reach the
+    // committed model, the model must carry its relative include, and the
+    // message must name the committed layout. If burn-onnx ever renders the
+    // embedded path differently than `staged_bpk_path` reconstructs it (or adds
+    // a second include), fail loudly here instead of silently committing the
+    // staged path or a wrong include.
+    assert!(
+        !patched.contains(embedded),
+        "generated {name} still embeds the staged .bpk path {embedded}"
     );
-    std::fs::write(&generated, &patched).expect("patch generated Burn model include");
+    assert!(
+        patched.contains(&format!("\"{name}.bpk\"")),
+        "generated {name} has no relative .bpk reference for its include"
+    );
+    assert!(
+        patched.contains(&format!("\"src/generated/{name}.bpk\"")),
+        "generated {name} has no src/generated .bpk reference for its load message"
+    );
     patched
+}
+
+#[cfg(feature = "onnx-import")]
+fn staged_bpk_path(staging: &std::path::Path, name: &str) -> String {
+    // Mirror burn-onnx's output naming exactly: it embeds the `.bpk` path
+    // built as `out_dir.join(input_file_name).with_extension("bpk")`, which
+    // for our inputs renders as `staging/{name}.bpk`.
+    staging
+        .join(format!("{name}.bpk"))
+        .to_str()
+        .expect("staged .bpk path is valid UTF-8")
+        .to_string()
 }
 
 #[cfg(feature = "onnx-import")]
@@ -180,7 +274,7 @@ fn patch_bool_and(source: &str) -> String {
 }
 
 #[cfg(feature = "onnx-import")]
-fn patch_scalar_from_data(files: &[&str]) {
+fn patch_scalar_from_data(files: &[std::path::PathBuf]) {
     // The ONNX `Size` op lowers to a scalar wrapped as a rank-2 tensor, but
     // burn-onnx feeds it rank-1 data and Burn 0.22 rejects the mismatch at
     // runtime. Build the scalar at rank 1; the following `reshape([1, 1])`
