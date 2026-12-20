@@ -24,7 +24,7 @@ layout(rgba8, set = 0, binding = 1) writeonly uniform image2D out_img;
 // Mirrored by DvIspParams in cam-isp/src/direct_vulkan_sys.rs.
 layout(push_constant) uniform Params {
     uvec4 size;      // in width, in height, out width, out height
-    uvec4 config;    // flags, bayer pattern, input stride bytes, reserved
+    uvec4 config;    // flags, config_y (bayer bits 0..1 + DV_Y_* stage selectors), input stride bytes, reserved
     float sensor_max;
     float blc[4];
     float wb[4];

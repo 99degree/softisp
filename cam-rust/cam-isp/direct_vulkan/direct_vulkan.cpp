@@ -47,7 +47,11 @@ struct DvIspParams {
     uint32_t out_width;
     uint32_t out_height;
     uint32_t flags;
-    uint32_t bayer_pattern;
+    // `config.y`: the Bayer pattern in bits 0..1 plus the per-stage selectors
+    // that do not fit in `flags` (the DV_Y_* bit layout documented in
+    // cam-isp/src/direct_vulkan_sys.rs). The C++ side only ever writes the
+    // Bayer pattern; the Rust plan packs the rest.
+    uint32_t config_y;
     uint32_t input_stride_bytes;
     uint32_t reserved;
     float sensor_max;
@@ -108,9 +112,19 @@ constexpr float DV_STATS_SUM_SCALE = 4095.0f;
 constexpr uint32_t DV_FLAG_ISP = 1u;      // run the fused ISP instead of the grey preview
 constexpr uint32_t DV_FLAG_AVERAGE = 2u;  // legacy preview: average each packed pair
 constexpr uint32_t DV_FLAG_INVERT = 4u;   // legacy strided preview: invert the sample
-// Set by the Rust plan; only the shaders read it, so it is allowed to be
-// unused in this translation unit.
+// Set by the Rust plan; only the shaders read them, so they are allowed to be
+// unused in this translation unit. The stage bits and the rotate/colorspace
+// sub-fields are mirrored by the DV_FLAG_* / DV_Y_* constants in
+// cam-isp/src/direct_vulkan_sys.rs.
 [[maybe_unused]] constexpr uint32_t DV_FLAG_EE = 8u;
+[[maybe_unused]] constexpr uint32_t DV_FLAG_LDCI = 1u << 4;
+[[maybe_unused]] constexpr uint32_t DV_FLAG_BILATERAL = 1u << 5;
+[[maybe_unused]] constexpr uint32_t DV_FLAG_WAVELET = 1u << 6;
+[[maybe_unused]] constexpr uint32_t DV_FLAG_AUTO_CONTRAST = 1u << 7;
+[[maybe_unused]] constexpr uint32_t DV_FLAG_ROTATE_SHIFT = 8u;
+[[maybe_unused]] constexpr uint32_t DV_FLAG_ROTATE_MASK = 0x7u;
+[[maybe_unused]] constexpr uint32_t DV_FLAG_COLORSPACE_SHIFT = 11u;
+[[maybe_unused]] constexpr uint32_t DV_FLAG_COLORSPACE_MASK = 0x7u;
 
 extern "C" const NativeHandleLite* AHardwareBuffer_getNativeHandle(const AHardwareBuffer* buffer);
 
@@ -2107,7 +2121,7 @@ DvIspParams preview_params(uint32_t width, uint32_t height, uint32_t mode,
     p.out_width = width;
     p.out_height = height;
     p.flags = mode != 0u ? DV_FLAG_AVERAGE : 0u;
-    p.bayer_pattern = 0;
+    p.config_y = 0;
     p.input_stride_bytes = stride_bytes;
     p.sensor_max = 1023.0f;
     p.wb[0] = p.wb[1] = p.wb[2] = p.wb[3] = 1.0f;

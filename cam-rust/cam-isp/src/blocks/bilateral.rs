@@ -54,6 +54,13 @@ impl IspBlock for BilateralBlock {
         "bilateral"
     }
 
+    fn stage_tuning(&self) -> crate::pipeline::StageTuning {
+        crate::pipeline::StageTuning {
+            bilateral: Some((self.sigma_range, self.kernel_size)),
+            ..Default::default()
+        }
+    }
+
     fn tensor_ns(&self) -> String {
         "BilateralBlock".to_string()
     }

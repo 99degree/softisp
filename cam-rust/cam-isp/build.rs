@@ -433,14 +433,23 @@ fn setup_cc_for_android(build: &mut cc::Build) {
 fn link_direct_vulkan() {
     println!("cargo:rerun-if-changed=direct_vulkan/direct_vulkan.cpp");
     println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra.comp");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra.spv");
     println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_spv.inc");
     println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_image.comp");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_image.spv");
     println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_image_spv.inc");
     println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided.comp");
     println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided.spv");
     println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided_spv.inc");
     println!("cargo:rerun-if-changed=direct_vulkan/stats.comp");
+    println!("cargo:rerun-if-changed=direct_vulkan/stats.spv");
     println!("cargo:rerun-if-changed=direct_vulkan/stats_spv.inc");
+    println!("cargo:rerun-if-changed=direct_vulkan/stats_image_in.comp");
+    println!("cargo:rerun-if-changed=direct_vulkan/stats_image_in.spv");
+    println!("cargo:rerun-if-changed=direct_vulkan/stats_image_in_spv.inc");
+    println!("cargo:rerun-if-changed=direct_vulkan/isp_image_in.comp");
+    println!("cargo:rerun-if-changed=direct_vulkan/isp_image_in.spv");
+    println!("cargo:rerun-if-changed=direct_vulkan/isp_image_in_spv.inc");
 
     let mut build = cc::Build::new();
     build

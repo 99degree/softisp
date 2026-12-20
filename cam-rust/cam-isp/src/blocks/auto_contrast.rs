@@ -68,6 +68,13 @@ impl IspBlock for AutoContrastBlock {
     fn id(&self) -> &str {
         &self.id
     }
+
+    fn stage_tuning(&self) -> crate::pipeline::StageTuning {
+        crate::pipeline::StageTuning {
+            auto_contrast: Some((self.contrast, self.shadow_lift, self.highlight_compress)),
+            ..Default::default()
+        }
+    }
     fn tensor_ns(&self) -> String {
         "AutoContrast".into()
     }

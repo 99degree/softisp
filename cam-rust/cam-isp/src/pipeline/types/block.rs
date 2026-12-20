@@ -147,6 +147,17 @@ pub trait IspBlock: Send + std::fmt::Debug {
         None
     }
 
+    /// Constructor values a fused single-pass engine needs from this block.
+    ///
+    /// A block's behaviour normally lives in its `nodes()` ONNX fragment,
+    /// which a fused engine cannot execute node by node. The few blocks whose
+    /// math depends on constructor values rather than tensor inputs report
+    /// them here so the engine can reproduce the stage without downcasting.
+    /// Default: neutral (the block owns no tuning).
+    fn stage_tuning(&self) -> StageTuning {
+        StageTuning::default()
+    }
+
     /// Stage interfaces this block provides.
     ///
     /// A single-function block reports one tag; a fused block reports every
@@ -282,6 +293,20 @@ pub trait IspBlock: Send + std::fmt::Debug {
     fn input_is_verbatim_packed(&self) -> bool {
         false
     }
+}
+
+/// Constructor values a fused single-pass engine needs from a block.
+///
+/// Every field is `None` by default; a block fills only the ones it owns, so
+/// adding a block's tuning never touches the other blocks or the trait's
+/// implementors. The values mirror the fields of the block that reports them
+/// (see [`IspBlock::stage_tuning`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StageTuning {
+    /// `BilateralBlock`: `(sigma_range, kernel_size)`.
+    pub bilateral: Option<(f32, u32)>,
+    /// `AutoContrastBlock`: `(contrast, shadow_lift, highlight_compress)`.
+    pub auto_contrast: Option<(f32, f32, f32)>,
 }
 
 /// Whether a block's ONNX fragment uses custom or primitive ops.

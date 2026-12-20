@@ -121,6 +121,90 @@ pub const DV_FLAG_AVERAGE: u32 = 2;
 pub const DV_FLAG_INVERT: u32 = 4;
 /// `flags` bit: edge-enhance the tone-mapped colour (the fused `isp.ee`).
 pub const DV_FLAG_EE: u32 = 8;
+/// `flags` bit: local-contrast stage (`LdciBlock`).
+pub const DV_FLAG_LDCI: u32 = 1 << 4;
+/// `flags` bit: bilateral denoise stage (`BilateralBlock`).
+pub const DV_FLAG_BILATERAL: u32 = 1 << 5;
+/// `flags` bit: wavelet denoise stage (`WaveletDenoiseBlock`).
+pub const DV_FLAG_WAVELET: u32 = 1 << 6;
+/// `flags` bit: auto-contrast stage (`AutoContrastBlock`).
+pub const DV_FLAG_AUTO_CONTRAST: u32 = 1 << 7;
+
+/// `flags` shift: orientation permutation, 3 bits.
+///
+/// `0` = none, `1..=5` = the `RotateBlock` modes (rot90, rot180, rot270,
+/// hflip, vflip), applied to the display geometry the shader writes.
+pub const DV_FLAG_ROTATE_SHIFT: u32 = 8;
+/// `flags` mask for [`DV_FLAG_ROTATE_SHIFT`].
+pub const DV_FLAG_ROTATE_MASK: u32 = 0x7;
+
+/// `flags` shift: colour-space conversion, 3 bits ([`DV_CS_NONE`]..[`DV_CS_YCBCR_TO_RGB`]).
+pub const DV_FLAG_COLORSPACE_SHIFT: u32 = 11;
+/// `flags` mask for [`DV_FLAG_COLORSPACE_SHIFT`].
+pub const DV_FLAG_COLORSPACE_MASK: u32 = 0x7;
+
+/// Colour-space selector: no conversion.
+pub const DV_CS_NONE: u32 = 0;
+/// Colour-space selector: RGB→HSV (`ColorSpaceBlock::rgb_to_hsv`).
+pub const DV_CS_RGB_TO_HSV: u32 = 1;
+/// Colour-space selector: HSV→RGB.
+pub const DV_CS_HSV_TO_RGB: u32 = 2;
+/// Colour-space selector: RGB→Lab (D65, sRGB transfer).
+pub const DV_CS_RGB_TO_LAB: u32 = 3;
+/// Colour-space selector: Lab→RGB.
+pub const DV_CS_LAB_TO_RGB: u32 = 4;
+/// Colour-space selector: RGB→YCbCr (full-range BT.601).
+pub const DV_CS_RGB_TO_YCBCR: u32 = 5;
+/// Colour-space selector: YCbCr→RGB.
+pub const DV_CS_YCBCR_TO_RGB: u32 = 6;
+
+// `config_y` (the push-constant word at offset 20, `config.y` in GLSL) carries
+// the Bayer pattern in its low two bits plus the per-stage selectors that do
+// not fit in `flags`. The layout is mirrored by the C++ `DvIspParams` struct
+// in `direct_vulkan/direct_vulkan.cpp` (the `config_y` word) and by the GLSL
+// `Params` block (`config.y`) in `direct_vulkan/*.comp`; change all three
+// together.
+
+/// `config_y` mask: Bayer pattern (0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR).
+pub const DV_Y_BAYER_MASK: u32 = 0x3;
+/// `config_y` shift: LDCI strength, 8 bits (`q / 32`, range 0..7.96875).
+pub const DV_Y_LDCI_SHIFT: u32 = 2;
+/// `config_y` shift: bilateral range sigma, 8 bits (`q / 256`, range 0..0.996).
+pub const DV_Y_BILATERAL_SIGMA_SHIFT: u32 = 10;
+/// `config_y` shift: bilateral kernel selector (0 = 3×3, 1 = 5×5, 2 = 7×7).
+pub const DV_Y_BILATERAL_KERNEL_SHIFT: u32 = 18;
+/// `config_y` bit: auto-contrast shadow-lift gate.
+pub const DV_Y_AC_LIFT: u32 = 1 << 20;
+/// `config_y` bit: auto-contrast contrast gate.
+pub const DV_Y_AC_CONTRAST: u32 = 1 << 21;
+/// `config_y` bit: auto-contrast highlight-compress gate.
+pub const DV_Y_AC_COMPRESS: u32 = 1 << 22;
+/// `config_y` shift: black crush for the auto-contrast lift, 8 bits (`q / 255`).
+pub const DV_Y_BLACK_CRUSH_SHIFT: u32 = 23;
+
+/// Quantise an LDCI strength into its 8-bit `config_y` field.
+pub fn ldci_strength_q(strength: f32) -> u32 {
+    (strength.clamp(0.0, 255.0 / 32.0) * 32.0).round() as u32
+}
+
+/// Quantise a bilateral range sigma into its 8-bit `config_y` field.
+pub fn bilateral_sigma_q(sigma: f32) -> u32 {
+    (sigma.clamp(0.0, 255.0 / 256.0) * 256.0).round() as u32
+}
+
+/// Kernel selector for a bilateral kernel size (`0` 3×3, `1` 5×5, `2` 7×7).
+pub fn bilateral_kernel_q(kernel: u32) -> u32 {
+    match kernel {
+        0..=3 => 0,
+        4..=5 => 1,
+        _ => 2,
+    }
+}
+
+/// Quantise the black crush into its 8-bit `config_y` field.
+pub fn black_crush_q(value: f32) -> u32 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u32
+}
 
 /// Push-constant payload shared with `direct_vulkan/direct_vulkan.cpp`.
 ///
@@ -136,7 +220,10 @@ pub struct DvIspParams {
     pub out_width: u32,
     pub out_height: u32,
     pub flags: u32,
-    pub bayer_pattern: u32,
+    /// `config.y`: Bayer pattern in bits 0..1 plus the stage selectors
+    /// (`DV_Y_*`). Use [`DvIspParams::bayer_pattern`] and the other accessors
+    /// instead of reading the bits by hand.
+    pub config_y: u32,
     pub input_stride_bytes: u32,
     /// Buffer-input path: unused. Image-input path: the f32 bit pattern of the
     /// scale that maps the normalised sampled RAW channel back to sensor
@@ -164,7 +251,7 @@ impl Default for DvIspParams {
             out_width: 0,
             out_height: 0,
             flags: 0,
-            bayer_pattern: 0,
+            config_y: 0,
             input_stride_bytes: 0,
             reserved: 0,
             sensor_max: 1023.0,
@@ -181,6 +268,9 @@ impl Default for DvIspParams {
     }
 }
 
+/// Width of an 8-bit `config_y` sub-field.
+const DV_Y_FIELD: u32 = 0xFF;
+
 impl DvIspParams {
     /// The legacy grey preview: no ISP stage, output geometry equal to the
     /// input, and `mode` mapped onto the preview bit.
@@ -194,6 +284,120 @@ impl DvIspParams {
             input_stride_bytes: width.saturating_mul(2),
             ..Self::default()
         }
+    }
+
+    /// Read an 8-bit `config_y` sub-field.
+    fn y_field(&self, shift: u32) -> u32 {
+        (self.config_y >> shift) & DV_Y_FIELD
+    }
+
+    /// Write an 8-bit `config_y` sub-field.
+    fn set_y_field(&mut self, shift: u32, value: u32) {
+        self.config_y = (self.config_y & !(DV_Y_FIELD << shift)) | ((value & DV_Y_FIELD) << shift);
+    }
+
+    /// The Bayer pattern (0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR).
+    pub fn bayer_pattern(&self) -> u32 {
+        self.config_y & DV_Y_BAYER_MASK
+    }
+
+    /// Set the Bayer pattern; the other `config_y` fields are kept.
+    pub fn set_bayer_pattern(&mut self, pattern: u32) {
+        self.config_y = (self.config_y & !DV_Y_BAYER_MASK) | (pattern & DV_Y_BAYER_MASK);
+    }
+
+    /// The LDCI local-contrast strength (8-bit field, `q / 32`).
+    pub fn ldci_strength(&self) -> f32 {
+        self.y_field(DV_Y_LDCI_SHIFT) as f32 / 32.0
+    }
+
+    /// Quantise the LDCI strength into its `config_y` field.
+    pub fn set_ldci_strength(&mut self, strength: f32) {
+        self.set_y_field(DV_Y_LDCI_SHIFT, ldci_strength_q(strength));
+    }
+
+    /// The bilateral range sigma (8-bit field, `q / 256`).
+    pub fn bilateral_sigma(&self) -> f32 {
+        self.y_field(DV_Y_BILATERAL_SIGMA_SHIFT) as f32 / 256.0
+    }
+
+    /// Quantise the bilateral range sigma into its `config_y` field.
+    pub fn set_bilateral_sigma(&mut self, sigma: f32) {
+        self.set_y_field(DV_Y_BILATERAL_SIGMA_SHIFT, bilateral_sigma_q(sigma));
+    }
+
+    /// The bilateral kernel selector (0 = 3×3, 1 = 5×5, 2 = 7×7).
+    pub fn bilateral_kernel(&self) -> u32 {
+        (self.config_y >> DV_Y_BILATERAL_KERNEL_SHIFT) & 0x3
+    }
+
+    /// Map a bilateral kernel size (3, 5 or 7) onto its `config_y` selector.
+    pub fn set_bilateral_kernel(&mut self, kernel: u32) {
+        let shift = DV_Y_BILATERAL_KERNEL_SHIFT;
+        self.config_y = (self.config_y & !(0x3 << shift)) | (bilateral_kernel_q(kernel) << shift);
+    }
+
+    /// Whether the auto-contrast shadow-lift phase is active.
+    pub fn ac_lift_gate(&self) -> bool {
+        self.config_y & DV_Y_AC_LIFT != 0
+    }
+
+    /// Whether the auto-contrast S-curve phase is active.
+    pub fn ac_contrast_gate(&self) -> bool {
+        self.config_y & DV_Y_AC_CONTRAST != 0
+    }
+
+    /// Whether the auto-contrast highlight-compress clip is active.
+    pub fn ac_compress_gate(&self) -> bool {
+        self.config_y & DV_Y_AC_COMPRESS != 0
+    }
+
+    /// Set the auto-contrast phase gates from the block's constructor values.
+    pub fn set_ac_gates(&mut self, lift: bool, contrast: bool, compress: bool) {
+        self.config_y &= !(DV_Y_AC_LIFT | DV_Y_AC_CONTRAST | DV_Y_AC_COMPRESS);
+        if lift {
+            self.config_y |= DV_Y_AC_LIFT;
+        }
+        if contrast {
+            self.config_y |= DV_Y_AC_CONTRAST;
+        }
+        if compress {
+            self.config_y |= DV_Y_AC_COMPRESS;
+        }
+    }
+
+    /// The auto-contrast shadow-lift amount, the quantised black crush
+    /// (`q / 255`) the engine feeds the block's `lift` input.
+    pub fn ac_lift(&self) -> f32 {
+        self.y_field(DV_Y_BLACK_CRUSH_SHIFT) as f32 / 255.0
+    }
+
+    /// Quantise the black crush into the auto-contrast lift field.
+    pub fn set_ac_lift(&mut self, value: f32) {
+        self.set_y_field(DV_Y_BLACK_CRUSH_SHIFT, black_crush_q(value));
+    }
+
+    /// The orientation permutation mode (0 none, 1..=5 the `RotateBlock`
+    /// modes) carried in `flags`.
+    pub fn rotate_mode(&self) -> u32 {
+        (self.flags >> DV_FLAG_ROTATE_SHIFT) & DV_FLAG_ROTATE_MASK
+    }
+
+    /// Set the orientation permutation mode; the other flag bits are kept.
+    pub fn set_rotate_mode(&mut self, mode: u32) {
+        self.flags = (self.flags & !(DV_FLAG_ROTATE_MASK << DV_FLAG_ROTATE_SHIFT))
+            | ((mode & DV_FLAG_ROTATE_MASK) << DV_FLAG_ROTATE_SHIFT);
+    }
+
+    /// The colour-space conversion selector (0..=6) carried in `flags`.
+    pub fn colorspace(&self) -> u32 {
+        (self.flags >> DV_FLAG_COLORSPACE_SHIFT) & DV_FLAG_COLORSPACE_MASK
+    }
+
+    /// Set the colour-space conversion selector; the other flag bits are kept.
+    pub fn set_colorspace(&mut self, conversion: u32) {
+        self.flags = (self.flags & !(DV_FLAG_COLORSPACE_MASK << DV_FLAG_COLORSPACE_SHIFT))
+            | ((conversion & DV_FLAG_COLORSPACE_MASK) << DV_FLAG_COLORSPACE_SHIFT);
     }
 }
 

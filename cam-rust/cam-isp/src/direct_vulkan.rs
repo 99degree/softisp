@@ -310,7 +310,7 @@ impl IspEngine for DirectVulkanEngine {
         if want_stats {
             let aux = aux_from_stats(
                 &stats,
-                params.bayer_pattern,
+                params.bayer_pattern(),
                 params.in_width,
                 params.in_height,
             );

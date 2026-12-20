@@ -277,7 +277,7 @@ impl DirectVulkanPlan {
             out_width: p.target_width.max(1),
             out_height: p.target_height.max(1),
             flags,
-            bayer_pattern: p.bayer_pattern.clamp(0, 3) as u32,
+            config_y: p.bayer_pattern.clamp(0, 3) as u32,
             input_stride_bytes: p.input_row_stride.max(p.width.saturating_mul(2)),
             sensor_max: p.sensor_max,
             blc: blc.unwrap_or([0.0; 4]),
@@ -368,7 +368,7 @@ mod tests {
         assert_eq!(params.out_width, 32);
         assert_eq!(params.out_height, 16);
         assert_eq!(params.flags & DV_FLAG_ISP, DV_FLAG_ISP);
-        assert_eq!(params.bayer_pattern, 1);
+        assert_eq!(params.bayer_pattern(), 1);
         assert_eq!(params.sensor_max, 4095.0);
         assert_eq!(params.blc, [16.0; 4]);
         assert_eq!(params.wb, [2.0, 1.0, 1.0, 0.5]);
