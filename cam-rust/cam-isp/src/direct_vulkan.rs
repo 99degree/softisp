@@ -208,9 +208,9 @@ impl IspEngine for DirectVulkanEngine {
         // GPU-only on `p.input_ahb` (dma_buf fd or AHB import, dispatch
         // below), but via the ad-hoc `AhbBinding` field. Adopt `IspIoBuffer`
         // (cam-types/src/isp_io.rs; design
-        // docs/isp/20261220-unified-zero-copy-api-design.md): `IoMem::Fd`/
-        // `Ptr` + `IoBacking::Device` + the `acquire` fence replace the raw
-        // binding. Pass as `Option<IspIoBuffer>` input_io alongside
+        // docs/isp/20261220-unified-zero-copy-api-design.md): the flat
+        // dma-buf `fd` + `IoBacking::Device` + the `acquire` fence replace
+        // the raw binding. Pass as `Option<IspIoBuffer>` input_io alongside
         // `ProcessParams` — do NOT edit its exhaustive struct literals
         // (61-site blast radius).
         let (Some(input), Some(output)) = (p.input_ahb, p.output_ahb) else {

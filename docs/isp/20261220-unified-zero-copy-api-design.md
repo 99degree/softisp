@@ -1,7 +1,7 @@
 # Unified zero-copy I/O API design: one API for input + output, AHB as best-effort backend
 
-**Status:** docs-only design study. UNVERIFIED + assumptions. No code changed, no `cargo build/check/test/clippy` run, no `cargo fmt`.
-**Branch:** `agent-zero-copy-api-design` @ origin/master `620eb305` (worktree `zero-copy-api-design`).
+**Status:** design record — the API has since LANDED in code (`cam-types/src/isp_io.rs`) and the follow-up branch simplifies it to the **flat, fd-only `IspIoBuffer`** (no `IoMem` enum / `Ptr` / `offset`: the buffer IS an fd; external raw mmap/pointer buffers are memfd-ified at the boundary via `IspIoBuffer::memfd`, logged). The fd-only code changes are UNVERIFIED (subagent constraint: no `cargo build/check/test/clippy` run, no `cargo fmt`); central verification is the main agent's job.
+**Branch:** `agent-zero-copy-api-design` @ origin/master `620eb305` (worktree `zero-copy-api-design`); fd-only simplification: `agent-zero-copy-api-simplify` (worktree `zero-copy-api-simplify`).
 **Location:** `docs/isp/` — co-located with the zero-copy design records it builds on
 (`docs/isp/20261219-zero-copy-architecture.md`,
 `docs/isp/20261220-tract-ahb-zero-copy-feasibility.md`,
@@ -77,33 +77,45 @@ Desiderata from the directive:
 
 ## 2. Proposed API
 
-### 2.1 Name and shape (design sketch, not committed code)
+### 2.1 Name and shape (LANDED, then simplified to fd-only)
 
-New shared type in cam-types (see §4 for the home):
+Shared type in cam-types (see §4 for the home). The landed shape is **flat and
+fd-only**: the buffer IS an fd. memfd and dma-buf are the same fd-handle family
+(a memfd is a dma-buf-shaped fd *minus the dma-buf ioctls*), so the earlier
+`IoMem` enum (`Ptr { addr, len }` | `Fd { fd, offset, len }`) collapsed: no
+enum, no `Ptr` variant, no `offset` (dma-buf/memfd fds start at 0; an offset
+can be re-added if a case ever needs it). External raw mmap/pointer buffers
+are **memfd-ified at the boundary** (`IspIoBuffer::memfd`, logged — see the
+§3 external-mmap normalization note), so the engine only ever sees an fd, and
+the GPU cannot use mmap/memfd directly (dma-buf fd import is the zero-copy
+path).
 
 ```text
-IoBacking ::= Host | Device          // Host = not device-resident: engine copies (fallback)
-                                        // Device = device-resident: zero-copy eligible
-IoMem     ::= Ptr { ptr, len }       // AHB mmap pointer, host slice, etc.
-                                     ::= Fd  { fd, offset, len }  // dma-buf fd
+IoBacking ::= Host | Device          // Host = memfd: mmap/CPU access (engine copies)
+                                     // Device = dma-buf: zero-copy eligible (GPU import)
 IoLayout  ::= { width, height, stride, format: FrameFormat }
-                                      // engine interprets per its graph input contract
+                                     // engine interprets per its graph input contract
 IspIoBuffer {
-    mem:     IoMem,                  // the memory reference
+    fd:      i32,                    // dma-buf fd OR memfd — the universal handle
+    len:     usize,                  // buffer extent (bytes)
     layout:  IoLayout,               // dimensions/stride/format
-    backing: IoBacking,              // THE flag: zero-copy-backed or host-fallback
+    backing: IoBacking,              // THE flag — the sole engine branch:
+                                     //   Device = dma-buf → GPU import; Host = memfd → mmap/CPU
     acquire: SyncFenceToken,         // reuse cam-types fence tokens (lib.rs:360-364)
     release: SyncFenceToken,         // generation semantics at lib.rs:380-382
 }
 ```
 
-Constructors (names illustrative):
+Construction:
 
-- `IspIoBuffer::ahb(ptr, len, fences) -> IoMem::Ptr, backing: Device` — Android camera AHB.
-- `IspIoBuffer::fd(fd, offset, len, fences) -> IoMem::Fd, backing: Device` — V4L2 dma-buf.
-- `IspIoBuffer::host(ptr/slice, len) -> backing: Host` — host fallback; or wrap an owned
-  `Vec<u8>`/`FrameBytes` for tests and the non-zero-copy path.
-- `IspIoBuffer::none()` — absent; engines fall back to today's `p.buf` path (byte-identical default).
+- dma-buf fds (`backing: Device`) are built by the producers — anw AHB
+  `AHardwareBuffer_getNativeHandle`, Linux dma-heap/ION, V4L2 `VIDIOC_EXPBUF`.
+- `IspIoBuffer::memfd(data, layout) -> Host` — the boundary helper: creates a
+  memfd, writes `data` into it, logs one line per conversion (size +
+  "mmap→memfd"). This is how a caller raw mmap/pointer/slice buffer enters the
+  API (linux/android; `memfd_create`).
+- `IspIo::default()` / `None` — absent; engines fall back to today's `p.buf`
+  path (byte-identical default).
 
 ### 2.2 How the zero-copy path produces and consumes it
 
@@ -121,7 +133,7 @@ Constructors (names illustrative):
 - MNN: staged input maps the `Device`-backed AHB into its existing
   `input_ahb` staging (staged.rs:164-183).
 - Burn: `exec.rs` consumes `input_io` first; the `input_buffer`+`input_ahb` pairing
-  (exec.rs:192-196) becomes one `IoMem::Ptr` + `backing: Device` value.
+  (exec.rs:192-196) becomes one fd + `backing: Device` value.
 
 **Output:** symmetric. A `Device`-backed `IspIoBuffer` is the output target; the
 engine packs the display straight into it (GPU pack into an AHB-backed output
@@ -138,9 +150,11 @@ own device. No per-frame host readback, no per-frame alloc.
   `p.buf` (engine.rs:1398-1479), `frame_from_output` host-decodes
   (engine.rs:1490-1554), MNN/Burn take their current paths. **This is the shared
   pipeline's byte-identical default; zero-copy is opt-in per frame.**
-- `Some(IspIoBuffer { backing: Host, … })`: same type, same engine entry point, but
-  the engine treats it as a host source/sink — memcpy into the owned input tensor /
-  host decode into the returned `IspFrame.data` (`FrameBytes`, cam-types/src/frame_bytes.rs:46-99).
+- `Some(IspIoBuffer { backing: Host, … })` (a memfd): same type, same engine entry
+  point, but the engine treats it as a host source/sink — the fd is mmap'd/read for
+  CPU access (the internal CPU-access step on the fd) and memcpy'd into the owned
+  input tensor / host decode into the returned `IspFrame.data` (`FrameBytes`,
+  cam-types/src/frame_bytes.rs:46-99).
   No engine branches on "is this a zero-copy call vs a normal call"; it branches on
   `backing`, which is the same check for Android and non-Android.
 
@@ -152,9 +166,9 @@ So there is **not** a `process_zero_copy()` alongside `process()`: one `IspEngin
 Engines opt in incrementally (§5). At the boundary each engine does:
 
 ```
-if let Some(io) = &p.input_io  { bind io.mem as input tensor per io.backing }
+if let Some(io) = &p.input_io  { bind io.fd as input tensor per io.backing }
 else                           { legacy p.buf / p.input_buffer path (today) }
-if let Some(io) = &p.output_io { write display into io.mem per io.backing → IspFrame.external_data }
+if let Some(io) = &p.output_io { write display into io.fd per io.backing → IspFrame.external_data }
 else                           { host decode → IspFrame.data (today) }
 ```
 
@@ -174,7 +188,7 @@ undefined today — §6).
 | **dma-buf** | V4L2/linux | `IspIoBuffer::fd(fd, offset, len, fences)`; cam-hal-linux dma-heap/ION allocator (cam-hal-linux/src/dmabuf.rs:127-151, VERIFIED exists); Vulkan import via the `VK_EXT_external_memory_fd` + `VK_EXT_external_memory_dma_buf` route already in wgpu_ahb.rs:100-114 (dma-buf fallback, statically present) | YES (device import) | NEEDS-DEVICE-TEST: runtime fd import on the target GPU; V4L2 adapter (cam-hal-linux/src/lib.rs:18-24) does not yet build ProcessParams |
 | **host** | any (incl. non-Android) | `IspIoBuffer::host(ptr/slice, len)` or `None`; `backing: Host` → engine memcpy path | no (fallback) | VERIFIED shape: today's `p.buf`/`input_buffer` paths |
 
-**Same API over each backend:** the engine never sees `AHardwareBuffer`, `dma_buf_fd` semantics beyond `IoMem::Fd`, or wgpu types. The handle carries `ptr`/`fd` + `len` + `layout` + `backing` + fences; each backend's adapter translates its native handle into the handle at the edge (anw for AHB, cam-hal-linux for dma-buf, the host path for tests/desktop).
+**Same API over each backend:** the engine never sees `AHardwareBuffer`, `dma_buf_fd` semantics beyond the plain `i32` fd, or wgpu types. The handle carries `fd` + `len` + `layout` + `backing` + fences; each backend's adapter translates its native handle into the handle at the edge (anw for AHB, cam-hal-linux for dma-buf, the boundary memfd helper for tests/desktop).
 
 ### Backend selection policy — fd-universal, memfd preferred (user direction 2026-12-20)
 
@@ -194,40 +208,46 @@ buffer handle, prefer in this order:
    (always available, unlike dma-buf, which needs dma-heap/ION + a driver that
    imports it). User: "if down to that [host path], memfd this mmap and use
    universal fd api."
-3. **raw mmap + `IoMem::Ptr` + `IoBacking::Host`** — last resort, still
-   supported but "too low level" (pointer-based, no fd).
+3. **raw mmap/pointer buffer** — memfd-ified at the boundary
+   (`IspIoBuffer::memfd`, logged), so the engine still only ever sees an fd;
+   the bare-pointer API variant is gone in the fd-only simplification.
 
 Honesty: only rung 1 is zero-copy; rungs 2–3 are copy-backed host fallbacks
 (memfd is NOT GPU-importable — it is shmem host memory, a GPU can never bind it
 as device memory). This is a backend-*selection* policy layered on
-`IoMem`/`IoBacking`; no API change. It interacts with the `IoMem` dual-address
-gap (an `Fd` may need to carry the mmap address too, for the rung-1→rung-2
-transition). Tracked in the ROADMAP (fd-universal backend policy PENDING).
+`IoBacking`; the fd-only `IspIoBuffer` has no `IoMem`, so the dual-address gap
+the enum created (an `Fd` needing to carry the mmap address too) is gone — CPU
+access on any handle is a mmap/read step on its fd. Tracked in the ROADMAP
+(fd-universal backend policy PENDING).
 
-**Unification principle (user 2026-12-20):** memfd belongs to the same fd-based
-handle family as dma-buf — a dma-buf-shaped fd *minus the dma-buf ioctls*. So
-for the host fallback we **choose memfd over a bare anon mmap**, keeping ONE
-fd-based handle (`IoMem::Fd`): mmap becomes an internal CPU-access step on the
-fd, not a separate API variant — thus memfd, dma-buf, and even the mmap case
-all ride the same API (bare `IoMem::Ptr` anon-mmap remains only the low-level
-last resort). **Caveat:** a memfd does NOT carry dma-buf semantics — the
-dma-buf ioctls (import/export/sync, `VK_EXT_external_memory_dma_buf`) do not
-apply and must not be attempted on it. The engine distinguishes by `IoBacking`
-(`Device` = dma-buf → GPU import; `Host` = memfd → mmap for CPU, never dma-buf
-ioctls). That is fine and intended: memfd is CPU/mmap-only by design.
+**Unification principle (user 2026-12-20, LANDED as the fd-only `IspIoBuffer`):**
+memfd belongs to the same fd-based handle family as dma-buf — a dma-buf-shaped
+fd *minus the dma-buf ioctls*. So for the host fallback we **choose memfd over
+a bare anon mmap**, keeping ONE fd-based handle (the buffer IS an fd — no
+`IoMem` enum): mmap becomes an internal CPU-access step on the fd, not a
+separate API variant — thus memfd, dma-buf, and even the mmap case all ride the
+same API (raw mmap/pointer buffers are memfd-ified at the boundary; the
+bare-`Ptr` API variant is gone). **Caveat:** a memfd does NOT carry dma-buf
+semantics — the dma-buf ioctls (import/export/sync,
+`VK_EXT_external_memory_dma_buf`) do not apply and must not be attempted on it.
+The engine distinguishes by `IoBacking` (`Device` = dma-buf → GPU import;
+`Host` = memfd → mmap for CPU, never dma-buf ioctls). That is fine and intended:
+memfd is CPU/mmap-only by design.
 
-**External-mmap normalization (user 2026-12-20):** the unification extends to
-buffers the *outside world* supplies as a raw mmap/pointer (`IoMem::Ptr`) — the
-implementation **memfd-ifies them at the boundary** (back the memory with a
-memfd) and hands the engine an fd, so the engine's internal API is uniformly
-fd-based regardless of how the buffer arrived. Turning a non-fd-backed anon mmap
-into a memfd means a copy — acceptable, since the host path copies into the
-engine tensor anyway. Net: the public surface may still accept a `Ptr`/slice for
-caller convenience, but the engine only ever sees `IoMem::Fd`. **The copy is
-acceptable (user confirmed 2026-12-20) — but the boundary normalization MUST log
-every time it memfd-ifies + copies a caller buffer** (one line per copy: size +
-source kind), so a copied host buffer is distinguishable in the field from a true
-zero-copy dma-buf one (observability for the accepted cost).
+**External-mmap normalization (user 2026-12-20, LANDED as `IspIoBuffer::memfd`):**
+the unification extends to buffers the *outside world* supplies as a raw
+mmap/pointer (the old `IoMem::Ptr` case) — the implementation **memfd-ifies them
+at the boundary** (back the memory with a memfd) and hands the engine an fd, so
+the engine's internal API is uniformly fd-based regardless of how the buffer
+arrived. Turning a non-fd-backed anon mmap into a memfd means a copy —
+acceptable, since the host path copies into the engine tensor anyway. Net: the
+boundary helper accepts a slice for caller convenience, but the engine only ever
+sees an fd (memfd). **The copy is acceptable (user confirmed 2026-12-20) — and
+the boundary normalization logs every time it memfd-ifies + copies a caller
+buffer** (one line per copy: size + "mmap→memfd"), so a copied host buffer is
+distinguishable in the field from a true zero-copy dma-buf one (observability
+for the accepted cost). Implemented in `cam-types/src/isp_io.rs`
+(`IspIoBuffer::memfd`).
 
 ### Can the GPU work with mmap? — memory-access arrangement (2026-12-20)
 
@@ -259,6 +279,30 @@ allocation). This reinforces the backend ladder: dma-buf (GPU zero-copy) >
 memfd/mmap (host CPU) — there is no way around the dma-buf/copy requirement for
 mmap'd buffers.
 
+### Output arrangement — the display dma-buf is allocated display-side-first (2026-12-20)
+
+**Must the output be a dma-buf? Yes — but the engine does NOT allocate it, and
+Vulkan does NOT allocate it as one.** The arrangement, in order:
+
+1. **The display side allocates first.** The presenter (anw) allocates the
+   display buffer — a gralloc AHB / dma-heap dma-buf — and owns its lifecycle
+   (the pooled `AhbOutputSlot`).
+2. **The engine IMPORTS it.** The output fd crosses to the engine as a
+   `Device`-backed `IspIoBuffer` output; the engine imports that fd on **its
+   own Vulkan device** (the same handle-level crossing as the input — §3
+   cross-.so caveat) and GPU-writes the display into it via the **image-write
+   path** (VkImage / `GPU_FRAMEBUFFER` usage — `AhbOutputSlot::new_graphics`).
+3. **The presenter consumes the same dma-buf** (BufferQueue/scanout), ordered
+   by the `release` fence the engine signals when the GPU write completes.
+
+The dual-purpose `GPU_DATA_BUFFER` usage is **gralloc-blocked** (`GPU_DATA_BUFFER`
++ `GPU_SAMPLED_IMAGE`/`GPU_FRAMEBUFFER` on RGBA is rejected rc=1
+BAD_PARAMETER — device-validated FAIL, §6 item 3 and the probe doc), so the
+output MUST use the image-write route, not the storage-buffer pack path.
+Summary: **allocated display-side-first, imported by the engine's Vulkan
+device, GPU-written via the image path, consumed by the presenter — never
+Vulkan-allocated, never engine-allocated.**
+
 ### Cross-.so caveat — how the API avoids it
 
 Tract runs in dlopen'd `libcam_tract.so` (engine_loader.rs:41) with its own wgpu
@@ -286,8 +330,9 @@ INFERRED to apply identically to tract (same shape, not re-run). Therefore:
 **Type:** new module in **cam-types** — alongside `FrameBytes`
 (cam-types/src/frame_bytes.rs:46-99) and `AhbBinding` (cam-types/src/lib.rs:425-429),
 since it is the shared I/O boundary type. Reuses `SyncFenceToken`/`AhbFenceTokens`
-(cam-types/src/lib.rs:360-419). Suggested module: `cam-types/src/io_buffer.rs`
-(or `zero_copy.rs`), holding `IspIoBuffer`, `IoMem`, `IoBacking`, `IoLayout`.
+(cam-types/src/lib.rs:360-419). Landed module: `cam-types/src/isp_io.rs`, holding
+`IspIoBuffer`, `IoBacking`, `IoLayout`, `IspIo` (+ the `IspIoBuffer::memfd`
+boundary constructor; no `IoMem` — the buffer IS an fd).
 No wgpu/android/v4l2 dependencies in cam-types (keeps it platform-agnostic and
 compilable on host/linux — INFERRED from cam-types' current dependency set;
 check Cargo.toml at landing).

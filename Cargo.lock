@@ -1511,6 +1511,7 @@ dependencies = [
  "cam-engine-common",
  "cam-isp",
  "cam-types",
+ "libc",
  "log",
  "tract-core 0.23.11",
  "tract-onnx 0.23.11",

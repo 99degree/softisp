@@ -9,7 +9,6 @@
 //! pure Rust, so the library has none of the C++ runtime concerns the MNN and
 //! Burn engines have.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -21,7 +20,7 @@ use cam_isp::contracts::{
     IspResult, ProcessParams,
 };
 use cam_types::frame_bytes::FrameBytes;
-use cam_types::isp_io::{IoBacking, IoMem, IspIo, IspIoBuffer};
+use cam_types::isp_io::{IoBacking, IspIo, IspIoBuffer};
 use cam_types::FrameFormat;
 use tract_core::internal::SimplePlan;
 use tract_onnx::prelude::*;
@@ -1075,15 +1074,17 @@ impl IspEngine for TractEngine {
 
     /// Unified zero-copy I/O entry (design
     /// `docs/isp/20261220-unified-zero-copy-api-design.md` §5): consumes
-    /// `io.input` via [`frame_tensor_io`]. The dma-buf fd is the canonical
-    /// zero-copy handle (libcamera/V4L2/Android-AHB/GStreamer all pass an
-    /// fd; mmap is CPU-only), so the canonical zero-copy path is
-    /// `IoMem::Fd` + `IoBacking::Device`: the fd crosses the anw→engine
-    /// .so boundary as a plain `i32` — no anw/libsoftisp reference on the
-    /// tract side — and tract imports it through ITS OWN Vulkan device,
-    /// the B2b goal stubbed in [`frame_tensor_io`] until the device gate
-    /// clears. `IoMem::Ptr` / `IoBacking::Host` is the byte-identical host
-    /// fallback (the same tensor arms as the legacy `p.buf` path).
+    /// `io.input` via [`frame_tensor_io`]. The handle is uniformly fd-based
+    /// (the flat `IspIoBuffer`: a dma-buf fd or a memfd), and the dma-buf fd
+    /// is the canonical zero-copy handle (libcamera/V4L2/Android-AHB/
+    /// GStreamer all pass an fd; mmap is CPU-only), so the canonical
+    /// zero-copy path is a dma-buf `fd` + `IoBacking::Device`: the fd crosses
+    /// the anw→engine .so boundary as a plain `i32` — no anw/libsoftisp
+    /// reference on the tract side — and tract imports it through ITS OWN
+    /// Vulkan device, the B2b goal stubbed in [`frame_tensor_io`] until the
+    /// device gate clears. `IoBacking::Host` (a memfd, memfd-ified at the
+    /// boundary) is the byte-identical host fallback (the same tensor arms
+    /// as the legacy `p.buf` path).
     ///
     /// An empty `io` is the legacy [`IspEngine::process`] path,
     /// byte-identical by construction. `io.output` is not consumed yet:
@@ -1458,19 +1459,20 @@ fn datum_from_onnx(elem: i64) -> IspResult<DatumType> {
 // TODO(zero-copy-api): unified-API INPUT seam for `frame_tensor` below — the
 // engine-specific `TODO(zero-copy):` blocker stays (device gate). The unified
 // path is `IspIoBuffer` (cam-types/src/isp_io.rs; design
-// docs/isp/20261220-unified-zero-copy-api-design.md): `IoMem::Fd`/`Ptr` +
-// `IoBacking::Device` feeds the camera AHB/dma-buf directly instead of the
-// per-frame host memcpy. Pass as `Option<IspIoBuffer>` input_io alongside
-// `ProcessParams` — do NOT edit its exhaustive struct literals (61 sites).
+// docs/isp/20261220-unified-zero-copy-api-design.md): a flat, fd-only handle
+// — a dma-buf `fd` + `IoBacking::Device` feeds the camera AHB/dma-buf
+// directly instead of the per-frame host memcpy. Pass as
+// `Option<IspIoBuffer>` input_io alongside `ProcessParams` — do NOT edit its
+// exhaustive struct literals (61 sites).
 //
 // Status (consumer wired, input half only): the unified API now enters
 // through `IspEngine::process_with_io(&params, &IspIo)` (the canonical
 // landed wrapper; ProcessParams untouched). `frame_tensor_io` below
-// consumes `io.input`: the dma-buf fd (`IoMem::Fd` + `IoBacking::Device`)
-// is the canonical zero-copy handle and stays a documented B2b stub until
-// the Adreno external-memory gate clears; `Host` backing (`Ptr`/`Fd`) is
-// the byte-identical host fallback; `None` is the legacy `p.buf` path.
-// The engine-specific blocker below stays as-is.
+// consumes `io.input`: the dma-buf fd (+ `IoBacking::Device`) is the
+// canonical zero-copy handle and stays a documented B2b stub until the
+// Adreno external-memory gate clears; `Host` backing (a memfd, memfd-ified
+// at the boundary) is the byte-identical host fallback; `None` is the legacy
+// `p.buf` path. The engine-specific blocker below stays as-is.
 //
 // TODO(zero-copy): INPUT — the camera RAW16 AHB (~10 MB/frame) is copied to
 // host then uploaded to the GPU every frame (`upload_bytes=10057068`).
@@ -1586,16 +1588,17 @@ fn frame_tensor_from_bytes(
 /// Build the frame input tensor with the optional unified zero-copy io
 /// handle (design `docs/isp/20261220-unified-zero-copy-api-design.md` §5).
 ///
-/// The dma-buf fd is the canonical zero-copy handle (libcamera/V4L2/
-/// Android-AHB/GStreamer all pass an fd; mmap is CPU-only): `IoMem::Fd` +
+/// The handle is uniformly fd-based (the flat `IspIoBuffer`), and the dma-buf
+/// fd is the canonical zero-copy handle (libcamera/V4L2/Android-AHB/
+/// GStreamer all pass an fd; mmap is CPU-only): a dma-buf `fd` +
 /// `IoBacking::Device` — the fd imported through tract's own Vulkan device,
 /// crossing the anw→engine .so boundary as a plain `i32` with no
 /// anw/libsoftisp reference — is the B2b goal and stays a documented stub
 /// until the Adreno external-memory gate clears. `None` is the legacy path
-/// ([`frame_tensor`], byte-identical by construction). `IoBacking::Host`
-/// (`Ptr` or `Fd` mem) is the byte-identical host fallback: the identical
-/// bytes go through the SAME tensor arms via [`frame_tensor_from_bytes`],
-/// so the legacy and the io paths cannot drift.
+/// ([`frame_tensor`], byte-identical by construction). `IoBacking::Host` (a
+/// memfd, memfd-ified at the boundary) is the byte-identical host fallback:
+/// the identical bytes go through the SAME tensor arms via
+/// [`frame_tensor_from_bytes`], so the legacy and the io paths cannot drift.
 ///
 /// The Host fallback follows the engine's own frame contract
 /// (`p.width`/`p.height`); `io.layout` describes the memory region for the
@@ -1639,52 +1642,45 @@ fn frame_tensor_io(
 }
 
 /// Read a `Host`-backed io handle's bytes — the byte-identical FALLBACK of
-/// the canonical fd zero copy: `Ptr` borrows the caller's host mapping
-/// (same validity contract as `ProcessParams::buf` / `input_buffer`),
-/// `Fd` reads the dma-buf/memfd through a procfs reopen (never
-/// `File::from_raw_fd`, which would close the caller's fd). Both feed the
-/// SAME tensor arms as the legacy path.
-fn io_host_frame_bytes(io: &IspIoBuffer) -> IspResult<Cow<'_, [u8]>> {
-    match io.mem {
-        IoMem::Ptr { addr, len } => {
-            // SAFETY: the caller guarantees the mapping stays valid and
-            // readable for the duration of the call — the same contract
-            // `ProcessParams::buf` and `input_buffer` already impose.
-            let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
-            Ok(Cow::Borrowed(bytes))
-        }
-        IoMem::Fd { fd, offset, len } => io_fd_frame_bytes(fd, offset, len).map(Cow::Owned),
-    }
+/// the canonical fd zero copy. The handle IS a memfd now (the flat
+/// fd-only `IspIoBuffer`: the `Ptr` borrow path is gone — external raw
+/// mmap/pointer buffers are memfd-ified at the boundary via
+/// [`cam_types::isp_io::IspIoBuffer::memfd`], logged), so the bytes are read
+/// through a procfs reopen (never `File::from_raw_fd`, which would close the
+/// caller's fd). Feeds the SAME tensor arms as the legacy path.
+fn io_host_frame_bytes(io: &IspIoBuffer) -> IspResult<Vec<u8>> {
+    io_fd_frame_bytes(io.fd, io.len)
 }
 
-#[cfg(target_os = "linux")]
-fn io_fd_frame_bytes(fd: i32, offset: usize, len: usize) -> IspResult<Vec<u8>> {
-    use std::os::unix::fs::FileExt;
-    // Reopen through procfs: `File::from_raw_fd` would take ownership and
-    // CLOSE the caller's dma-buf fd on drop; the reopen yields a second fd
-    // to the same buffer and leaves the original owned by the caller. Works
-    // for dma-heap/ION and memfd fds; gralloc/AHB fds may not support the
-    // procfs reopen (device check needed if an Android caller ever passes
-    // an Fd-backed handle on the host path).
-    let path = format!("/proc/self/fd/{fd}");
-    let mut file = std::fs::File::open(&path)
-        .map_err(|e| IspError::Io(format!("tract: reopen io fd {fd}: {e}")))?;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn io_fd_frame_bytes(fd: i32, len: usize) -> IspResult<Vec<u8>> {
+    // Read the fd DIRECTLY with `pread` — NOT a procfs reopen (`/proc/self/fd`
+    // is SELinux/permission-denied on Android/Termux — device-confirmed
+    // os error 13), and NOT `File::from_raw_fd` (which would CLOSE the
+    // caller's fd on drop). `pread` reads at offset 0 without advancing the
+    // fd's offset, so the original fd stays owned by the caller. Works for
+    // memfd + dma-heap/ION fds.
     let mut bytes = vec![0u8; len];
-    let read = file
-        .read_at(&mut bytes, offset as u64)
-        .map_err(|e| IspError::Io(format!("tract: read io fd {fd} +{offset} +{len}: {e}")))?;
+    let read = unsafe { libc::pread(fd, bytes.as_mut_ptr() as *mut libc::c_void, len, 0) };
+    if read < 0 {
+        return Err(IspError::Io(format!(
+            "tract: pread io fd {fd}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let read = read as usize;
     if read != len {
         return Err(IspError::InvalidInput(format!(
-            "tract: io fd {fd} read {read} of {len} bytes at offset {offset}"
+            "tract: io fd {fd} read {read} of {len} bytes"
         )));
     }
     Ok(bytes)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn io_fd_frame_bytes(_fd: i32, _offset: usize, _len: usize) -> IspResult<Vec<u8>> {
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn io_fd_frame_bytes(_fd: i32, _len: usize) -> IspResult<Vec<u8>> {
     Err(IspError::Unsupported(
-        "tract: fd-backed IspIoBuffer requires linux (/proc/self/fd)".into(),
+        "tract: fd-backed IspIoBuffer requires linux/android (/proc/self/fd)".into(),
     ))
 }
 
@@ -1871,7 +1867,6 @@ mod tests {
 
     use cam_types::isp_io::IoLayout;
     use cam_types::isp_params::IspParams;
-    use cam_types::SyncFenceToken;
     use cam_types::ToneParams;
 
     /// Serializes the tests that observe the backend-selection environment:
@@ -2829,26 +2824,23 @@ mod tests {
     }
 
     /// The unified zero-copy consumer at the tensor seam: a `Host`-backed
-    /// `IspIoBuffer` (Ptr mem over the identical bytes) must produce the
-    /// byte-identical tensor of the legacy `p.buf` path — same shape, same
-    /// values — through both accepted `(Verbatim|Packed, I32)` arms, while
-    /// `None` stays the legacy path and `Device` is the documented B2b stub
-    /// (rejected, never silently copied).
+    /// `IspIoBuffer` — a memfd over the identical bytes (the flat fd-only
+    /// handle; the `Ptr` borrow path is gone, external buffers are
+    /// memfd-ified at the boundary) — must produce the byte-identical tensor
+    /// of the legacy `p.buf` path: same shape, same values — through both
+    /// accepted `(Verbatim|Packed, I32)` arms, while `None` stays the legacy
+    /// path and `Device` is the documented B2b stub (rejected, never
+    /// silently copied).
+    ///
+    /// Gated to linux/android: the fd-based host path reads the memfd through
+    /// `/proc/self/fd`, which only exists there.
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn host_io_frame_tensor_is_byte_identical_to_the_legacy_path() {
         // 4x2 RAW16, values 0..7 row-major (the verbatim-test frame).
         let buf: Vec<u8> = (0..8u16).flat_map(|v| v.to_le_bytes()).collect();
         let params = ProcessParams::new(4, 2, &buf);
-        let io = IspIoBuffer {
-            mem: IoMem::Ptr {
-                addr: buf.as_ptr() as usize,
-                len: buf.len(),
-            },
-            layout: IoLayout::default(),
-            backing: IoBacking::Host,
-            acquire: SyncFenceToken::NONE,
-            release: SyncFenceToken::NONE,
-        };
+        let io = IspIoBuffer::memfd(&buf, IoLayout::default()).expect("memfd");
         for layout in [FrameLayout::Verbatim, FrameLayout::Packed] {
             let legacy = frame_tensor(layout, DatumType::I32, &params).expect("legacy tensor");
             let via_io =
@@ -3180,15 +3172,20 @@ mod tests {
 
     /// End-to-end byte identity of the unified consumer: the same fixed
     /// golden frame through `process` (legacy) and `process_with_io` with a
-    /// `Host`-backed `IspIoBuffer` pointing at the identical bytes must
-    /// return identical display data, and the io path must reproduce the
-    /// golden checksum — the canary cannot move through the new seam. The
-    /// empty-`io` call is the legacy path by construction, and a `Some`
-    /// `io.output` is rejected rather than silently ignored.
+    /// `Host`-backed `IspIoBuffer` — a memfd over the identical bytes (the
+    /// flat fd-only handle; the `Ptr` borrow path is gone, external buffers
+    /// are memfd-ified at the boundary) — must return identical display
+    /// data, and the io path must reproduce the golden checksum — the
+    /// canary cannot move through the new seam. The empty-`io` call is the
+    /// legacy path by construction, and a `Some` `io.output` is rejected
+    /// rather than silently ignored.
     ///
     /// Hermetic like the golden: CPU plan forced (`CpuPlanGuard`), stats off
-    /// so the controller cannot move between the two frames.
+    /// so the controller cannot move between the two frames. Gated to
+    /// linux/android: the fd-based host path reads the memfd through
+    /// `/proc/self/fd`, which only exists there.
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn host_io_process_matches_process_byte_for_byte() {
         let _cpu = CpuPlanGuard::new();
 
@@ -3202,21 +3199,16 @@ mod tests {
         let buf = golden_raw_frame(width as usize, height as usize);
         let params = golden_params(&buf, width, height);
         let legacy = engine.process(&params).expect("legacy frame");
-        let io = IspIoBuffer {
-            mem: IoMem::Ptr {
-                addr: buf.as_ptr() as usize,
-                len: buf.len(),
-            },
-            layout: IoLayout {
+        let io = IspIoBuffer::memfd(
+            &buf,
+            IoLayout {
                 width,
                 height,
                 stride: width * 2,
                 format: FrameFormat::RawSensor,
             },
-            backing: IoBacking::Host,
-            acquire: SyncFenceToken::NONE,
-            release: SyncFenceToken::NONE,
-        };
+        )
+        .expect("memfd");
         let via_io = engine
             .process_with_io(
                 &params,

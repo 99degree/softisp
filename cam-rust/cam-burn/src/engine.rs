@@ -12,7 +12,7 @@ use cam_isp::contracts::{
 };
 use cam_types::frame::{FramePhaseTimings, IspAuxOutput, IspFrame};
 use cam_types::frame_bytes::FrameBytes;
-use cam_types::isp_io::{IoBacking, IoMem, IspIo, IspIoBuffer};
+use cam_types::isp_io::{IoBacking, IspIo, IspIoBuffer};
 use cam_types::runtime_config::Flag;
 use cam_types::{AhbBinding, AhbFenceTokens, FrameFormat};
 
@@ -1089,7 +1089,11 @@ impl IspEngine for BurnEngine {
         if io.is_empty() {
             return self.process(params);
         }
-        let mapped = io_mapped_params(params, io)?;
+        // The fd-only handles need CPU mappings that outlive the param fold:
+        // the mappings are owned here and dropped (munmap) after the frame
+        // is processed.
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(params, io, &mut mappings)?;
         self.process(&mapped)
     }
 
@@ -1119,39 +1123,58 @@ impl IspEngine for BurnEngine {
 /// already consumes. Fields `io` does not set stay as the caller supplied them.
 ///
 /// `IspIoBuffer::layout.stride` (bytes per row) rides on the AHB bindings as
-/// [`AhbBinding::row_stride`], the extent the CPU-window decode honors. The
-/// remaining layout fields (`width`/`height`/`format`) are not folded in yet:
-/// they map to `width`/`height`/`output_format` once the extent contract lands
-/// (step 1 of docs/isp/20261220-burn-zero-copy-output-audit.md).
-fn io_mapped_params<'a>(params: &ProcessParams<'a>, io: &IspIo) -> IspResult<ProcessParams<'a>> {
+/// [`AhbBinding::row_stride`], the extent the CPU-window decode honors.
+///
+/// The handles are fd-only now (the flat `IspIoBuffer`: a dma-buf fd or a
+/// memfd — no `Ptr`/`Fd` enum): each fd is mapped for the duration of the
+/// frame (`mappings`, munmap on drop) — the CPU-access step on the fd — and
+/// the mapping pointer feeds the legacy fields: `Host` (memfd) →
+/// `input_buffer`/`output_buffer`; `Device` (dma-buf) → `input_ahb`/
+/// `output_ahb` (a CPU view carrying the fence pair + the row stride; the GPU
+/// zero-copy import and the exec.rs input_buffer pairing stay the pipeline's
+/// documented limits).
+///
+/// TODO(zero-copy-api): the remaining layout fields (`width`/`height`/
+/// `format`) are not folded in yet: they map to `width`/`height`/
+/// `output_format` once the extent contract lands (step 1 of
+/// docs/isp/20261220-burn-zero-copy-output-audit.md).
+fn io_mapped_params<'a>(
+    params: &ProcessParams<'a>,
+    io: &IspIo,
+    mappings: &mut IoFdMappings,
+) -> IspResult<ProcessParams<'a>> {
     let mut input_buffer = params.input_buffer;
     let mut output_buffer = params.output_buffer;
     let mut input_ahb = params.input_ahb;
     let mut output_ahb = params.output_ahb;
 
     if let Some(buffer) = io.input.as_ref() {
-        let (ptr, len) = io_ptr(buffer, "input")?;
+        let mapping = map_io_fd(buffer, "input")?;
         match buffer.backing {
-            IoBacking::Host => input_buffer = Some((ptr, len)),
+            IoBacking::Host => input_buffer = Some((mapping.ptr, buffer.len)),
             IoBacking::Device => {
+                let fences = ahb_fences(buffer);
                 input_ahb = Some(
-                    AhbBinding::new(ptr.cast(), len, ahb_fences(buffer))
+                    AhbBinding::new(mapping.ptr.cast(), buffer.len, fences)
                         .with_row_stride(buffer.layout.stride),
                 )
             }
         }
+        mappings.input = Some(mapping);
     }
     if let Some(buffer) = io.output.as_ref() {
-        let (ptr, len) = io_ptr(buffer, "output")?;
+        let mapping = map_io_fd(buffer, "output")?;
         match buffer.backing {
-            IoBacking::Host => output_buffer = Some((ptr, len)),
+            IoBacking::Host => output_buffer = Some((mapping.ptr, buffer.len)),
             IoBacking::Device => {
+                let fences = ahb_fences(buffer);
                 output_ahb = Some(
-                    AhbBinding::new(ptr.cast(), len, ahb_fences(buffer))
+                    AhbBinding::new(mapping.ptr.cast(), buffer.len, fences)
                         .with_row_stride(buffer.layout.stride),
                 )
             }
         }
+        mappings.output = Some(mapping);
     }
 
     Ok(ProcessParams {
@@ -1184,16 +1207,79 @@ fn io_mapped_params<'a>(params: &ProcessParams<'a>, io: &IspIo) -> IspResult<Pro
     })
 }
 
-/// Address + length of a `Ptr`-backed handle; fd-backed memory has no Burn
-/// consumer yet.
-fn io_ptr(buffer: &IspIoBuffer, side: &str) -> IspResult<(*mut u8, usize)> {
-    match buffer.mem {
-        IoMem::Ptr { addr, len } if len > 0 => Ok((addr as *mut u8, len)),
-        IoMem::Ptr { .. } => Err(IspError::InvalidInput(format!("IspIo {side} Ptr is empty"))),
-        IoMem::Fd { .. } => Err(IspError::Unsupported(format!(
-            "Burn engine cannot consume fd-backed {side} I/O yet (no Vulkan dma-buf import)"
-        ))),
+/// Map one io fd for the duration of a frame (the CPU-access step on the
+/// fd; design docs/isp/20261220-unified-zero-copy-api-design.md §3).
+///
+/// Read/write + shared: the input side only reads, the output side writes the
+/// display back into the memfd (a private mapping would silently drop the
+/// writes). An empty handle is rejected — a zero-length buffer is never a
+/// live I/O handle.
+fn map_io_fd(buffer: &IspIoBuffer, side: &str) -> IspResult<IoFdMapping> {
+    if buffer.len == 0 {
+        return Err(IspError::InvalidInput(format!(
+            "IspIo {side} buffer is empty"
+        )));
     }
+    let mapping = IoFdMapping::map(buffer.fd, buffer.len);
+    mapping.map_err(|error| {
+        IspError::Memory(format!(
+            "Burn io {side} fd {} mmap failed: {error}",
+            buffer.fd
+        ))
+    })
+}
+
+/// A CPU mapping of one io fd, munmap'd on drop.
+///
+/// The fd-only API hands the engine an fd; Burn's legacy fields
+/// (`input_buffer`/`output_buffer`/`*_ahb`) are pointer+length, so the fd is
+/// mapped for the frame and the mapping is owned by the `process_with_io`
+/// call that consumes it (dropped — munmap — after `process` returns). The
+/// producer owns the fd itself (same contract as `SyncFenceToken`).
+struct IoFdMapping {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl IoFdMapping {
+    fn map(fd: i32, len: usize) -> std::io::Result<Self> {
+        // SAFETY: a fresh anonymous mapping request backed by `len` bytes of
+        // `fd`. The producer owns the fd and keeps it open for the frame, so
+        // the mapping stays valid.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            len,
+        })
+    }
+}
+
+impl Drop for IoFdMapping {
+    fn drop(&mut self) {
+        // SAFETY: pointer and length come from a successful `mmap`.
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
+
+/// The fd mappings one `process_with_io` call owns (input + output sides).
+#[derive(Default)]
+struct IoFdMappings {
+    input: Option<IoFdMapping>,
+    output: Option<IoFdMapping>,
 }
 
 /// Map the io fence pair onto `AhbFenceTokens`' single-generation shape.
@@ -1450,89 +1536,98 @@ mod tests {
         assert_eq!(with_io.data.as_slice(), legacy.data.as_slice());
     }
 
+    /// The host (memfd) side of the fold: each fd is mapped for the frame and
+    /// the mapping pointer fills `input_buffer`/`output_buffer` — the mapped
+    /// bytes read back identical to what was written into the memfd. Gated to
+    /// linux/android: `IspIoBuffer::memfd` needs `memfd_create`.
     #[test]
-    fn io_mapping_host_ptrs_fill_the_legacy_buffers() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn io_mapping_host_memfds_fill_the_legacy_buffers() {
         let data = vec![0u8; 64];
         let params = ProcessParams::new(8, 8, &data);
-        let mut input = vec![0u8; 128];
-        let mut output = vec![0u8; 256];
-        let (input_addr, output_addr) = (input.as_mut_ptr() as usize, output.as_mut_ptr() as usize);
+        let input_data: Vec<u8> = (0..128u32).map(|i| (i * 7 % 251) as u8).collect();
+        let output_data: Vec<u8> = (0..256u32).map(|i| (i * 11 % 199) as u8).collect();
         let io = IspIo {
-            input: Some(IspIoBuffer {
-                mem: IoMem::Ptr {
-                    addr: input_addr,
-                    len: 128,
-                },
-                backing: IoBacking::Host,
-                ..Default::default()
-            }),
-            output: Some(IspIoBuffer {
-                mem: IoMem::Ptr {
-                    addr: output_addr,
-                    len: 256,
-                },
-                backing: IoBacking::Host,
-                ..Default::default()
-            }),
+            input: Some(IspIoBuffer::memfd(&input_data, Default::default()).expect("input memfd")),
+            output: Some(
+                IspIoBuffer::memfd(&output_data, Default::default()).expect("output memfd"),
+            ),
         };
 
-        let mapped = io_mapped_params(&params, &io).expect("host io maps");
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("host io maps");
 
-        assert_eq!(mapped.input_buffer, Some((input_addr as *mut u8, 128)));
-        assert_eq!(mapped.output_buffer, Some((output_addr as *mut u8, 256)));
+        let (input_ptr, input_len) = mapped.input_buffer.expect("host input fills input_buffer");
+        assert_eq!(input_len, 128);
+        // SAFETY: the mapping is valid for `len` bytes until `mappings` drops.
+        let mapped_input = unsafe { std::slice::from_raw_parts(input_ptr, input_len) };
+        assert_eq!(mapped_input, &input_data[..]);
+        let (output_ptr, output_len) = mapped
+            .output_buffer
+            .expect("host output fills output_buffer");
+        assert_eq!(output_len, 256);
+        // SAFETY: as above.
+        let mapped_output = unsafe { std::slice::from_raw_parts(output_ptr, output_len) };
+        assert_eq!(mapped_output, &output_data[..]);
         assert!(mapped.input_ahb.is_none());
         assert!(mapped.output_ahb.is_none());
     }
 
+    /// The device (dma-buf) side of the fold: the fd is mapped as a CPU view
+    /// and fills `input_ahb` with the fence pair. Hermetic stand-in: a real
+    /// dma-buf fd needs a device, so a memfd exercises the same
+    /// map-fd → AhbBinding branch (the mapping reads back the fd's bytes).
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn io_mapping_device_input_fills_input_ahb_with_fences() {
         let data = vec![0u8; 64];
         let params = ProcessParams::new(8, 8, &data);
-        let addr = 0x1234_5000usize;
+        let device_data: Vec<u8> = (0..96u32).map(|i| (i * 13 % 251) as u8).collect();
         let io = IspIo {
             input: Some(IspIoBuffer {
-                mem: IoMem::Ptr { addr, len: 96 },
                 backing: IoBacking::Device,
                 acquire: SyncFenceToken::new(7, 3),
                 release: SyncFenceToken::new(8, 3),
-                ..Default::default()
+                ..IspIoBuffer::memfd(&device_data, Default::default()).expect("device memfd")
             }),
             output: None,
         };
 
-        let mapped = io_mapped_params(&params, &io).expect("device input maps");
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("device input maps");
 
         assert!(
             mapped.input_buffer.is_none(),
             "device memory is not a host slice"
         );
         let ahb = mapped.input_ahb.expect("device input fills input_ahb");
-        assert_eq!(ahb.ptr, addr as *mut std::ffi::c_void);
+        assert!(!ahb.ptr.is_null());
         assert_eq!(ahb.len, 96);
+        // SAFETY: the mapping is valid for `len` bytes until `mappings` drops.
+        let mapped_bytes = unsafe { std::slice::from_raw_parts(ahb.ptr as *const u8, ahb.len) };
+        assert_eq!(mapped_bytes, &device_data[..]);
         assert_eq!(ahb.fences.acquire, SyncFenceToken::new(7, 3));
         assert_eq!(ahb.fences.release, SyncFenceToken::new(8, 3));
         assert_eq!(ahb.generation(), 3);
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn io_mapping_keeps_none_for_a_split_generation_fence_pair() {
         let data = vec![0u8; 64];
         let params = ProcessParams::new(8, 8, &data);
         let io = IspIo {
             input: Some(IspIoBuffer {
-                mem: IoMem::Ptr {
-                    addr: 0x1000,
-                    len: 64,
-                },
                 backing: IoBacking::Device,
                 acquire: SyncFenceToken::new(7, 3),
                 release: SyncFenceToken::new(8, 4),
-                ..Default::default()
+                ..IspIoBuffer::memfd(&vec![0u8; 64], Default::default()).expect("device memfd")
             }),
             output: None,
         };
 
-        let mapped = io_mapped_params(&params, &io).expect("device input maps");
+        let mut mappings = IoFdMappings::default();
+        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("device input maps");
         let ahb = mapped.input_ahb.expect("device input fills input_ahb");
 
         assert_eq!(ahb.fences, AhbFenceTokens::default());
@@ -1551,7 +1646,9 @@ mod tests {
             AhbFenceTokens::new(-1, 5, 9),
         ));
 
-        let mapped = io_mapped_params(&params, &IspIo::default()).expect("empty io maps");
+        let mut mappings = IoFdMappings::default();
+        let mapped =
+            io_mapped_params(&params, &IspIo::default(), &mut mappings).expect("empty io maps");
 
         assert_eq!(mapped.input_buffer, Some((ptr, 32)));
         assert_eq!(mapped.output_ahb.map(|ahb| ahb.generation()), Some(9));
@@ -1559,30 +1656,60 @@ mod tests {
         assert_eq!(mapped.height, params.height);
     }
 
+    /// A zero-length handle is never a live I/O buffer: it is rejected before
+    /// any mmap (the fd-only shape has no other "unrepresentable memory"
+    /// case — every handle now carries an fd).
     #[test]
-    fn io_mapping_rejects_fd_backed_memory() {
+    fn io_mapping_rejects_empty_buffers() {
         let data = vec![0u8; 64];
         let params = ProcessParams::new(8, 8, &data);
         let io = IspIo {
             input: Some(IspIoBuffer {
-                mem: IoMem::Fd {
-                    fd: 12,
-                    offset: 0,
-                    len: 64,
-                },
-                backing: IoBacking::Device,
-                ..Default::default()
+                len: 0,
+                ..IspIoBuffer::default()
             }),
             output: None,
         };
 
+        let mut mappings = IoFdMappings::default();
         // ProcessParams has no Debug impl, so match instead of expect_err.
-        let error = match io_mapped_params(&params, &io) {
-            Ok(_) => panic!("fd io has no Burn consumer"),
+        let error = match io_mapped_params(&params, &io, &mut mappings) {
+            Ok(_) => panic!("an empty io buffer has no Burn consumer"),
             Err(error) => error,
         };
 
-        assert!(matches!(error, IspError::Unsupported(_)), "got {error:?}");
+        assert!(matches!(error, IspError::InvalidInput(_)), "got {error:?}");
+    }
+
+    /// End-to-end byte identity of the host (memfd) path: a `Host`-backed
+    /// input handle over the identical frame bytes must produce the same
+    /// display bytes as the legacy `p.buf` path — the memfd mapping fills
+    /// `input_buffer`, which the pipeline reads exactly like a caller-owned
+    /// host slice.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn host_io_memfd_input_matches_process_byte_for_byte() {
+        let raw = test_raw_frame(64, 64);
+        let params = ProcessParams::new(64, 64, &raw);
+
+        // A fresh engine per call: the controller consumes the previous
+        // frame's stats, so reusing one engine would not compare like with
+        // like.
+        let legacy = build_engine().process(&params).expect("legacy process");
+        let io = IspIoBuffer::memfd(&raw, Default::default()).expect("memfd");
+        let with_io = build_engine()
+            .process_with_io(
+                &params,
+                &IspIo {
+                    input: Some(io),
+                    output: None,
+                },
+            )
+            .expect("memfd io process");
+
+        assert_eq!(with_io.width, legacy.width);
+        assert_eq!(with_io.height, legacy.height);
+        assert_eq!(with_io.data.as_slice(), legacy.data.as_slice());
     }
 
     #[test]

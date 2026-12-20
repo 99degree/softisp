@@ -15,6 +15,9 @@ cam-engine-common = { path = "../cam-engine-common" }
 cam-isp = { path = "../cam-isp" }
 cam-types = { path = "../cam-types" }
 log = { workspace = true }
+# `pread` for the fd-backed host I/O path (reads a caller-owned fd directly —
+# a procfs `/proc/self/fd` reopen is permission-denied on Android/Termux).
+libc = { workspace = true }
 tract-onnx = "0.23.11"
 # Naming `ModelTransform` for the wgpu transform's `transform_into`.
 tract-core = "0.23.11"

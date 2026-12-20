@@ -160,10 +160,14 @@ pub fn default_tone_params() -> ToneParams {
 // boundary: `ProcessParams` (input_buffer/input_ahb/
 // output_buffer/output_ahb) + `IspEngine::process` -> `IspFrame`
 // (`FrameBytes`); cam-isp owns the API shape, cam-types owns `AhbBinding`/
-// `FrameBytes`, anw owns AHB allocation. Deferred to implementation — no
-// API change here. Same zero-copy vision as the burn input TODO (ROADMAP
-// tail, 2026-12-20): each engine marks its own seam; this is the shared
-// unification point.
+// `FrameBytes`, anw owns AHB allocation. LANDED: the unified API is
+// `cam_types::isp_io::{IspIoBuffer, IspIo}` — a flat, fd-only handle (a
+// dma-buf fd = `Device`, a memfd = `Host`; external mmap/pointer buffers are
+// memfd-ified at the boundary, logged) — consumed through
+// `IspEngine::process_with_io` below; the legacy `ProcessParams` fields stay
+// as the fallback. Remaining: per-engine adoption. Same zero-copy vision as
+// the burn input TODO (ROADMAP tail, 2026-12-20): each engine marks its own
+// seam; this is the shared unification point.
 ///
 /// Unified parameter bundle for ISP pipeline processing.
 /// Instead of passing 15 positional args to process(), construct this once.
