@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// How long the swapchain may own the window without presenting before the AHB
+/// layer is shown again.
+///
+/// `vkQueuePresentKHR` has no timeout, so a wedged presenter keeps its
+/// in-flight flag set forever and `IN_FLIGHT` alone cannot tell a slow present
+/// from a wedge. This timeout is the caller's clock on it: past it, the AHB
+/// sink takes over again instead of leaving a frozen swapchain image.
+const SURFACE_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether the AHB sink should present this frame.
+///
+/// After its first present the swapchain owns the window, and the AHB layer is
+/// hidden so only one preview shows. A stalled swapchain reverses that: the
+/// AHB path is allowed again and re-shows the layer.
+fn ahb_sink_allowed(surface_owns_window: bool, surface_stalled: bool) -> bool {
+    !surface_owns_window || surface_stalled
+}
+
 /// All per-window state, dropped and rebuilt when the window changes.
 pub(super) struct Preview {
     /// Two pinned ISP workers. The runner owns the camera and both engines;
@@ -22,7 +40,11 @@ pub(super) struct Preview {
     /// Path B (AHB + ASurfaceControl) presenter — avoids the per-pixel CPU
     /// BGRA→RGBA blit in `WindowTarget::present()`. Owned once per window
     /// lifetime; falls back to `WindowTarget::present()` if it fails to open.
+    /// Hidden once the wgpu swapchain owns the window (see [`ahb_sink_allowed`]).
     pub(super) ahb_display: Option<AhbDisplay>,
+    /// Last time a frame was handed to the swapchain. Drives the stall timeout
+    /// that re-shows the AHB layer when the surface presenter wedges.
+    pub(super) last_surface_present: Option<Instant>,
 }
 
 /// What a build attempt needs to know about the camera and the window.
@@ -389,6 +411,7 @@ impl Preview {
             show_raw,
             ahb_present,
             ahb_display: None,
+            last_surface_present: None,
         })
     }
 
@@ -565,12 +588,40 @@ impl Preview {
         let ahb_view = done.ahb.clone();
 
         let present_t0 = Instant::now();
+        // The swapchain owns the window after its first present. From then on
+        // the AHB layer is hidden so only one preview is visible; a stalled
+        // swapchain (wedged below vkQueuePresentKHR) re-shows it instead of
+        // leaving a frozen image on screen.
+        let surface_owns = window_owned_by_surface();
+        if done.presented {
+            self.last_surface_present = Some(Instant::now());
+        } else if surface_owns && self.last_surface_present.is_none() {
+            // The present that set the owned flag may have been the previous
+            // frame; start the stall clock the first time we see the state.
+            self.last_surface_present = Some(Instant::now());
+        }
+        let surface_stalled = surface_owns
+            && self
+                .last_surface_present
+                .is_some_and(|at| at.elapsed() >= SURFACE_STALL_TIMEOUT);
         let mut release_handed_off = false;
-        let presented = if done.presented || window_owned_by_surface() {
-            // The worker already presented it through the window surface, or
-            // the surface swapchain owns the window's buffer queue.
+        let presented = if done.presented || !ahb_sink_allowed(surface_owns, surface_stalled) {
+            // The worker already presented it through the swapchain, or the
+            // swapchain owns the window: keep the AHB layer hidden.
+            if let Some(display) = self.ahb_display.as_mut() {
+                if let Err(e) = display.hide() {
+                    write_line("WARN", "display", &format!("AHB layer hide failed: {e}"));
+                }
+            }
             Ok(0)
         } else {
+            if surface_owns {
+                // The swapchain owned the window but stalled: let the AHB
+                // layer take over again.
+                if let Some(display) = self.ahb_display.as_mut() {
+                    display.show();
+                }
+            }
             match (source, self.ahb_display.as_mut()) {
                 // Path B: hand the GPU-written AHB straight to SurfaceFlinger,
                 // no CPU blit, no `ANativeWindow_lock`.
@@ -787,4 +838,21 @@ fn tail_downscale_override() -> Option<(u32, u32)> {
         log::warn!("ignoring tail-downscale override '{text}' (expected WxH)");
     }
     parsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ahb_sink_yields_to_the_surface_until_it_stalls() {
+        // Before the swapchain presents, the AHB layer is the only sink.
+        assert!(ahb_sink_allowed(false, false));
+        // Once the swapchain owns the window the AHB layer stays hidden:
+        // presenting both is the two-preview bug.
+        assert!(!ahb_sink_allowed(true, false));
+        // A stalled swapchain (wedged present) hands the window back to the
+        // AHB path so the preview is not frozen.
+        assert!(ahb_sink_allowed(true, true));
+    }
 }

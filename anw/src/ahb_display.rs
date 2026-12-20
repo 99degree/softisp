@@ -219,11 +219,20 @@ impl Drop for SurfaceControlLoader {
 
 /// Zero-copy display sink: presents an `AHardwareBuffer` directly to
 /// SurfaceFlinger via `ASurfaceTransaction`, with no CPU blit.
+///
+/// The layer stays attached to the window for the whole window lifetime, so it
+/// can outlive its usefulness: once the wgpu swapchain owns the window, the AHB
+/// layer is hidden ([`AhbDisplay::hide`]) or both previews would show at once.
+/// Hiding is reversible: if the surface path retires, [`AhbDisplay::show`] lets
+/// the next present re-attach a buffer.
 pub struct AhbDisplay {
     loader: SurfaceControlLoader,
     control: *mut ASurfaceControl,
     window_width: u32,
     window_height: u32,
+    /// The layer's buffer was cleared and further presents are dropped until
+    /// [`AhbDisplay::show`]. See the struct docs.
+    hidden: bool,
 }
 
 unsafe impl Send for AhbDisplay {}
@@ -249,7 +258,48 @@ impl AhbDisplay {
             control,
             window_width: 0,
             window_height: 0,
+            hidden: false,
         })
+    }
+
+    /// Detach the layer's buffer and drop further presents until [`Self::show`].
+    ///
+    /// Used once the wgpu swapchain owns the window: the AHB layer was latched
+    /// on the window from earlier frames and would keep showing a second
+    /// preview next to the swapchain's. A transaction with a null buffer
+    /// clears the layer, and the framework releases its reference on the old
+    /// buffer (running any pending buffer-release callback).
+    ///
+    /// Idempotent: a second call is a no-op.
+    pub fn hide(&mut self) -> Result<(), String> {
+        if self.hidden {
+            return Ok(());
+        }
+        let txn = (self.loader.txn_create)();
+        if txn.is_null() {
+            return Err("ASurfaceTransaction_create returned null".into());
+        }
+        // Null AHB: the documented way to clear a layer's buffer. The acquire
+        // fence is -1 (none) and the framework takes ownership of it anyway.
+        (self.loader.txn_set_buffer)(txn, self.control, std::ptr::null_mut(), -1);
+        (self.loader.txn_apply)(txn);
+        (self.loader.txn_delete)(txn);
+        self.hidden = true;
+        log::info!("ahb-display: hid the AHB layer (swapchain owns the window)");
+        Ok(())
+    }
+
+    /// Re-enable the layer after [`Self::hide`]; the next present attaches a
+    /// buffer again.
+    ///
+    /// Used when the surface path retires (a wedged `vkQueuePresentKHR`) so the
+    /// AHB preview can take over instead of leaving a frozen swapchain image.
+    pub fn show(&mut self) {
+        if !self.hidden {
+            return;
+        }
+        self.hidden = false;
+        log::info!("ahb-display: showing the AHB layer again (surface path retired)");
     }
 
     /// Present a raw `AHardwareBuffer*` directly to SurfaceFlinger.
@@ -272,6 +322,16 @@ impl AhbDisplay {
         height: u32,
         release: Option<(*mut c_void, PfnBufferRelease)>,
     ) -> Result<usize, String> {
+        if self.hidden {
+            // The swapchain owns the window and this layer is hidden: dropping
+            // the buffer keeps the single-preview contract. The release
+            // callback still runs (fence -1, never reached the compositor), so
+            // the worker's slot is not left busy.
+            if let Some((context, callback)) = release {
+                callback(context, -1);
+            }
+            return Ok(0);
+        }
         if ahb.is_null() {
             if let Some((context, callback)) = release {
                 // The buffer never reached the compositor: per the release
