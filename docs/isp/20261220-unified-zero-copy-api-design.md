@@ -216,6 +216,49 @@ apply and must not be attempted on it. The engine distinguishes by `IoBacking`
 (`Device` = dma-buf → GPU import; `Host` = memfd → mmap for CPU, never dma-buf
 ioctls). That is fine and intended: memfd is CPU/mmap-only by design.
 
+**External-mmap normalization (user 2026-12-20):** the unification extends to
+buffers the *outside world* supplies as a raw mmap/pointer (`IoMem::Ptr`) — the
+implementation **memfd-ifies them at the boundary** (back the memory with a
+memfd) and hands the engine an fd, so the engine's internal API is uniformly
+fd-based regardless of how the buffer arrived. Turning a non-fd-backed anon mmap
+into a memfd means a copy — acceptable, since the host path copies into the
+engine tensor anyway. Net: the public surface may still accept a `Ptr`/slice for
+caller convenience, but the engine only ever sees `IoMem::Fd`. **The copy is
+acceptable (user confirmed 2026-12-20) — but the boundary normalization MUST log
+every time it memfd-ifies + copies a caller buffer** (one line per copy: size +
+source kind), so a copied host buffer is distinguishable in the field from a true
+zero-copy dma-buf one (observability for the accepted cost).
+
+### Can the GPU work with mmap? — memory-access arrangement (2026-12-20)
+
+**No — not directly.** GPU/Vulkan do not operate on raw mmap/host pointers; they
+operate on device memory or imported external memory. Verified against the
+codebase (wgpu 30.0.2, Cargo.lock) + the import path softisp actually uses:
+
+- **Zero-copy GPU access = dma-buf/AHB fd import** — the path softisp uses
+  (anw/src/wgpu_ahb.rs: `VK_ANDROID_external_memory_android_hardware_buffer`, with
+  a `VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf` fallback, via
+  wgpu-hal `create_buffer_from_hal` + ash). This is the zero-copy route (camera
+  AHB, dma-heap). VERIFIED (grep: this is the only external-memory path in use).
+- **Host-memory import (`VK_EXT_external_memory_host`)** exists in Vulkan (import
+  malloc-style host memory as device memory; on UMA/Adreno effectively zero-copy)
+  but is **not exposed by wgpu's safe API** — it would need the same raw
+  Vulkan/ash route wgpu_ahb.rs uses for dma-buf — has allocation requirements (not
+  arbitrary mmap/memfd), and is **unused by softisp** (VERIFIED: grep finds no
+  host-pointer import anywhere). A possible future path, not the primary one.
+- **wgpu's safe API** = device buffers + host mapping (`map_async`/`poll`); the
+  mapping is staging (a host↔device copy) — i.e. the host fallback (copy into a
+  GPU buffer).
+
+**Arrangement:** memfd/mmap buffers are host/CPU-only. The GPU cannot use them
+directly — GPU access needs either (a) a copy into a dma-buf/GPU buffer (the host
+fallback; the copy the user accepted + logged above), or (b) the niche
+host-memory import (raw Vulkan). On UMA the practical zero-copy route is still
+**dma-heap → dma-buf fd → Vulkan import** (host memory becomes dma-buf-backed at
+allocation). This reinforces the backend ladder: dma-buf (GPU zero-copy) >
+memfd/mmap (host CPU) — there is no way around the dma-buf/copy requirement for
+mmap'd buffers.
+
 ### Cross-.so caveat — how the API avoids it
 
 Tract runs in dlopen'd `libcam_tract.so` (engine_loader.rs:41) with its own wgpu
