@@ -535,7 +535,7 @@ struct BufferRelease {
 /// instead would block a framework-controlled callback thread per frame.
 extern "C" fn buffer_released(context: *mut std::ffi::c_void, release_fence_fd: c_int) {
     let release = unsafe { Box::from_raw(context.cast::<BufferRelease>()) };
-    let (lock, cv) = release.lease.handoff.as_ref();
+    let (lock, cv) = &release.lease.handoff;
     let _guard = lock.lock().unwrap();
     let pending = release.lease.fence.swap(release_fence_fd, Ordering::AcqRel);
     if pending != -1 {
