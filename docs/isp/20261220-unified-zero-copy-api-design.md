@@ -176,6 +176,34 @@ undefined today — §6).
 
 **Same API over each backend:** the engine never sees `AHardwareBuffer`, `dma_buf_fd` semantics beyond `IoMem::Fd`, or wgpu types. The handle carries `ptr`/`fd` + `len` + `layout` + `backing` + fences; each backend's adapter translates its native handle into the handle at the edge (anw for AHB, cam-hal-linux for dma-buf, the host path for tests/desktop).
 
+### Backend selection policy — fd-universal, memfd preferred (user direction 2026-12-20)
+
+Keep the API uniformly **fd-based** ("universal fd api"). When obtaining a
+buffer handle, prefer in this order:
+
+1. **dma-buf fd + `IoBacking::Device`** — GPU zero-copy (the ideal, and the
+   TOP preference). dma-buf is the universal interchange format across the
+   whole stack — camera dma (AHB), gpu dma, display dmabuf, and
+   stagefright/MediaCodec all share buffers as dma-buf — so end-to-end
+   zero-copy is dma-buf. AHB `AHardwareBuffer_getNativeHandle` → fd, or Linux
+   dma-heap / V4L2 `VIDIOC_EXPBUF`. Vulkan external-memory import; gated on
+   the Adreno validation (B2b).
+2. **memfd fd + `IoBacking::Host`** — the PREFERRED host fallback. A memfd is
+   mmap-able for CPU access *and* carries an fd, so the handle stays fd-based
+   instead of degrading to a bare pointer; `memfd_create` is a bare syscall
+   (always available, unlike dma-buf, which needs dma-heap/ION + a driver that
+   imports it). User: "if down to that [host path], memfd this mmap and use
+   universal fd api."
+3. **raw mmap + `IoMem::Ptr` + `IoBacking::Host`** — last resort, still
+   supported but "too low level" (pointer-based, no fd).
+
+Honesty: only rung 1 is zero-copy; rungs 2–3 are copy-backed host fallbacks
+(memfd is NOT GPU-importable — it is shmem host memory, a GPU can never bind it
+as device memory). This is a backend-*selection* policy layered on
+`IoMem`/`IoBacking`; no API change. It interacts with the `IoMem` dual-address
+gap (an `Fd` may need to carry the mmap address too, for the rung-1→rung-2
+transition). Tracked in the ROADMAP (fd-universal backend policy PENDING).
+
 ### Cross-.so caveat — how the API avoids it
 
 Tract runs in dlopen'd `libcam_tract.so` (engine_loader.rs:41) with its own wgpu
