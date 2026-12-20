@@ -779,12 +779,20 @@ When starting a new task, consult `docs/overview/ROADMAP.md` first and keep it i
   block to reflect the new state, including test counts and behavioral
   changes; (3) commit both together with the code (or immediately after, per
   §1.3). No task is "done" until its md trail and the ROADMAP say so.
-- Outstanding priorities (see doc for detail):
-  - **P1** — Wire `AndroidHalIspBridge` / `V4l2IspBridge` into `cam-hal-android`
-    and `cam-binder` (requires Android/NDK target; not buildable in Termux).
-  - **P2** — Neural zoom / AF-VCM → `GpuWarpParams`; `colorspace` HSV→RGB;
-    gyro-aware HDR alignment.
-  - **P3** — Workspace-wide `clippy -D warnings` gate; bridge integration tests.
+- **Pending items from new requests (mandatory):** any new user request or
+  directive that identifies work NOT completed in the same turn (a pending TODO,
+  a blocked approach awaiting a device test or a decision, a follow-up) MUST be
+  recorded in `docs/overview/ROADMAP.md` as a PENDING/actionable item — even as
+  a minimal one-line entry (its status need not be maintained until the work
+  starts) — so pending actionable work is tracked and never forgotten. Do not
+  leave it only in `.agent/briefs/` (scratch) or only as a code `TODO(...)`
+  marker; the ROADMAP is the durable tracker. This complements the per-task
+  completion sequence above, which covers work that IS complete.
+- **Outstanding priorities / pending-actionable items live in
+  `docs/overview/ROADMAP.md`, not here** — this file holds GENERAL rules only
+  (process, conventions, workflows). Project-specific work items (priorities,
+  P-numbered TODOs, pending/blocked approaches, follow-ups) are recorded in the
+  ROADMAP per the two mandatory rules above.
 
 ---
 
