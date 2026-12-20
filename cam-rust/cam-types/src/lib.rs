@@ -427,11 +427,26 @@ pub struct AhbBinding {
     pub ptr: *mut std::ffi::c_void,
     pub len: usize,
     pub fences: AhbFenceTokens,
+    /// Row stride in bytes of the CPU-accessible mapping (`0` = unknown; a
+    /// consumer then assumes tightly packed rows). Gralloc pads image rows,
+    /// so a tight write into a padded mapping shears the picture.
+    pub row_stride: u32,
 }
 
 impl AhbBinding {
     pub fn new(ptr: *mut std::ffi::c_void, len: usize, fences: AhbFenceTokens) -> Self {
-        Self { ptr, len, fences }
+        Self {
+            ptr,
+            len,
+            fences,
+            row_stride: 0,
+        }
+    }
+
+    /// Attach the mapping's row stride (bytes). `0` keeps the tight default.
+    pub fn with_row_stride(mut self, row_stride: u32) -> Self {
+        self.row_stride = row_stride;
+        self
     }
 
     pub fn generation(self) -> u64 {
@@ -442,6 +457,13 @@ impl AhbBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ahb_binding_row_stride_is_additive() {
+        let binding = AhbBinding::new(std::ptr::null_mut(), 16, AhbFenceTokens::default());
+        assert_eq!(binding.row_stride, 0);
+        assert_eq!(binding.with_row_stride(64).row_stride, 64);
+    }
 
     #[test]
     fn fence_tokens_track_generation() {

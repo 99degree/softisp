@@ -67,6 +67,7 @@ pub(super) fn decode_rgb(
     rotate_mode: Option<i32>,
     quantize_on_gpu: bool,
     out: Option<&mut [u8]>,
+    row_stride: usize,
 ) -> IspResult<DecodedRgb> {
     let dims = tensor.dims().to_vec();
     if dims.len() != 4 || dims[0] != 1 || dims[1] != 3 {
@@ -97,12 +98,32 @@ pub(super) fn decode_rgb(
             .as_ref()
             .map_or(values, |(data, ..)| data.as_slice());
         if let Some(out) = out {
-            let needed = values.len() * 4;
-            if out.len() >= needed {
-                for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(values.iter()) {
-                    *chunk = word.to_le_bytes();
+            // The AHB mapping is row-strided (gralloc pads image rows); a
+            // tight write shears the picture whenever row_stride > width*4.
+            // A rotation swaps width/height and cannot fit the unrotated
+            // allocation, so it falls through to the owned mmap path below.
+            let row_bytes = width * 4;
+            let stride = if row_stride >= row_bytes {
+                row_stride
+            } else {
+                row_bytes
+            };
+            let span = stride
+                .saturating_mul(height.saturating_sub(1))
+                .saturating_add(row_bytes);
+            if out.len() >= span {
+                for (row, words) in values.chunks(width).enumerate() {
+                    let start = row * stride;
+                    for (chunk, word) in out[start..start + row_bytes]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(words)
+                    {
+                        *chunk = word.to_le_bytes();
+                    }
                 }
-                return Ok((FrameBytes::default(), None, width, height, Some(needed)));
+                return Ok((FrameBytes::default(), None, width, height, Some(span)));
             }
         }
         // Pack the words into one pre-sized mapping instead of a heap Vec:

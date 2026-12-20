@@ -532,7 +532,7 @@ mod tests {
             &ndarray(),
         );
         let (bytes, floats, width, height, written) =
-            decode_rgb(tensor, OutputFormat::PackedRgb, None, false, None).unwrap();
+            decode_rgb(tensor, OutputFormat::PackedRgb, None, false, None, 0).unwrap();
         assert_eq!((width, height), (1, 1));
         assert!(floats.is_none());
         assert_eq!(written, None);
@@ -546,10 +546,17 @@ mod tests {
         // channel byte of the 2x3 image is distinct and no pixel saturates.
         let values: Vec<f32> = (1..=3 * 2 * 3).map(|k| k as f32 / 256.0).collect();
         let tensor = Tensor::from_data(TensorData::new(values, [1, 3, 2, 3]), &device);
-        let (plain, ..) =
-            decode_rgb(tensor.clone(), OutputFormat::PackedRgb, None, false, None).unwrap();
+        let (plain, ..) = decode_rgb(
+            tensor.clone(),
+            OutputFormat::PackedRgb,
+            None,
+            false,
+            None,
+            0,
+        )
+        .unwrap();
         let (rotated, _, width, height, _) =
-            decode_rgb(tensor, OutputFormat::PackedRgb, Some(1), false, None).unwrap();
+            decode_rgb(tensor, OutputFormat::PackedRgb, Some(1), false, None, 0).unwrap();
         assert_eq!((width, height), (2, 3));
         // Mode 1 is transpose + HFlip: out[y][x] = in[1 - x][y].
         let mut expected = Vec::with_capacity(6 * 4);
@@ -559,6 +566,63 @@ mod tests {
             }
         }
         assert_eq!(rotated.as_ref(), expected.as_slice());
+    }
+
+    #[test]
+    fn strided_window_writes_rows_at_the_real_stride() {
+        let device = ndarray();
+        let mut values = Vec::with_capacity(3 * 4 * 4);
+        for index in 0..3 * 4 * 4 {
+            values.push(index as f32 / (3 * 4 * 4) as f32);
+        }
+        let tensor = Tensor::from_data(TensorData::new(values, [1, 3, 4, 4]), &device);
+        let (tight, ..) = decode_rgb(
+            tensor.clone(),
+            OutputFormat::PackedRgb,
+            None,
+            false,
+            None,
+            0,
+        )
+        .unwrap();
+        let tight = tight.as_ref().to_vec();
+
+        let row_bytes = 4 * 4;
+        let stride = row_bytes + 8;
+        let span = stride * 3 + row_bytes;
+        let mut out = vec![0xAAu8; span];
+        let (bytes, floats, width, height, written) = decode_rgb(
+            tensor,
+            OutputFormat::PackedRgb,
+            None,
+            false,
+            Some(&mut out),
+            stride,
+        )
+        .unwrap();
+
+        assert!(
+            bytes.is_empty(),
+            "strided write must not allocate a host Vec"
+        );
+        assert!(floats.is_none());
+        assert_eq!((width, height), (4, 4));
+        assert_eq!(written, Some(span));
+        for row in 0..4 {
+            assert_eq!(
+                &out[row * stride..row * stride + row_bytes],
+                &tight[row * row_bytes..(row + 1) * row_bytes],
+                "row {row} shifted"
+            );
+        }
+        for row in 0..3 {
+            assert!(
+                out[row * stride + row_bytes..(row + 1) * stride]
+                    .iter()
+                    .all(|byte| *byte == 0xAA),
+                "row {row} padding was overwritten"
+            );
+        }
     }
 
     #[test]
@@ -575,7 +639,7 @@ mod tests {
         let tensor = Tensor::from_data(TensorData::new(values, [1, 3, 4, 4]), &device);
         for format in ALL_OUTPUT_FORMATS {
             let (bytes, floats, width, height, written) =
-                decode_rgb(tensor.clone(), format, None, false, None)
+                decode_rgb(tensor.clone(), format, None, false, None, 0)
                     .unwrap_or_else(|error| panic!("{format:?}: {error}"));
             assert_eq!((width, height), (4, 4));
             assert_eq!(written, None);
@@ -588,7 +652,7 @@ mod tests {
             // for every u8 format (here run on ndarray, same arithmetic).
             if !format.is_raw_output() || format == OutputFormat::PackedRgb {
                 let (gpu_bytes, gpu_floats, gw, gh, gpu_written) =
-                    decode_rgb(tensor.clone(), format, None, true, None)
+                    decode_rgb(tensor.clone(), format, None, true, None, 0)
                         .unwrap_or_else(|error| panic!("{format:?} gpu: {error}"));
                 assert_eq!((gw, gh), (width, height));
                 assert_eq!(gpu_written, None);
@@ -600,7 +664,7 @@ mod tests {
                 for quantize in [false, true] {
                     let mut out = vec![0u8; bytes.len()];
                     let (direct, _, dw, dh, direct_written) =
-                        decode_rgb(tensor.clone(), format, None, quantize, Some(&mut out))
+                        decode_rgb(tensor.clone(), format, None, quantize, Some(&mut out), 0)
                             .unwrap_or_else(|error| panic!("{format:?} direct: {error}"));
                     assert_eq!((dw, dh), (width, height));
                     assert_eq!(direct_written, Some(bytes.len()));
@@ -616,10 +680,24 @@ mod tests {
         // Rotation commutes with quantization: rotating the u8 planes after
         // quantizing equals rotating f32 first, then quantizing.
         for mode in 1..=3 {
-            let (cpu_bytes, ..) =
-                decode_rgb(tensor.clone(), OutputFormat::Bgra, Some(mode), false, None).unwrap();
-            let (gpu_bytes, ..) =
-                decode_rgb(tensor.clone(), OutputFormat::Bgra, Some(mode), true, None).unwrap();
+            let (cpu_bytes, ..) = decode_rgb(
+                tensor.clone(),
+                OutputFormat::Bgra,
+                Some(mode),
+                false,
+                None,
+                0,
+            )
+            .unwrap();
+            let (gpu_bytes, ..) = decode_rgb(
+                tensor.clone(),
+                OutputFormat::Bgra,
+                Some(mode),
+                true,
+                None,
+                0,
+            )
+            .unwrap();
             assert_eq!(gpu_bytes, cpu_bytes, "rotate mode {mode}");
         }
     }

@@ -362,6 +362,8 @@ pub(crate) struct AhbOutputSlot {
     capacity: usize,
     width: u32,
     height: u32,
+    /// Row stride of the mapping in bytes (from `AHardwareBuffer_describe`).
+    row_stride: u32,
     generation: u64,
     busy: Arc<AtomicBool>,
     handoff: Arc<(Mutex<()>, Condvar)>,
@@ -476,8 +478,15 @@ impl AhbOutputSlot {
             return Err(format!("AHardwareBuffer_lock failed: rc={rc}"));
         }
 
+        // Gralloc pads image rows: the descriptor stride (pixels) is the only
+        // source of truth for where each row starts in the mapping. Consumers
+        // writing rows tightly packed shear the picture when it is padded.
+        let mut info: sys::AHardwareBuffer_Desc = unsafe { std::mem::zeroed() };
+        unsafe { sys::AHardwareBuffer_describe(ahb, &mut info) };
+        let row_stride = info.stride.saturating_mul(4);
+
         slot_debug(format!(
-            "allocated {width}x{height} R8G8B8A8 image slot generation={generation} capacity={capacity}B"
+            "allocated {width}x{height} R8G8B8A8 image slot generation={generation} capacity={capacity}B stride={row_stride}B"
         ));
         Ok(Self {
             ahb,
@@ -485,6 +494,7 @@ impl AhbOutputSlot {
             capacity,
             width,
             height,
+            row_stride,
             generation,
             busy: Arc::new(AtomicBool::new(false)),
             handoff: Arc::new((Mutex::new(()), Condvar::new())),
@@ -515,8 +525,19 @@ impl AhbOutputSlot {
             self.ahb as *mut c_void,
             self.capacity,
             AhbFenceTokens::new(-1, -1, self.generation),
-        );
-        (binding, (self.map.load(Ordering::Acquire), self.capacity))
+        )
+        .with_row_stride(self.row_stride);
+        (
+            binding,
+            (self.map.load(Ordering::Acquire), self.window_bytes()),
+        )
+    }
+
+    /// Bytes the CPU window may touch: the strided span when gralloc padded
+    /// the rows (`row_stride * height`), else the tight extent.
+    fn window_bytes(&self) -> usize {
+        let strided = (self.row_stride as usize).saturating_mul(self.height as usize);
+        strided.max(self.display_bytes())
     }
 
     /// Close the CPU window before a direct Vulkan dispatch.

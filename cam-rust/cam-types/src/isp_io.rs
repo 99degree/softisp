@@ -51,6 +51,7 @@ pub enum IoBacking {
 pub struct IoLayout {
     pub width: u32,
     pub height: u32,
+    /// Row stride in bytes (`0` = tightly packed).
     pub stride: u32,
     pub format: FrameFormat,
 }

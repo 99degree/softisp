@@ -1118,10 +1118,11 @@ impl IspEngine for BurnEngine {
 /// `input_buffer`/`output_buffer`/`input_ahb`/`output_ahb` fields the pipeline
 /// already consumes. Fields `io` does not set stay as the caller supplied them.
 ///
-/// TODO(zero-copy-api): `IspIoBuffer::layout` is not folded in yet. It would
-/// map to `width`/`height`/`stride_width`/`input_row_stride` on the input and
-/// `output_format` on the output once the extent contract lands (step 1 of
-/// docs/isp/20261220-burn-zero-copy-output-audit.md).
+/// `IspIoBuffer::layout.stride` (bytes per row) rides on the AHB bindings as
+/// [`AhbBinding::row_stride`], the extent the CPU-window decode honors. The
+/// remaining layout fields (`width`/`height`/`format`) are not folded in yet:
+/// they map to `width`/`height`/`output_format` once the extent contract lands
+/// (step 1 of docs/isp/20261220-burn-zero-copy-output-audit.md).
 fn io_mapped_params<'a>(params: &ProcessParams<'a>, io: &IspIo) -> IspResult<ProcessParams<'a>> {
     let mut input_buffer = params.input_buffer;
     let mut output_buffer = params.output_buffer;
@@ -1133,7 +1134,10 @@ fn io_mapped_params<'a>(params: &ProcessParams<'a>, io: &IspIo) -> IspResult<Pro
         match buffer.backing {
             IoBacking::Host => input_buffer = Some((ptr, len)),
             IoBacking::Device => {
-                input_ahb = Some(AhbBinding::new(ptr.cast(), len, ahb_fences(buffer)))
+                input_ahb = Some(
+                    AhbBinding::new(ptr.cast(), len, ahb_fences(buffer))
+                        .with_row_stride(buffer.layout.stride),
+                )
             }
         }
     }
@@ -1142,7 +1146,10 @@ fn io_mapped_params<'a>(params: &ProcessParams<'a>, io: &IspIo) -> IspResult<Pro
         match buffer.backing {
             IoBacking::Host => output_buffer = Some((ptr, len)),
             IoBacking::Device => {
-                output_ahb = Some(AhbBinding::new(ptr.cast(), len, ahb_fences(buffer)))
+                output_ahb = Some(
+                    AhbBinding::new(ptr.cast(), len, ahb_fences(buffer))
+                        .with_row_stride(buffer.layout.stride),
+                )
             }
         }
     }

@@ -881,6 +881,7 @@ impl BurnPipeline {
                 self.rotate_mode,
                 self.quantize_on_gpu,
                 output_slice,
+                params.output_ahb.map_or(0, |ahb| ahb.row_stride as usize),
             )?,
         };
 
