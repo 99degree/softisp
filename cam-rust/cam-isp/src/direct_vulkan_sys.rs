@@ -757,6 +757,19 @@ impl Drop for DirectVulkanContext {
 mod tests {
     use super::*;
 
+    /// Fixed-point value the stats shader stores for `n`: `round(n * 4095)`
+    /// (`uint(n * SUM_SCALE + 0.5)` in stats.comp).
+    fn fixed(n: f32) -> u32 {
+        (n * DvStats::SUM_SCALE + 0.5) as u32
+    }
+
+    /// Worst-case error of a folded mean: the shader keeps 12-bit fixed point,
+    /// so a stored value is at most half an LSB off and a plane mean inherits
+    /// that (an average of planes cannot exceed it). A full LSB is used as the
+    /// bound so the f32 evaluation of the comparison has room; it is still
+    /// four orders of magnitude below any real fold error.
+    const FIXED_POINT_TOL: f32 = 1.0 / 4095.0;
+
     #[test]
     fn push_constant_block_is_the_guaranteed_vulkan_minimum() {
         // Every Vulkan implementation must accept 128 bytes of push constants;
@@ -837,11 +850,11 @@ mod tests {
         let mut stats = DvStats::default();
         // Zone 0: one sample per plane, every plane at a quarter.
         stats.zone_samples[0] = [1; 4];
-        stats.zone_plane_sum[0] = [(DvStats::SUM_SCALE * 0.25) as u32; 4];
+        stats.zone_plane_sum[0] = [fixed(0.25); 4];
         let zones = stats.zone_rgb(0);
         assert_eq!(zones.len(), DvStats::ZONES * 3);
         for value in &zones[0..3] {
-            assert!((value - 0.25).abs() < 1e-4);
+            assert!((value - 0.25).abs() <= FIXED_POINT_TOL);
         }
         // A zone with no samples stays neutral rather than dividing by zero.
         assert_eq!(&zones[3..6], &[0.0f32; 3][..]);
@@ -853,16 +866,11 @@ mod tests {
         // Zone 0: red seen once at 0.5, both green planes twice at 0.25, blue
         // never.
         stats.zone_samples[0] = [1, 2, 2, 0];
-        stats.zone_plane_sum[0] = [
-            (DvStats::SUM_SCALE * 0.5) as u32,
-            (2.0 * DvStats::SUM_SCALE * 0.25) as u32,
-            (2.0 * DvStats::SUM_SCALE * 0.25) as u32,
-            0,
-        ];
+        stats.zone_plane_sum[0] = [fixed(0.5), fixed(0.25) * 2, fixed(0.25) * 2, 0];
         let zones = stats.zone_rgb(0);
-        assert!((zones[0] - 0.5).abs() < 1e-4);
-        assert!((zones[1] - 0.25).abs() < 1e-4);
-        assert!((zones[2] - 0.0).abs() < 1e-4);
+        assert!((zones[0] - 0.5).abs() <= FIXED_POINT_TOL);
+        assert!((zones[1] - 0.25).abs() <= FIXED_POINT_TOL);
+        assert!((zones[2] - 0.0).abs() <= FIXED_POINT_TOL);
     }
 
     #[test]
@@ -874,13 +882,13 @@ mod tests {
         let mut stats = DvStats::default();
         for zone in 0..DvStats::ZONES {
             stats.zone_samples[zone] = [1; 4];
-            stats.zone_plane_sum[zone] = [(DvStats::SUM_SCALE * flat) as u32; 4];
+            stats.zone_plane_sum[zone] = [fixed(flat); 4];
         }
         let direct = stats.zone_rgb(0);
         assert_eq!(direct.len(), reference.len());
         for (i, (d, r)) in direct.iter().zip(reference.iter()).enumerate() {
             assert!(
-                (d - r).abs() < 1e-4,
+                (d - r).abs() <= FIXED_POINT_TOL,
                 "zone value {i}: direct={d} reference={r}"
             );
         }
