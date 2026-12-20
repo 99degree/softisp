@@ -53,9 +53,10 @@ pub struct IspController {
     pub awb_prior_b: [f32; 3],
 
     // ── CCM state ──
-    /// Smoothed CCM matrix (3×3, row-major).
+    /// CCM EMA state (3×3, row-major). Kept un-sanitized so a repair cannot
+    /// feed back into the next frame's smoothing.
     pub smoothed_ccm: [f32; 9],
-    /// Base sensor CCM.
+    /// Current sanitized CCM output (3×3, row-major), returned by `get_ccm`.
     pub ccm_matrix: [f32; 9],
     /// CCM per-sensor scale (9-element, default all 1.0).
     pub ccm_scale_a: [f32; 9],
@@ -187,7 +188,7 @@ impl IspController {
             awb_prior_r: [3.2e-08, -4.2e-04, 2.60],
             awb_prior_b: [3.8e-08, -3.1e-04, 1.50],
             smoothed_ccm: ccm_engine::identity_ccm(),
-            ccm_matrix: ccm_engine::default_sensor_ccm(),
+            ccm_matrix: ccm_engine::identity_ccm(),
             ccm_scale_a: [1.0f32; 9],
             ccm_offset_c: [0.0f32; 9],
             clamp_flags: 0,
@@ -346,11 +347,12 @@ impl IspController {
     }
 
     /// Apply neural CCM matrix with EMA smoothing into `smoothed_ccm`, then
-    /// sanitize through `ccm_engine::sanitize_ccm` so clamp flags feed the
-    /// AWB clamp reaction on the next stats update.
+    /// sanitize the output copy through `ccm_engine::sanitize_ccm` so clamp
+    /// flags feed the AWB clamp reaction on the next stats update.
     ///
     /// Mirrors `update_channel_stats`'s CCM EMA path so burn's neural
-    /// predictions are temporally smoothed like the ONNX path's outputs.
+    /// predictions are temporally smoothed like the ONNX path's outputs. The
+    /// sanitized matrix is never stored back into the EMA state.
     pub fn set_onnx_ccm(&mut self, ccm: &[f32; 9], alpha: f32) {
         if !self.ccm_initialized {
             self.smoothed_ccm = *ccm;
@@ -369,7 +371,6 @@ impl IspController {
             Some(&mut self.clamp_flags),
             Some(&mut self.clamp_cct_ref),
         );
-        self.smoothed_ccm = self.ccm_matrix;
     }
 
     /// Apply neural tone params with EMA smoothing into `tone_*`.

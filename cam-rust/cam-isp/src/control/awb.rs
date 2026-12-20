@@ -169,6 +169,9 @@ impl IspController {
 
             self.ccm_matrix = self.smoothed_ccm;
 
+            // Sanitize the output copy only: writing the repaired matrix back
+            // into `smoothed_ccm` makes the next frame's EMA chase the repair,
+            // and the clamp flags reset the CCT that produced it.
             ccm_engine::sanitize_ccm(
                 &mut self.ccm_matrix,
                 cct,
@@ -176,8 +179,6 @@ impl IspController {
                 Some(&mut self.clamp_flags),
                 Some(&mut self.clamp_cct_ref),
             );
-
-            self.smoothed_ccm = self.ccm_matrix;
         }
 
         // Scene classification
@@ -239,9 +240,9 @@ impl IspController {
         self.awb_gains
     }
 
-    /// Get current CCM matrix (3×3 row-major).
+    /// Get the current (sanitized) CCM matrix (3×3 row-major).
     pub fn get_ccm(&self) -> [f32; 9] {
-        self.smoothed_ccm
+        self.ccm_matrix
     }
 }
 
