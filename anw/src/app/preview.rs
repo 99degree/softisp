@@ -530,7 +530,7 @@ impl Preview {
             self.runner.clear_camera();
         }
         self.ensure_camera();
-        let Some(done) = self.runner.poll() else {
+        let Some(mut done) = self.runner.poll() else {
             self.repaint_last(target);
             return;
         };
@@ -572,7 +572,11 @@ impl Preview {
         // waits for the GPU fence and used to stall the presenter. When Path B
         // is unavailable the CPU blit still needs real pixels after the fence.
         let source = present_source(done.data.len(), done.ahb.is_some());
-        let bytes = match (source, done.ahb.as_ref()) {
+        // Clone the view for the byte access and the repaint cache; the lease
+        // travels separately so the preview releases exactly the frame it
+        // presented instead of inferring ownership from `Done.ahb`.
+        let ahb_view = done.ahb.as_ref().map(|frame| frame.view.clone());
+        let bytes = match (source, ahb_view.as_ref()) {
             (PresentSource::Ahb, Some(_)) if self.ahb_display.is_some() => {
                 cpu_bytes_for_presentation(true, &[])
             }
@@ -585,7 +589,7 @@ impl Preview {
             },
             _ => cpu_bytes_for_presentation(false, done.data.as_slice()),
         };
-        let ahb_view = done.ahb.clone();
+        let mut ahb_lease = done.ahb.take().map(|frame| frame.lease);
 
         let present_t0 = Instant::now();
         // The swapchain owns the window after its first present. From then on
@@ -629,7 +633,15 @@ impl Preview {
                     let ahb_ptr = ahb_view
                         .as_ref()
                         .map_or(std::ptr::null_mut(), |v| v.ahb_ptr());
-                    let release = ahb_view.as_ref().map(|v| v.release_context());
+                    // The compositor callback becomes the lease owner; the
+                    // callback clears it only if no newer frame took it.
+                    let release = match (ahb_view.as_ref(), ahb_lease.take()) {
+                        (Some(view), Some(lease)) => Some(view.release_context(lease)),
+                        (_, lease) => {
+                            drop(lease);
+                            None
+                        }
+                    };
                     release_handed_off = release.is_some();
                     unsafe {
                         display.present_ahb_raw(ahb_ptr, bytes, done.width, done.height, release)
@@ -640,10 +652,11 @@ impl Preview {
         };
         let t_present = present_t0.elapsed();
         // The compositor's release callback frees the slot on API 36+; without
-        // it the callback already ran inside present_ahb_raw.
+        // it the callback already ran inside present_ahb_raw. A failed handoff
+        // keeps the lease here and releases it now.
         if !release_handed_off {
-            if let Some(view) = ahb_view.as_ref() {
-                view.mark_free();
+            if let Some(lease) = ahb_lease.take() {
+                lease.release();
             }
         }
         match presented {

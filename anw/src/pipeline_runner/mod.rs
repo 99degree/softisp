@@ -38,7 +38,7 @@ use cam_types::frame_bytes::FrameBytes;
 pub(super) type PreparedFrame<'a> = std::marker::PhantomData<&'a ()>;
 
 use crate::ahb_input::AhbInputSlot;
-use crate::ahb_output::{self, AhbOutputSlot, AhbView};
+use crate::ahb_output::{self, AhbFrame, AhbLease, AhbOutputSlot};
 use crate::app::{raw_stats, raw_to_grayscale_bgra, FrameKind, RawStats};
 use crate::camera::{CameraSession, RawFrame};
 use crate::pipeline::PipelineConfig;
@@ -92,9 +92,11 @@ pub(crate) struct Done {
     /// The worker already presented this frame (wgpu surface); the app must
     /// not present it again.
     pub(crate) presented: bool,
-    /// Presenter-facing view of an AHB-backed output. When `Some`, `data` is
-    /// empty and the pixels live in this view's mapping.
-    pub(crate) ahb: Option<AhbView>,
+    /// Presenter-facing view of an AHB-backed output, together with the slot
+    /// lease that owns it. When `Some`, `data` is empty and the pixels live in
+    /// this view's mapping; the lease travels with the view so the preview can
+    /// release it after presenting (or hand it to the compositor callback).
+    pub(crate) ahb: Option<AhbFrame>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) kind: FrameKind,

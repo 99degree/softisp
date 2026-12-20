@@ -11,10 +11,11 @@ struct WorkerState<'a> {
     /// Presented extent, latched from finished frames (see [`OutputExtent`]).
     /// The output AHB is sized from this, never from the capture geometry.
     output_extent: Option<OutputExtent>,
-    /// Slots replaced by an extent change. Kept alive because `AhbView` hands
-    /// the presenter a raw AHB handle (and the preview holds the last
-    /// presented view for repaints), so freeing on swap would be a
-    /// use-after-free. See [`RETIRED_OUTPUT_SLOTS`].
+    /// Slots replaced by an extent change. Views are refcounted now, but the
+    /// worker's GPU import cache (`state.gpu_ahb`) keeps a `VkBuffer` bound to
+    /// the old AHB without holding that reference, and the preview holds the
+    /// last presented view for repaints. Retaining a few old slots keeps both
+    /// safe. See [`RETIRED_OUTPUT_SLOTS`].
     retired_slots: Vec<AhbOutputSlot>,
     prepared: Option<PreparedFrame<'a>>,
     ahb_slot: Option<AhbOutputSlot>,
@@ -42,12 +43,13 @@ struct WorkerState<'a> {
 
 /// Superseded output slots kept alive after an extent change.
 ///
-/// `AhbView` gives the presenter a raw AHB handle, and the preview keeps the
-/// last presented view for repaints, so a slot cannot be freed the moment its
-/// extent changes. Extent changes are rare (sensor mode / profile / rotation),
-/// so retaining a few old allocations costs little next to a use-after-free;
-/// by the time this many newer extents have retired the oldest, every view of
-/// it is long gone.
+/// An `AhbView` now keeps its allocation alive by itself, but the worker's GPU
+/// import cache (`state.gpu_ahb`) and the engine session can still reference a
+/// slot's AHB without holding such a view, and the preview keeps the last
+/// presented view for repaints. Extent changes are rare (sensor mode / profile
+/// / rotation), so retaining a few old allocations costs little next to a
+/// use-after-free; by the time this many newer extents have retired the
+/// oldest, every user of it is long gone.
 const RETIRED_OUTPUT_SLOTS: usize = 4;
 
 /// Presented extent latched from a finished frame, plus the capture extent it
@@ -130,6 +132,16 @@ fn retire_slot(state: &mut WorkerState<'_>, slot: AhbOutputSlot) {
     state.retired_slots.push(slot);
     if state.retired_slots.len() > RETIRED_OUTPUT_SLOTS {
         state.retired_slots.remove(0);
+    }
+}
+
+/// Release this frame's output slot lease, if it still owns one.
+///
+/// The lease clears the slot only while it is the current owner, so a stale
+/// frame can never free a slot a newer frame has taken.
+fn release_lease(lease: &mut Option<AhbLease>) {
+    if let Some(lease) = lease.take() {
+        lease.release();
     }
 }
 
@@ -728,9 +740,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             && mnn.is_none()
             && (state.input_ahb_slot.is_none() || state.ahb_slot.is_none())
         {
-            if let Some(slot) = state.ahb_slot.as_ref() {
-                slot.mark_free();
-            }
+            // No lease is held here: the frame never reached the slot. The old
+            // unconditional clear could free a slot the presenter still owned.
             log::debug!("direct Vulkan waiting for AHB slots; dropping warmup frame");
             continue;
         }
@@ -858,6 +869,10 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let mut burn_ahb_written = false;
         // Whether this frame marked the output AHB slot busy.
         let mut ahb_bound = false;
+        // The output slot lease this frame holds. Dropping it releases the
+        // slot (only while it is still the owner), so every early exit path is
+        // covered; a presentable AHB travels with it in `Done.ahb`.
+        let mut ahb_lease: Option<AhbLease> = None;
         // The AHB CPU window (CPU-written frame), closed explicitly before the
         // handoff and unlocked by `Drop` on every early exit path.
         let mut cpu_window = CpuWindowGuard::default();
@@ -1099,8 +1114,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             });
             if let Some(slot) = state.ahb_slot.as_ref().filter(|_| slot_ready) {
                 // Marking busy here prevents the GPU from overwriting pixels
-                // the presenter may still be reading.
-                slot.mark_busy();
+                // the presenter may still be reading. The lease is the only
+                // handle that may clear it again.
+                ahb_lease = Some(slot.mark_busy());
                 ahb_bound = true;
                 #[cfg(feature = "burn-wgpu")]
                 if let Some(gpu) = burn_wgpu_engine {
@@ -1192,7 +1208,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         }
                         Err(e) => {
                             log::warn!("AHB output CPU window failed: {e}; using host copy");
-                            slot.mark_free();
+                            release_lease(&mut ahb_lease);
                             state.prepared = None;
                         }
                     }
@@ -1204,7 +1220,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         }
                         Err(e) => {
                             log::warn!("AHB output GPU window failed: {e}; using host copy");
-                            slot.mark_free();
+                            release_lease(&mut ahb_lease);
                         }
                     }
                 }
@@ -1237,7 +1253,14 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             error: None,
                             data: out.data,
                             presented: false,
-                            ahb: state.ahb_slot.as_ref().map(|slot| slot.view()),
+                            ahb: ahb_lease.take().map(|lease| AhbFrame {
+                                view: state
+                                    .ahb_slot
+                                    .as_ref()
+                                    .expect("an output lease implies a slot")
+                                    .view(),
+                                lease,
+                            }),
                             width: out.width,
                             height: out.height,
                             kind,
@@ -1246,9 +1269,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         let ok = tx.send(done).is_ok();
                         if !ok {
                             queued.fetch_sub(1, Ordering::AcqRel);
-                            if let Some(slot) = state.ahb_slot.as_ref() {
-                                slot.mark_free();
-                            }
+                            // The failed send dropped `done`, which dropped
+                            // the frame's lease and released the slot.
                         }
                         if !ok || stop.load(Ordering::Acquire) {
                             break;
@@ -1256,9 +1278,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         continue;
                     }
                     Err(e) => {
-                        if let Some(slot) = state.ahb_slot.as_ref() {
-                            slot.mark_free();
-                        }
+                        release_lease(&mut ahb_lease);
                         let done = Done {
                             seq: s,
                             worker,
@@ -1334,11 +1354,18 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         error: None,
                         data: out.data,
                         presented: false,
-                        ahb: state
-                            .ahb_slot
-                            .as_ref()
-                            .filter(|_| pixels_in_ahb)
-                            .map(|s| s.view()),
+                        ahb: if pixels_in_ahb {
+                            ahb_lease.take().map(|lease| AhbFrame {
+                                view: state
+                                    .ahb_slot
+                                    .as_ref()
+                                    .expect("an output lease implies a slot")
+                                    .view(),
+                                lease,
+                            })
+                        } else {
+                            None
+                        },
                         width: out.width,
                         height: out.height,
                         kind,
@@ -1350,9 +1377,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     }
                     if !ok {
                         queued.fetch_sub(1, Ordering::AcqRel);
-                        if let Some(slot) = state.ahb_slot.as_ref() {
-                            slot.mark_free();
-                        }
+                        // The failed send dropped `done`, which dropped the
+                        // frame's lease and released the slot.
                     }
                     if !ok || stop.load(Ordering::Acquire) {
                         break;
@@ -1361,9 +1387,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 }
                 #[cfg(feature = "mnn")]
                 Some(Err(e)) => {
-                    if let Some(slot) = state.ahb_slot.as_ref() {
-                        slot.mark_free();
-                    }
+                    release_lease(&mut ahb_lease);
                     (
                         FrameBytes::default(),
                         frame.width,
@@ -1429,10 +1453,16 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                     && ahb_host_written
                                     && !config.float_output()
                                     && crate::wgpu_present::ready();
-                                if ahb_bound && !gpu_ahb_written && !surface_handoff {
-                                    if let Some(slot) = state.ahb_slot.as_ref() {
-                                        slot.mark_free();
-                                    }
+                                // Only release here when the frame will
+                                // neither be packed on the GPU nor presented:
+                                // a host-written AHB still travels to the
+                                // preview in `Done.ahb` with this lease.
+                                if ahb_bound
+                                    && !gpu_ahb_written
+                                    && !surface_handoff
+                                    && !ahb_host_written
+                                {
+                                    release_lease(&mut ahb_lease);
                                 }
                             }
                             let kind = if config.float_output() {
@@ -1502,8 +1532,20 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         // rotation, so the presenter gets the final geometry.
                         #[cfg(feature = "burn-wgpu")]
                         if surface_handoff {
-                            surface_presented =
-                                crate::wgpu_present::submit(slot.view(), width, height, 0);
+                            match ahb_lease.take() {
+                                Some(lease) => {
+                                    surface_presented = crate::wgpu_present::submit(
+                                        slot.view(),
+                                        lease,
+                                        width,
+                                        height,
+                                        0,
+                                    );
+                                }
+                                None => log::warn!(
+                                    "surface handoff without an output lease; dropping the frame"
+                                ),
+                            }
                         }
                     }
                     Err(e) => log::warn!("AHB unlock before present failed: {e}"),
@@ -1512,9 +1554,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         }
         #[cfg(feature = "burn-wgpu")]
         if surface_handoff && !surface_presented {
-            if let Some(slot) = state.ahb_slot.as_ref() {
-                slot.mark_free();
-            }
+            release_lease(&mut ahb_lease);
         }
 
         #[cfg(feature = "burn")]
@@ -1525,9 +1565,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // the frame carries its handle. On an engine error nothing presents
         // it, so release it here or the next frame waits forever.
         if ahb_bound && !gpu_pixels_in_ahb {
-            if let Some(slot) = state.ahb_slot.as_ref() {
-                slot.mark_free();
-            }
+            release_lease(&mut ahb_lease);
         }
 
         let done = Done {
@@ -1543,7 +1581,19 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             data,
             presented: surface_presented,
             ahb: if gpu_pixels_in_ahb && !surface_presented {
-                state.ahb_slot.as_ref().map(|slot| slot.view())
+                match (state.ahb_slot.as_ref(), ahb_lease.take()) {
+                    (Some(slot), Some(lease)) if lease.is_current() => Some(AhbFrame {
+                        view: slot.view(),
+                        lease,
+                    }),
+                    (_, lease) => {
+                        // No slot or no current lease: never publish a view
+                        // whose slot may already be free. Dropping a lease
+                        // releases it.
+                        drop(lease);
+                        None
+                    }
+                }
             } else {
                 None
             },

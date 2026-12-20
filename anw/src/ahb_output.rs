@@ -193,12 +193,12 @@ pub(crate) struct AhbAllocation {
 }
 
 // The handle and mapping are process-wide resources; access to the mapping is
-// serialized by the slot handoff and by the Vulkan/gralloc contracts.
+// serialized by the slot lease and by the Vulkan/gralloc contracts.
 unsafe impl Send for AhbAllocation {}
 unsafe impl Sync for AhbAllocation {}
 
-/// Source of unique non-zero ids for allocations. `0` is the "none" sentinel
-/// everywhere it is used.
+/// Source of unique non-zero ids for allocations and slot leases. `0` is the
+/// "free"/"none" sentinel everywhere it is used.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_id() -> u64 {
@@ -248,8 +248,9 @@ impl Drop for AhbAllocation {
 /// The worker marks the slot busy before inference; the presenter releases it
 /// after the blit. A worker starting its next frame waits for its own slot to
 /// come free — never for the other engine — so the GPU cannot overwrite pixels
-/// the surface is still reading. The view holds the allocation it points into,
-/// so it stays valid when the slot itself is dropped.
+/// the surface is still reading. The view holds the allocation and the lease
+/// they were created from, so it keeps both alive when the slot itself is
+/// dropped.
 #[derive(Clone)]
 pub(crate) struct AhbView {
     allocation: Arc<AhbAllocation>,
@@ -257,9 +258,7 @@ pub(crate) struct AhbView {
     capacity: usize,
     width: u32,
     height: u32,
-    busy: Arc<AtomicBool>,
-    handoff: Arc<(Mutex<()>, Condvar)>,
-    fence: Arc<AtomicI32>,
+    lease: Arc<SlotLease>,
 }
 
 impl AhbView {
@@ -270,10 +269,25 @@ impl AhbView {
             capacity: slot.capacity,
             width: slot.width,
             height: slot.height,
-            busy: Arc::clone(&slot.busy),
-            handoff: Arc::clone(&slot.handoff),
-            fence: Arc::clone(&slot.fence),
+            lease: Arc::clone(&slot.lease),
         }
+    }
+
+    #[cfg(test)]
+    fn detached(allocation: Arc<AhbAllocation>) -> Self {
+        Self {
+            allocation,
+            len: 0,
+            capacity: 0,
+            width: 0,
+            height: 0,
+            lease: Arc::new(SlotLease::new()),
+        }
+    }
+
+    /// The allocation backing this view, for the presenter's import cache.
+    pub(crate) fn allocation(&self) -> Arc<AhbAllocation> {
+        Arc::clone(&self.allocation)
     }
 
     /// Bytes the AHB holds: the full image extent (`width * height * 4`). The
@@ -281,11 +295,6 @@ impl AhbView {
     /// own device.
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
-    }
-
-    /// The allocation backing this view, for the presenter's import cache.
-    pub(crate) fn allocation(&self) -> Arc<AhbAllocation> {
-        Arc::clone(&self.allocation)
     }
 
     /// The AHB's allocated width/height in pixels — the extent any image
@@ -345,41 +354,176 @@ impl AhbView {
     }
 
     pub(crate) fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn mark_free(&self) {
-        let (lock, cv) = self.handoff.as_ref();
-        let _guard = lock.lock().unwrap();
-        self.busy.store(false, Ordering::Release);
-        cv.notify_all();
+        !self.lease.is_free()
     }
 
     /// Release context for [`crate::ahb_display::PfnBufferRelease`].
     ///
     /// The compositor invokes the callback when it releases the presented
     /// buffer, possibly with a fence fd that signals only when the release
-    /// completes. The slot is marked free immediately (the worker's
-    /// backpressure point), but the fence is drained in `wait_free` before
-    /// the buffer is written again.
+    /// completes. The callback clears the lease only while `lease` is still the
+    /// slot's owner; the fence is drained in `wait_free` before the buffer is
+    /// written again.
     pub(crate) fn release_context(
         &self,
+        lease: AhbLease,
     ) -> (*mut std::ffi::c_void, crate::ahb_display::PfnBufferRelease) {
+        // The compositor may hold the buffer after the preview stopped
+        // tracking it, so the callback context keeps the allocation alive
+        // until the release callback actually runs.
+        lease.into_release_context(Arc::clone(&self.allocation))
+    }
+}
+
+/// Owner-tokened lease on one output slot.
+///
+/// `owner` is `0` while the slot is free, otherwise the token of the single
+/// component allowed to clear it: the worker that marked it busy, the surface
+/// presenter it handed it to, or the compositor's release callback. A stale
+/// holder can therefore never clear a newer owner's lease.
+struct SlotLease {
+    owner: AtomicU64,
+    handoff: (Mutex<()>, Condvar),
+    fence: AtomicI32,
+}
+
+impl SlotLease {
+    fn new() -> Self {
+        Self {
+            owner: AtomicU64::new(0),
+            handoff: (Mutex::new(()), Condvar::new()),
+            fence: AtomicI32::new(-1),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> Option<AhbLease> {
+        let token = next_id();
+        self.owner
+            .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| AhbLease {
+                lease: Arc::clone(self),
+                token: Some(token),
+            })
+    }
+
+    /// Clear the lease only while `token` is still its owner.
+    fn clear(&self, token: u64) -> bool {
+        if self
+            .owner
+            .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.handoff.1.notify_all();
+        true
+    }
+
+    fn is_free(&self) -> bool {
+        self.owner.load(Ordering::Acquire) == 0
+    }
+
+    /// Wait (bounded) until the slot is free, then drain any pending release
+    /// fence. Returns `false` on timeout without draining.
+    fn wait_timeout(&self, timeout: Duration, generation: u64) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &self.handoff;
+        let mut guard = lock.lock().unwrap();
+        while !self.is_free() {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = cv.wait_timeout(guard, deadline - now).unwrap();
+            guard = next;
+        }
+        let fd = self.fence.swap(-1, Ordering::Acquire);
+        drop(guard);
+        if fd >= 0 {
+            drain_release_fence(fd, generation);
+        }
+        true
+    }
+}
+
+/// One held slot lease.
+///
+/// Dropping it releases the slot, but only while this lease is still the
+/// owner: a lease superseded by a newer frame turns into a logged no-op
+/// instead of clearing the new owner's busy state. The `Drop` is what keeps
+/// every error path from leaking a busy slot.
+pub(crate) struct AhbLease {
+    lease: Arc<SlotLease>,
+    token: Option<u64>,
+}
+
+impl AhbLease {
+    fn clear(&mut self) {
+        if let Some(token) = self.token.take() {
+            if !self.lease.clear(token) {
+                slot_debug(format!(
+                    "lease {token} released after a newer owner took the slot"
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn release(mut self) {
+        self.clear();
+    }
+
+    /// Whether this lease still owns the slot. A released (or superseded)
+    /// lease must not be published as a presentable AHB.
+    pub(crate) fn is_current(&self) -> bool {
+        self.token
+            .is_some_and(|token| self.lease.owner.load(Ordering::Acquire) == token)
+    }
+
+    /// Move the lease into the compositor's buffer-release callback.
+    pub(crate) fn into_release_context(
+        mut self,
+        allocation: Arc<AhbAllocation>,
+    ) -> (*mut std::ffi::c_void, crate::ahb_display::PfnBufferRelease) {
+        let token = self
+            .token
+            .take()
+            .expect("release context needs an owned lease");
         let context = Box::into_raw(Box::new(BufferRelease {
-            busy: Arc::clone(&self.busy),
-            handoff: Arc::clone(&self.handoff),
-            fence: Arc::clone(&self.fence),
+            lease: Arc::clone(&self.lease),
+            token,
+            // Kept until the callback runs: the compositor is still reading
+            // the AHB after the preview may have dropped its view.
+            _allocation: allocation,
         }))
         .cast::<std::ffi::c_void>();
         (context, buffer_released)
     }
 }
 
+impl Drop for AhbLease {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// A presentable AHB view together with the lease that keeps its slot busy.
+///
+/// One value, so a view can never travel to the presenter without the lease
+/// that proves the allocation is still owned (and a released slot can never be
+/// published as a presentable frame).
+pub(crate) struct AhbFrame {
+    pub(crate) view: AhbView,
+    pub(crate) lease: AhbLease,
+}
+
 /// Heap context handed to the compositor's buffer-release callback.
 struct BufferRelease {
-    busy: Arc<AtomicBool>,
-    handoff: Arc<(Mutex<()>, Condvar)>,
-    fence: Arc<AtomicI32>,
+    lease: Arc<SlotLease>,
+    token: u64,
+    /// Outlives the preview's view: the compositor may still be reading the
+    /// AHB when the next frame replaces the last presented one.
+    _allocation: Arc<AhbAllocation>,
 }
 
 /// Runs on any thread the compositor releases the buffer from.
@@ -391,9 +535,9 @@ struct BufferRelease {
 /// instead would block a framework-controlled callback thread per frame.
 extern "C" fn buffer_released(context: *mut std::ffi::c_void, release_fence_fd: c_int) {
     let release = unsafe { Box::from_raw(context.cast::<BufferRelease>()) };
-    let (lock, cv) = release.handoff.as_ref();
+    let (lock, cv) = release.lease.handoff.as_ref();
     let _guard = lock.lock().unwrap();
-    let pending = release.fence.swap(release_fence_fd, Ordering::AcqRel);
+    let pending = release.lease.fence.swap(release_fence_fd, Ordering::AcqRel);
     if pending != -1 {
         // Two releases in flight without an intervening drain: a protocol
         // violation (the worker reuses a slot it never freed). The stale fd
@@ -406,7 +550,12 @@ extern "C" fn buffer_released(context: *mut std::ffi::c_void, release_fence_fd: 
         unsafe { libc::close(pending) };
     }
     slot_debug(format!("buffer released, fence_fd={release_fence_fd}"));
-    release.busy.store(false, Ordering::Release);
+    if !release.lease.clear(release.token) {
+        slot_debug(format!(
+            "release callback for lease {} ran after a newer owner took the slot",
+            release.token
+        ));
+    }
     cv.notify_all();
 }
 
@@ -426,18 +575,10 @@ pub(crate) struct AhbOutputSlot {
     /// Row stride of the mapping in bytes (from `AHardwareBuffer_describe`).
     row_stride: u32,
     generation: u64,
-    busy: Arc<AtomicBool>,
-    handoff: Arc<(Mutex<()>, Condvar)>,
-    /// Pending compositor release fence fd (`-1` when none). Owned by the
-    /// slot; stored by the release callback, drained by [`Self::wait_free`].
-    fence: Arc<AtomicI32>,
+    /// Owner-tokened busy handoff and the pending compositor release fence
+    /// (`-1` when none), shared with views and release callbacks.
+    lease: Arc<SlotLease>,
 }
-
-// The NDK handles are owned by the shared allocation and only touched on the
-// worker that owns the session. `busy` is the explicit handoff flag read by the
-// presenter.
-unsafe impl Send for AhbOutputSlot {}
-unsafe impl Sync for AhbOutputSlot {}
 
 impl std::fmt::Debug for AhbOutputSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -561,9 +702,7 @@ impl AhbOutputSlot {
             height,
             row_stride,
             generation,
-            busy: Arc::new(AtomicBool::new(false)),
-            handoff: Arc::new((Mutex::new(()), Condvar::new())),
-            fence: Arc::new(AtomicI32::new(-1)),
+            lease: Arc::new(SlotLease::new()),
         })
     }
 
@@ -649,31 +788,25 @@ impl AhbOutputSlot {
         self.height
     }
 
-    /// Whether a presenter still owns this slot. A slot is only safe to drop
-    /// once this is false: views handed out to the presenter hold a raw AHB
-    /// handle, not a reference that keeps the allocation alive.
+    /// Whether a presenter still owns this slot.
     pub(crate) fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::Acquire)
+        !self.lease.is_free()
     }
 
-    pub(crate) fn mark_busy(&self) {
-        self.busy.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn mark_free(&self) {
-        let (lock, cv) = self.handoff.as_ref();
-        let _guard = lock.lock().unwrap();
-        self.busy.store(false, Ordering::Release);
-        cv.notify_all();
+    /// Take the slot lease for one frame. Only called after [`Self::wait_free`]
+    /// proved the slot free; a second owner is a pipeline bug, not a race the
+    /// caller could recover from.
+    pub(crate) fn mark_busy(&self) -> AhbLease {
+        self.lease.acquire().expect("output AHB slot leased twice")
     }
 
     /// Block until the presenter has released this worker's slot.
     ///
     /// The waiter sleeps on a condition variable instead of burning CPU: a
     /// worker can outrun the presenter, and that backpressure is normal. The
-    /// busy flag still prevents the GPU from overwriting pixels in flight.
+    /// lease still prevents the GPU from overwriting pixels in flight.
     ///
-    /// Clearing `busy` alone is not enough on the Path B handoff: the
+    /// Clearing the lease alone is not enough on the Path B handoff: the
     /// compositor's release callback may carry a fence that signals only when
     /// the buffer has actually been released. The fence fd is drained here —
     /// bounded wait, then close — so the caller's `mark_busy` and the next
@@ -699,23 +832,7 @@ impl AhbOutputSlot {
     /// slot really came free; a timeout leaves it for the eventual unbounded
     /// wait.
     pub(crate) fn wait_free_timeout(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let (lock, cv) = self.handoff.as_ref();
-        let mut guard = lock.lock().unwrap();
-        while self.busy.load(Ordering::Acquire) {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let (next, _) = cv.wait_timeout(guard, deadline - now).unwrap();
-            guard = next;
-        }
-        let fd = self.fence.swap(-1, Ordering::Acquire);
-        drop(guard);
-        if fd >= 0 {
-            drain_release_fence(fd, self.generation);
-        }
-        true
+        self.lease.wait_timeout(timeout, self.generation)
     }
 }
 
@@ -762,7 +879,7 @@ impl Drop for AhbOutputSlot {
         // A fence can still be pending if the slot is torn down between a
         // Path B present and the next `wait_free` (engine switch, stop).
         // Close it: the callback that owns it is gone with the slot.
-        let fd = self.fence.swap(-1, Ordering::AcqRel);
+        let fd = self.lease.fence.swap(-1, Ordering::AcqRel);
         if fd >= 0 {
             unsafe { libc::close(fd) };
         }
@@ -822,15 +939,41 @@ mod tests {
     }
 
     #[test]
+    fn only_the_current_lease_owner_can_release_the_slot() {
+        let lease = Arc::new(SlotLease::new());
+        let first = lease.acquire().expect("first owner");
+        let first_token = first.token.expect("owned lease has a token");
+        assert!(!lease.is_free());
+        // One owner at a time.
+        assert!(lease.acquire().is_none());
+        // A stale token cannot clear the live owner.
+        assert!(!lease.clear(first_token + 1));
+        assert!(!lease.is_free());
+        assert!(first.is_current());
+        drop(first);
+        assert!(lease.is_free());
+
+        let second = lease.acquire().expect("second owner");
+        let second_token = second.token.expect("owned lease has a token");
+        assert_ne!(second_token, first_token);
+        // The previous owner's token is dead: it cannot clear the new owner.
+        assert!(!lease.clear(first_token));
+        assert!(!lease.is_free());
+        assert!(second.is_current());
+        second.release();
+        assert!(lease.is_free());
+    }
+
+    #[test]
     fn a_view_keeps_its_allocation_alive_after_the_slot_is_gone() {
         let allocation = AhbAllocation::detached();
-        let held = Arc::clone(&allocation);
+        let view = AhbView::detached(Arc::clone(&allocation));
         assert_eq!(Arc::strong_count(&allocation), 2);
         // The slot drops its reference; the view still owns the allocation.
         drop(allocation);
-        assert_eq!(Arc::strong_count(&held), 1);
-        // Dropping the last owner releases it exactly once.
-        drop(held);
+        assert_eq!(Arc::strong_count(&view.allocation), 1);
+        // Dropping the view releases the last reference exactly once.
+        drop(view);
     }
 
     #[test]
