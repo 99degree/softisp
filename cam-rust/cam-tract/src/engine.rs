@@ -1163,6 +1163,16 @@ impl IspEngine for TractEngine {
         // intentionally not implemented here. The display/output readback
         // (~2.5-5 MB) decoded above remains time-critical — never deferred.
         //
+        // TODO(zero-copy-api): unified-API OUTPUT seam — `frame_from_output`
+        // (engine.rs:1525) decodes the display tensor into a host `Vec<u8>`;
+        // the engine-specific `TODO(zero-copy):` blocker below stays (gralloc
+        // gate). The unified path is `IspIoBuffer` (cam-types/src/isp_io.rs;
+        // design docs/isp/20261220-unified-zero-copy-api-design.md): write the
+        // display AHB via the image-write path — no host readback — and signal
+        // its `release` fence. Pass as `Option<IspIoBuffer>` output_io
+        // alongside `ProcessParams` (do NOT edit its exhaustive struct
+        // literals — 61 sites).
+        //
         // TODO(zero-copy): output blocker — device-validated: gralloc rejects
         // the dual-purpose AHB (`GPU_DATA_BUFFER|GPU_SAMPLED_IMAGE|GPU_FRAMEBUFFER`
         // on RGBA → rc=1 BAD_PARAMETER; `ahb-output-probe` usage matrix +
@@ -1381,6 +1391,14 @@ fn datum_from_onnx(elem: i64) -> IspResult<DatumType> {
     })
 }
 
+// TODO(zero-copy-api): unified-API INPUT seam for `frame_tensor` below — the
+// engine-specific `TODO(zero-copy):` blocker stays (device gate). The unified
+// path is `IspIoBuffer` (cam-types/src/isp_io.rs; design
+// docs/isp/20261220-unified-zero-copy-api-design.md): `IoMem::Fd`/`Ptr` +
+// `IoBacking::Device` feeds the camera AHB/dma-buf directly instead of the
+// per-frame host memcpy. Pass as `Option<IspIoBuffer>` input_io alongside
+// `ProcessParams` — do NOT edit its exhaustive struct literals (61 sites).
+//
 // TODO(zero-copy): INPUT — the camera RAW16 AHB (~10 MB/frame) is copied to
 // host then uploaded to the GPU every frame (`upload_bytes=10057068`).
 // `frame_tensor` below reads `p.buf` and memcpy's it into an owned INT32

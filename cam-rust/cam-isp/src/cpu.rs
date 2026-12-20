@@ -140,6 +140,14 @@ impl IspEngine for CpuEngine {
             };
         }
 
+        // TODO(zero-copy-api): INPUT frame binding — `p.buf` is copied into the
+        // cached owned `Vec<u16>` raw buffer below (per-frame host copy +
+        // widen). Adopt `IspIoBuffer` (cam-types/src/isp_io.rs; design
+        // docs/isp/20261220-unified-zero-copy-api-design.md): `Host` backing
+        // keeps today's copy under the unified API; a `Device`/mapped input
+        // lets the front stages read the AHB/dma-buf mapping directly. Pass as
+        // `Option<IspIoBuffer>` input_io alongside `ProcessParams` (do NOT
+        // edit its exhaustive struct literals — 61-site blast radius).
         // ── 1. RawInput: interpret as INT16 Bayer ──
         let expected = (width * height * 2) as usize;
 
@@ -446,6 +454,14 @@ impl IspEngine for CpuEngine {
             t_total
         );
 
+        // TODO(zero-copy-api): OUTPUT frame production — `display_output`
+        // (stage 9 above) builds an owned BGRA `Vec<u8>` that becomes
+        // `frame.data` here. Adopt `IspIoBuffer` (cam-types/src/isp_io.rs;
+        // design docs/isp/20261220-unified-zero-copy-api-design.md) with a
+        // `Device` output buffer so the display AHB is written in place — no
+        // host readback — and its `release` fence signalled. Pass as
+        // `Option<IspIoBuffer>` output_io alongside `ProcessParams` (do NOT
+        // edit its exhaustive struct literals — 61-site blast radius).
         Ok(IspFrame {
             params: crate::isp_params::IspParams::default(),
             width: out_width,

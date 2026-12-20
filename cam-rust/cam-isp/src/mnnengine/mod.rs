@@ -1028,10 +1028,27 @@ impl IspEngine for MnnEngine {
         self.build_session(head, aux, _warp, opset)
     }
 
+    // TODO(zero-copy-api): INPUT frame binding — `process` delegates to
+    // `MnnEngine::process` (mnnengine/staged.rs:1343) -> `prepare`/
+    // `run_prepared`, where `p.buf`/`p.input_buffer` bind the input tensor
+    // (staged.rs:662-704 RawInt/split staging; AHB import at :86-101). Adopt
+    // `IspIoBuffer` (cam-types/src/isp_io.rs; design
+    // docs/isp/20261220-unified-zero-copy-api-design.md) with `IoBacking::
+    // Device` to bind the camera AHB/dma-buf directly. Pass as
+    // `Option<IspIoBuffer>` input_io alongside `ProcessParams` — do NOT edit
+    // its exhaustive struct literals (61-site blast radius).
     fn process(&self, p: &ProcessParams) -> crate::error::IspResult<IspFrame> {
         MnnEngine::process(self, p)
     }
 
+    // TODO(zero-copy-api): OUTPUT frame production — `run_prepared`
+    // (mnnengine/staged.rs:1097-1109) builds the `IspFrame` from the staged
+    // output (caller `output_buffer` external or host copy). Adopt
+    // `IspIoBuffer` (cam-types/src/isp_io.rs; design
+    // docs/isp/20261220-unified-zero-copy-api-design.md) so the display AHB
+    // is written in place — no host readback — and its `release` fence
+    // signalled. Pass as `Option<IspIoBuffer>` output_io alongside
+    // `ProcessParams` (do NOT edit its exhaustive struct literals — 61 sites).
     fn share_controller(&mut self, controller: &std::sync::Arc<Mutex<IspController>>) {
         MnnEngine::share_controller(self, controller)
     }

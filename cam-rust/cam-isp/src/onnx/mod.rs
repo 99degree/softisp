@@ -196,6 +196,16 @@ impl IspEngine for OnnxEngine {
                 guard.is_some()
             );
             if let Some(ref mut session) = *guard {
+                // TODO(zero-copy-api): INPUT frame binding — `p.buf` is
+                // reinterpreted as i16 and copied into an owned `Vec<i16>`
+                // (below) for the ORT input tensor. Adopt `IspIoBuffer`
+                // (cam-types/src/isp_io.rs; design
+                // docs/isp/20261220-unified-zero-copy-api-design.md):
+                // `IoBacking::Device` where the ORT backend supports external
+                // memory, else `Host` keeps this copy under the unified API.
+                // Pass as `Option<IspIoBuffer>` input_io alongside
+                // `ProcessParams` — do NOT edit its exhaustive struct literals
+                // (61-site blast radius).
                 // Build input tensor: INT16 [1, 1, height, width]
                 // Reinterpret raw u8 bytes as i16
                 let input_i16: Vec<i16> = unsafe {
@@ -254,6 +264,14 @@ impl IspEngine for OnnxEngine {
                     outputs.len()
                 );
 
+                // TODO(zero-copy-api): OUTPUT frame production — the output
+                // tensor is read back to a host `Vec` (`data.to_vec()`, below)
+                // into `frame.data`. Adopt `IspIoBuffer` (cam-types/src/isp_io.
+                // rs; design docs/isp/20261220-unified-zero-copy-api-design.md)
+                // to write the display AHB via the image-write path — no host
+                // readback. Pass as `Option<IspIoBuffer>` output_io alongside
+                // `ProcessParams` (do NOT edit its exhaustive struct literals
+                // — 61-site blast radius).
                 // Extract output tensor (UINT8 BGRA)
                 if let Some(output_val) = outputs.get(output_name) {
                     eprintln!("OnnxEngine: output tensor '{}' found", output_name);

@@ -834,6 +834,15 @@ impl BurnEngine {
             .clone()
             .unwrap_or_else(cam_types::isp_params::IspParams::identity);
         let tuned = self.tuned_params(params, &predicted, &base_params);
+        // TODO(zero-copy-api): INPUT frame binding — `pipeline.run` below feeds
+        // `params.buf`/`params.input_buffer` through `frame_tensor`
+        // (pipeline/exec.rs), which stages an owned mmap INT32 plane and
+        // uploads it per frame. Adopt `IspIoBuffer` (cam-types/src/isp_io.rs;
+        // design docs/isp/20261220-unified-zero-copy-api-design.md) with
+        // `IoBacking::Device` to bind the camera AHB/dma-buf directly: no
+        // host staging copy/upload. Pass as `Option<IspIoBuffer>` input_io
+        // alongside `ProcessParams` — do NOT edit its exhaustive struct
+        // literals (61-site blast radius).
         let run_started = Instant::now();
         let output = pipeline.run(
             &tuned,
@@ -885,6 +894,14 @@ impl BurnEngine {
             let [mean, min, max, ..] = stats;
             [mean, min, max]
         });
+        // TODO(zero-copy-api): OUTPUT frame production — the decode phase hands
+        // back mapping-backed bytes (`output.external`) or an owned `Vec`
+        // assigned below. Adopt `IspIoBuffer` (cam-types/src/isp_io.rs; design
+        // docs/isp/20261220-unified-zero-copy-api-design.md) with a `Device`
+        // output buffer so the display AHB is written in place — no host
+        // readback/copy — and its `release` fence signalled. Pass as
+        // `Option<IspIoBuffer>` output_io alongside `ProcessParams` (do NOT
+        // edit its exhaustive struct literals — 61-site blast radius).
         let mut frame = IspFrame::new_external(output.width, output.height, FrameFormat::Rgba8888);
         // The decode phase hands back mapping-backed bytes; the external
         // branch keeps `data` empty because the pixels live in the caller's

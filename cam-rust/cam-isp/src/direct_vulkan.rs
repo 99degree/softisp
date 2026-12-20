@@ -204,6 +204,15 @@ impl IspEngine for DirectVulkanEngine {
                 "DirectVulkanEngine::process called before build()".to_string(),
             ));
         }
+        // TODO(zero-copy-api): INPUT frame binding — this engine already runs
+        // GPU-only on `p.input_ahb` (dma_buf fd or AHB import, dispatch
+        // below), but via the ad-hoc `AhbBinding` field. Adopt `IspIoBuffer`
+        // (cam-types/src/isp_io.rs; design
+        // docs/isp/20261220-unified-zero-copy-api-design.md): `IoMem::Fd`/
+        // `Ptr` + `IoBacking::Device` + the `acquire` fence replace the raw
+        // binding. Pass as `Option<IspIoBuffer>` input_io alongside
+        // `ProcessParams` — do NOT edit its exhaustive struct literals
+        // (61-site blast radius).
         let (Some(input), Some(output)) = (p.input_ahb, p.output_ahb) else {
             return Err(IspError::InvalidInput(
                 "DirectVulkanEngine requires input and output AHardwareBuffers".to_string(),
@@ -278,6 +287,14 @@ impl IspEngine for DirectVulkanEngine {
             )));
         }
 
+        // TODO(zero-copy-api): OUTPUT frame production — the GPU already wrote
+        // the display into the caller's `p.output_ahb`; the frame carries no
+        // pixels (`new_external`, empty data). Adopt `IspIoBuffer` (cam-types/
+        // src/isp_io.rs; design docs/isp/20261220-unified-zero-copy-api-
+        // design.md) as the output handle and signal its `release` fence when
+        // the GPU write completes. Pass as `Option<IspIoBuffer>` output_io
+        // alongside `ProcessParams` (do NOT edit its exhaustive struct
+        // literals — 61-site blast radius).
         let mut frame = IspFrame::new_external(
             p.target_width.max(1),
             p.target_height.max(1),
