@@ -65,14 +65,15 @@ impl IspController {
         // a gain change moves the error instead of leaving the loop blind to
         // its own output. The brightness bias shifts the target; 0.5 is plain
         // mid-gray.
+        //
+        // The denominator is clamped, never skipped: a `> AE_MIN_LUM` guard
+        // froze AE exactly at the clamp boundary, where a full scene cut lands
+        // in f32, and a black frame must still drive the gain up.
         let target_lum =
             (AE_TARGET_LUM + (self.brightness_bias - 0.5) * AE_TARGET_BIAS_RANGE).clamp(0.02, 0.6);
-        if self.avg_lum_mean > AE_MIN_LUM {
-            let controlled = (self.avg_lum_mean * self.exposure_gain).max(AE_MIN_LUM);
-            let error = target_lum / controlled;
-            self.exposure_gain =
-                (self.exposure_gain * (1.0 + (error - 1.0) * alpha)).clamp(0.5, 8.0);
-        }
+        let controlled = (self.avg_lum_mean * self.exposure_gain).max(AE_MIN_LUM);
+        let error = target_lum / controlled;
+        self.exposure_gain = (self.exposure_gain * (1.0 + (error - 1.0) * alpha)).clamp(0.5, 8.0);
 
         // Adjust contrast based on dynamic range
         let dynamic_range = self.avg_lum_max - self.avg_lum_min;
@@ -242,6 +243,19 @@ mod tests {
         assert!(
             (after - before * EXPOSURE_SLEW_RATIO).abs() < 1e-6,
             "the step should be held exactly at the slew limit: {before} -> {after}"
+        );
+
+        // A fully black frame is still a measurement: the clamped AE error
+        // must keep raising the gain. (An `avg_lum_mean > AE_MIN_LUM` guard
+        // used to freeze the loop exactly here, at the boundary a full cut
+        // lands on in f32.)
+        let before_black = ctrl.exposure_gain;
+        ctrl.update_tone_stats(&[0.0, 0.0, 0.0]);
+        let after_black = ctrl.exposure_gain;
+        assert_within_slew(before_black, after_black);
+        assert!(
+            after_black > before_black,
+            "a black frame must raise the gain: {before_black} -> {after_black}"
         );
     }
 
