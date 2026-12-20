@@ -555,6 +555,16 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: cargo test -p cam-isp --jobs $CARGO_TEST_JOBS --lib --features "rectifier mnn" --no-fail-fast
 
+      - name: Run cam-mnn library tests
+        working-directory: ./cam-rust
+        env:
+          LD_LIBRARY_PATH: /usr/local/lib
+          RUSTFLAGS: -L /usr/local/lib
+          MNN_DIR: /tmp/MNN
+          MNN_LIB_DIR: /usr/local/lib
+          MNN_CONVERT_DIR: /usr/local/lib
+        run: cargo test -p cam-mnn --jobs $CARGO_TEST_JOBS --lib --no-fail-fast
+
       - name: Run MNN integration tests
         working-directory: ./cam-rust
         env:
