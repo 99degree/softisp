@@ -313,6 +313,15 @@ jobs:
         working-directory: ./cam-rust
         run: cargo test -p cam-isp --jobs $CARGO_TEST_JOBS --lib --features "rectifier" --no-fail-fast
 
+      - name: Compile-gate cam-isp test targets (no mnn)
+        working-directory: ./cam-rust
+        # Proves every ungated tests/ target compiles without the mnn
+        # feature (the MNN-bound ones are excluded via required-features or
+        # self-gate with #![cfg(feature = "mnn")]). Closes the gap where CI
+        # only ever compiled --lib targets; see
+        # docs/isp/20261220-engine-agnostic-test-pilot-design.md §7.
+        run: cargo test -p cam-isp --jobs $CARGO_TEST_JOBS --tests --no-run --features "rectifier"
+
       - name: Run doc tests
         working-directory: ./cam-rust
         # No external deps in this job. The mnn feature compiles
