@@ -169,10 +169,11 @@ macro_rules! compare_rank {
 
 /// Reshape any value to a shape of any rank 1..=4.
 fn reshape(value: Value, shape: burn::tensor::Shape) -> IspResult<Value> {
-    let dims = shape.iter().copied().collect::<Vec<_>>();
     macro_rules! arms {
         ($t:expr, $v1:ident, $v2:ident, $v3:ident, $v4:ident) => {
-            match dims.as_slice() {
+            // `as_slice` instead of collecting the dims: this runs per reshape
+            // op per frame, and the shape already owns its storage.
+            match shape.as_slice() {
                 [a] => Value::$v1($t.reshape([*a])),
                 [a, b] => Value::$v2($t.reshape([*a, *b])),
                 [a, b, c] => Value::$v3($t.reshape([*a, *b, *c])),
@@ -320,35 +321,39 @@ fn mask_where(tensor: Value, mask: Value, value: Value) -> IspResult<Value> {
 }
 
 /// Build a ranked tensor from raw tensor data.
-fn from_data(data: &TensorData, device: &Device) -> IspResult<Value> {
+///
+/// Takes the data by value: the per-frame graph inputs are freshly built
+/// `TensorData` and moving them into the tensor avoids a second full payload
+/// copy (the session's initializers clone at their call site instead).
+fn from_data(data: TensorData, device: &Device) -> IspResult<Value> {
     if data.shape().rank() == 0 {
         // Rank-0 constants are ONNX scalars; the interpreter holds them as
         // one-element vectors, matching how scalar graph inputs are lowered.
-        return from_data(&lift_scalar(data)?, device);
+        return from_data(lift_scalar(&data)?, device);
     }
     let rank = data.shape().rank();
     let value = if data.dtype().is_float() {
         match rank {
-            1 => Value::Float1(Tensor::from_data(data.clone(), device)),
-            2 => Value::Float2(Tensor::from_data(data.clone(), device)),
-            3 => Value::Float3(Tensor::from_data(data.clone(), device)),
-            4 => Value::Float4(Tensor::from_data(data.clone(), device)),
+            1 => Value::Float1(Tensor::from_data(data, device)),
+            2 => Value::Float2(Tensor::from_data(data, device)),
+            3 => Value::Float3(Tensor::from_data(data, device)),
+            4 => Value::Float4(Tensor::from_data(data, device)),
             _ => return Err(unsupported_rank(rank)),
         }
     } else if data.dtype().is_int() {
         match rank {
-            1 => Value::Int1(Tensor::from_data(data.clone(), device)),
-            2 => Value::Int2(Tensor::from_data(data.clone(), device)),
-            3 => Value::Int3(Tensor::from_data(data.clone(), device)),
-            4 => Value::Int4(Tensor::from_data(data.clone(), device)),
+            1 => Value::Int1(Tensor::from_data(data, device)),
+            2 => Value::Int2(Tensor::from_data(data, device)),
+            3 => Value::Int3(Tensor::from_data(data, device)),
+            4 => Value::Int4(Tensor::from_data(data, device)),
             _ => return Err(unsupported_rank(rank)),
         }
     } else if data.dtype().is_bool() {
         match rank {
-            1 => Value::Bool1(Tensor::from_data(data.clone(), device)),
-            2 => Value::Bool2(Tensor::from_data(data.clone(), device)),
-            3 => Value::Bool3(Tensor::from_data(data.clone(), device)),
-            4 => Value::Bool4(Tensor::from_data(data.clone(), device)),
+            1 => Value::Bool1(Tensor::from_data(data, device)),
+            2 => Value::Bool2(Tensor::from_data(data, device)),
+            3 => Value::Bool3(Tensor::from_data(data, device)),
+            4 => Value::Bool4(Tensor::from_data(data, device)),
             _ => return Err(unsupported_rank(rank)),
         }
     } else {
@@ -404,13 +409,21 @@ fn spec_data(spec: &TensorSpec, tensor: &TensorIr) -> IspResult<TensorData> {
 }
 
 /// Interpreter state: one handle per produced tensor id.
-struct Interpreter {
+///
+/// The session owns the initializer handles and the frame borrows them: they
+/// are constant for the graph's lifetime, so cloning the whole map into every
+/// frame's interpreter was per-frame work with no semantic effect (a handle
+/// clone is not an upload, and the session's reference already keeps the
+/// tensor alive for the backend's in-place rules).
+struct Interpreter<'a> {
+    initializers: &'a HashMap<TensorId, Value>,
     handles: HashMap<TensorId, Value>,
 }
 
-impl Interpreter {
-    fn new() -> Self {
+impl<'a> Interpreter<'a> {
+    fn new(initializers: &'a HashMap<TensorId, Value>) -> Self {
         Self {
+            initializers,
             handles: HashMap::new(),
         }
     }
@@ -423,9 +436,14 @@ impl Interpreter {
     /// its memory can be reused, mirroring the backend's ownership rules.
     fn take(&mut self, tensor: &TensorIr) -> IspResult<Value> {
         let value = if tensor.status == TensorStatus::ReadWrite {
-            self.handles.remove(&tensor.id)
+            self.handles
+                .remove(&tensor.id)
+                .or_else(|| self.initializers.get(&tensor.id).cloned())
         } else {
-            self.handles.get(&tensor.id).cloned()
+            self.handles
+                .get(&tensor.id)
+                .or_else(|| self.initializers.get(&tensor.id))
+                .cloned()
         };
         value.ok_or_else(|| {
             IspError::Config(format!("runtime graph: no handle for tensor {}", tensor.id))
@@ -436,6 +454,7 @@ impl Interpreter {
         self.handles
             .remove(&tensor.id)
             .or_else(|| self.handles.get(&tensor.id).cloned())
+            .or_else(|| self.initializers.get(&tensor.id).cloned())
             .ok_or_else(|| {
                 IspError::Config(format!(
                     "runtime graph: no output handle for tensor {}",
@@ -876,9 +895,27 @@ pub(crate) struct RuntimeSession {
     lowered: std::sync::Arc<LoweredGraph>,
     kind: PipelineKind,
     device: Device,
-    /// Initializer handles kept for the session's lifetime; a frame clones
-    /// them into its interpreter (a handle clone, not an upload).
+    /// Initializer handles kept for the session's lifetime; a frame borrows
+    /// them (a handle clone, not an upload).
     initializers: HashMap<TensorId, Value>,
+    /// Device tensors of graph inputs already uploaded, one slot per lowered
+    /// input in `lowered.inputs` order.
+    ///
+    /// Most ISP parameter inputs are constant across frames (masks, shifts,
+    /// kernels, zero/one scalars, histogram exponents): re-uploading them
+    /// costs one allocation + queue write per binding per frame. A slot is
+    /// only reused when the new host payload is byte-identical (TensorData
+    /// compares its raw bytes), so a changed parameter still uploads.
+    input_cache: std::sync::Mutex<Vec<Option<CachedInput>>>,
+}
+
+/// One memoized graph-input upload: the host payload it was built from and
+/// the device tensor handle. The handle keeps the tensor alive, which makes
+/// the backend treat it as read-only (a shared handle is never written in
+/// place), so reuse cannot corrupt it.
+struct CachedInput {
+    data: TensorData,
+    value: Value,
 }
 
 /// Process-wide cache of lowered graphs, keyed by the normalized ONNX bytes.
@@ -986,13 +1023,15 @@ impl RuntimeSession {
         telemetry::note_dispatch(lowered.graph.operations.len() as u64);
         let mut initializers = HashMap::new();
         for init in &lowered.initializers {
-            initializers.insert(init.tensor.id, from_data(&init.data, &device)?);
+            initializers.insert(init.tensor.id, from_data(init.data.clone(), &device)?);
         }
+        let input_slots = lowered.inputs.len();
         Ok(Self {
             lowered,
             kind,
             device,
             initializers,
+            input_cache: std::sync::Mutex::new((0..input_slots).map(|_| None).collect()),
         })
     }
 
@@ -1003,9 +1042,12 @@ impl RuntimeSession {
         frame: Tensor<4, Int>,
         inputs: &Inputs,
     ) -> IspResult<(OutputTensors, Tensor<4>)> {
-        let mut interpreter = Interpreter::new();
-        interpreter.handles.clone_from(&self.initializers);
-        for binding in &self.lowered.inputs {
+        let mut interpreter = Interpreter::new(&self.initializers);
+        let mut input_cache = self
+            .input_cache
+            .lock()
+            .map_err(|_| IspError::Config("Burn input cache mutex poisoned".into()))?;
+        for (index, binding) in self.lowered.inputs.iter().enumerate() {
             let value = if binding.name == self.kind.frame_input() {
                 Value::Int4(frame.clone())
             } else {
@@ -1019,14 +1061,32 @@ impl RuntimeSession {
                     )));
                 }
                 let data = spec_data(spec, &binding.tensor)?;
-                // The per-frame param-tensor upload (the runtime graph's only
-                // host→device traffic besides the staged frame): elements ×
-                // dtype size.
-                telemetry::note_upload(data.num_elements() as u64 * data.dtype().size() as u64);
-                from_data(&data, &self.device)?
+                let unchanged = input_cache[index]
+                    .as_ref()
+                    .is_some_and(|cached| cached.data == data);
+                if unchanged {
+                    input_cache[index]
+                        .as_ref()
+                        .map(|cached| cached.value.clone())
+                        .expect("cache slot checked above")
+                } else {
+                    // The per-frame param-tensor upload (the runtime graph's
+                    // only host→device traffic besides the staged frame):
+                    // elements × dtype size. Memoized inputs skip the upload
+                    // entirely, so only the upload path counts (telemetry
+                    // phase-1's `upload_bytes` stays exact).
+                    telemetry::note_upload(data.num_elements() as u64 * data.dtype().size() as u64);
+                    let value = from_data(data.clone(), &self.device)?;
+                    input_cache[index] = Some(CachedInput {
+                        data,
+                        value: value.clone(),
+                    });
+                    value
+                }
             };
             interpreter.insert(&binding.tensor, value);
         }
+        drop(input_cache);
         for (index, op) in self.lowered.graph.operations.iter().enumerate() {
             interpreter.run(op).map_err(|error| {
                 IspError::Config(format!("runtime graph: op {index} ({op:?}): {error}"))
