@@ -93,6 +93,46 @@ opt-level = 2
 [profile.test.package."*"]
 opt-level = 0
 
+# ...except the host-side hot path of the Burn interpreter, which is measured
+# through test binaries: at opt-level 0 a lazy op costs 0.4-0.6 ms and the
+# bench's forward/upload columns stop representing the shipped binary
+# (docs/performance/BURN_PERF_OPT_PLAN.md §3 item 6, §6). The shipped debug
+# APK compiles its dependencies at opt-level 1 ([profile.dev.package."*"]),
+# so 1 is the faithful setting: it mirrors the device build without paying
+# the full opt-2 compile cost of the GPU stack. Keep this list to the crates
+# on the per-op path (Burn tensor/IR/fusion, cubecl, the wgpu front end,
+# ndarray for the host parity tests); tract and the rest stay at 0.
+[profile.test.package.burn-tensor]
+opt-level = 1
+[profile.test.package.burn-backend]
+opt-level = 1
+[profile.test.package.burn-ir]
+opt-level = 1
+[profile.test.package.burn-fusion]
+opt-level = 1
+[profile.test.package.burn-cubecl]
+opt-level = 1
+[profile.test.package.burn-cubecl-fusion]
+opt-level = 1
+[profile.test.package.burn-wgpu]
+opt-level = 1
+[profile.test.package.burn-ndarray]
+opt-level = 1
+[profile.test.package.cubecl-core]
+opt-level = 1
+[profile.test.package.cubecl-runtime]
+opt-level = 1
+[profile.test.package.cubecl-wgpu]
+opt-level = 1
+[profile.test.package.wgpu]
+opt-level = 1
+[profile.test.package.wgpu-core]
+opt-level = 1
+[profile.test.package.wgpu-hal]
+opt-level = 1
+[profile.test.package.ndarray]
+opt-level = 1
+
 # APK release profile — tuned for low-RAM devices (Termux/Android).
 # debug = 1 keeps line-number tables without full DWARF, cutting peak RSS
 # during codegen and linking by roughly half. overflow-checks off reduces
