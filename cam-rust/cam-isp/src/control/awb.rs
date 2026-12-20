@@ -289,6 +289,37 @@ mod tests {
     }
 
     #[test]
+    fn ccm_ema_state_keeps_the_raw_matrix_after_sanitizing() {
+        let mut ctrl = IspController::new();
+        ctrl.estimated_cct = Some(5500);
+        // A raw matrix whose diagonal is far past the 3.0 cap.
+        ctrl.ccm_scale_a = [4.0, 1.0, 1.0, 1.0, 4.0, 1.0, 1.0, 1.0, 4.0];
+
+        ctrl.update_channel_stats(&DARK);
+
+        // The output copy is repaired ...
+        assert!(ctrl.ccm_matrix[0] <= 3.0, "output={:?}", ctrl.ccm_matrix);
+        // ... but the EMA state is not, so the repair cannot feed the next
+        // frame's model input.
+        assert!(ctrl.smoothed_ccm[0] > 3.0, "state={:?}", ctrl.smoothed_ccm);
+    }
+
+    #[test]
+    fn rule_based_ccm_diagonal_clamp_feeds_the_reaction() {
+        let mut ctrl = IspController::new();
+        ctrl.estimated_cct = Some(5500);
+        ctrl.ccm_scale_a = [4.0, 1.0, 1.0, 1.0, 4.0, 1.0, 1.0, 1.0, 4.0];
+
+        ctrl.update_channel_stats(&DARK);
+
+        assert_ne!(
+            ctrl.clamp_flags() & ccm_engine::CCM_DIAGONAL_EXTREME,
+            0,
+            "the rule-based CCM's diagonal clamp must reach the reaction"
+        );
+    }
+
+    #[test]
     fn awb_clamp_reaction_fires_for_reaction_flags() {
         for flag in [CCM_R_OUT_NEGATIVE, CCM_DIAGONAL_EXTREME] {
             let mut ctrl = IspController::new();

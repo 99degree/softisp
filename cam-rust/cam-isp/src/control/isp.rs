@@ -493,6 +493,30 @@ mod tests {
     }
 
     #[test]
+    fn test_neural_ccm_diagonal_clamp_does_not_feed_the_reaction() {
+        let mut ctrl = IspController::new();
+        ctrl.estimated_cct = Some(5500);
+        // Every diagonal is past the 3.0 cap, so the sanitizer clamps.
+        let raw = [4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 4.0];
+        ctrl.set_onnx_ccm(&raw, 1.0);
+        assert!(ctrl.ccm_matrix[0] <= 3.0, "output={:?}", ctrl.ccm_matrix);
+        assert_eq!(
+            ctrl.clamp_flags() & ccm_engine::CCM_DIAGONAL_EXTREME,
+            0,
+            "the neural diagonal clamp must not drive the CCT reset"
+        );
+    }
+
+    #[test]
+    fn test_neural_ccm_ema_keeps_the_raw_matrix() {
+        let mut ctrl = IspController::new();
+        ctrl.estimated_cct = Some(5500);
+        let raw = [4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 4.0];
+        ctrl.set_onnx_ccm(&raw, 1.0);
+        assert_eq!(ctrl.smoothed_ccm, raw, "EMA state must stay un-sanitized");
+    }
+
+    #[test]
     fn test_guard_awb_gains() {
         // Reference channel forced to 1, B capped by CCT (5000 K -> ~1.55).
         let guarded = guard_awb_gains(&[0.2, 0.334, 2.681], 5000);
