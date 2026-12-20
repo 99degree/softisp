@@ -200,13 +200,20 @@ fn entry_of<'a, T>(
 /// everything is copied out into plain data here.
 pub(super) fn extract_hal3a_ref(result: *const sys::ACameraMetadata) -> Hal3aRef {
     let tag = |t: sys::acamera_metadata_tag| t.0;
-    let i64_entry = |t: u32| entry_of(result, t, |e| e.data.i64_).and_then(|v| v.first().copied());
-    let i32_entry = |t: u32| entry_of(result, t, |e| e.data.i32_).and_then(|v| v.first().copied());
-    let u8_entry = |t: u32| entry_of(result, t, |e| e.data.u8_).and_then(|v| v.first().copied());
+    // SAFETY (the `pick` closures below): `entry_of` invokes `pick` only
+    // after `ACameraMetadata_getConstEntry` returned OK for the tag, so the
+    // union arm holding a `count`-long array of the tag's declared type is
+    // initialized; each closure reads exactly that arm.
+    let i64_entry =
+        |t: u32| entry_of(result, t, |e| unsafe { e.data.i64_ }).and_then(|v| v.first().copied());
+    let i32_entry =
+        |t: u32| entry_of(result, t, |e| unsafe { e.data.i32_ }).and_then(|v| v.first().copied());
+    let u8_entry =
+        |t: u32| entry_of(result, t, |e| unsafe { e.data.u8_ }).and_then(|v| v.first().copied());
     let cc_transform = entry_of(
         result,
         tag(sys::acamera_metadata_tag::ACAMERA_COLOR_CORRECTION_TRANSFORM),
-        |e| e.data.r,
+        |e| unsafe { e.data.r },
     )
     .filter(|v| v.len() >= 9)
     .map(|v| {
@@ -221,7 +228,7 @@ pub(super) fn extract_hal3a_ref(result: *const sys::ACameraMetadata) -> Hal3aRef
     let cc_gains = entry_of(
         result,
         tag(sys::acamera_metadata_tag::ACAMERA_COLOR_CORRECTION_GAINS),
-        |e| e.data.f,
+        |e| unsafe { e.data.f },
     )
     .filter(|v| v.len() >= 4)
     .map(|v| [v[0], v[1], v[2], v[3]]);
