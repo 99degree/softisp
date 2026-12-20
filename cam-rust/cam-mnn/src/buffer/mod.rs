@@ -18,8 +18,8 @@
 //! stack imports it via `cam_isp::mnn_buffer::OutputBufferPool`; a
 //! `cam-isp → cam-mnn` import mid-cut is the forbidden cycle edge).
 
-pub mod manager;
 pub mod cma_buffer;
+pub mod manager;
 pub mod memfd;
 
 pub use cma_buffer::{
