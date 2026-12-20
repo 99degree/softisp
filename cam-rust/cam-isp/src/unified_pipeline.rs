@@ -472,7 +472,7 @@ impl UnifiedPipeline {
                 params.sensor_max = self.config.sensor_max;
                 params.output_format = self.config.output_format;
 
-                let mut tile_output = self.engine.process(&params)?;
+                let tile_output = self.engine.process(&params)?;
 
                 // Keep the latest measured statistics for the next
                 // controller call (one frame of lag, as documented). The
@@ -498,7 +498,7 @@ impl UnifiedPipeline {
         }
 
         // Create stitched ISP output
-        let mut isp_output = IspFrame {
+        let isp_output = IspFrame {
             params: crate::isp_params::IspParams::default(),
             float_data: Some(stitched_float),
             width: self.width,
