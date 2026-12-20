@@ -322,6 +322,9 @@ impl IspEngine for DirectVulkanEngine {
                     if let Some(means) = aux.channel_means {
                         controller.update_channel_stats(&means);
                     }
+                    if let Some(tone) = aux.tone_stats {
+                        controller.update_tone_stats(&tone);
+                    }
                     if let Some(histogram) = aux.histogram.as_deref() {
                         controller.update_histogram(histogram);
                     }
@@ -342,12 +345,42 @@ impl IspEngine for DirectVulkanEngine {
 /// equalises them. `stats_measured` is only true when the pass actually
 /// recorded samples.
 fn aux_from_stats(stats: &DvStats, bayer_pattern: u32, width: u32, height: u32) -> IspAuxOutput {
+    let histogram = stats.histogram_fractions();
     IspAuxOutput {
         channel_means: Some(stats.channel_means(bayer_pattern, width, height)),
         wb_gains: Some(stats.wb_gains(bayer_pattern, width, height)),
-        histogram: Some(stats.histogram_fractions().to_vec()),
+        tone_stats: Some(tone_stats_from_histogram(&histogram)),
+        histogram: Some(histogram.to_vec()),
         stats_measured: stats.pixels > 0,
         ..Default::default()
+    }
+}
+
+/// `[mean, min, max]` luma of the measured samples, reconstructed from the
+/// 16-bin histogram at its bin centres.
+///
+/// The direct path has no tone-output tap, so this is the head distribution -
+/// the same source the histogram itself comes from - rather than the
+/// tone-mapped one the MNN aux chain reads. It is still a real measurement of
+/// the frame, and the controller consumes it like any other tone stats.
+fn tone_stats_from_histogram(fractions: &[f32; DvStats::HISTOGRAM_BINS]) -> [f32; 3] {
+    let bins = fractions.len() as f32;
+    let (mut mean, mut min, mut max) = (0.0f32, 1.0f32, 0.0f32);
+    let mut measured = false;
+    for (bin, &fraction) in fractions.iter().enumerate() {
+        if fraction <= 0.0 {
+            continue;
+        }
+        measured = true;
+        let centre = (bin as f32 + 0.5) / bins;
+        mean += centre * fraction;
+        min = min.min(centre);
+        max = max.max(centre);
+    }
+    if measured {
+        [mean, min, max]
+    } else {
+        [0.0; 3]
     }
 }
 
@@ -371,5 +404,22 @@ mod tests {
         assert!((histogram[0] - 1.0).abs() < 1e-6);
         assert_eq!(aux.channel_means, Some([0.5, 0.5, 0.5]));
         assert_eq!(aux.wb_gains, Some([1.0, 1.0, 1.0]));
+        // Every sample landed in the first bin: mean/min/max are its centre.
+        let tone = aux.tone_stats.expect("tone stats");
+        assert!((tone[0] - 1.0 / 32.0).abs() < 1e-6);
+        assert_eq!(tone[1], tone[2]);
+    }
+
+    #[test]
+    fn tone_stats_reconstruct_luma_extremes_from_the_histogram() {
+        let mut fractions = [0.0f32; 16];
+        fractions[0] = 0.5;
+        fractions[15] = 0.5;
+        let tone = tone_stats_from_histogram(&fractions);
+        assert!((tone[0] - 0.5).abs() < 1e-6);
+        assert!((tone[1] - 1.0 / 32.0).abs() < 1e-6);
+        assert!((tone[2] - 31.0 / 32.0).abs() < 1e-6);
+        // An unmeasured histogram has no distribution to report.
+        assert_eq!(tone_stats_from_histogram(&[0.0; 16]), [0.0; 3]);
     }
 }

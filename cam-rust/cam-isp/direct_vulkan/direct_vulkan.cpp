@@ -243,8 +243,6 @@ struct Context {
     VkDescriptorSetLayout stats_in_descriptor_layout = VK_NULL_HANDLE;
     VkPipelineLayout stats_in_pipeline_layout = VK_NULL_HANDLE;
     VkPipeline stats_in_pipeline = VK_NULL_HANDLE;
-    VkImageView bound_input_view = VK_NULL_HANDLE;
-    VkSampler bound_input_sampler = VK_NULL_HANDLE;
 
     // Statistics pass: reads the same camera input buffer and accumulates into
     // a host-visible buffer that is folded after the fence wait.

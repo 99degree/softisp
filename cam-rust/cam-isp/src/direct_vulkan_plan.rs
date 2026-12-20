@@ -32,7 +32,9 @@ pub struct DirectVulkanStages {
     pub ccm: bool,
     /// Tone curve and gamma encode.
     pub tone: bool,
-    /// Edge enhancement (unsharp laplacian) on the tone-mapped colour.
+    /// Edge enhancement: the unsharp laplacian on the tone-mapped colour.
+    /// `EeBlock` and `SharpenBlock` both map here (the shader applies one
+    /// laplacian; a chain carrying both is sharpened once, not twice).
     pub ee: bool,
     /// Saturation around luma.
     pub saturation: bool,
@@ -121,7 +123,7 @@ impl DirectVulkanPlan {
             stages.ccm = true;
         } else if kind.is_a(BlockKind::Tone) || kind.is_a(BlockKind::Gamma) {
             stages.tone = true;
-        } else if kind.is_a(BlockKind::Ee) {
+        } else if kind.is_a(BlockKind::Ee) || kind.is_a(BlockKind::Sharpen) {
             stages.ee = true;
         } else if kind.is_a(BlockKind::Saturation) {
             stages.saturation = true;
@@ -134,13 +136,30 @@ impl DirectVulkanPlan {
         } else if kind.is_a(BlockKind::StatsDownscale)
             || kind.is_a(BlockKind::Histogram)
             || kind.is_a(BlockKind::ChannelMeans)
+            || kind.is_a(BlockKind::ToneStats)
         {
-            // The shared pre-pool is folded into the full-resolution stats
-            // pass; the histogram and channel means are its two outputs.
+            // The stats pass covers the shared pre-pool and its reductions:
+            // the histogram and channel means are the shader's direct
+            // outputs, tone stats are derived from the histogram on the host.
             stages.stats = true;
         } else if kind.is_a(BlockKind::Identity) {
             // Statistics taps and elided stage slots: nothing to run.
         } else {
+            // The remaining kinds have no direct-Vulkan form yet, each for a
+            // concrete reason:
+            //   * ZoneStats - per-zone RGB means need per-zone atomics in the
+            //     stats shader and a wider DvStats FFI layout (device
+            //     validation required).
+            //   * Calibration - quad-level mean/variance/min/max: the stats
+            //     pass only keeps per-plane sums, so variance and extrema need
+            //     more accumulators and a wider DvStats layout.
+            //   * Fcs, Ldci, Bilateral, WaveletDenoise, AutoContrast,
+            //     Colorspace - neighbourhood/global passes with no fused
+            //     shader form (LDCI needs a 9x9 box mean, FCS a 3x5 edge
+            //     kernel, bilateral/wavelet are iterative filters).
+            //   * Rotate, Warp, HdrMerge - geometry and multi-frame stages;
+            //     rotate/warp need per-frame parameters the chain does not
+            //     expose to the plan.
             let label = format!("{kind:?}");
             if !self.unsupported.contains(&label) {
                 self.unsupported.push(label);
@@ -184,15 +203,26 @@ impl DirectVulkanPlan {
 
         let tone = &p.tone_params;
         let tone_fallback = fallback_tone.unwrap_or_default();
+        // Frame metadata (`IspParams`) sits between the caller's ProcessParams
+        // and the controller: an explicit value wins, then the HAL's per-frame
+        // tuning, then the shared controller. A neutral value means "not set"
+        // at every level.
+        let isp_tone = isp.map(|i| i.tone.clone());
+        let isp_saturation = isp.map(|i| i.saturation.factor);
         // A neutral 1.0 gamma/saturation means "not set" here: the FUSED
         // profile applies gamma 2.2 and the controller's default is 2.2.
         let gamma = if tone.gamma > 1.0 {
             tone.gamma
+        } else if let Some(gamma) = isp_tone.as_ref().map(|t| t.gamma).filter(|g| *g > 1.0) {
+            gamma
         } else {
             tone_fallback.gamma
         };
         let saturation = if (tone.saturation - 1.0).abs() > f32::EPSILON {
             tone.saturation
+        } else if let Some(saturation) = isp_saturation.filter(|s| (*s - 1.0).abs() > f32::EPSILON)
+        {
+            saturation
         } else {
             tone_fallback.saturation
         };
@@ -200,6 +230,7 @@ impl DirectVulkanPlan {
         let lsc_strength = p
             .lsc_gains
             .and_then(|g| g.first().copied())
+            .or_else(|| isp.map(|i| i.lens.vignetting_strength).filter(|s| *s > 0.0))
             .or(fallback_lsc)
             .unwrap_or(0.0);
 
@@ -265,11 +296,12 @@ mod tests {
         // FUSED runs `isp.ee`; the shader now applies the same unsharp kernel.
         assert!(plan.stages.ee);
         assert!(!plan.unsupported.contains(&"Ee".to_string()));
-        // The statistics pass covers the histogram and channel means; the
-        // remaining aux blocks have no direct-Vulkan form yet and are
-        // reported rather than silently dropped.
+        // The statistics pass covers the histogram, channel means and the
+        // tone stats derived from the histogram; zone and calibration stats
+        // need a wider readback and are reported rather than silently dropped.
         assert!(plan.stages.stats);
-        for missing in ["ZoneStats", "ToneStats", "Calibration"] {
+        assert!(!plan.unsupported.contains(&"ToneStats".to_string()));
+        for missing in ["ZoneStats", "Calibration"] {
             assert!(
                 plan.unsupported.contains(&missing.to_string()),
                 "{missing}: {:?}",
@@ -341,6 +373,27 @@ mod tests {
     }
 
     #[test]
+    fn isp_params_fill_tone_when_process_params_are_neutral() {
+        let plan = walk(PipelineProfile::FUSED);
+        let raw = vec![0u8; 16 * 8 * 2];
+        let mut p = ProcessParams::new(16, 8, &raw);
+        p.tone_params.gamma = 1.0;
+        p.tone_params.saturation = 1.0;
+        let mut isp = crate::isp_params::IspParams::identity();
+        isp.tone.gamma = 1.8;
+        isp.saturation.factor = 1.4;
+        isp.lens.vignetting_strength = 0.3;
+        p.isp_params = Some(isp);
+        let params = plan.params(&p, None);
+        assert_eq!(params.gamma, 1.8);
+        assert_eq!(params.saturation, 1.4);
+        assert_eq!(params.lsc_strength, 0.3);
+        // An explicit ProcessParams value still wins over the frame metadata.
+        p.tone_params.gamma = 2.4;
+        assert_eq!(plan.params(&p, None).gamma, 2.4);
+    }
+
+    #[test]
     fn params_request_ee_only_when_the_chain_has_it() {
         let raw = vec![0u8; 16 * 8 * 2];
         let p = ProcessParams::new(16, 8, &raw);
@@ -350,6 +403,19 @@ mod tests {
         // LITE has no EE stage, so the shader must not pay for the 3x3 pass.
         let lite = walk(PipelineProfile::LITE).params(&p, None);
         assert_eq!(lite.flags & DV_FLAG_EE, 0);
+    }
+
+    #[test]
+    fn sharpen_maps_to_the_ee_stage() {
+        // A standalone SharpenBlock is the same unsharp family as isp.ee; the
+        // fused shader's laplacian is its direct form.
+        let head = crate::blocks::SharpenBlock::new(0.5);
+        let plan = DirectVulkanPlan::from_blocks(&head, &[]);
+        assert!(plan.stages.ee);
+        assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
+        let raw = vec![0u8; 16 * 8 * 2];
+        let params = plan.params(&ProcessParams::new(16, 8, &raw), None);
+        assert_eq!(params.flags & DV_FLAG_EE, DV_FLAG_EE);
     }
 
     #[test]

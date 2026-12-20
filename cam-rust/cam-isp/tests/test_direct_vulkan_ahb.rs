@@ -423,11 +423,15 @@ fn edge_energy(rgba: &[u8], w: u32, h: u32) -> u64 {
     total
 }
 
-/// Flat-field CPU parity: the whole FUSED parameter path (BLC, WB, CCM,
-/// normalisation, tone/gamma, saturation, output geometry, BGRA packing) on a
-/// frame where every spatial stage is exactly identity. Tolerance is ±2
-/// 8-bit levels: the CPU truncates where the shader rounds (+1 at most), and
-/// the CPU gamma LUT quantises its input to 12 bits.
+/// Flat-field CPU parity across profiles: the whole parameter path (BLC, WB,
+/// CCM, normalisation, tone/gamma, saturation, output geometry, RGBA packing)
+/// on a frame where every spatial stage is exactly identity. Tolerance is ±2
+/// 8-bit levels: the CPU truncates where the image store rounds (+1 at most),
+/// and the CPU gamma LUT quantises its input to 12 bits.
+///
+/// Every profile's chain is dispatched through the same fused shader, so the
+/// per-profile value is the plan it produces (FUSED enables EE + LSC + the
+/// full stats set, LITE has neither EE nor LSC, MED drops LSC).
 #[test]
 #[ignore = "requires an Android device with Vulkan AHB image import support"]
 fn fused_chain_cpu_parity_flat_field() {
@@ -443,15 +447,13 @@ fn fused_chain_cpu_parity_flat_field() {
         USAGE_CPU_READ_WRITE | USAGE_GPU_SAMPLED_IMAGE,
     );
     input.fill_raw16(w, h, &samples);
-    // The display slot is an RGBA8888 graphics image: the production shape,
-    // and what the image-input ISP entry point writes through.
-    let output =
-        TestAhb::allocate_buffer(w, h, FORMAT_RGBA8888, USAGE_CPU_RW | USAGE_GPU_FRAMEBUFFER);
 
     let warp = generate_identity_grid(h as usize, w as usize);
     let lsc = [0.0f32];
     let tone = parity_tone();
 
+    // The CPU engine runs its own fixed pipeline, so one run is the reference
+    // for every profile's plan.
     let (head, rest) = parity_chain(PipelineProfile::FUSED, w, h);
     let mut cpu = CpuEngine::new();
     cpu.build(head, rest, None, 21).expect("CPU engine build");
@@ -467,30 +469,41 @@ fn fused_chain_cpu_parity_flat_field() {
         println!("skip: driver does not expose VK_ANDROID_external_memory_android_hardware_buffer");
         return;
     }
-    let (head, rest) = parity_chain(PipelineProfile::FUSED, w, h);
-    dv.build(head, rest, None, 21).expect("direct Vulkan build");
-    let mut p = parity_params(&raw, &warp, &lsc, tone.clone(), w, h);
-    p.input_ahb = Some(AhbBinding::new(
-        input.0,
-        input.plane_len(w, h),
-        AhbFenceTokens::default(),
-    ));
-    p.output_ahb = Some(AhbBinding::new(
-        output.0,
-        pixels * 4,
-        AhbFenceTokens::default(),
-    ));
-    dv.process(&p).expect("direct Vulkan process");
+    for profile in [
+        PipelineProfile::FUSED,
+        PipelineProfile::LITE,
+        PipelineProfile::MED,
+    ] {
+        // The display slot is an RGBA8888 graphics image: the production
+        // shape, and what the image-input ISP entry point writes through.
+        let output =
+            TestAhb::allocate_buffer(w, h, FORMAT_RGBA8888, USAGE_CPU_RW | USAGE_GPU_FRAMEBUFFER);
+        let (head, rest) = parity_chain(profile, w, h);
+        dv.build(head, rest, None, 21).expect("direct Vulkan build");
+        let mut p = parity_params(&raw, &warp, &lsc, tone.clone(), w, h);
+        p.input_ahb = Some(AhbBinding::new(
+            input.0,
+            input.plane_len(w, h),
+            AhbFenceTokens::default(),
+        ));
+        p.output_ahb = Some(AhbBinding::new(
+            output.0,
+            pixels * 4,
+            AhbFenceTokens::default(),
+        ));
+        dv.process(&p).expect("direct Vulkan process");
 
-    let direct_out = output.read_rgba(w, h);
-    for i in 0..pixels {
-        for c in 0..3usize {
-            let direct = direct_out[i * 4 + c] as i32;
-            let cpu_v = cpu_out[i * 4 + DIRECT_TO_CPU[c]] as i32;
-            assert!(
-                (direct - cpu_v).abs() <= 2,
-                "flat field pixel {i} channel {c}: cpu={cpu_v} direct={direct}"
-            );
+        let direct_out = output.read_rgba(w, h);
+        for i in 0..pixels {
+            for c in 0..3usize {
+                let direct = direct_out[i * 4 + c] as i32;
+                let cpu_v = cpu_out[i * 4 + DIRECT_TO_CPU[c]] as i32;
+                assert!(
+                    (direct - cpu_v).abs() <= 2,
+                    "{}: flat field pixel {i} channel {c}: cpu={cpu_v} direct={direct}",
+                    profile.label
+                );
+            }
         }
     }
 }
