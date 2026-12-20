@@ -83,6 +83,19 @@ pub(crate) const VERBOSE: Flag = Flag::new(
 );
 /// ISP backend name (`burn`, `tract`, `mnn`, `cpu`, `auto`, ...).
 pub(crate) const ENGINE: Flag = Flag::new("SOFTISP_ENGINE", "debug.softisp.engine", None);
+/// Marker-gated HAL/vendor 3A reference capture + comparison log. Default
+/// OFF: the capture session installs no capture callback and no line is
+/// logged. When enabled, each capture result's standard 3A metadata (AWB
+/// state/mode, color-correction transform/gains, tonemap, exposure, ISO,
+/// AE/AF/lens state) is kept as the vendor reference and logged beside the
+/// internal controllers' outputs, throttled to the first frame and every
+/// 100th frame. Flip it before launch: the grab side resolves the flag when
+/// the camera session starts.
+pub(crate) const HAL_3A_REF: Flag = Flag::new(
+    "SOFTISP_HAL_3A_REF",
+    "debug.softisp.hal_3a_ref",
+    Some("/sdcard/download/softisp-hal-3a-ref"),
+);
 
 /// Every named flag, for the startup dump.
 pub(crate) const ALL: &[(&str, &Flag)] = &[
@@ -99,6 +112,7 @@ pub(crate) const ALL: &[(&str, &Flag)] = &[
     ("raw_ahb_skip_cpu", &RAW_AHB_SKIP_CPU),
     ("burn_warm_up", &BURN_WARM_UP),
     ("engine", &ENGINE),
+    ("hal_3a_ref", &HAL_3A_REF),
     ("verbose", &VERBOSE),
 ];
 

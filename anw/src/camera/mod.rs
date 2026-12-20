@@ -19,13 +19,16 @@ mod callbacks;
 mod sensor;
 use sensor::*;
 mod frame;
+mod hal3a;
 mod metadata;
+pub(crate) use callbacks::latest_hal3a_ref;
 pub(crate) use callbacks::mark_frame_presented;
 pub use callbacks::take_fatal_camera_error;
 use callbacks::*;
 pub(crate) use frame::AhbRef;
 use frame::ImageGuard;
 pub use frame::RawFrame;
+pub(crate) use hal3a::{comparison_due, format_comparison, CtrlSnapshot};
 use metadata::*;
 
 /// Longest capture edge accepted. Larger sensors are downscaled at capture
@@ -134,6 +137,11 @@ pub struct CameraSession {
     output_target: *mut sys::ACameraOutputTarget,
     session_output: *mut sys::ACaptureSessionOutput,
     output_container: *mut sys::ACaptureSessionOutputContainer,
+    /// Capture-result callbacks for the HAL 3A reference grab, boxed so the
+    /// framework's pointer stays valid across moves of this struct (it is
+    /// moved into the pipeline runner after `start_capture`). `None` when the
+    /// grab is disabled — then no capture callback is installed at all.
+    capture_callbacks: Option<Box<sys::ACameraCaptureSession_captureCallbacks>>,
     bayer_pattern: i32,
     sensor_max: f32,
     black_level: [f32; 4],
@@ -164,6 +172,7 @@ impl CameraSession {
             output_target: null_mut(),
             session_output: null_mut(),
             output_container: null_mut(),
+            capture_callbacks: None,
             bayer_pattern: BGGR,
             sensor_max: DEFAULT_WHITE_LEVEL as f32,
             black_level: [DEFAULT_BLACK_LEVEL; 4],
@@ -551,11 +560,24 @@ impl CameraSession {
             },
             "ACameraDevice_createCaptureSession",
         )?;
+        // HAL 3A reference grab (marker-gated): install the capture-result
+        // callback only when enabled, so the default path keeps its exact
+        // behavior — no callback, no per-result work. The struct is boxed
+        // (see `CameraSession::capture_callbacks`): the framework keeps the
+        // pointer for the session's lifetime, and this struct is moved into
+        // the pipeline runner after this point.
+        let mut result_callbacks: *mut sys::ACameraCaptureSession_captureCallbacks = null_mut();
+        if crate::runtime_config::HAL_3A_REF.enabled() {
+            self.capture_callbacks = Some(Box::new(hal3a_capture_callbacks()));
+            if let Some(callbacks) = self.capture_callbacks.as_mut() {
+                result_callbacks = &mut **callbacks;
+            }
+        }
         check(
             unsafe {
                 sys::ACameraCaptureSession_setRepeatingRequest(
                     self.session,
-                    null_mut(),
+                    result_callbacks,
                     1,
                     &mut self.request,
                     null_mut(),
@@ -883,6 +905,9 @@ impl CameraSession {
                 sys::ACameraCaptureSession_close(self.session);
             }
             self.session = null_mut();
+            // Dropped only after the session is closed, so the framework can
+            // never fire a callback into freed memory.
+            self.capture_callbacks = None;
         }
         if !self.request.is_null() {
             unsafe { sys::ACaptureRequest_free(self.request) };

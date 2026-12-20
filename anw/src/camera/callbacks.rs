@@ -77,3 +77,52 @@ pub(super) static LAST_FRAME_MS: AtomicU64 = AtomicU64::new(0);
 /// touch `CameraSession`; they only raise this flag. `ERROR_CAMERA_DEVICE`
 /// (4) is fatal — the device must be closed and reopened or capture stays dead.
 pub(super) static FATAL_CAMERA_ERROR: AtomicBool = AtomicBool::new(false);
+
+// ── HAL 3A reference grab ────────────────────────────────────────────────
+// Marker-gated (see `crate::runtime_config::HAL_3A_REF`): the session installs
+// [`hal3a_capture_callbacks`] only when the flag is on, so the default path
+// registers no capture callback at all.
+
+/// The latest HAL/vendor 3A reference seen in a capture result, for the
+/// worker's comparison log. Written by the framework's capture callback and
+/// read (never consumed) by the workers, so both keep seeing the newest
+/// value. Plain data only: the callback runs on a binder thread and must not
+/// touch session state.
+pub(super) static HAL_3A_LATEST: std::sync::Mutex<Option<super::hal3a::Hal3aRef>> =
+    std::sync::Mutex::new(None);
+
+/// The most recent HAL 3A reference, or `None` when the grab is disabled or
+/// no capture result has arrived yet.
+pub(crate) fn latest_hal3a_ref() -> Option<super::hal3a::Hal3aRef> {
+    HAL_3A_LATEST.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// Capture-result callbacks with only `onCaptureCompleted` installed: the
+/// HAL 3A reference grab. Zeroed like [`session_callbacks`] — the framework
+/// tolerates NULL handlers.
+pub(super) fn hal3a_capture_callbacks() -> sys::ACameraCaptureSession_captureCallbacks {
+    let mut cb: sys::ACameraCaptureSession_captureCallbacks = unsafe { std::mem::zeroed() };
+    cb.context = null_mut();
+    cb.onCaptureCompleted = Some(on_capture_completed);
+    cb
+}
+
+/// Extract the HAL/vendor 3A reference from a capture result and keep it as
+/// the latest. Runs on a framework (binder) thread: it touches only
+/// [`HAL_3A_LATEST`] — no session state, no per-frame logging. The result
+/// metadata is framework-owned and only valid for the duration of the
+/// callback, so [`super::hal3a::extract_hal3a_ref`] copies everything out.
+unsafe extern "C" fn on_capture_completed(
+    _ctx: *mut c_void,
+    _session: *mut sys::ACameraCaptureSession,
+    _request: *mut sys::ACaptureRequest,
+    result: *const sys::ACameraMetadata,
+) {
+    if result.is_null() {
+        return;
+    }
+    let reference = super::hal3a::extract_hal3a_ref(result);
+    if let Ok(mut guard) = HAL_3A_LATEST.lock() {
+        *guard = Some(reference);
+    }
+}

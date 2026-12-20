@@ -2,7 +2,13 @@
 //! `pipeline_runner.rs`.
 
 use super::*;
+use crate::camera::{comparison_due, format_comparison, latest_hal3a_ref, CtrlSnapshot};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Captured-frame cadence of the HAL 3A comparison line: the first frame,
+/// then every 100th — the same rhythm as the capture/handoff diagnostics, so
+/// the line cannot flood the rotating app log.
+const HAL3A_LOG_EVERY: u64 = 100;
 
 /// Loop-carried state of one pipeline worker.
 struct WorkerState<'a> {
@@ -399,6 +405,26 @@ fn capture_one(
     CaptureOutcome::Frame(with_synth_input(frame, config))
 }
 
+/// The internal controller's current values for one HAL 3A comparison line,
+/// read under its mutex. This worker owns the engine, so the only other
+/// holder of the lock is this same thread's own `process()` call — and the
+/// log site runs before `process()`, so there is neither contention nor a
+/// deadlock risk.
+fn controller_snapshot(engine: &dyn IspEngine) -> CtrlSnapshot {
+    let guard = engine
+        .controller()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    CtrlSnapshot {
+        awb_gains: guard.get_awb_gains(),
+        ccm: guard.get_ccm(),
+        exposure_gain: guard.get_effective_exposure_gain(),
+        lsc_strength: guard.get_lsc_strength(),
+        vcm_position: guard.get_vcm_position(),
+        brightness: guard.get_brightness(),
+    }
+}
+
 /// RAII permit for one in-flight frame. Decremented on drop so every exit path
 /// (including early `continue`/`break` after a frame was captured) releases it.
 struct InFlightPermit<'a> {
@@ -510,6 +536,10 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
     // builds a full-resolution `[1, H, W, 2]` grid per frame, which is only
     // worth paying for when the warp block is actually in the chain.
     let eis_enabled = crate::runtime_config::EIS.enabled();
+    // HAL 3A reference comparison log: latch once like the other runtime
+    // switches. The grab side gates on the same flag when the camera session
+    // starts; a comparison line appears only when both are on.
+    let hal3a_ref_log = crate::runtime_config::HAL_3A_REF.enabled();
     let sensor = if eis_enabled {
         SensorSource::open()
     } else {
@@ -691,6 +721,18 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             CaptureOutcome::Retry => continue,
             CaptureOutcome::Stop => break,
         };
+        // HAL/vendor 3A reference vs this worker's controller
+        // (marker-gated): first frame, then every 100th. The HAL side is the
+        // latest capture result the framework reported; silently skipping it
+        // when absent keeps the line self-explanatory instead of half-empty.
+        if hal3a_ref_log && comparison_due(state.frames_captured, HAL3A_LOG_EVERY) {
+            if let Some(hal) = latest_hal3a_ref() {
+                log::info!(
+                    "worker {worker}: {}",
+                    format_comparison(&hal, &controller_snapshot(&*engine))
+                );
+            }
+        }
         // Count this frame as in-flight only after a successful capture. The
         // permit drops on every subsequent path (including continue/break) so the
         // counter never leaks.
