@@ -308,7 +308,13 @@ mod tests {
     fn rule_based_ccm_diagonal_clamp_feeds_the_reaction() {
         let mut ctrl = IspController::new();
         ctrl.estimated_cct = Some(5500);
-        ctrl.ccm_scale_a = [4.0, 1.0, 1.0, 1.0, 4.0, 1.0, 1.0, 1.0, 4.0];
+        // Build a raw R row that already sums to one but whose diagonal is
+        // past the 3.0 cap. Scaling the diagonal alone would be renormalized
+        // away by step 1 (row sum back to one, diagonal ~1.1), so cancel the
+        // excess in one off-diagonal instead.
+        let x = ccm_engine::select_ccm(5500);
+        ctrl.ccm_scale_a[0] = 3.0;
+        ctrl.ccm_offset_c[1] = 1.0 - 3.0 * x[0] - x[1] - x[2];
 
         ctrl.update_channel_stats(&DARK);
 
@@ -316,6 +322,15 @@ mod tests {
             ctrl.clamp_flags() & ccm_engine::CCM_DIAGONAL_EXTREME,
             0,
             "the rule-based CCM's diagonal clamp must reach the reaction"
+        );
+
+        // The next stats update consumes the flag and resets the CCT.
+        ctrl.estimated_cct = Some(3000);
+        ctrl.update_channel_stats(&DARK);
+        assert_eq!(
+            ctrl.estimated_cct,
+            Some(5500),
+            "the rule-based clamp must reset the CCT"
         );
     }
 
