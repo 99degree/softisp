@@ -126,8 +126,8 @@ pub const DV_FLAG_EE: u32 = 8;
 ///
 /// Exactly 128 bytes, the minimum `maxPushConstantsSize` every Vulkan device
 /// supports. The field order mirrors the GLSL `Params` block in
-/// `direct_vulkan/raw16_bgra*.comp` and the C++ `DvIspParams`; change all
-/// three together.
+/// `direct_vulkan/*.comp` and the C++ `DvIspParams`; change all three
+/// together.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DvIspParams {
@@ -138,6 +138,9 @@ pub struct DvIspParams {
     pub flags: u32,
     pub bayer_pattern: u32,
     pub input_stride_bytes: u32,
+    /// Buffer-input path: unused. Image-input path: the f32 bit pattern of the
+    /// scale that maps the normalised sampled RAW channel back to sensor
+    /// counts, filled by the C++ entry point from the imported AHB format.
     pub reserved: u32,
     pub sensor_max: f32,
     pub blc: [f32; 4],

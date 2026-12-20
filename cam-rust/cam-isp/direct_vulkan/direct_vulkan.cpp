@@ -27,6 +27,8 @@
 #include "raw16_bgra_spv.inc"
 #include "raw16_bgra_strided_spv.inc"
 #include "stats_spv.inc"
+#include "isp_image_in_spv.inc"
+#include "stats_image_in_spv.inc"
 
 struct NativeHandleLite {
     int version;
@@ -84,7 +86,9 @@ constexpr VkDeviceSize DV_STATS_BYTES = DV_STATS_WORDS * sizeof(uint32_t);
 constexpr uint32_t DV_FLAG_ISP = 1u;      // run the fused ISP instead of the grey preview
 constexpr uint32_t DV_FLAG_AVERAGE = 2u;  // legacy preview: average each packed pair
 constexpr uint32_t DV_FLAG_INVERT = 4u;   // legacy strided preview: invert the sample
-constexpr uint32_t DV_FLAG_EE = 8u;       // fused ISP: edge-enhance the tone-mapped colour
+// Set by the Rust plan; only the shaders read it, so it is allowed to be
+// unused in this translation unit.
+[[maybe_unused]] constexpr uint32_t DV_FLAG_EE = 8u;
 
 extern "C" const NativeHandleLite* AHardwareBuffer_getNativeHandle(const AHardwareBuffer* buffer);
 
@@ -175,6 +179,18 @@ struct AhbImageCacheEntry {
     Image image;
 };
 
+// A camera AHB imported as a sampled image, plus the sampler (and, for
+// implementation-defined external formats, the YCbCr conversion) the shader
+// reads it through. `scale` maps the normalised sampled channel back to the
+// raw 16-bit counts the ISP math works in.
+struct AhbInputImage {
+    void* ahb = nullptr;
+    Image image;
+    VkSampler sampler = VK_NULL_HANDLE;
+    VkSamplerYcbcrConversion conversion = VK_NULL_HANDLE;
+    float scale = 1.0f;
+};
+
 struct Context {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -214,6 +230,22 @@ struct Context {
     VkPipelineLayout image_pipeline_layout = VK_NULL_HANDLE;
     VkPipeline image_pipeline = VK_NULL_HANDLE;
 
+    // Image-input ISP: the camera AHB is imported as a sampled VkImage, so
+    // the AHB path never binds it as a VkBuffer. The statistics pass reads the
+    // same image through its own descriptor set.
+    VkDescriptorPool isp_in_descriptor_pool = VK_NULL_HANDLE;
+    VkDescriptorSet isp_in_descriptor_set = VK_NULL_HANDLE;
+    VkDescriptorSetLayout isp_in_descriptor_layout = VK_NULL_HANDLE;
+    VkPipelineLayout isp_in_pipeline_layout = VK_NULL_HANDLE;
+    VkPipeline isp_in_pipeline = VK_NULL_HANDLE;
+    VkDescriptorPool stats_in_descriptor_pool = VK_NULL_HANDLE;
+    VkDescriptorSet stats_in_descriptor_set = VK_NULL_HANDLE;
+    VkDescriptorSetLayout stats_in_descriptor_layout = VK_NULL_HANDLE;
+    VkPipelineLayout stats_in_pipeline_layout = VK_NULL_HANDLE;
+    VkPipeline stats_in_pipeline = VK_NULL_HANDLE;
+    VkImageView bound_input_view = VK_NULL_HANDLE;
+    VkSampler bound_input_sampler = VK_NULL_HANDLE;
+
     // Statistics pass: reads the same camera input buffer and accumulates into
     // a host-visible buffer that is folded after the fence wait.
     VkDescriptorPool stats_descriptor_pool = VK_NULL_HANDLE;
@@ -233,12 +265,15 @@ struct Context {
     std::vector<AhbCacheEntry> ahb_cache;
     std::vector<FdCacheEntry> fd_cache;
     std::vector<AhbImageCacheEntry> image_cache;
+    std::vector<AhbInputImage> input_image_cache;
 
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_ahb_properties = nullptr;
     PFN_vkGetMemoryFdPropertiesKHR get_fd_properties = nullptr;
     PFN_vkGetBufferMemoryRequirements2KHR get_buffer_requirements2 = nullptr;
     PFN_vkGetImageMemoryRequirements2KHR get_image_memory_requirements2 = nullptr;
     PFN_vkBindImageMemory2KHR bind_image_memory2 = nullptr;
+    PFN_vkCreateSamplerYcbcrConversion create_ycbcr_conversion = nullptr;
+    PFN_vkDestroySamplerYcbcrConversion destroy_ycbcr_conversion = nullptr;
 };
 
 const char* required_device_extensions[] = {
@@ -690,6 +725,229 @@ Image* get_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height) {
     return &ctx->image_cache.back().image;
 }
 
+// ── Sampled camera input image ─────────────────────────────────────────
+//
+// The camera AHB is imported as a VkImage and read through a sampler by the
+// fused ISP and statistics shaders. Importing it as a VkBuffer is what fails
+// on this driver (`vkAllocateMemory` for every candidate memory type), while
+// the AHB image import is the path the display slot already uses.
+
+bool create_sampled_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height,
+                              AhbInputImage* out) {
+    if (!ctx->ahb_supported || !ctx->get_ahb_properties || !ahb || width == 0 || height == 0) {
+        return fail("AHB image import is off on this driver");
+    }
+    VkAndroidHardwareBufferFormatPropertiesANDROID format{};
+    format.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
+    VkAndroidHardwareBufferPropertiesANDROID props{};
+    props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+    props.pNext = &format;
+    DV_CHECK(ctx->get_ahb_properties(ctx->device, static_cast<struct AHardwareBuffer*>(ahb), &props),
+             "vkGetAndroidHardwareBufferPropertiesANDROID(input image)");
+
+    const bool external_format = format.externalFormat != 0;
+    // The sampled channel is normalised, so one unit of the sampled value is
+    // one step of the raw 16-bit range. Only normalised views are accepted: an
+    // integer view would need a usampler and a different shader.
+    if (!external_format && format.format != VK_FORMAT_R16_UNORM) {
+        return fail("camera AHB maps to format %d, expected R16_UNORM or an external format",
+                    (int)format.format);
+    }
+    out->scale = 65535.0f;
+
+    VkExternalFormatANDROID external_format_info{};
+    external_format_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
+    external_format_info.externalFormat = format.externalFormat;
+    VkExternalMemoryImageCreateInfo external{};
+    external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    external.pNext = external_format ? &external_format_info : nullptr;
+
+    VkImageCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    info.pNext = &external;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = external_format ? VK_FORMAT_UNDEFINED : format.format;
+    info.extent.width = width;
+    info.extent.height = height;
+    info.extent.depth = 1;
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    // An external format can only live on an optimal-tiled image; a plain
+    // format mirrors the display import, which is linear on this driver.
+    info.tiling = external_format ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    DV_CHECK(vkCreateImage(ctx->device, &info, nullptr, &out->image.image),
+             "vkCreateImage(AHB input)");
+
+    VkImageMemoryRequirementsInfo2 requirements_info{};
+    requirements_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+    requirements_info.image = out->image.image;
+    VkMemoryRequirements2 requirements{};
+    requirements.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    ctx->get_image_memory_requirements2(ctx->device, &requirements_info, &requirements);
+
+    VkImportAndroidHardwareBufferInfoANDROID import{};
+    import.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
+    import.buffer = static_cast<struct AHardwareBuffer*>(ahb);
+    VkMemoryDedicatedAllocateInfo dedicated{};
+    dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    dedicated.pNext = &import;
+    dedicated.image = out->image.image;
+    VkMemoryAllocateInfo alloc{};
+    alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc.pNext = &dedicated;
+    alloc.allocationSize = std::max<VkDeviceSize>(requirements.memoryRequirements.size,
+                                                 props.allocationSize);
+    uint32_t mask = props.memoryTypeBits & requirements.memoryRequirements.memoryTypeBits;
+    bool allocated = false;
+    for (uint32_t i = 0; i < 32; ++i) {
+        if ((mask & (1u << i)) == 0) {
+            continue;
+        }
+        alloc.memoryTypeIndex = i;
+        if (vkAllocateMemory(ctx->device, &alloc, nullptr, &out->image.memory) == VK_SUCCESS) {
+            allocated = true;
+            break;
+        }
+    }
+    if (!allocated) {
+        vkDestroyImage(ctx->device, out->image.image, nullptr);
+        out->image.image = VK_NULL_HANDLE;
+        return fail("AHB input image import failed: ahb=0x%x image=0x%x mask=0x%x",
+                    (unsigned)props.memoryTypeBits,
+                    (unsigned)requirements.memoryRequirements.memoryTypeBits, (unsigned)mask);
+    }
+    VkBindImageMemoryInfo bind{};
+    bind.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+    bind.image = out->image.image;
+    bind.memory = out->image.memory;
+    bind.memoryOffset = 0;
+    DV_CHECK(ctx->bind_image_memory2(ctx->device, 1, &bind), "vkBindImageMemory2(AHB input)");
+
+    VkExternalFormatANDROID view_external{};
+    view_external.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
+    view_external.externalFormat = format.externalFormat;
+    VkImageViewCreateInfo view_info{};
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.pNext = external_format ? &view_external : nullptr;
+    view_info.image = out->image.image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = external_format ? VK_FORMAT_UNDEFINED : format.format;
+    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    view_info.subresourceRange.baseMipLevel = 0;
+    view_info.subresourceRange.levelCount = 1;
+    view_info.subresourceRange.baseArrayLayer = 0;
+    view_info.subresourceRange.layerCount = 1;
+    DV_CHECK(vkCreateImageView(ctx->device, &view_info, nullptr, &out->image.view),
+             "vkCreateImageView(AHB input)");
+
+    if (external_format) {
+        if (ctx->create_ycbcr_conversion == nullptr) {
+            return fail("external-format AHB input needs vkCreateSamplerYcbcrConversion");
+        }
+        VkExternalFormatANDROID conversion_external{};
+        conversion_external.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
+        conversion_external.externalFormat = format.externalFormat;
+        VkSamplerYcbcrConversionCreateInfo conversion_info{};
+        conversion_info.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
+        conversion_info.pNext = &conversion_external;
+        conversion_info.format = VK_FORMAT_UNDEFINED;
+        conversion_info.ycbcrModel = format.suggestedYcbcrModel;
+        conversion_info.ycbcrRange = format.suggestedYcbcrRange;
+        conversion_info.components = format.samplerYcbcrConversionComponents;
+        conversion_info.xChromaOffset = format.suggestedXChromaOffset;
+        conversion_info.yChromaOffset = format.suggestedYChromaOffset;
+        conversion_info.chromaFilter = VK_FILTER_NEAREST;
+        conversion_info.forceExplicitReconstruction = VK_FALSE;
+        DV_CHECK(ctx->create_ycbcr_conversion(ctx->device, &conversion_info, nullptr,
+                                              &out->conversion),
+                 "vkCreateSamplerYcbcrConversion(AHB input)");
+    }
+    VkSamplerYcbcrConversionInfo sampler_conversion{};
+    sampler_conversion.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
+    sampler_conversion.conversion = out->conversion;
+    VkSamplerCreateInfo sampler_info{};
+    sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sampler_info.pNext = external_format ? &sampler_conversion : nullptr;
+    sampler_info.magFilter = VK_FILTER_NEAREST;
+    sampler_info.minFilter = VK_FILTER_NEAREST;
+    sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler_info.maxLod = 0.0f;
+    DV_CHECK(vkCreateSampler(ctx->device, &sampler_info, nullptr, &out->sampler),
+             "vkCreateSampler(AHB input)");
+
+    // UNDEFINED -> sampled: the AHB contents are owned by the camera, not by a
+    // previous GPU pass in this context.
+    DV_CHECK(vkResetCommandBuffer(ctx->command_buffer, 0), "vkResetCommandBuffer(input init)");
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    DV_CHECK(vkBeginCommandBuffer(ctx->command_buffer, &begin),
+             "vkBeginCommandBuffer(input init)");
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barrier.srcAccessMask = 0;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.image = out->image.image;
+    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.baseMipLevel = 0;
+    barrier.subresourceRange.levelCount = 1;
+    barrier.subresourceRange.baseArrayLayer = 0;
+    barrier.subresourceRange.layerCount = 1;
+    vkCmdPipelineBarrier(ctx->command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                         &barrier);
+    DV_CHECK(vkEndCommandBuffer(ctx->command_buffer), "vkEndCommandBuffer(input init)");
+    DV_CHECK(vkResetFences(ctx->device, 1, &ctx->fence), "vkResetFences(input init)");
+    VkSubmitInfo submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &ctx->command_buffer;
+    DV_CHECK(vkQueueSubmit(ctx->queue, 1, &submit_info, ctx->fence), "vkQueueSubmit(input init)");
+    DV_CHECK(vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX),
+             "vkWaitForFences(input init)");
+
+    out->image.width = width;
+    out->image.height = height;
+    return true;
+}
+
+AhbInputImage* get_input_image(Context* ctx, void* ahb, uint32_t width, uint32_t height) {
+    for (auto& entry : ctx->input_image_cache) {
+        if (entry.ahb == ahb && entry.image.width == width && entry.image.height == height) {
+            return &entry;
+        }
+    }
+    AhbInputImage fresh;
+    if (!create_sampled_ahb_image(ctx, ahb, width, height, &fresh)) {
+        return nullptr;
+    }
+    fresh.ahb = ahb;
+    ctx->input_image_cache.push_back(fresh);
+    return &ctx->input_image_cache.back();
+}
+
+void destroy_input_image(Context* ctx, AhbInputImage* input) {
+    if (input->sampler != VK_NULL_HANDLE) {
+        vkDestroySampler(ctx->device, input->sampler, nullptr);
+        input->sampler = VK_NULL_HANDLE;
+    }
+    if (input->conversion != VK_NULL_HANDLE && ctx->destroy_ycbcr_conversion != nullptr) {
+        ctx->destroy_ycbcr_conversion(ctx->device, input->conversion, nullptr);
+        input->conversion = VK_NULL_HANDLE;
+    }
+    destroy_image(ctx, &input->image);
+}
+
 // Record the statistics dispatch after the ISP dispatch. The host-side clear is
 // safe because every submit waits on its fence before returning.
 void record_stats_dispatch(Context* ctx, const Buffer& input, const DvIspParams& p) {
@@ -759,6 +1017,49 @@ void read_stats(Context* ctx, DvStats* out) {
     *out = result;
 }
 
+// Statistics pass for the sampled input image. Recorded in the same command
+// buffer as the ISP dispatch; the host-side clear is safe because every submit
+// waits on its fence before returning.
+void record_stats_dispatch_image(Context* ctx, const AhbInputImage& input,
+                                 const DvIspParams& p) {
+    if (ctx->stats_map == nullptr || ctx->stats_in_pipeline == VK_NULL_HANDLE) {
+        return;
+    }
+    memset(ctx->stats_map, 0, (size_t)DV_STATS_BYTES);
+
+    VkDescriptorImageInfo in_info{};
+    in_info.imageView = input.image.view;
+    in_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    in_info.sampler = input.sampler;
+    VkDescriptorBufferInfo stats_info{};
+    stats_info.buffer = ctx->stats_buffer;
+    stats_info.range = DV_STATS_BYTES;
+
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = ctx->stats_in_descriptor_set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &in_info;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = ctx->stats_in_descriptor_set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[1].pBufferInfo = &stats_info;
+    vkUpdateDescriptorSets(ctx->device, 2, writes, 0, nullptr);
+
+    vkCmdBindPipeline(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->stats_in_pipeline);
+    vkCmdPushConstants(ctx->command_buffer, ctx->stats_in_pipeline_layout,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
+    vkCmdBindDescriptorSets(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            ctx->stats_in_pipeline_layout, 0, 1, &ctx->stats_in_descriptor_set, 0,
+                            nullptr);
+    uint32_t work_items = p.in_width * p.in_height;
+    vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
+}
+
 bool submit_image(Context* ctx, const Buffer& input, const Image& output,
                   const DvIspParams& p, DvStats* stats_out) {
     VkWriteDescriptorSet writes[2]{};
@@ -824,6 +1125,65 @@ bool submit_image(Context* ctx, const Buffer& input, const Image& output,
     DV_CHECK(vkQueueSubmit(ctx->queue, 1, &submit_info, ctx->fence), "vkQueueSubmit(image)");
     DV_CHECK(vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX),
              "vkWaitForFences(image)");
+    read_stats(ctx, stats_out);
+    return true;
+}
+
+// One fused ISP dispatch with both ends as images: the camera AHB is sampled
+// through its imported view and the display AHB is the storage image.
+bool submit_isp_image(Context* ctx, const AhbInputImage& input, const Image& output,
+                      const DvIspParams& p, DvStats* stats_out) {
+    VkDescriptorImageInfo in_info{};
+    in_info.imageView = input.image.view;
+    in_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    in_info.sampler = input.sampler;
+    VkDescriptorImageInfo out_info{};
+    out_info.imageView = output.view;
+    out_info.sampler = VK_NULL_HANDLE;
+    out_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = ctx->isp_in_descriptor_set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &in_info;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = ctx->isp_in_descriptor_set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[1].pImageInfo = &out_info;
+    vkUpdateDescriptorSets(ctx->device, 2, writes, 0, nullptr);
+
+    DV_CHECK(vkResetFences(ctx->device, 1, &ctx->fence), "vkResetFences(isp image)");
+    DV_CHECK(vkResetCommandBuffer(ctx->command_buffer, 0), "vkResetCommandBuffer(isp image)");
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    DV_CHECK(vkBeginCommandBuffer(ctx->command_buffer, &begin),
+             "vkBeginCommandBuffer(isp image)");
+    vkCmdBindPipeline(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->isp_in_pipeline);
+    vkCmdPushConstants(ctx->command_buffer, ctx->isp_in_pipeline_layout,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
+    vkCmdBindDescriptorSets(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            ctx->isp_in_pipeline_layout, 0, 1, &ctx->isp_in_descriptor_set, 0,
+                            nullptr);
+    uint32_t work_items = p.out_width * p.out_height;
+    vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
+    if (stats_out != nullptr) {
+        record_stats_dispatch_image(ctx, input, p);
+    }
+    DV_CHECK(vkEndCommandBuffer(ctx->command_buffer), "vkEndCommandBuffer(isp image)");
+
+    VkSubmitInfo submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &ctx->command_buffer;
+    DV_CHECK(vkQueueSubmit(ctx->queue, 1, &submit_info, ctx->fence), "vkQueueSubmit(isp image)");
+    DV_CHECK(vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX),
+             "vkWaitForFences(isp image)");
     read_stats(ctx, stats_out);
     return true;
 }
@@ -1269,6 +1629,188 @@ bool create_stats_pipeline(Context* ctx) {
     return true;
 }
 
+// The image-input ISP: binding 0 is the sampled camera view, binding 1 the
+// display storage image.
+bool create_isp_in_pipeline(Context* ctx) {
+    VkShaderModuleCreateInfo shader_info{};
+    shader_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    shader_info.codeSize = ISP_IMAGE_IN_SPV_LEN;
+    shader_info.pCode = reinterpret_cast<const uint32_t*>(ISP_IMAGE_IN_SPV);
+    VkShaderModule shader = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(ctx->device, &shader_info, nullptr, &shader) != VK_SUCCESS) {
+        return fail("vkCreateShaderModule(isp image in) failed");
+    }
+
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo layout_info{};
+    layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layout_info.bindingCount = 2;
+    layout_info.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(ctx->device, &layout_info, nullptr,
+                                    &ctx->isp_in_descriptor_layout) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreateDescriptorSetLayout(isp image in) failed");
+    }
+
+    VkDescriptorPoolSize sizes[2]{};
+    sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    sizes[0].descriptorCount = 1;
+    sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    sizes[1].descriptorCount = 1;
+    VkDescriptorPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.maxSets = 1;
+    pool_info.poolSizeCount = 2;
+    pool_info.pPoolSizes = sizes;
+    if (vkCreateDescriptorPool(ctx->device, &pool_info, nullptr,
+                               &ctx->isp_in_descriptor_pool) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreateDescriptorPool(isp image in) failed");
+    }
+    VkDescriptorSetAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    alloc_info.descriptorPool = ctx->isp_in_descriptor_pool;
+    alloc_info.descriptorSetCount = 1;
+    alloc_info.pSetLayouts = &ctx->isp_in_descriptor_layout;
+    if (vkAllocateDescriptorSets(ctx->device, &alloc_info, &ctx->isp_in_descriptor_set) !=
+        VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkAllocateDescriptorSets(isp image in) failed");
+    }
+
+    VkPushConstantRange range{};
+    range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    range.offset = 0;
+    range.size = sizeof(DvIspParams);
+    VkPipelineLayoutCreateInfo pipeline_layout_info{};
+    pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipeline_layout_info.setLayoutCount = 1;
+    pipeline_layout_info.pSetLayouts = &ctx->isp_in_descriptor_layout;
+    pipeline_layout_info.pushConstantRangeCount = 1;
+    pipeline_layout_info.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(ctx->device, &pipeline_layout_info, nullptr,
+                               &ctx->isp_in_pipeline_layout) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreatePipelineLayout(isp image in) failed");
+    }
+
+    VkPipelineShaderStageCreateInfo stage{};
+    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    stage.module = shader;
+    stage.pName = "main";
+    VkComputePipelineCreateInfo pipeline_info{};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pipeline_info.stage = stage;
+    pipeline_info.layout = ctx->isp_in_pipeline_layout;
+    if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+                                 &ctx->isp_in_pipeline) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreateComputePipelines(isp image in) failed");
+    }
+    vkDestroyShaderModule(ctx->device, shader, nullptr);
+    return true;
+}
+
+// The image-input statistics pass: binding 0 the sampled camera view, binding
+// 1 the host-visible statistics buffer.
+bool create_stats_in_pipeline(Context* ctx) {
+    VkShaderModuleCreateInfo shader_info{};
+    shader_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    shader_info.codeSize = STATS_IMAGE_IN_SPV_LEN;
+    shader_info.pCode = reinterpret_cast<const uint32_t*>(STATS_IMAGE_IN_SPV);
+    VkShaderModule shader = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(ctx->device, &shader_info, nullptr, &shader) != VK_SUCCESS) {
+        return fail("vkCreateShaderModule(stats image in) failed");
+    }
+
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo layout_info{};
+    layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layout_info.bindingCount = 2;
+    layout_info.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(ctx->device, &layout_info, nullptr,
+                                    &ctx->stats_in_descriptor_layout) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreateDescriptorSetLayout(stats image in) failed");
+    }
+
+    VkDescriptorPoolSize sizes[2]{};
+    sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    sizes[0].descriptorCount = 1;
+    sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    sizes[1].descriptorCount = 1;
+    VkDescriptorPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.maxSets = 1;
+    pool_info.poolSizeCount = 2;
+    pool_info.pPoolSizes = sizes;
+    if (vkCreateDescriptorPool(ctx->device, &pool_info, nullptr,
+                               &ctx->stats_in_descriptor_pool) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreateDescriptorPool(stats image in) failed");
+    }
+    VkDescriptorSetAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    alloc_info.descriptorPool = ctx->stats_in_descriptor_pool;
+    alloc_info.descriptorSetCount = 1;
+    alloc_info.pSetLayouts = &ctx->stats_in_descriptor_layout;
+    if (vkAllocateDescriptorSets(ctx->device, &alloc_info, &ctx->stats_in_descriptor_set) !=
+        VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkAllocateDescriptorSets(stats image in) failed");
+    }
+
+    VkPushConstantRange range{};
+    range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    range.offset = 0;
+    range.size = sizeof(DvIspParams);
+    VkPipelineLayoutCreateInfo pipeline_layout_info{};
+    pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipeline_layout_info.setLayoutCount = 1;
+    pipeline_layout_info.pSetLayouts = &ctx->stats_in_descriptor_layout;
+    pipeline_layout_info.pushConstantRangeCount = 1;
+    pipeline_layout_info.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(ctx->device, &pipeline_layout_info, nullptr,
+                               &ctx->stats_in_pipeline_layout) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreatePipelineLayout(stats image in) failed");
+    }
+
+    VkPipelineShaderStageCreateInfo stage{};
+    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    stage.module = shader;
+    stage.pName = "main";
+    VkComputePipelineCreateInfo pipeline_info{};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pipeline_info.stage = stage;
+    pipeline_info.layout = ctx->stats_in_pipeline_layout;
+    if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+                                 &ctx->stats_in_pipeline) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        return fail("vkCreateComputePipelines(stats image in) failed");
+    }
+    vkDestroyShaderModule(ctx->device, shader, nullptr);
+    return true;
+}
+
 bool create_stats_buffer(Context* ctx) {
     VkBufferCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1466,6 +2008,34 @@ void dv_context_destroy(void* handle) {
             destroy_image(ctx, &entry.image);
         }
         ctx->image_cache.clear();
+        for (auto& entry : ctx->input_image_cache) {
+            destroy_input_image(ctx, &entry);
+        }
+        ctx->input_image_cache.clear();
+        if (ctx->isp_in_pipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(ctx->device, ctx->isp_in_pipeline, nullptr);
+        }
+        if (ctx->isp_in_pipeline_layout != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(ctx->device, ctx->isp_in_pipeline_layout, nullptr);
+        }
+        if (ctx->isp_in_descriptor_pool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(ctx->device, ctx->isp_in_descriptor_pool, nullptr);
+        }
+        if (ctx->isp_in_descriptor_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(ctx->device, ctx->isp_in_descriptor_layout, nullptr);
+        }
+        if (ctx->stats_in_pipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(ctx->device, ctx->stats_in_pipeline, nullptr);
+        }
+        if (ctx->stats_in_pipeline_layout != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(ctx->device, ctx->stats_in_pipeline_layout, nullptr);
+        }
+        if (ctx->stats_in_descriptor_pool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(ctx->device, ctx->stats_in_descriptor_pool, nullptr);
+        }
+        if (ctx->stats_in_descriptor_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(ctx->device, ctx->stats_in_descriptor_layout, nullptr);
+        }
         if (ctx->image_pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(ctx->device, ctx->image_pipeline, nullptr);
         }
@@ -1627,6 +2197,15 @@ void* dv_context_create(void) {
     if (has_device_extension(ctx->physical, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
         enabled.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
     }
+    // Sampler YCbCr conversion is core in Vulkan 1.1; on a 1.0 driver the
+    // external-format AHB input needs the extension enabled to create its
+    // sampler conversion.
+    if (has_device_extension(ctx->physical, VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME)) {
+        enabled.push_back(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME);
+    }
+    if (has_device_extension(ctx->physical, "VK_KHR_maintenance1")) {
+        enabled.push_back("VK_KHR_maintenance1");
+    }
     if (has_device_extension(ctx->physical, "VK_KHR_portability_subset")) {
         enabled.push_back("VK_KHR_portability_subset");
     }
@@ -1679,9 +2258,26 @@ void* dv_context_create(void) {
         vkGetDeviceProcAddr(ctx->device, "vkGetImageMemoryRequirements2KHR"));
     ctx->bind_image_memory2 = reinterpret_cast<PFN_vkBindImageMemory2KHR>(
         vkGetDeviceProcAddr(ctx->device, "vkBindImageMemory2KHR"));
+    // Core 1.1 names first, the KHR extension names second: Android drivers
+    // are a mix of both.
+    auto create_conversion = reinterpret_cast<PFN_vkCreateSamplerYcbcrConversion>(
+        vkGetDeviceProcAddr(ctx->device, "vkCreateSamplerYcbcrConversion"));
+    if (create_conversion == nullptr) {
+        create_conversion = reinterpret_cast<PFN_vkCreateSamplerYcbcrConversion>(
+            vkGetDeviceProcAddr(ctx->device, "vkCreateSamplerYcbcrConversionKHR"));
+    }
+    ctx->create_ycbcr_conversion = create_conversion;
+    auto destroy_conversion = reinterpret_cast<PFN_vkDestroySamplerYcbcrConversion>(
+        vkGetDeviceProcAddr(ctx->device, "vkDestroySamplerYcbcrConversion"));
+    if (destroy_conversion == nullptr) {
+        destroy_conversion = reinterpret_cast<PFN_vkDestroySamplerYcbcrConversion>(
+            vkGetDeviceProcAddr(ctx->device, "vkDestroySamplerYcbcrConversionKHR"));
+    }
+    ctx->destroy_ycbcr_conversion = destroy_conversion;
 
     if (!create_pipeline(ctx) || !create_image_pipeline(ctx) ||
         !create_strided_image_pipeline(ctx) || !create_stats_pipeline(ctx) ||
+        !create_isp_in_pipeline(ctx) || !create_stats_in_pipeline(ctx) ||
         !create_stats_buffer(ctx)) {
         dv_context_destroy(ctx);
         return nullptr;
@@ -1907,8 +2503,10 @@ int dv_run_ahb_image(void* handle, void* input_ahb, size_t input_len, void* outp
     return 0;
 }
 
-// ISP variant of dv_run_ahb_image: the output image is created at the
-// parameter block's output geometry.
+// ISP variant of dv_run_ahb_image: both ends are images. The camera AHB is
+// imported as a sampled VkImage and the display AHB as the storage image, so
+// no VkBuffer is created for either. `input_len` is still checked against the
+// packed plane so a truncated slot is refused before the import.
 int dv_run_ahb_image_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
                          const DvIspParams* params, DvStats* stats) {
     g_last_error.clear();
@@ -1920,18 +2518,13 @@ int dv_run_ahb_image_isp(void* handle, void* input_ahb, size_t input_len, void* 
     if (!check_isp_params(params)) {
         return -1;
     }
-    AhbLayout desc{};
-    const bool have_layout =
-        ahb_layout(input_ahb, &desc) && desc.stride >= params->in_width;
-    const uint32_t stride_bytes =
-        have_layout ? desc.stride * 2u : params->in_width * 2u;
-    VkDeviceSize need_in = (VkDeviceSize)stride_bytes * params->in_height;
+    VkDeviceSize need_in = (VkDeviceSize)params->in_width * params->in_height * 2u;
     if (!input_ahb || !output_ahb || input_len < (size_t)need_in) {
         fail("AHB too small for image ISP run: in=%zu need=%llu", input_len,
              (unsigned long long)need_in);
         return -1;
     }
-    Buffer* input = get_ahb_buffer(ctx, input_ahb, need_in);
+    AhbInputImage* input = get_input_image(ctx, input_ahb, params->in_width, params->in_height);
     if (input == nullptr) {
         return -1;
     }
@@ -1941,8 +2534,13 @@ int dv_run_ahb_image_isp(void* handle, void* input_ahb, size_t input_len, void* 
     }
     DvIspParams p = *params;
     p.flags |= DV_FLAG_ISP;
-    p.input_stride_bytes = stride_bytes;
-    if (!submit_image(ctx, *input, *output, p, stats)) {
+    // The sampled channel is normalised; the shader scales it back to the raw
+    // 16-bit counts with this float, carried in the otherwise-unused
+    // `reserved` word (the push-constant block is fixed at 128 bytes).
+    uint32_t scale_bits = 0;
+    std::memcpy(&scale_bits, &input->scale, sizeof(scale_bits));
+    p.reserved = scale_bits;
+    if (!submit_isp_image(ctx, *input, *output, p, stats)) {
         return -1;
     }
     return 0;

@@ -34,11 +34,13 @@ const W: u32 = 16;
 const H: u32 = 16;
 const FORMAT_BLOB: c_uint = 0x21;
 const FORMAT_RAW16: c_uint = 0x20;
+const FORMAT_RGBA8888: c_uint = 1;
 const USAGE_CPU_RW: u64 = 3 | (3 << 4);
 const USAGE_CPU_READ: u64 = 1;
 const USAGE_CPU_READ_WRITE: u64 = 1 | (1 << 2);
 const USAGE_GPU_DATA_BUFFER: u64 = 1 << 24;
 const USAGE_GPU_SAMPLED_IMAGE: u64 = 1 << 8;
+const USAGE_GPU_FRAMEBUFFER: u64 = 1 << 9;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -123,6 +125,20 @@ impl TestAhb {
             row.copy_from_slice(&samples[y * width as usize..(y + 1) * width as usize]);
         }
         self.unmap();
+    }
+
+    /// Tightly packed RGBA8888 bytes of an image AHB, following its stride.
+    fn read_rgba(&self, width: u32, height: u32) -> Vec<u8> {
+        let stride = self.describe().stride.max(width) as usize;
+        let ptr = self.map(USAGE_CPU_READ);
+        let mut out = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height as usize {
+            let row =
+                unsafe { slice::from_raw_parts(ptr.add(y * stride * 4), (width * 4) as usize) };
+            out.extend_from_slice(row);
+        }
+        self.unmap();
+        out
     }
 
     fn map(&self, usage: u64) -> *mut u8 {
@@ -334,7 +350,8 @@ fn step_samples() -> Vec<u16> {
 }
 
 /// Difference statistics between the CPU engine's BGRA bytes and the direct
-/// engine's packed BGRA words, in 8-bit levels.
+/// engine's RGBA bytes, in 8-bit levels. The direct image shader writes
+/// `vec4(r, g, b, 1)`, the CPU display writes `[B, G, R, A]`.
 #[derive(Debug)]
 struct ParityDiff {
     mean: f32,
@@ -344,13 +361,15 @@ struct ParityDiff {
     worst_region: f32,
 }
 
-fn parity_diff(cpu: &[u8], words: &[u32], w: u32, h: u32) -> ParityDiff {
+/// Direct RGBA channel → CPU BGRA channel.
+const DIRECT_TO_CPU: [usize; 3] = [2, 1, 0];
+
+fn parity_diff(cpu: &[u8], direct: &[u8], w: u32, h: u32) -> ParityDiff {
     let mut diffs = Vec::with_capacity((w * h * 3) as usize);
     let mut max = 0i32;
-    for (i, &word) in words.iter().enumerate().take((w * h) as usize) {
+    for i in 0..(w * h) as usize {
         for c in 0..3usize {
-            let direct = ((word >> (8 * c)) & 0xff) as i32;
-            let delta = (direct - cpu[i * 4 + c] as i32).abs();
+            let delta = (direct[i * 4 + c] as i32 - cpu[i * 4 + DIRECT_TO_CPU[c]] as i32).abs();
             max = max.max(delta);
             diffs.push(delta);
         }
@@ -372,8 +391,8 @@ fn parity_diff(cpu: &[u8], words: &[u32], w: u32, h: u32) -> ParityDiff {
                 for y in ry..ry + rows {
                     for x in rx..rx + cols {
                         let i = (y * w + x) as usize;
-                        cpu_sum += cpu[i * 4 + c] as i64;
-                        direct_sum += ((words[i] >> (8 * c)) & 0xff) as i64;
+                        cpu_sum += cpu[i * 4 + DIRECT_TO_CPU[c]] as i64;
+                        direct_sum += direct[i * 4 + c] as i64;
                     }
                 }
                 worst_region = worst_region.max((cpu_sum - direct_sum).abs() as f32 / count);
@@ -390,13 +409,13 @@ fn parity_diff(cpu: &[u8], words: &[u32], w: u32, h: u32) -> ParityDiff {
 
 /// Sum over rows of the strongest horizontal green gradient. EE sharpens the
 /// edge so this grows; the box demosaic alone leaves a multi-pixel ramp.
-fn edge_energy(words: &[u32], w: u32, h: u32) -> u64 {
+fn edge_energy(rgba: &[u8], w: u32, h: u32) -> u64 {
     let mut total = 0u64;
     for y in 0..h {
         let mut best = 0u64;
         for x in 1..w {
-            let a = ((words[(y * w + x) as usize] >> 8) & 0xff) as i64;
-            let b = ((words[(y * w + x - 1) as usize] >> 8) & 0xff) as i64;
+            let a = rgba[((y * w + x) * 4 + 1) as usize] as i64;
+            let b = rgba[((y * w + x - 1) * 4 + 1) as usize] as i64;
             best = best.max((a - b).unsigned_abs());
         }
         total += best;
@@ -410,7 +429,7 @@ fn edge_energy(words: &[u32], w: u32, h: u32) -> u64 {
 /// 8-bit levels: the CPU truncates where the shader rounds (+1 at most), and
 /// the CPU gamma LUT quantises its input to 12 bits.
 #[test]
-#[ignore = "requires an Android device with Vulkan dma_buf import support"]
+#[ignore = "requires an Android device with Vulkan AHB image import support"]
 fn fused_chain_cpu_parity_flat_field() {
     let (w, h) = (PARITY_W, PARITY_H);
     let pixels = (w * h) as usize;
@@ -424,7 +443,10 @@ fn fused_chain_cpu_parity_flat_field() {
         USAGE_CPU_READ_WRITE | USAGE_GPU_SAMPLED_IMAGE,
     );
     input.fill_raw16(w, h, &samples);
-    let output = TestAhb::allocate(pixels * 4);
+    // The display slot is an RGBA8888 graphics image: the production shape,
+    // and what the image-input ISP entry point writes through.
+    let output =
+        TestAhb::allocate_buffer(w, h, FORMAT_RGBA8888, USAGE_CPU_RW | USAGE_GPU_FRAMEBUFFER);
 
     let warp = generate_identity_grid(h as usize, w as usize);
     let lsc = [0.0f32];
@@ -434,18 +456,20 @@ fn fused_chain_cpu_parity_flat_field() {
     let mut cpu = CpuEngine::new();
     cpu.build(head, rest, None, 21).expect("CPU engine build");
     let cpu_frame = cpu
-        .process(&parity_params(&raw, &warp, &lsc, tone, w, h))
+        .process(&parity_params(&raw, &warp, &lsc, tone.clone(), w, h))
         .expect("CPU engine process");
     let cpu_out = cpu_frame.data.as_slice();
 
     let mut dv = DirectVulkanEngine::new();
-    if !dv.supports_dma_buf() {
-        println!("skip: driver does not expose VK_EXT_external_memory_dma_buf");
+    // The image-input ISP and the display image both need the AHB extension;
+    // without it there is no image path to exercise.
+    if !dv.supports_ahb_import() {
+        println!("skip: driver does not expose VK_ANDROID_external_memory_android_hardware_buffer");
         return;
     }
     let (head, rest) = parity_chain(PipelineProfile::FUSED, w, h);
     dv.build(head, rest, None, 21).expect("direct Vulkan build");
-    let mut p = parity_params(&raw, &warp, &lsc, tone, w, h);
+    let mut p = parity_params(&raw, &warp, &lsc, tone.clone(), w, h);
     p.input_ahb = Some(AhbBinding::new(
         input.0,
         input.plane_len(w, h),
@@ -458,19 +482,17 @@ fn fused_chain_cpu_parity_flat_field() {
     ));
     dv.process(&p).expect("direct Vulkan process");
 
-    let out_ptr = output.map(USAGE_CPU_READ);
-    let words = unsafe { slice::from_raw_parts(out_ptr as *const u32, pixels) };
-    for (i, &word) in words.iter().enumerate() {
+    let direct_out = output.read_rgba(w, h);
+    for i in 0..pixels {
         for c in 0..3usize {
-            let direct = ((word >> (8 * c)) & 0xff) as i32;
-            let cpu_v = cpu_out[i * 4 + c] as i32;
+            let direct = direct_out[i * 4 + c] as i32;
+            let cpu_v = cpu_out[i * 4 + DIRECT_TO_CPU[c]] as i32;
             assert!(
                 (direct - cpu_v).abs() <= 2,
                 "flat field pixel {i} channel {c}: cpu={cpu_v} direct={direct}"
             );
         }
     }
-    output.unmap();
 }
 
 /// Smooth-frame CPU parity with the documented tolerance. The engines
@@ -483,7 +505,7 @@ fn fused_chain_cpu_parity_flat_field() {
 /// An offline simulation of both paths on this frame gives mean 1.4, p99 5,
 /// max 6 and region 3.2; the margin covers the CPU-only stages.
 #[test]
-#[ignore = "requires an Android device with Vulkan dma_buf import support"]
+#[ignore = "requires an Android device with Vulkan AHB image import support"]
 fn fused_chain_cpu_parity_smooth_frame() {
     let (w, h) = (PARITY_W, PARITY_H);
     let pixels = (w * h) as usize;
@@ -497,7 +519,10 @@ fn fused_chain_cpu_parity_smooth_frame() {
         USAGE_CPU_READ_WRITE | USAGE_GPU_SAMPLED_IMAGE,
     );
     input.fill_raw16(w, h, &samples);
-    let output = TestAhb::allocate(pixels * 4);
+    // The display slot is an RGBA8888 graphics image: the production shape,
+    // and what the image-input ISP entry point writes through.
+    let output =
+        TestAhb::allocate_buffer(w, h, FORMAT_RGBA8888, USAGE_CPU_RW | USAGE_GPU_FRAMEBUFFER);
 
     let warp = generate_identity_grid(h as usize, w as usize);
     let lsc = [0.0f32];
@@ -507,18 +532,20 @@ fn fused_chain_cpu_parity_smooth_frame() {
     let mut cpu = CpuEngine::new();
     cpu.build(head, rest, None, 21).expect("CPU engine build");
     let cpu_frame = cpu
-        .process(&parity_params(&raw, &warp, &lsc, tone, w, h))
+        .process(&parity_params(&raw, &warp, &lsc, tone.clone(), w, h))
         .expect("CPU engine process");
     let cpu_out = cpu_frame.data.as_slice();
 
     let mut dv = DirectVulkanEngine::new();
-    if !dv.supports_dma_buf() {
-        println!("skip: driver does not expose VK_EXT_external_memory_dma_buf");
+    // The image-input ISP and the display image both need the AHB extension;
+    // without it there is no image path to exercise.
+    if !dv.supports_ahb_import() {
+        println!("skip: driver does not expose VK_ANDROID_external_memory_android_hardware_buffer");
         return;
     }
     let (head, rest) = parity_chain(PipelineProfile::FUSED, w, h);
     dv.build(head, rest, None, 21).expect("direct Vulkan build");
-    let mut p = parity_params(&raw, &warp, &lsc, tone, w, h);
+    let mut p = parity_params(&raw, &warp, &lsc, tone.clone(), w, h);
     p.input_ahb = Some(AhbBinding::new(
         input.0,
         input.plane_len(w, h),
@@ -531,15 +558,13 @@ fn fused_chain_cpu_parity_smooth_frame() {
     ));
     dv.process(&p).expect("direct Vulkan process");
 
-    let out_ptr = output.map(USAGE_CPU_READ);
-    let words = unsafe { slice::from_raw_parts(out_ptr as *const u32, pixels) };
-    let diff = parity_diff(cpu_out, words, w, h);
+    let direct_out = output.read_rgba(w, h);
+    let diff = parity_diff(cpu_out, &direct_out, w, h);
     println!("smooth-frame parity: {diff:?}");
     assert!(diff.mean <= 6.0, "mean difference too large: {diff:?}");
     assert!(diff.p99 <= 16, "p99 difference too large: {diff:?}");
     assert!(diff.max <= 32, "max difference too large: {diff:?}");
     assert!(diff.worst_region <= 8.0, "a region drifted: {diff:?}");
-    output.unmap();
 }
 
 /// The EE stage (newly supported) has no CPU counterpart in this test setup:
@@ -548,7 +573,7 @@ fn fused_chain_cpu_parity_smooth_frame() {
 /// chain with and without the EE stage. EE is a zero-mean laplacian, so the
 /// frame mean must not move while the strongest edge gradient grows.
 #[test]
-#[ignore = "requires an Android device with Vulkan dma_buf import support"]
+#[ignore = "requires an Android device with Vulkan AHB image import support"]
 fn ee_stage_enhances_step_edge() {
     let (w, h) = (PARITY_W, PARITY_H);
     let pixels = (w * h) as usize;
@@ -562,16 +587,20 @@ fn ee_stage_enhances_step_edge() {
         USAGE_CPU_READ_WRITE | USAGE_GPU_SAMPLED_IMAGE,
     );
     input.fill_raw16(w, h, &samples);
-    let output_ee = TestAhb::allocate(pixels * 4);
-    let output_plain = TestAhb::allocate(pixels * 4);
+    let output_ee =
+        TestAhb::allocate_buffer(w, h, FORMAT_RGBA8888, USAGE_CPU_RW | USAGE_GPU_FRAMEBUFFER);
+    let output_plain =
+        TestAhb::allocate_buffer(w, h, FORMAT_RGBA8888, USAGE_CPU_RW | USAGE_GPU_FRAMEBUFFER);
 
     let warp = generate_identity_grid(h as usize, w as usize);
     let lsc = [0.0f32];
     let tone = parity_tone();
 
     let mut dv = DirectVulkanEngine::new();
-    if !dv.supports_dma_buf() {
-        println!("skip: driver does not expose VK_EXT_external_memory_dma_buf");
+    // The image-input ISP and the display image both need the AHB extension;
+    // without it there is no image path to exercise.
+    if !dv.supports_ahb_import() {
+        println!("skip: driver does not expose VK_ANDROID_external_memory_android_hardware_buffer");
         return;
     }
     let mut run = |profile: PipelineProfile, output: &TestAhb| {
@@ -596,33 +625,26 @@ fn ee_stage_enhances_step_edge() {
     no_ee.use_ee = false;
     run(no_ee, &output_plain);
 
-    let ee_ptr = output_ee.map(USAGE_CPU_READ);
-    let ee_words = unsafe { slice::from_raw_parts(ee_ptr as *const u32, pixels) };
-    let plain_ptr = output_plain.map(USAGE_CPU_READ);
-    let plain_words = unsafe { slice::from_raw_parts(plain_ptr as *const u32, pixels) };
+    let ee_out = output_ee.read_rgba(w, h);
+    let plain_out = output_plain.read_rgba(w, h);
 
-    let mean = |words: &[u32]| -> f32 {
-        words
-            .iter()
-            .map(|word| ((word >> 8) & 0xff) as u64)
-            .sum::<u64>() as f32
-            / words.len() as f32
+    // Green is channel 1 in both the RGBA image and the CPU's BGRA.
+    let mean = |rgba: &[u8]| -> f32 {
+        rgba.chunks_exact(4).map(|px| px[1] as u64).sum::<u64>() as f32 / (rgba.len() / 4) as f32
     };
-    let ee_energy = edge_energy(ee_words, w, h);
-    let plain_energy = edge_energy(plain_words, w, h);
+    let ee_energy = edge_energy(&ee_out, w, h);
+    let plain_energy = edge_energy(&plain_out, w, h);
     println!(
         "EE edge energy: with={ee_energy} without={plain_energy} mean with={:.2} without={:.2}",
-        mean(ee_words),
-        mean(plain_words)
+        mean(&ee_out),
+        mean(&plain_out)
     );
     assert!(
         ee_energy > plain_energy * 5 / 4,
         "EE must sharpen the step edge: with={ee_energy} without={plain_energy}"
     );
     assert!(
-        (mean(ee_words) - mean(plain_words)).abs() <= 2.0,
+        (mean(&ee_out) - mean(&plain_out)).abs() <= 2.0,
         "EE is a zero-mean laplacian and must not shift the frame mean"
     );
-    output_ee.unmap();
-    output_plain.unmap();
 }

@@ -121,6 +121,15 @@ impl DirectVulkanEngine {
             .is_some_and(|ctx| ctx.supports_dma_buf())
     }
 
+    /// Whether the camera AHB can be imported through the Android AHB
+    /// extension (the non-fd path). The two capabilities are independent:
+    /// a driver may expose either, both, or neither.
+    pub fn supports_ahb_import(&self) -> bool {
+        self.context
+            .as_ref()
+            .is_some_and(|ctx| ctx.ahb_import_supported())
+    }
+
     /// One-shot diagnostic used while evaluating a storage-image output path.
     pub fn probe_image_ahb(
         &self,
@@ -234,32 +243,30 @@ impl IspEngine for DirectVulkanEngine {
             }
             params
         };
-        // Input side: the dma_buf fd whenever the device exposes it (the only
-        // path that works where the AHB property query segfaults), otherwise
-        // the AHB import the guarded probe approved. Output side: the slot's
-        // own format decides image vs raw-byte import.
+        // Input side: the AHB path binds the camera slot as a sampled VkImage;
+        // the dma_buf fd route stays for drivers without the AHB extension.
+        // Output side: the slot's own format decides image vs raw-byte import.
         let want_stats = self.plan.stages.stats;
         let mut stats = DvStats::default();
-        if ahb_in && ctx.output_is_image(output.ptr) {
-            if dma {
-                ctx.run_ahb_fd_image_isp(
-                    input.ptr,
-                    input.len,
-                    output.ptr,
-                    &params,
-                    want_stats.then_some(&mut stats),
-                )
-                .map_err(IspError::Pipeline)?;
-            } else {
-                ctx.run_ahb_image_isp(
-                    input.ptr,
-                    input.len,
-                    output.ptr,
-                    &params,
-                    want_stats.then_some(&mut stats),
-                )
-                .map_err(IspError::Pipeline)?;
-            }
+        let image_out = ctx.output_is_image(output.ptr);
+        if ahb_in && image_out {
+            ctx.run_ahb_image_isp(
+                input.ptr,
+                input.len,
+                output.ptr,
+                &params,
+                want_stats.then_some(&mut stats),
+            )
+            .map_err(IspError::Pipeline)?;
+        } else if dma && image_out {
+            ctx.run_ahb_fd_image_isp(
+                input.ptr,
+                input.len,
+                output.ptr,
+                &params,
+                want_stats.then_some(&mut stats),
+            )
+            .map_err(IspError::Pipeline)?;
         } else if dma {
             ctx.run_fd_isp(
                 input.ptr,
