@@ -7,6 +7,8 @@
 
 use crate::controller::IspController;
 
+use super::exposure::{AE_MIN_LUM, AE_TARGET_LUM};
+
 /// Largest per-frame ratio change of `exposure_gain` (either direction).
 ///
 /// A scene change raises the smoothing alpha to 1, so without a limit the AE
@@ -15,6 +17,10 @@ use crate::controller::IspController;
 /// a full 0.5x↔8x move then takes ~13 frames (≈0.4 s at 30 fps). Tunable on
 /// device.
 const EXPOSURE_SLEW_RATIO: f32 = 1.25;
+
+/// Range the user brightness bias may shift the AE target over, around the
+/// 0.5 default. Tunable on device.
+const AE_TARGET_BIAS_RANGE: f32 = 0.2;
 
 /// Clamp `value` to at most a `max_ratio` move away from `prev`.
 fn slew_limit(value: f32, prev: f32, max_ratio: f32) -> f32 {
@@ -50,11 +56,22 @@ impl IspController {
         self.avg_lum_min += (tone_stats[1] - self.avg_lum_min) * alpha;
         self.avg_lum_max += (tone_stats[2] - self.avg_lum_max) * alpha;
 
-        // Compute target exposure based on scene luminance
-        let target_lum = 0.18;
-        if self.avg_lum_mean > 0.001 {
-            let ae_gain = (target_lum / self.avg_lum_mean).clamp(0.125, 8.0);
-            self.exposure_gain += (ae_gain - self.exposure_gain) * alpha;
+        // ── AE: one target, one update ──
+        //
+        // The stats tap measures before the gain stages, so the controlled
+        // quantity is the gain-aware luminance: the measured mean times the
+        // gain the pipeline will apply. The error is evaluated on that
+        // quantity (equivalently, the gain EMAs toward target / measured), so
+        // a gain change moves the error instead of leaving the loop blind to
+        // its own output. The brightness bias shifts the target; 0.5 is plain
+        // mid-gray.
+        let target_lum =
+            (AE_TARGET_LUM + (self.brightness_bias - 0.5) * AE_TARGET_BIAS_RANGE).clamp(0.02, 0.6);
+        if self.avg_lum_mean > AE_MIN_LUM {
+            let controlled = (self.avg_lum_mean * self.exposure_gain).max(AE_MIN_LUM);
+            let error = target_lum / controlled;
+            self.exposure_gain =
+                (self.exposure_gain * (1.0 + (error - 1.0) * alpha)).clamp(0.5, 8.0);
         }
 
         // Adjust contrast based on dynamic range
@@ -67,20 +84,6 @@ impl IspController {
 
         // ── Dim-scene aggressiveness factor ──
         let dim_factor = (((self.avg_lum_mean - 0.05) / 0.15).clamp(0.0, 1.0)).powi(2);
-
-        // ── Exposure gain — exponential target luminance ──
-        let max_gain = 1.0 + dim_factor;
-        let target_lum_base = 0.35 * (1.0 - (-self.avg_lum_mean * 8.0).exp()).max(0.02);
-        let lum_bias = (self.brightness_bias - 0.5) * 0.2;
-        let target_lum = (target_lum_base + lum_bias).clamp(0.02, 0.6);
-        let raw_ae_gain = (target_lum / self.avg_lum_mean.max(0.005)).clamp(0.5, max_gain);
-        self.exposure_gain += (raw_ae_gain - self.exposure_gain) * alpha;
-
-        // Blend with histogram-constrained gain
-        let hist_weight = (self.highlight_ratio * 3.0).clamp(0.0, 0.6);
-        let blended_gain =
-            self.exposure_gain * (1.0 - hist_weight) + self.hist_constrained_gain * hist_weight;
-        self.exposure_gain = blended_gain.clamp(0.5, 8.0);
 
         // ── Brightness ──
         let max_brightness = dim_factor * 0.03;
@@ -230,8 +233,8 @@ mod tests {
         );
 
         // A cut: alpha jumps to 1 and the frame is suddenly dark. Unbounded,
-        // the two AE pulls inside update_tone_stats take the gain from 0.5 to
-        // 8 and back to 1.0 in one call.
+        // the single AE update would take the gain straight to the 8x clamp in
+        // one call.
         ctrl.scene_change = 1.0;
         ctrl.update_tone_stats(&[0.001, 0.0, 0.01]);
         let after = ctrl.exposure_gain;
@@ -279,6 +282,56 @@ mod tests {
             (ctrl.exposure_gain - settled).abs() < 0.01,
             "gain should settle under the slew limit: {settled} -> {}",
             ctrl.exposure_gain
+        );
+    }
+
+    #[test]
+    fn one_ae_target_converges_to_mid_gray_gain() {
+        let mut ctrl = IspController::new();
+        for _ in 0..60 {
+            ctrl.update_tone_stats(&[0.1, 0.05, 0.3]);
+        }
+        // 0.18 / 0.1 = 1.8. The old second pull capped a mean of 0.1 at
+        // max_gain ≈ 1.11, so this is the observable difference.
+        assert!(
+            (ctrl.exposure_gain - 1.8).abs() < 0.05,
+            "gain should converge to target / mean: {}",
+            ctrl.exposure_gain
+        );
+    }
+
+    #[test]
+    fn a_gain_change_moves_the_ae_error() {
+        // The same frame seen below and above target: the controlled
+        // luminance includes the current gain, so the low-gain controller
+        // raises and the high-gain one lowers.
+        let mut low = IspController::new();
+        low.exposure_gain = 0.5;
+        low.update_tone_stats(&[0.1, 0.05, 0.3]);
+        assert!(
+            low.exposure_gain > 0.5,
+            "below target must raise: {}",
+            low.exposure_gain
+        );
+
+        let mut high = IspController::new();
+        high.exposure_gain = 4.0;
+        high.update_tone_stats(&[0.1, 0.05, 0.3]);
+        assert!(
+            high.exposure_gain < 4.0,
+            "above target must lower: {}",
+            high.exposure_gain
+        );
+    }
+
+    #[test]
+    fn tone_update_does_not_touch_the_histogram_gain() {
+        let mut ctrl = IspController::new();
+        ctrl.hist_constrained_gain = 2.0;
+        ctrl.update_tone_stats(&[0.1, 0.05, 0.3]);
+        assert_eq!(
+            ctrl.hist_constrained_gain, 2.0,
+            "hist_constrained_gain is owned by update_histogram alone"
         );
     }
 }

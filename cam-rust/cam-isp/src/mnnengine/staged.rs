@@ -1294,11 +1294,9 @@ impl MnnEngine {
                     stats.zone_stats = zone_rgb;
                     stats.zone_stats_valid = true;
                 }
-                if let Some(ts) = ts_vals {
-                    if ts[3] > 0.0 && ts[5] > 1.0 {
-                        ctrl.hist_constrained_gain = 1.0 - (ts[3] / ts[5]);
-                    }
-                }
+                // `hist_constrained_gain` is owned by `update_histogram` below:
+                // seeding it from the clipped fraction here was a second,
+                // un-smoothed update of the same AE state every frame.
                 ctrl.rotate_stats();
                 let ps = ctrl.process_stats();
                 let p_cm = ps.channel_means;
