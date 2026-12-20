@@ -1,0 +1,323 @@
+# Unified zero-copy I/O API design: one API for input + output, AHB as best-effort backend
+
+**Status:** docs-only design study. UNVERIFIED + assumptions. No code changed, no `cargo build/check/test/clippy` run, no `cargo fmt`.
+**Branch:** `agent-zero-copy-api-design` @ origin/master `620eb305` (worktree `zero-copy-api-design`).
+**Location:** `docs/isp/` — co-located with the zero-copy design records it builds on
+(`docs/isp/20261219-zero-copy-architecture.md`,
+`docs/isp/20261220-tract-ahb-zero-copy-feasibility.md`,
+`docs/isp/20261220-ahb-output-zero-copy-probe.md`) and cited by the ROADMAP
+PENDING zero-copy block. It can graduate to `docs/architecture/` at landing if
+the API is adopted repo-wide; nothing in this doc depends on that move.
+
+**Tag convention:** `VERIFIED` = read in this worktree's sources, file:line cited
+· `INFERRED` = shape read, not runtime-tested · `NEEDS-DEVICE-TEST` = requires
+an Adreno 642L device run.
+
+---
+
+## 1. The problem
+
+Zero-copy I/O today is **AHB-specific and engine-specific**, and the user
+wants the opposite: **one API for input and output**, used by the zero-copy
+and the non-zero-copy paths where possible, platform-agnostic (not AHB-based)
+with AHB supported as the best-effort Android backend so non-Android paths
+(V4L2 dma-buf, host buffers) share the same API.
+
+Current state (VERIFIED file:line):
+
+- `ProcessParams` carries **four parallel buffer fields** —
+  `input_buffer: Option<(*mut u8, usize)>` (engine.rs:210),
+  `output_buffer: Option<(*mut u8, usize)>` (engine.rs:224),
+  `input_ahb: Option<AhbBinding>` (engine.rs:231),
+  `output_ahb: Option<AhbBinding>` (engine.rs:238) — plus `output_format`
+  (engine.rs:240). `AhbBinding{ptr, len, fences}` lives in cam-types
+  (cam-types/src/lib.rs:425-429). There is **no single type** for "a buffer
+  the engine may read or write with zero copy when possible".
+- The boundary trait `IspEngine::process(&ProcessParams) -> IspResult<IspFrame>`
+  (cam-isp/src/engine.rs:454-509) never changes shape; I/O arrives only through
+  `ProcessParams`, so the API must enter through there to keep every engine
+  and the `as_any`/cross-.so contract (engine.rs:526-530 comment) intact.
+- **Engine seams are inconsistent** (READ the code, not assumed):
+  - tract (`cam-tract/src/engine.rs`): `frame_tensor` (engine.rs:1363-1479)
+    reads `p.buf` and **ignores** `input_buffer`/`input_ahb` entirely
+    (feasibility doc §2, verified); `frame_from_output` (engine.rs:1490-1554)
+    decodes to a fresh host `Vec<u8>`; `IspFrame.external_data` (the existing
+    zero-copy output escape hatch, cam-types/src/frame.rs:201-204) is never
+    set. TODO markers: input engine.rs:1384-1395, output engine.rs:1166-1175.
+  - MNN (`cam-isp/src/mnnengine/staged.rs`): consumes `input_ahb`/`output_ahb`
+    via staged input (staged.rs:64-183, 726-761) with its own `zero_copy`
+    flag and `OutputHome` enum (layout.rs:44-69).
+  - Burn (`cam-burn/src/pipeline/exec.rs:192-204`): `input_ahb` requires a
+    paired `input_buffer`; `output_ahb` requires `output_buffer` unless
+    `wgpu`; `cam-burn/src/engine.rs:664-667` passes the four fields straight
+    through to the Burn `ProcessParams`.
+  - cpu/direct_vulkan: direct_vulkan has its own RAW16 AHB shader path
+    (profile/chain/head.rs:44-46 comment, cited in zero-copy architecture
+    §10); cpu is host-based.
+- **No non-Android path into the same API:** cam-hal-linux has a V4L2 adapter
+  (cam-hal-linux/src/lib.rs:18-24, feature-gated) and a dma-heap/ION allocator
+  (cam-hal-linux/src/dmabuf.rs:127-151), but neither builds `ProcessParams` or
+  wires a dma-buf/fd into the engine boundary (grep found no `ProcessParams`
+  usage in cam-hal-linux). A host-buffer path similarly has no type.
+- The ROADMAP tail records this as the PENDING zero-copy follow-up
+  (user directive 2026-12-20) with code marker `TODO(zero-copy-api):` at
+  `cam-isp/src/engine.rs:154-165`.
+
+Desiderata from the directive:
+
+1. **One API, input + output** — not a parallel zero-copy-only path; the
+   non-zero-copy path uses the same type where possible (host-backed fallback).
+2. **Not AHB-based** — no `AHardwareBuffer`, no wgpu, no V4L2 in the type
+   itself; platform-agnostic so the same API compiles and runs on host/linux.
+3. **AHB as best-effort backend** — Android's camera AHB is the preferred
+   zero-copy backend where the device supports it; other backends (dma-buf,
+   host) work through the identical handle type.
+
+---
+
+## 2. Proposed API
+
+### 2.1 Name and shape (design sketch, not committed code)
+
+New shared type in cam-types (see §4 for the home):
+
+```text
+IoBacking ::= Host | Device          // Host = not device-resident: engine copies (fallback)
+                                        // Device = device-resident: zero-copy eligible
+IoMem     ::= Ptr { ptr, len }       // AHB mmap pointer, host slice, etc.
+                                     ::= Fd  { fd, offset, len }  // dma-buf fd
+IoLayout  ::= { width, height, stride, format: FrameFormat }
+                                      // engine interprets per its graph input contract
+IspIoBuffer {
+    mem:     IoMem,                  // the memory reference
+    layout:  IoLayout,               // dimensions/stride/format
+    backing: IoBacking,              // THE flag: zero-copy-backed or host-fallback
+    acquire: SyncFenceToken,         // reuse cam-types fence tokens (lib.rs:360-364)
+    release: SyncFenceToken,         // generation semantics at lib.rs:380-382
+}
+```
+
+Constructors (names illustrative):
+
+- `IspIoBuffer::ahb(ptr, len, fences) -> IoMem::Ptr, backing: Device` — Android camera AHB.
+- `IspIoBuffer::fd(fd, offset, len, fences) -> IoMem::Fd, backing: Device` — V4L2 dma-buf.
+- `IspIoBuffer::host(ptr/slice, len) -> backing: Host` — host fallback; or wrap an owned
+  `Vec<u8>`/`FrameBytes` for tests and the non-zero-copy path.
+- `IspIoBuffer::none()` — absent; engines fall back to today's `p.buf` path (byte-identical default).
+
+### 2.2 How the zero-copy path produces and consumes it
+
+**Input:** the HAL/allocator (anw on Android, cam-hal-linux on V4L2) constructs a
+`Device`-backed `IspIoBuffer` from the native handle and hands it to the engine via
+`ProcessParams`. The engine binds the memory as its graph input tensor backing
+**without a host memcpy** when `backing == Device`:
+
+- tract: `frame_tensor` gains an arm — when `input_io` is `Device`-backed and matches
+  the verbatim INT32 `[1,1,H,W/2]` gpu_split head contract, wrap the memory through
+  the existing exotic-storage passthrough `wrap_external_tensor` (no tract fork;
+  feasibility doc §3 Branch 1, VERIFIED against registry sources). The GPU reads the
+  AHB/dma-buf memory directly; the `upload_bytes=10057068` per-frame host upload
+  disappears (telemetry figs trusted from the directive).
+- MNN: staged input maps the `Device`-backed AHB into its existing
+  `input_ahb` staging (staged.rs:164-183).
+- Burn: `exec.rs` consumes `input_io` first; the `input_buffer`+`input_ahb` pairing
+  (exec.rs:192-196) becomes one `IoMem::Ptr` + `backing: Device` value.
+
+**Output:** symmetric. A `Device`-backed `IspIoBuffer` is the output target; the
+engine packs the display straight into it (GPU pack into an AHB-backed output
+buffer, mirroring burn's `wgpu_pack.rs` — feasibility doc §4 item 1, INFERRED for
+tract), hands back a descriptor via `IspFrame.external_data`
+(cam-types/src/frame.rs:201-204), and the presenter imports the same buffer on its
+own device. No per-frame host readback, no per-frame alloc.
+
+### 2.3 How the non-zero-copy path uses the SAME API
+
+`ProcessParams.input_io`/`output_io` may be `Host`-backed or simply `None`:
+
+- `None` (default): every engine keeps today's behavior byte-identical — tract reads
+  `p.buf` (engine.rs:1398-1479), `frame_from_output` host-decodes
+  (engine.rs:1490-1554), MNN/Burn take their current paths. **This is the shared
+  pipeline's byte-identical default; zero-copy is opt-in per frame.**
+- `Some(IspIoBuffer { backing: Host, … })`: same type, same engine entry point, but
+  the engine treats it as a host source/sink — memcpy into the owned input tensor /
+  host decode into the returned `IspFrame.data` (`FrameBytes`, cam-types/src/frame_bytes.rs:46-99).
+  No engine branches on "is this a zero-copy call vs a normal call"; it branches on
+  `backing`, which is the same check for Android and non-Android.
+
+So there is **not** a `process_zero_copy()` alongside `process()`: one `IspEngine::process`
+(engine.rs:509), one `ProcessParams`, one buffer type, two backing modes.
+
+### 2.4 How engines bind it
+
+Engines opt in incrementally (§5). At the boundary each engine does:
+
+```
+if let Some(io) = &p.input_io  { bind io.mem as input tensor per io.backing }
+else                           { legacy p.buf / p.input_buffer path (today) }
+if let Some(io) = &p.output_io { write display into io.mem per io.backing → IspFrame.external_data }
+else                           { host decode → IspFrame.data (today) }
+```
+
+The fence tokens ride with the buffer: the engine waits `acquire` before GPU reads
+the input (CORRECTNESS gap today — VERIFIED absence at cam-types/src/lib.rs:391-428,
+wgpu_ahb.rs, worker.rs:648-652) and signals `release` when the output is consumable
+(presenter owns the release side; fence ownership between inference and display is
+undefined today — §6).
+
+---
+
+## 3. Backend mapping — one API, three backends
+
+| Backend | Platform | Construction | Zero-copy? | Status |
+|---------|----------|--------------|------------|--------|
+| **AHB** (best-effort, Android) | Android camera HAL3 | `IspIoBuffer::ahb(ptr, len, fences)`; imported as wgpu buffer/texture via `import_ahb_buffer` (anw/src/wgpu_ahb.rs:57-68, `pub(crate)` — INFERRED exposure gap; cam-tract is dlopen'd `libcam_tract.so`, engine_loader.rs:41, no ash/wgpu-hal dep, cam-tract/Cargo.toml:13-23) or `import_ahb_texture` for the presenter image path | YES — GPU reads/writes the AHB directly | NEEDS-DEVICE-TEST: Adreno external-memory AHB import (feasibility doc §6 Step 0) |
+| **dma-buf** | V4L2/linux | `IspIoBuffer::fd(fd, offset, len, fences)`; cam-hal-linux dma-heap/ION allocator (cam-hal-linux/src/dmabuf.rs:127-151, VERIFIED exists); Vulkan import via the `VK_EXT_external_memory_fd` + `VK_EXT_external_memory_dma_buf` route already in wgpu_ahb.rs:100-114 (dma-buf fallback, statically present) | YES (device import) | NEEDS-DEVICE-TEST: runtime fd import on the target GPU; V4L2 adapter (cam-hal-linux/src/lib.rs:18-24) does not yet build ProcessParams |
+| **host** | any (incl. non-Android) | `IspIoBuffer::host(ptr/slice, len)` or `None`; `backing: Host` → engine memcpy path | no (fallback) | VERIFIED shape: today's `p.buf`/`input_buffer` paths |
+
+**Same API over each backend:** the engine never sees `AHardwareBuffer`, `dma_buf_fd` semantics beyond `IoMem::Fd`, or wgpu types. The handle carries `ptr`/`fd` + `len` + `layout` + `backing` + fences; each backend's adapter translates its native handle into the handle at the edge (anw for AHB, cam-hal-linux for dma-buf, the host path for tests/desktop).
+
+### Cross-.so caveat — how the API avoids it
+
+Tract runs in dlopen'd `libcam_tract.so` (engine_loader.rs:41) with its own wgpu
+context from `try_wgpu_context()` (cam-tract/src/engine.rs:1313); the presenter
+runs in `libsoftisp.so` with its own `wgpu::Device`. The Burn-verified caveat
+(20261219-presenter-device-isolation.md:52-64: `as_hal` compares `TypeId`s; two
+statically-linked wgpu/wgpu-hal copies across `.so`s never share a `TypeId`) is
+INFERRED to apply identically to tract (same shape, not re-run). Therefore:
+
+- **The API must NOT require sharing a wgpu Device/Buffer across `.so`s.** `IspIoBuffer`
+  is handle-level only (ptr/fd + layout + fences); no wgpu type leaks into
+  cam-types/cam-isp.
+- The AHB/dma-buf fd **is** the shared-memory crossing point: the engine imports
+  the handle on its own device, the presenter imports the same handle on its own
+  device via `wgpu_present::import()` (wgpu_present.rs:664-693, cited by the
+  feasibility doc), and `acquire`/`release` fence tokens order the handoff.
+- Output therefore round-trips through the AHB on the presenter's device — "handoff,
+  not deferral" (feasibility doc §4 item 1) — and never a direct device-buffer
+  hand-off across `.so`s (deprioritized, feasibility doc §6 Step 4).
+
+---
+
+## 4. Where it lives
+
+**Type:** new module in **cam-types** — alongside `FrameBytes`
+(cam-types/src/frame_bytes.rs:46-99) and `AhbBinding` (cam-types/src/lib.rs:425-429),
+since it is the shared I/O boundary type. Reuses `SyncFenceToken`/`AhbFenceTokens`
+(cam-types/src/lib.rs:360-419). Suggested module: `cam-types/src/io_buffer.rs`
+(or `zero_copy.rs`), holding `IspIoBuffer`, `IoMem`, `IoBacking`, `IoLayout`.
+No wgpu/android/v4l2 dependencies in cam-types (keeps it platform-agnostic and
+compilable on host/linux — INFERRED from cam-types' current dependency set;
+check Cargo.toml at landing).
+
+**ProcessParams** (cam-isp/src/engine.rs:169-245) gains
+`input_io: Option<IspIoBuffer>` / `output_io: Option<IspIoBuffer>` sitting **beside**
+the four legacy fields (`input_buffer`, `output_buffer`, `input_ahb`, `output_ahb`),
+not replacing them at first. `PrepareParams` (engine.rs:294-307) gains matching
+`input_generation`/`output_generation` from the io fences, mirroring
+engine.rs:319-320. cam-isp owns the `ProcessParams` shape; cam-types owns
+`IspIoBuffer`/`AhbBinding`/`FrameBytes`; anw owns AHB allocation; cam-hal-linux
+owns dma-buf.
+
+**`IspEngine::process` signature unchanged** (engine.rs:509) — the API enters
+through `ProcessParams`, so the trait, `as_any`/`as_any_mut`, and object safety
+(engine.rs:526-530 comment) need no change. `IspFrame.external_data`
+(cam-types/src/frame.rs:201-204) is the existing output descriptor; output io maps
+to it.
+
+Relation to the four legacy fields: **generalize, don't abolish, incrementally.**
+- Phase 1: io fields sit beside the legacy fields; engines check io first, legacy
+  fields as fallback; byte-identical default.
+- Later (separate change, after all callers — cam-ipa/context.rs:285-310, anw
+  worker, cam-hal-linux — migrate): the legacy fields become convenience
+  constructors over `IspIoBuffer` (`input_buffer` → `host`/`Ptr` with
+  `backing: Host`, `input_ahb` → `ahb` with `backing: Device`) and may be
+  deprecated. Removal only after every engine + caller consumes io, so no
+  byte-identical regression risk.
+
+---
+
+## 5. Integration path (incremental; byte-identical default preserved)
+
+Sequenced to the ROADMAP PENDING zero-copy block (2026-12-20) and the existing
+`TODO(zero-copy)`/`TODO(zero-copy-api)` markers. At every phase the default
+(`io == None`) is today's behavior — byte-identical for tract, burn, MNN, cpu;
+zero-copy is opt-in per frame.
+
+**Phase 0 (this doc):** design record; tag the `TODO(zero-copy-api):` marker at
+cam-isp/src/engine.rs:154-165 as the unification point. No API change, no code.
+
+**Phase 1 — type + boundary fields, no consumption:** cam-types `IspIoBuffer` +
+constructors; `ProcessParams.input_io`/`output_io`; `PrepareParams` io generations.
+All engines ignore io fields (or treat `Some` as unimplemented-error until their
+phase). Verified per engine feature combo at landing (`cargo check --all-targets`
+and the feature matrix per AGENTS.md §1.10 — run by the main agent, not this
+worktree).
+
+**Phase 2 — tract input (B2b, ROADMAP: PAUSED by the user, gate = device
+validation):** `frame_tensor` arm for `Device`-backed io → `wrap_external_tensor`
+verbatim INT32 `[1,1,H,W/2]` through the exotic-storage passthrough (feasibility
+doc §3); `Host`/`None` → today's `p.buf` path (byte-identical). Adds acquire-fence
+wait before the GPU reads the input (correctness item — §6). The B2a interim
+(verbatim packed boundary, one `copy_from_slice` of identical bytes,
+engine.rs:1418-1436) stays as the baseline.
+
+**Phase 3 — tract output:** replace `frame_from_output`'s host `Vec<u8>` decode
+(engine.rs:1490-1554) with a pack into `Device`-backed output io (GPU pack into
+the AHB-backed output buffer, mirroring burn's `wgpu_pack.rs` — feasibility doc
+§4 item 1, INFERRED for tract); `IspFrame.external_data` carries the descriptor;
+`Host`/`None` → today's host decode (byte-identical). Output uses the
+**image-write route** (VkImage/RGBA, `AhbOutputSlot::new_graphics`,
+ahb_output.rs:400-403, behind `direct_vulkan`), **not** `GPU_DATA_BUFFER` — the
+gralloc dual-purpose wall (`GPU_DATA_BUFFER` + image usage on RGBA rejected,
+rc=1 BAD_PARAMETER, probe doc, device-validated FAIL). Cross-.so: the presenter
+imports the same AHB on its own device (`wgpu_present::import()`, wgpu_present.rs:664-693);
+no shared wgpu device (§3).
+
+**Phase 4 — MNN:** staged.rs maps `Device`-backed io into its existing
+`input_ahb`/`output_ahb` staging (staged.rs:64-183, 726-761); `Host` → today's
+`copyFromHostTensor` path.
+
+**Phase 5 — Burn:** `exec.rs` consumes `input_io`/`output_io` first (the
+`input_buffer`+`input_ahb` pairing at exec.rs:192-196 becomes one io value);
+legacy fields stay as fallback; byte-identical when io is absent.
+
+**Phase 6 — cpu/direct_vulkan:** host io = today's path; `Device`-backed io
+maps to direct_vulkan's existing RAW16 AHB shader path (head.rs:44-46 comment,
+INFERRED via the zero-copy architecture doc §10).
+
+**Phase 7 — callers migrate:** cam-ipa/context.rs:285-310 (already sets
+`input_buffer`/`output_buffer` + `input_ahb`/`output_ahb` from AHB pointers),
+anw worker (slot staging, worker.rs:1000-1064 cited by feasibility doc §4),
+cam-hal-linux V4L2 (dma-buf backend constructs `io::fd`). Legacy fields deprecated
+only after full migration; removal is a separate change, not part of this design.
+
+---
+
+## 6. Open questions + gating dependencies
+
+| # | Question / dependency | Tag | Evidence |
+|---|-----------------------|-----|----------|
+| 1 | **Adreno external-memory AHB import** — run `import_ahb_buffer` (wgpu_ahb.rs:57) on a camera RAW16 AHB; confirm proc checks pass and the imported buffer is GPU-readable. **Gates both input branches and the output GPU window** (feasibility doc §6 Step 0). | NEEDS-DEVICE-TEST | proc checks exist statically (wgpu_ahb.rs:80-91); runtime import unproven on Adreno 642L. B2b PAUSED pending this (ROADMAP). |
+| 2 | **Presenter consumption of an image-format (VkImage/RGBA) AHB** — Path B `present_ahb_raw` (ahb_display.rs:267-318, needs `ASurfaceControl`) vs swapchain-copy import (`wgpu_present::import()`:664-693 imports a buffer; image import unproven). Decide which presenter path consumes the slot AHB. | NEEDS-DEVICE-TEST | new_graphics exists behind `direct_vulkan` (ahb_output.rs:400-403, unused by tract — feasibility doc §9.4). |
+| 3 | **gralloc dual-purpose wall** — `GPU_DATA_BUFFER` + `GPU_SAMPLED_IMAGE`/`GPU_FRAMEBUFFER` on RGBA rejected rc=1 BAD_PARAMETER (probe doc, device-validated FAIL). Output **must** use the image-write route, not the storage-buffer pack path; worker.rs:995-1006 keeps the pack path gated off for image slots. | VERIFIED (device result per probe doc) | probe doc `ahb-output-probe` matrix; `(a)` FAIL line. |
+| 4 | **Cross-.so TypeId** — verified-shape for Burn (20261219-presenter-device-isolation.md:52-64), INFERRED for tract (same shape). Avoided by design (§3: handle-level API, per-device import); runtime presenter import of a tract-produced AHB still unproven. | INFERRED + NEEDS-DEVICE-TEST | engine_loader.rs:41 dlopen; engine.rs:1313 `try_wgpu_context`. |
+| 5 | **Acquire/release fence ownership** — nobody waits `AhbBinding.fences.acquire` today (VERIFIED absence: cam-types/src/lib.rs:391-428; wgpu_ahb.rs; worker.rs:648-652). GPU could read the camera AHB before acquire signals; presenter must not scan out before tract's GPU write completes. | VERIFIED absence; fix required | correctness item, feasibility doc §5 / §9.3. |
+| 6 | **`import_ahb_buffer` exposure** — `pub(crate)` in anw (wgpu_ahb.rs:57); cam-tract is dlopen'd (engine_loader.rs:41) with no ash/wgpu-hal dep (cam-tract/Cargo.toml:13-23) though it can reach `tract_wgpu::wgpu_context().device()` (tract-wgpu lib.rs:52,70). Move import to a shared crate (cam-engine-common — adds ash/wgpu-hal deps) or replicate in cam-tract. | INFERRED | main input-side implementation fork (feasibility doc §3.2(b)). |
+| 7 | **cam-hal-linux V4L2 wiring** — V4L2 adapter + dma-heap/ION allocator exist (lib.rs:18-24, dmabuf.rs:127-151) but do not build `ProcessParams`; dma-buf backend construction (`io::fd`) is new work. | INFERRED | grep: no `ProcessParams` usage in cam-hal-linux. |
+| 8 | **Byte-identity of the GPU pack** — output pack must match `frame_from_output`'s BGRA interleave + `clamp(0,255)` exactly (golden byte-identity; feasibility doc §4 output risk). | NEEDS-DEVICE-TEST | engine.rs:1520-1540 (pack loop), engine.rs:1112 (~6-16 ms post budget). |
+
+---
+
+## 7. Deliverable metadata + assumptions
+
+- **Path:** `docs/isp/20261220-unified-zero-copy-api-design.md` (this file). Docs-only commit; explicit path; no push/land/rebase (landing is the main agent's job per AGENTS.md §1.10).
+- **Verification:** UNVERIFIED + assumptions — no `cargo build/check/test/clippy` run from this worktree (subagent constraint); `cargo fmt` not needed for a doc.
+- **ROADMAP:** one-line pointer merged into the PENDING zero-copy FOLLOW-UP bullet in `docs/overview/ROADMAP.md` (merge, never drop; no conflict markers).
+- **Does not remove or weaken** any existing doc or code; all `TODO(zero-copy)`/`TODO(zero-copy-api)` markers remain in place.
+
+**Assumptions:**
+1. Telemetry byte figures (`upload_bytes=10057068`, `readback_bytes=2514336`) are trusted from the directive (device run rev `528e4f7b`); the telemetry infra is VERIFIED present (feasibility doc §2).
+2. The cross-.so TypeId problem verified for Burn applies identically to tract — INFERRED, not re-run for tract (feasibility doc assumption 3).
+3. `begin_gpu_window` (ahb_output.rs:508-517) correctly expresses "close the CPU window before the GPU write" — read from comments, not device-tested (feasibility doc assumption 3).
+4. `IspIoBuffer` staying dependency-free in cam-types holds at landing; if cam-types pulls wgpu/android deps later, the type moves to cam-core (INFERRED fallback).
+5. The dma-buf Vulkan fallback route in wgpu_ahb.rs:100-114 is statically present; runtime import on target hardware NEEDS-DEVICE-TEST (item 1/6 above).
