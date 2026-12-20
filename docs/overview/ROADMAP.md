@@ -2,6 +2,22 @@
 
 > Last updated: 2026-12-20. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+## Status (2026-12-20) — IspIo wrapper landed; Burn is the first consumer
+
+- Landed `3e5b7771 feat(cam-types,cam-isp,cam-burn): non-breaking IspIo wrapper with Burn as first consumer`.
+- `IspIo { input, output }` lives in `cam-types::isp_io`; the object-safe default
+  `IspEngine::process_with_io` delegates to `process()` for empty io and returns
+  an explicit `Unsupported` error for non-empty io on engines that do not consume
+  it (never a silent no-op).
+- `BurnEngine::process_with_io` maps host `Ptr` → `input_buffer`/`output_buffer`,
+  device `Ptr` → the `*_ahb` bindings, and fence tokens only when losslessly
+  representable; `ProcessParams` and its 61 exhaustive literals are untouched.
+- Verified: fmt, clippy `-D warnings` (cam-types, cam-isp+rectifier, cam-burn),
+  cam-types 57/0, cam-isp 983/0 (6 ignored), cam-burn 69/0 (1 ignored), and
+  cam-burn `--all-targets`. cam-isp examples remain MNN-gated (pre-existing).
+- Discovered follow-ups recorded in the zero-copy PENDING block: the `IoMem`
+  dual-address gap, the `decode.rs` stride bug, and the MNN-gated examples.
+
 ## Status (2026-12-20) — AGENTS.md consistency cleanup
 
 - Landed `docs(agents): fix contradictions and stale facts in AGENTS.md`.
@@ -2915,11 +2931,15 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   - **Dependencies (prereq order — AGENTS.md §11 "Tasks carry their
     dependencies"):** (1) cam-types foundation `IspIoBuffer` — LANDED
     (`8c7bc615`, verified: cam-types 57/0, clippy 0, fmt ok). (2) NON-BREAKING
-    wrapper — `Option<IspIoBuffer>` input_io/output_io passed ALONGSIDE
-    `ProcessParams` (the 61-site exhaustive-literal blast radius forbids editing
-    `ProcessParams` fields directly) — prereq for ANY engine to consume the API.
-    (3) **zerocopy consumer wired up** (one engine consuming `IspIoBuffer`
-    end-to-end) — prereq for B2b. (4) **B2b (tract zero-copy INPUT)**
+    wrapper — `IspIo { input, output }` passed ALONGSIDE `ProcessParams` via the
+    default `IspEngine::process_with_io` (the 61-site exhaustive-literal blast
+    radius forbids editing `ProcessParams` fields directly) — LANDED
+    (`3e5b7771`, verified: clippy 0, cam-types 57/0, cam-isp 983/0, cam-burn
+    69/0, fmt ok). (3) **zerocopy consumer wired up** (one engine consuming
+    `IspIoBuffer` end-to-end) — PARTIAL: `BurnEngine::process_with_io` consumes
+    `IspIo` at the boundary (`3e5b7771`); true device-backed consumption is
+    blocked by the `IoMem` dual-address gap (PENDING entry below). Prereq for
+    B2b. (4) **B2b (tract zero-copy INPUT)**
     additionally gated on the Adreno external-memory AHB-import device
     validation (Step 0, `docs/isp/20261220-tract-ahb-zero-copy-feasibility.md`
     §6) — mechanism already PROVEN in production by Burn's worker
@@ -2943,5 +2963,12 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   - **Dependencies:** follow-up of the landed display-AHB image path; independent of the zero-copy API chain. Unblocks the presenter R/B-swizzle removal.
 - **PENDING (partial device validation) — AE oscillation fix landed.** `8b7e931e fix(isp): decay the histogram-constrained gain and slew-limit exposure`: the neutral branch now decays `hist_constrained_gain` toward 1.0 (`HIST_GAIN_DECAY = 0.05`/frame, ~0.7 s time constant) and `exposure_gain` is slew-limited (`EXPOSURE_SLEW_RATIO = 1.25`, ≤ +25 %/−20 % per frame) after `sanitize_tone`, so a scene cut still converges in ~13 frames but cannot snap in one. Verified: clippy `-D warnings` (cam-isp, rectifier) and 981 passed / 0 failed / 6 ignored. Device log: gain and exposure hold constant for 75+ s (no more 0.5x↔8x swing). Remaining: the neutral-branch decay was not exercised on device (the test scene stayed dark, shadow branch active) — needs a bright-scene check (`docs/isp/20261220-black-output-trap.md`).
   - **Dependencies:** none code-side; closure needs a bright-scene device run (device-validation gate).
+
+- **PENDING — `IoMem` cannot carry both the AHB handle and the mmap address (zero-copy consumer blocker).** Burn's `exec.rs:192-203` requires `input_ahb`+`input_buffer` (and `output_ahb`+`output_buffer` unless wgpu), but `IoMem::Ptr` holds one address: `Device`-backed io maps only to `*_ahb` and then hits the pairing check. Fix: extend `IoMem` (e.g. an `Ahb { handle, addr, len }` variant or a `mapping` field beside the device handle) and consume `io.layout` as the extent contract (`width`/`height`/`stride`/`format`; audit step 1, `docs/isp/20261220-burn-zero-copy-output-audit.md`).
+  - **Dependencies:** builds on the landed `IspIo` wrapper (`3e5b7771`); unblocks true device-backed consumption and B2b. The GPU import itself still needs the Adreno device test.
+- **PENDING — latent stride bug in the Burn output CPU window.** `cam-burn/src/pipeline/decode.rs:99-107` writes tightly packed rows into the AHB mapping, ignoring `desc.stride` (noted in `docs/isp/20261220-burn-zero-copy-output-audit.md`).
+  - **Dependencies:** none known yet; affects the Host/`Ptr` `output_buffer` path for any non-zero-stride AHB allocation.
+- **PENDING — cam-isp examples need MNN under `--all-targets`.** `examples/bench_opt.rs` and `examples/final_bench.rs` fail to compile without `--features mnn` (pre-existing feature gating, not a regression from `3e5b7771`); verify them in the with-MNN CI job or gate them with `required-features`.
+  - **Dependencies:** none known yet.
 
 **Carried-over outstanding priorities (moved out of AGENTS.md 2026-12-20 — AGENTS.md now holds GENERAL rules only; project-specific actionable items live here):** workspace-wide `clippy -D warnings` gate; bridge (`cam-binder` / `cam-hal`) integration tests — PENDING/actionable (the former AGENTS.md "P3", not otherwise tracked in this ROADMAP). The former "P1" (wire `AndroidHalIspBridge` / `V4l2IspBridge` into `cam-hal-android` / `cam-binder`) and "P2" components (Neural zoom / AF-VCM → `GpuWarpParams`; `colorspace` HSV→RGB; gyro-aware HDR alignment) are already tracked in this ROADMAP's live list — only the two P3 items were untracked and are recorded here so they are not lost.
