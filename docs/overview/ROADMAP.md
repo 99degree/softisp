@@ -2869,3 +2869,5 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
   `OperationIr::Int` arm — added `int_rank!` + `int_op()` (burn-tensor 0.22
   `bitwise_and`/`bitwise_right_shift`/`bitwise_left_shift`). Root-cause doc:
   `docs/isp/20261219-lite-burn-resize-dynamic-shape.md`.
+
+- **NEW** — read-only engine-switch readiness for the flipped LITE profile: docs/isp/20261220-engine-switch-readiness.md (UNVERIFIED, assumptions only; MNN INT32 coverage and burn device validation are the two decision-critical open cells).
