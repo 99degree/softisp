@@ -56,3 +56,18 @@ Note: `[stats] presented a black frame … host=0B ahb=0B` warnings are also
 artifacts of the AHB-present path leaving the buffer unmapped
 (`anw/src/ahb_output.rs:240-247`, `anw/src/app/preview.rs:551-555,679-706`;
 already documented in `docs/isp/20261216-ahb-present-freeze-incident.md:93`).
+
+## Post-fix device log (2026-12-20, after 8b7e931e)
+
+- AE is stable: `ae=[gain 1.33 hist 4.00 hl 0.000]` and `exposure=5.30`
+  hold constant for 75+ s (previously the gain swung 0.5x↔8x on alternate
+  frames). `hist` pins at 4.00 here because the scene is persistently dark
+  and the shadow branch stays active, so the neutral-branch decay never
+  runs; the boost is targeted, not ratcheting, and the slew limit bounds
+  every per-frame move regardless.
+- The `presented a black frame … host=0B ahb=0B` warnings still log with an
+  exact 1-in-5 period (one black read per 5 presented frames per worker),
+  while the interleaved reads report `non-black 100.0%` with
+  `rgb mean ≈ [180,234,232]`. This matches the unmapped-readback artifact
+  described above (deterministic handoff schedule, not a jittery race) and
+  is measurement-only, not black output.
