@@ -69,7 +69,9 @@ impl IspController {
         // Handle clamp feedback: if CCM was broken at previous CCT, reset.
         // Only the shape/negative-output bits feed the reset: SPREAD_LIMITED
         // is advisory (the quadratic fit exceeds the spread limit at every
-        // CCT), so reacting to it would pin CCT.
+        // CCT), so reacting to it would pin CCT. Neural CCMs are masked at the
+        // source (`ccm_engine::neural_reaction_flags`), so DIAGONAL_EXTREME
+        // here only comes from the rule-based CCM or a hardware override.
         let mut cct_reset = false;
         let clamp_flags = self.clamp_flags();
         if clamp_flags & (ccm_engine::CCM_R_OUT_NEGATIVE | ccm_engine::CCM_DIAGONAL_EXTREME) != 0 {

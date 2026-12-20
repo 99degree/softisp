@@ -60,6 +60,16 @@ pub const CCM_DIAGONAL_EXTREME: i32 = 0x04;
 /// drive the AWB clamp reaction.
 pub const CCM_SPREAD_LIMITED: i32 = 0x08;
 
+/// Clamp-feedback bits a neural CCM may contribute to the AWB CCT-reset
+/// reaction.
+///
+/// `CCM_DIAGONAL_EXTREME` is excluded: the neural model is fed the CCT that
+/// the reset changes, so reacting to its diagonal clamp closes a limit cycle.
+/// Only the rule-based CCM (the quadratic `select_ccm` path) may raise it.
+pub fn neural_reaction_flags(flags: i32) -> i32 {
+    flags & CCM_R_OUT_NEGATIVE
+}
+
 // ── Factory helpers ──
 
 /// Identity 3×3 CCM (row-major).
@@ -612,6 +622,18 @@ mod tests {
             "diagonal clamp and advisory spread trim both report"
         );
         assert_eq!(cct_ref, 6000);
+    }
+
+    #[test]
+    fn test_neural_reaction_flags_drop_the_diagonal_clamp() {
+        // The neural model's input includes the CCT the reset changes, so its
+        // diagonal clamp must not reach the reaction; other bits still do.
+        assert_eq!(
+            neural_reaction_flags(CCM_R_OUT_NEGATIVE | CCM_DIAGONAL_EXTREME | CCM_SPREAD_LIMITED),
+            CCM_R_OUT_NEGATIVE
+        );
+        assert_eq!(neural_reaction_flags(CCM_DIAGONAL_EXTREME), 0);
+        assert_eq!(neural_reaction_flags(0), 0);
     }
 
     #[test]

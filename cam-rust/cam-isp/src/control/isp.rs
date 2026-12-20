@@ -364,13 +364,19 @@ impl IspController {
         }
         let cct = self.estimated_cct.unwrap_or(5500);
         self.ccm_matrix = self.smoothed_ccm;
+        // Route the feedback through the neural mask: the diagonal clamp may
+        // only drive the CCT reset from the rule-based CCM, never from a model
+        // whose input includes the CCT that the reset changes.
+        let mut flags = 0;
+        let mut cct_ref = cct;
         ccm_engine::sanitize_ccm(
             &mut self.ccm_matrix,
             cct,
             "burn",
-            Some(&mut self.clamp_flags),
-            Some(&mut self.clamp_cct_ref),
+            Some(&mut flags),
+            Some(&mut cct_ref),
         );
+        self.clamp_flags |= ccm_engine::neural_reaction_flags(flags);
     }
 
     /// Apply neural tone params with EMA smoothing into `tone_*`.

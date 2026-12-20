@@ -525,24 +525,22 @@ impl BurnEngine {
         };
 
         // Last gatekeeper (every frame, fresh CCT): the neural CCM must pass
-        // sanitize_ccm — the same goalkeeper the IspController path applies —
-        // before it becomes params. The clamp flags feed the AWB clamp
-        // reaction in the shared controller's next stats update.
+        // sanitize_ccm — the same goalkeeper the IspController path applies.
+        // The clamp feedback is masked before it reaches the AWB reaction:
+        // this CCM is a function of the CCT that reaction resets, so its
+        // diagonal clamp must not drive the reset.
         let mut output = raw;
         let cct = controller.estimated_cct.unwrap_or(5500);
-        // Split-borrow the two fields so both can be passed mutably at once.
-        // Reborrow the guard's contents once: field-disjoint mutable borrows
-        // are only allowed on the struct, not through the guard's Deref.
-        let ctrl: &mut cam_isp::controller::IspController = &mut controller;
-        let clamp_flags = &mut ctrl.clamp_flags;
-        let clamp_cct_ref = &mut ctrl.clamp_cct_ref;
+        let mut flags = 0;
+        let mut cct_ref = cct;
         cam_isp::ccm_engine::sanitize_ccm(
             &mut output.ccm,
             cct,
             "burn",
-            Some(clamp_flags),
-            Some(clamp_cct_ref),
+            Some(&mut flags),
+            Some(&mut cct_ref),
         );
+        controller.clamp_flags |= cam_isp::ccm_engine::neural_reaction_flags(flags);
         // Same last gatekeeper for WB: reference G=1, register range,
         // CCT-capped B — the invariants the rule-based path maintains.
         output.wb = cam_isp::controller::guard_awb_gains(
