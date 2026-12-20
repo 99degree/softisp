@@ -7,10 +7,11 @@
 // Two modes share one dispatch shape:
 //   * legacy preview (config.x bit 0 clear): grey words, exactly as before;
 //   * fused ISP (bit 0 set): black level, lens shading, Bayer demosaic,
-//     white balance, CCM, tone/gamma, edge enhancement and saturation,
-//     box-resampled to the output geometry. This is the direct-Vulkan
-//     counterpart of the fused profile's isp.* chain, with the same per-frame
-//     parameters.
+//     white balance, CCM, tone/gamma, the gated tail stages the chain asks
+//     for (LDCI local contrast, wavelet box denoise, edge enhancement, auto
+//     contrast), saturation and the orientation permutation, box-resampled to
+//     the output geometry. This is the direct-Vulkan counterpart of the fused
+//     profile's isp.* chain, with the same per-frame parameters.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -41,6 +42,23 @@ const uint FLAG_ISP = 1u;
 const uint FLAG_AVERAGE = 2u;
 const uint FLAG_EE = 8u;
 
+// Stage bits, mirrored by the DV_FLAG_* constants in
+// cam-isp/src/direct_vulkan_sys.rs.
+const uint FLAG_LDCI = 16u;
+const uint FLAG_WAVELET = 64u;
+const uint FLAG_AUTO_CONTRAST = 128u;
+// Orientation permutation sub-field of flags (RotateBlock modes).
+const uint FLAG_ROTATE_SHIFT = 8u;
+const uint FLAG_ROTATE_MASK = 7u;
+
+// config.y stage selectors, mirrored by the DV_Y_* constants in
+// cam-isp/src/direct_vulkan_sys.rs.
+const uint Y_LDCI_SHIFT = 2u;
+const uint Y_AC_LIFT = 1u << 20;
+const uint Y_AC_CONTRAST = 1u << 21;
+const uint Y_AC_COMPRESS = 1u << 22;
+const uint Y_BLACK_CRUSH_SHIFT = 23u;
+
 uint grey(uint value) {
     return (value * 255u + 511u) / 1023u;
 }
@@ -70,12 +88,14 @@ float lsc_gain(float px, float py) {
 }
 
 // Tone-mapped colour at an output pixel, before saturation. Split out of
-// isp_pixel so the EE pass can evaluate the 3x3 laplacian on it.
-vec3 isp_color(uint ox, uint oy) {
+// isp_pixel so the EE pass can evaluate the 3x3 laplacian on it. The output
+// geometry is a parameter, not read from the push block, so the orientation
+// permutation can map through the pre-rotation geometry (isp_src_color).
+vec3 isp_color(uint ox, uint oy, uint out_width, uint out_height) {
     float in_w = float(params.size.x);
     float in_h = float(params.size.y);
-    float out_w = float(params.size.z);
-    float out_h = float(params.size.w);
+    float out_w = float(out_width);
+    float out_h = float(out_height);
 
     // The Bayer cell is 2x2, so a window narrower than that cannot
     // reconstruct all three colours; below half resolution the window is
@@ -130,30 +150,183 @@ vec3 isp_color(uint ox, uint oy) {
     return corrected;
 }
 
+// The tone-mapped colour at an output pixel, honouring the orientation
+// permutation in flags. The mapping is the RotateBlock Transpose/Gather
+// decomposition (blocks/rotate.rs steps()) evaluated on the pixel grid:
+// rot90 = Transpose+HFlip, rot180 = HFlip+VFlip, rot270 = Transpose+VFlip,
+// hflip = HFlip, vflip = VFlip. A 90/270 turn swaps the geometry, so the
+// pre-rotation frame the mapping reads is the output geometry with the axes
+// swapped; the caller must declare the rotated output geometry in
+// ProcessParams::target_width/height (RotateBlock::out_dims) for the written
+// image to be undistorted.
+vec3 isp_src_color(uint ox, uint oy) {
+    uint ow = params.size.z;
+    uint oh = params.size.w;
+    uint rot = (params.config.x >> FLAG_ROTATE_SHIFT) & FLAG_ROTATE_MASK;
+    if (rot == 1u) {
+        // out[y][x] = P[h0-1-x][y]; P is (w0, h0) = (oh, ow).
+        return isp_color(oy, ow - 1u - ox, oh, ow);
+    }
+    if (rot == 2u) {
+        return isp_color(ow - 1u - ox, oh - 1u - oy, ow, oh);
+    }
+    if (rot == 3u) {
+        // out[y][x] = P[x][w0-1-y].
+        return isp_color(oh - 1u - oy, ox, oh, ow);
+    }
+    if (rot == 4u) {
+        return isp_color(ow - 1u - ox, oy, ow, oh);
+    }
+    if (rot == 5u) {
+        return isp_color(ox, oh - 1u - oy, ow, oh);
+    }
+    return isp_color(ox, oy, ow, oh);
+}
+
+// Edge enhancement, the same unsharp kernel as isp.ee:
+// [0,-0.5,0; -0.5,3,-0.5; 0,-0.5,0] == c + 0.5*laplacian, applied per
+// channel only where the edge exceeds the 0.01 threshold. Neighbours
+// clamp at the frame edge. Each neighbour is a full isp_src_color()
+// evaluation (a pass over the demosaic window), so this only runs when the
+// chain contains an EE stage.
+vec3 ee_stage(vec3 color, uint ox, uint oy) {
+    int xm = max(int(ox) - 1, 0);
+    int ym = max(int(oy) - 1, 0);
+    int xp = min(int(ox) + 1, int(params.size.z) - 1);
+    int yp = min(int(oy) + 1, int(params.size.w) - 1);
+    vec3 laplacian = 4.0 * color
+        - (isp_src_color(uint(xm), oy) + isp_src_color(uint(xp), oy)
+         + isp_src_color(ox, uint(ym)) + isp_src_color(ox, uint(yp)));
+    vec3 edge = abs(laplacian);
+    color.r += edge.r > 0.01 ? 0.5 * laplacian.r : 0.0;
+    color.g += edge.g > 0.01 ? 0.5 * laplacian.g : 0.0;
+    color.b += edge.b > 0.01 ? 0.5 * laplacian.b : 0.0;
+    return clamp(color, 0.0, 1.0);
+}
+
+// Local Dynamic Contrast Improvement (LdciBlock). The Primitive reference is
+// AveragePool + Sub + Mul + Add per channel (blocks/ldci.rs:176-212); the
+// fused MNN form and the CPU engine widen the box to radius 4 (9x9)
+// (vulkan_isp/shader5_ldci.comp, isp_ops.rs apply_ldci). The fused shader
+// runs the 9x9 box over the tone-mapped colour domain every spatial stage
+// shares: out = center + strength * (center - mean), per channel. Out-of-
+// frame neighbours are skipped and the mean divides by the in-frame count
+// (the truncated-box convention of shader5/apply_ldci). The strength rides
+// in config.y (q/32), fed from isp.sharpen.radius like the MNN binder. Each
+// output pixel pays 81 isp_color() evaluations, so the stage only runs when
+// the chain carries an LDCI block; a workgroup-shared tile would cut that to
+// ~1.3 evaluations per pixel (tracked as a follow-up optimization).
+vec3 ldci_stage(vec3 color, uint ox, uint oy) {
+    float strength = float((params.config.y >> Y_LDCI_SHIFT) & 0xffu) / 32.0;
+    if (strength <= 0.0) {
+        return color;
+    }
+    vec3 sum = vec3(0.0);
+    float count = 0.0;
+    int ow = int(params.size.z);
+    int oh = int(params.size.w);
+    int x = int(ox);
+    int y = int(oy);
+    for (int dy = -4; dy <= 4; ++dy) {
+        int sy = y + dy;
+        if (sy < 0 || sy >= oh) {
+            continue;
+        }
+        for (int dx = -4; dx <= 4; ++dx) {
+            int sx = x + dx;
+            if (sx < 0 || sx >= ow) {
+                continue;
+            }
+            sum += isp_src_color(uint(sx), uint(sy));
+            count += 1.0;
+        }
+    }
+    vec3 mean = count > 0.0 ? sum / count : color;
+    return clamp(color + strength * (color - mean), 0.0, 1.0);
+}
+
+// Wavelet denoise (WaveletDenoiseBlock). The block's emitted ONNX is a
+// single 3x3 AveragePool with same padding — "simplified wavelet denoise:
+// just use a box filter" (blocks/wavelet_denoise.rs:133-160); the Haar
+// decomposition its docstring describes is not what the graph runs, and the
+// constructor sigma never reaches the graph. The fused form is the same 3x3
+// box mean over the shared tone-mapped domain: out = mean, replacing the
+// centre (AveragePool semantics). Out-of-frame neighbours are skipped and
+// the mean divides by the in-frame count.
+vec3 wavelet_stage(vec3 color, uint ox, uint oy) {
+    vec3 sum = vec3(0.0);
+    float count = 0.0;
+    int ow = int(params.size.z);
+    int oh = int(params.size.w);
+    int x = int(ox);
+    int y = int(oy);
+    for (int dy = -1; dy <= 1; ++dy) {
+        int sy = y + dy;
+        if (sy < 0 || sy >= oh) {
+            continue;
+        }
+        for (int dx = -1; dx <= 1; ++dx) {
+            int sx = x + dx;
+            if (sx < 0 || sx >= ow) {
+                continue;
+            }
+            sum += isp_src_color(uint(sx), uint(sy));
+            count += 1.0;
+        }
+    }
+    return count > 0.0 ? sum / count : color;
+}
+
+// Auto contrast (AutoContrastBlock). The block emits gated phases
+// (blocks/auto_contrast.rs:141-200): shadow lift Add(lift) when the
+// constructor shadow_lift > 0.01, the S-curve (x - 0.5) * contrast_w + 0.5
+// when |contrast - 1| > 0.01, and the highlight-compress Clip(0, 1) when
+// highlight_compress > 0.01. The gates ride in config.y (DV_Y_AC_*); the
+// lift value is the engine's per-frame black crush (AutoContrast/lift <-
+// isp.tone.black_crush), quantised q/255; contrast_w is the tone contrast
+// scalar the engine writes to AutoContrastBlock/contrast_w
+// (TONE_CONTRAST_ALIASES), which the shader already carries as
+// params.contrast.
+vec3 auto_contrast_stage(vec3 color) {
+    vec3 res = color;
+    uint y = params.config.y;
+    if ((y & Y_AC_LIFT) != 0u) {
+        res += float((y >> Y_BLACK_CRUSH_SHIFT) & 0xffu) / 255.0;
+    }
+    if ((y & Y_AC_CONTRAST) != 0u) {
+        res = (res - 0.5) * params.contrast + 0.5;
+    }
+    if ((y & Y_AC_COMPRESS) != 0u) {
+        res = clamp(res, 0.0, 1.0);
+    }
+    return res;
+}
+
+// Stage order mirrors the chain's post-CCM tail as closely as one dispatch
+// allows: LDCI (first tail stage after the absorbed FCS slot) -> wavelet ->
+// EE -> saturation -> auto contrast. Every neighbourhood stage evaluates its
+// neighbours in the shared tone-mapped domain (isp_src_color); re-running an
+// upstream spatial stage per neighbour would multiply the evaluation count
+// (LDCI alone is 81 taps), so a later stage's neighbourhood does not carry
+// an earlier stage's effect — a documented approximation of the stacked
+// chain, each stage individually exact against its own block reference.
 vec3 isp_pixel(uint ox, uint oy) {
-    vec3 color = isp_color(ox, oy);
+    vec3 color = isp_src_color(ox, oy);
+    if ((params.config.x & FLAG_LDCI) != 0u) {
+        color = ldci_stage(color, ox, oy);
+    }
+    if ((params.config.x & FLAG_WAVELET) != 0u) {
+        color = wavelet_stage(color, ox, oy);
+    }
     if ((params.config.x & FLAG_EE) != 0u) {
-        // Edge enhancement, the same unsharp kernel as isp.ee:
-        // [0,-0.5,0; -0.5,3,-0.5; 0,-0.5,0] == c + 0.5*laplacian, applied per
-        // channel only where the edge exceeds the 0.01 threshold. Neighbours
-        // clamp at the frame edge. Each neighbour is a full isp_color()
-        // evaluation (four extra passes over the demosaic window), so this
-        // only runs when the chain contains an EE stage.
-        int xm = max(int(ox) - 1, 0);
-        int ym = max(int(oy) - 1, 0);
-        int xp = min(int(ox) + 1, int(params.size.z) - 1);
-        int yp = min(int(oy) + 1, int(params.size.w) - 1);
-        vec3 laplacian = 4.0 * color
-            - (isp_color(uint(xm), oy) + isp_color(uint(xp), oy)
-             + isp_color(ox, uint(ym)) + isp_color(ox, uint(yp)));
-        vec3 edge = abs(laplacian);
-        color.r += edge.r > 0.01 ? 0.5 * laplacian.r : 0.0;
-        color.g += edge.g > 0.01 ? 0.5 * laplacian.g : 0.0;
-        color.b += edge.b > 0.01 ? 0.5 * laplacian.b : 0.0;
-        color = clamp(color, 0.0, 1.0);
+        color = ee_stage(color, ox, oy);
     }
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
-    return clamp(mix(vec3(luma), color, params.saturation), 0.0, 1.0);
+    color = clamp(mix(vec3(luma), color, params.saturation), 0.0, 1.0);
+    if ((params.config.x & FLAG_AUTO_CONTRAST) != 0u) {
+        color = auto_contrast_stage(color);
+    }
+    return color;
 }
 
 void main() {

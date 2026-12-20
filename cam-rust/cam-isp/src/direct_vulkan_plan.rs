@@ -13,9 +13,12 @@
 //! rather than silently dropped.
 
 use crate::controller::IspController;
-use crate::direct_vulkan_sys::{DvIspParams, DV_FLAG_EE, DV_FLAG_ISP};
+use crate::direct_vulkan_sys::{
+    DvIspParams, DV_FLAG_AUTO_CONTRAST, DV_FLAG_EE, DV_FLAG_ISP, DV_FLAG_LDCI, DV_FLAG_ROTATE_MASK,
+    DV_FLAG_ROTATE_SHIFT, DV_FLAG_WAVELET,
+};
 use crate::engine::ProcessParams;
-use crate::pipeline::{BlockKind, IspBlock};
+use crate::pipeline::{BlockKind, IspBlock, StageTuning};
 
 /// Stages of a block chain the direct Vulkan fused shader can apply.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,6 +59,20 @@ pub struct DirectVulkanStages {
     /// `EeBlock` and `SharpenBlock` both map here (the shader applies one
     /// laplacian; a chain carrying both is sharpened once, not twice).
     pub ee: bool,
+    /// Local dynamic contrast (`LdciBlock`): the 9x9 box-mean contrast
+    /// stretch over the tone-mapped colour, strength from
+    /// `isp.sharpen.radius` like the MNN binder.
+    pub ldci: bool,
+    /// Wavelet denoise (`WaveletDenoiseBlock`): the block's emitted ONNX is
+    /// a single 3x3 AveragePool, so the direct form is the same 3x3 box mean.
+    pub wavelet: bool,
+    /// Auto contrast (`AutoContrastBlock`): the gated lift/S-curve/clip
+    /// phases; the shader flag rides only when a phase is active.
+    pub auto_contrast: bool,
+    /// Orientation permutation (`RotateBlock`): the mode rides in `flags`
+    /// and the shader maps the output pixel through the block's
+    /// Transpose/Gather decomposition.
+    pub rotate: bool,
     /// Saturation around luma.
     pub saturation: bool,
     /// Display conversion to the output format.
@@ -77,6 +94,10 @@ impl DirectVulkanStages {
         fcs: true,
         tone: true,
         ee: true,
+        ldci: true,
+        wavelet: true,
+        auto_contrast: true,
+        rotate: true,
         saturation: true,
         display: true,
         downscale: true,
@@ -85,12 +106,20 @@ impl DirectVulkanStages {
 }
 
 /// What the direct Vulkan engine can do with the chain it was built with.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// No `Eq`: the tuning carries `f32` fields.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DirectVulkanPlan {
     /// Stages present in the chain and supported by the fused shader.
     pub stages: DirectVulkanStages,
     /// Stages present in the chain with no direct-Vulkan form yet.
     pub unsupported: Vec<String>,
+    /// Constructor tuning reported by the chain's blocks (first non-`None`
+    /// value per field wins; a real chain carries at most one of each).
+    pub tuning: StageTuning,
+    /// The `RotateBlock` mode the chain declares (0 = none). Read through
+    /// [`IspBlock::rotate_mode`], the same channel the Burn engine uses.
+    pub rotate_mode: i32,
 }
 
 impl DirectVulkanPlan {
@@ -112,6 +141,21 @@ impl DirectVulkanPlan {
     pub const MAX_CHAIN: usize = 512;
 
     fn classify(&mut self, block: &dyn IspBlock) {
+        // Constructor tuning reaches the plan through the stage-tuning
+        // channel; the first non-`None` value per field wins (a real chain
+        // carries at most one block of each kind).
+        let tuning = block.stage_tuning();
+        if self.tuning.bilateral.is_none() {
+            self.tuning.bilateral = tuning.bilateral;
+        }
+        if self.tuning.auto_contrast.is_none() {
+            self.tuning.auto_contrast = tuning.auto_contrast;
+        }
+        if self.rotate_mode == 0 {
+            if let Some(mode) = block.rotate_mode() {
+                self.rotate_mode = mode;
+            }
+        }
         let kinds = block.kinds();
         if kinds.is_empty() {
             // Blocks that report no kind (e.g. `AdaptiveDownscaleBlock`) are
@@ -153,6 +197,14 @@ impl DirectVulkanPlan {
             stages.tone = true;
         } else if kind.is_a(BlockKind::Ee) || kind.is_a(BlockKind::Sharpen) {
             stages.ee = true;
+        } else if kind.is_a(BlockKind::Ldci) {
+            stages.ldci = true;
+        } else if kind.is_a(BlockKind::WaveletDenoise) {
+            stages.wavelet = true;
+        } else if kind.is_a(BlockKind::AutoContrast) {
+            stages.auto_contrast = true;
+        } else if kind.is_a(BlockKind::Rotate) {
+            stages.rotate = true;
         } else if kind.is_a(BlockKind::Saturation) {
             stages.saturation = true;
         } else if kind.is_a(BlockKind::Display) {
@@ -177,29 +229,20 @@ impl DirectVulkanPlan {
             // Statistics taps and elided stage slots: nothing to run.
         } else {
             // The remaining kinds have no direct-Vulkan form yet, each for a
-            // concrete reason (Fcs is no longer here: its gain/bias are the
+            // concrete reason. Fcs is no longer here: its gain/bias are the
             // CCM diagonal and the tone brightness, which the fused CCM +
-            // tone stages already apply — see `DirectVulkanStages::fcs`):
-            //   * Ldci - the reference is a 9x9 box mean per pixel; in a
-            //     single fused dispatch that is 81 isp_color() evaluations
-            //     per output pixel, far past the EE pass's four.
+            // tone stages already apply — see `DirectVulkanStages::fcs`.
+            // Ldci, WaveletDenoise, AutoContrast and Rotate are no longer
+            // here either: they landed as fused stages — see
+            // `DirectVulkanStages` and the shader's stage functions.
             //   * Bilateral - a range-weighted neighbourhood filter, so it
             //     needs a neighbourhood of full ISP evaluations (9-25) per
             //     pixel and a range sigma the push-constant block has no
             //     room for.
-            //   * WaveletDenoise - a multi-level DWT is several dependent
-            //     dispatches over intermediate buffers; this engine has one
-            //     dispatch and no intermediate.
-            //   * AutoContrast - needs the frame's global min/max before the
-            //     per-pixel pass; the statistics dispatch runs after the ISP
-            //     in the same command buffer, so there is no pre-pass to
-            //     feed it.
             //   * Colorspace - `ColorSpaceBlock` carries the conversion mode
             //     (RGB->HSV, HSV->RGB, Lab, YCbCr) on the block, and IspBlock
             //     exposes no downcast to read it; the direct shader would have
             //     to guess which way the frame is converted.
-            //   * Rotate - the rotate mode lives on the block, and IspBlock
-            //     exposes no downcast, so the plan cannot read it.
             //   * Warp - needs the per-frame warp grid as a runtime input
             //     buffer; the direct path has no grid upload.
             //   * HdrMerge - merges several exposures; the direct engine
@@ -289,8 +332,31 @@ impl DirectVulkanPlan {
         if self.stages.ee {
             flags |= DV_FLAG_EE;
         }
+        if self.stages.ldci {
+            flags |= DV_FLAG_LDCI;
+        }
+        if self.stages.wavelet {
+            flags |= DV_FLAG_WAVELET;
+        }
+        // The auto-contrast phases the block would emit nodes for: the block
+        // gates each phase on its constructor values (blocks/auto_contrast.rs
+        // 141-200), and an all-neutral block emits nothing — the shader must
+        // not pay a pass for it either.
+        let (ac_lift, ac_contrast, ac_compress) = self
+            .tuning
+            .auto_contrast
+            .map(|(contrast, lift, compress)| {
+                (lift > 0.01, (contrast - 1.0).abs() > 0.01, compress > 0.01)
+            })
+            .unwrap_or((false, false, false));
+        if ac_lift || ac_contrast || ac_compress {
+            flags |= DV_FLAG_AUTO_CONTRAST;
+        }
+        if self.stages.rotate && self.rotate_mode != 0 {
+            flags |= (self.rotate_mode as u32 & DV_FLAG_ROTATE_MASK) << DV_FLAG_ROTATE_SHIFT;
+        }
 
-        DvIspParams {
+        let mut params = DvIspParams {
             in_width: p.width.max(1),
             in_height: p.height.max(1),
             out_width: p.target_width.max(1),
@@ -309,7 +375,19 @@ impl DirectVulkanPlan {
             lsc_strength,
             exposure: controller.map(|c| c.exposure_gain).unwrap_or(1.0),
             ..DvIspParams::default()
+        };
+        if self.stages.ldci {
+            // The MNN binder feeds LdciBlock/strength from isp.sharpen.radius
+            // floored at 0.1 (defaults.rs write_isp_overrides), or 1.0 on the
+            // default path when no frame metadata is attached.
+            params.set_ldci_strength(isp.map(|i| i.sharpen.radius.max(0.1)).unwrap_or(1.0));
         }
+        if ac_lift || ac_contrast || ac_compress {
+            params.set_ac_gates(ac_lift, ac_contrast, ac_compress);
+            // AutoContrast/lift <- isp.tone.black_crush (the MNN binder).
+            params.set_ac_lift(isp.map(|i| i.tone.black_crush).unwrap_or(0.0));
+        }
+        params
     }
 }
 
@@ -453,6 +531,63 @@ mod tests {
         let raw = vec![0u8; 16 * 8 * 2];
         let params = plan.params(&ProcessParams::new(16, 8, &raw), None);
         assert_eq!(params.flags & DV_FLAG_EE, DV_FLAG_EE);
+    }
+
+    #[test]
+    fn local_stages_reach_the_shader_params() {
+        // LDCI + wavelet + rotate in one chain: each stage sets its flag, the
+        // rotate mode rides in the flags sub-field, and the LDCI strength
+        // comes from the frame metadata the way the MNN binder feeds it.
+        let ldci = crate::blocks::LdciBlock::new();
+        let wavelet = crate::blocks::WaveletDenoiseBlock::new();
+        let rotate = crate::blocks::RotateBlock::new(3, 8, 8);
+        let plan = DirectVulkanPlan::from_blocks(&ldci, &[Box::new(wavelet), Box::new(rotate)]);
+        assert!(plan.stages.ldci);
+        assert!(plan.stages.wavelet);
+        assert!(plan.stages.rotate);
+        assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
+
+        let raw = vec![0u8; 16 * 8 * 2];
+        let mut p = ProcessParams::new(16, 8, &raw);
+        let mut isp = crate::isp_params::IspParams::identity();
+        isp.sharpen.radius = 2.0;
+        p.isp_params = Some(isp);
+        let params = plan.params(&p, None);
+        assert_eq!(params.flags & DV_FLAG_ISP, DV_FLAG_ISP);
+        assert_eq!(params.flags & DV_FLAG_LDCI, DV_FLAG_LDCI);
+        assert_eq!(params.flags & DV_FLAG_WAVELET, DV_FLAG_WAVELET);
+        assert_eq!(params.rotate_mode(), 3);
+        // radius 2.0 quantises exactly into the q/32 field.
+        assert!((params.ldci_strength() - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn auto_contrast_flag_follows_the_phase_gates() {
+        let raw = vec![0u8; 16 * 8 * 2];
+        // The profile's AutoContrastBlock::new(1.0) is all-neutral: no phase
+        // emits a node, so the shader flag stays off.
+        let neutral = crate::blocks::AutoContrastBlock::new(1.0);
+        let plan = DirectVulkanPlan::from_blocks(&neutral, &[]);
+        assert!(plan.stages.auto_contrast);
+        assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
+        let params = plan.params(&ProcessParams::new(16, 8, &raw), None);
+        assert_eq!(params.flags & DV_FLAG_AUTO_CONTRAST, 0);
+
+        // A contrasted block opens the S-curve gate; the lift value rides the
+        // black-crush field and the lift/compress gates stay closed while the
+        // block configures neither.
+        let active = crate::blocks::AutoContrastBlock::new(1.5);
+        let plan = DirectVulkanPlan::from_blocks(&active, &[]);
+        let mut p = ProcessParams::new(16, 8, &raw);
+        let mut isp = crate::isp_params::IspParams::identity();
+        isp.tone.black_crush = 0.5;
+        p.isp_params = Some(isp);
+        let params = plan.params(&p, None);
+        assert_eq!(params.flags & DV_FLAG_AUTO_CONTRAST, DV_FLAG_AUTO_CONTRAST);
+        assert!(params.ac_contrast_gate());
+        assert!(!params.ac_lift_gate());
+        assert!(!params.ac_compress_gate());
+        assert!((params.ac_lift() - 0.5).abs() < 0.01);
     }
 
     #[test]
