@@ -792,6 +792,18 @@ When starting a new task, consult `docs/overview/ROADMAP.md` first and keep it i
   leave it only in `.agent/briefs/` (scratch) or only as a code `TODO(...)`
   marker; the ROADMAP is the durable tracker. This complements the per-task
   completion sequence above, which covers work that IS complete.
+- **Record discovered follow-ups / side issues as new ROADMAP todos
+  (mandatory):** whenever ANY task — implementation, analysis, review,
+  verification, or a device run — finds or figures out a follow-up or side issue
+  (a related bug, a needed refactor, an improvement, a gap, a newly-discovered
+  dependency, a "while-I'm-here" opportunity, a question the work raised), write
+  it as a NEW PENDING/actionable TODO in `docs/overview/ROADMAP.md` in the same
+  turn — do not leave it only in code comments, the commit message,
+  `.agent/briefs/` scratch, or chat. A discovered follow-up that never reaches
+  the ROADMAP is a follow-up that gets lost. This complements "Pending items
+  from new requests" (which covers user-requested work): this rule covers
+  anything DISCOVERED while doing ANY task, regardless of origin. Give each such
+  entry its dependency info per the rule below.
 - **Tasks carry their dependencies (mandatory):** a ROADMAP task often has a
   prerequisite task that must be done before the actual task can carry on (a
   device-validation gate before the implementation it gates; a foundation/API
