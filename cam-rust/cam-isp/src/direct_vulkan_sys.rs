@@ -866,6 +866,27 @@ mod tests {
     }
 
     #[test]
+    fn zone_rgb_matches_the_reference_block_on_a_flat_frame() {
+        let (w, h) = (16u32, 12u32);
+        let flat = 0.5f32;
+        let rgb = vec![flat; (w * h * 3) as usize];
+        let reference = crate::stats::compute_zone_stats(&rgb, w as usize, h as usize, 6, 8);
+        let mut stats = DvStats::default();
+        for zone in 0..DvStats::ZONES {
+            stats.zone_samples[zone] = [1; 4];
+            stats.zone_plane_sum[zone] = [(DvStats::SUM_SCALE * flat) as u32; 4];
+        }
+        let direct = stats.zone_rgb(0);
+        assert_eq!(direct.len(), reference.len());
+        for (i, (d, r)) in direct.iter().zip(reference.iter()).enumerate() {
+            assert!(
+                (d - r).abs() < 1e-4,
+                "zone value {i}: direct={d} reference={r}"
+            );
+        }
+    }
+
+    #[test]
     fn calibration_matches_the_reference_block_on_the_same_quads() {
         let (w, h) = (6u32, 4u32);
         let cfa: Vec<f32> = (0..(w * h) as usize)

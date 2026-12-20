@@ -25,6 +25,12 @@ pub struct DirectVulkanStages {
     /// Lens-shading correction on the Bayer quad.
     pub lsc: bool,
     /// Bayer demosaic (box footprint, includes the CFA quad).
+    ///
+    /// An edge-directed form (Malvar-style gradient correction over a 5x5 CFA
+    /// neighbourhood) is not a small addition: the fused window is also the
+    /// downscaler, so it would need a separate 1:1 code path, per-site
+    /// correction kernels and a device-validated parity run against the
+    /// reference `isp.demosaic_ccm`.
     pub demosaic: bool,
     /// White balance folded into the demosaic.
     pub white_balance: bool,
@@ -169,10 +175,10 @@ impl DirectVulkanPlan {
             //     per-pixel pass; the statistics dispatch runs after the ISP
             //     in the same command buffer, so there is no pre-pass to
             //     feed it.
-            //   * Colorspace - `rgb_to_hsv` leaves the frame in HSV, and
-            //     every later stage (tone, display) then interprets it as
-            //     RGB; replicating that faithfully is possible but it is an
-            //     experimental block, not a correctness gap.
+            //   * Colorspace - `ColorSpaceBlock` carries the conversion mode
+            //     (RGB->HSV, HSV->RGB, Lab, YCbCr) on the block, and IspBlock
+            //     exposes no downcast to read it; the direct shader would have
+            //     to guess which way the frame is converted.
             //   * Rotate - the rotate mode lives on the block, and IspBlock
             //     exposes no downcast, so the plan cannot read it.
             //   * Warp - needs the per-frame warp grid as a runtime input
