@@ -2,6 +2,8 @@
 
 > Last updated: 2026-12-21. See [`AGENTS.md`](../../AGENTS.md) §11 for the canonical pointer.
 
+- **LANDED `3b1f27e9` 2026-12-22 - engine capabilities are declared statically (ABI rev 4).** `engine_names_with`/`select_engine_with` used to call `create_fn()` for EVERY registered factory just to read capabilities, so once DirectVulkan loaded, every startup constructed it (minutes of Vulkan pipeline creation) even when burn/auto was selected - burn startup was blocked. `EngineCapabilities` moved to `cam-types` (`#[repr(C)]`) and is passed at registration; factories filter without constructing. Declared caps: every image engine (burn, tract, MNN a/b, CPU, DirectVulkan a/b, ONNX) = `image()`; rectifier = `{processes_frames:false, extracts_stats:true, applies_coefficients:true}`. Gate: fmt; cam-isp 1049/0/5 + clippy; cam-burn wgpu 98/0/2 + clippy; cam-vulkan 41/0; cam-mnn/tract/cpu/rectifier check; anw 194/0/1 + `--all-features` clippy. **The ABI bump requires a full core+engines rebuild before device use.**
+
 ## Status (2026-12-21, session-recovery batch) — SIGTERM recovery; burn-gpu-output gate GREEN + device build; C1 cut done; dv-stages rescue running
 
 - **Session lost and rebuilt** (02:17 recovery): the prior session died via a chain — the "DirectVulkan remaining stages" subagent failed on a provider TLS error (`UNABLE_TO_GET_ISSUER_CERT_LOCALLY`, 00:39), then the parent hit `kilo` auth failures (01:41–01:44) and was SIGTERM'd. State reconstructed from `opencode-stable.db` + git + this file; the dv-stages worktree's uncommitted scaffolding was recovered and a rescue subagent dispatched (`ses_d6b49f85cf`, handoff entry below).
