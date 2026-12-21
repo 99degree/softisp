@@ -1537,8 +1537,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     return false;
                 }
                 // No surface job: the holder is the AHB presenter, the usual
-                // backpressure wait.
-                slot.wait_free();
+                // backpressure wait. `stop` lets `cancel()`/`TerminateWindow`
+                // join the worker instead of hanging on a lost callback.
+                slot.wait_free(&*stop);
                 true
             });
             if !slot_ready && ahb_wanted {

@@ -478,6 +478,26 @@ impl SlotLease {
         }
         true
     }
+
+    /// Force-release the slot after the presenter wedged: clear the lease
+    /// regardless of the owner token and close any pending release fence so
+    /// it cannot leak. Only [`AhbOutputSlot::wait_free`]'s deadline path calls
+    /// this; the presenter (owner of a pending fence) will not drain it again.
+    fn retire(&self) -> bool {
+        let (lock, cv) = &self.handoff;
+        let _guard = lock.lock().unwrap();
+        let mut retired = false;
+        let was = self.owner.swap(0, Ordering::AcqRel);
+        if was != 0 {
+            retired = true;
+            cv.notify_all();
+        }
+        let fd = self.fence.swap(-1, Ordering::AcqRel);
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+        }
+        retired
+    }
 }
 
 /// One held slot lease.
@@ -905,15 +925,43 @@ impl AhbOutputSlot {
     /// the buffer has actually been released. The fence fd is drained here —
     /// bounded wait, then close — so the caller's `mark_busy` and the next
     /// GPU write happen strictly after the buffer is reusable.
-    pub(crate) fn wait_free(&self) {
+    ///
+    /// `stop` is the pipeline cancellation flag. When it is set the wait is
+    /// aborted immediately (the worker is exiting, e.g. `cancel()`/`TerminateWindow`)
+    /// so the join cannot hang on a lost callback. If the presenter never
+    /// releases the slot before [`WAIT_FREE_DEADLINE`], the slot is retired
+    /// (force-released, the pending fence closed and the in-flight frame
+    /// dropped) and this returns; the worker is never wedged forever.
+    pub(crate) fn wait_free(&self, stop: &AtomicBool) {
         let start = Instant::now();
-        while !self.wait_free_timeout(Duration::from_millis(500)) {}
-        let waited = start.elapsed();
-        if waited >= Duration::from_millis(100) {
-            slot_debug(format!(
-                "waited {waited:?} for generation {} presenter handoff",
-                self.generation
-            ));
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return; // cancellation: abort the wait, do not retire
+            }
+            if self.wait_free_timeout(Duration::from_millis(500)) {
+                return; // the slot came free
+            }
+            if start.elapsed() >= WAIT_FREE_DEADLINE {
+                // The presenter never released the slot: a lost release
+                // callback or a presenter wedged below wgpu. Reclaim the slot
+                // so the worker can continue; the frame the presenter was
+                // working on is retired. Logged once so a recurring wedge
+                // stays visible. The deadline only fires on a wedged present:
+                // normal operation renews the slot every frame.
+                if self.lease.retire() {
+                    static LOGGED: OnceLock<()> = OnceLock::new();
+                    if LOGGED.set(()).is_ok() {
+                        log::warn!(
+                            "ahb-output: wait_free deadline ({:?}) exceeded for \
+                             generation {} slot — the presenter never released it; \
+                             slot retired and the in-flight frame is dropped",
+                            WAIT_FREE_DEADLINE,
+                            self.generation
+                        );
+                    }
+                }
+                return;
+            }
         }
     }
 
@@ -929,6 +977,12 @@ impl AhbOutputSlot {
         self.lease.wait_timeout(timeout, self.generation)
     }
 }
+
+/// Longest `wait_free` waits for a wedged presenter before reclaiming the
+/// slot. The deadline only fires when a compositor release callback or the
+/// presenter's `lease.release()` never runs: normal operation renews the slot
+/// every frame, so a healthy pipeline never gets here.
+const WAIT_FREE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Longest the worker waits on a compositor release fence before reusing the
 /// slot anyway. Generous against a VSYNC-paced compositor; on timeout the
@@ -1077,5 +1131,73 @@ mod tests {
         let a = AhbAllocation::detached();
         let b = AhbAllocation::detached();
         assert_ne!(a.id(), b.id());
+    }
+
+    #[test]
+    fn wait_free_timeout_returns_false_while_busy() {
+        // 50 ms is a real but short wait: the slot is busy and nothing
+        // releases it, so the bounded wait must time out instead of hanging.
+        let lease = Arc::new(SlotLease::new());
+        let _held = lease.acquire().expect("acquire");
+        assert!(!lease.is_free());
+        assert!(!lease.wait_timeout(Duration::from_millis(50), 0));
+        assert!(!lease.is_free());
+    }
+
+    #[test]
+    fn wait_free_timeout_returns_true_after_release() {
+        let lease = Arc::new(SlotLease::new());
+        {
+            let _held = lease.acquire().expect("acquire");
+            assert!(!lease.is_free());
+        }
+        assert!(lease.is_free());
+        assert!(lease.wait_timeout(Duration::from_millis(50), 0));
+    }
+
+    #[test]
+    fn retire_reclaims_the_slot_and_closes_a_pending_fence() {
+        let lease = Arc::new(SlotLease::new());
+        let first = lease.acquire().expect("acquire");
+        let first_token = first.token.expect("owned lease has a token");
+        assert!(first.is_current());
+        assert!(!lease.is_free());
+
+        // A pending fence is stored on the lease.
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        lease.fence.store(fds[0], Ordering::Release);
+
+        // Force-retire: reclaims the slot even though `first` still owns it,
+        // and closes the pending fence instead of leaking it.
+        assert!(lease.retire());
+        assert!(lease.is_free());
+        assert!(!first.is_current());
+        assert_eq!(lease.fence.load(Ordering::Acquire), -1);
+        // The fd was closed by retire.
+        assert_eq!(unsafe { libc::close(fds[0]) }, -1);
+        unsafe { libc::close(fds[1]) };
+    }
+
+    #[test]
+    fn wait_free_aborts_on_stop_without_retiring() {
+        let allocation = AhbAllocation::detached();
+        let slot = AhbOutputSlot {
+            allocation: Arc::clone(&allocation),
+            capacity: 4,
+            width: 1,
+            height: 1,
+            row_stride: 4,
+            generation: 1,
+            lease: Arc::new(SlotLease::new()),
+        };
+        let _held = slot.mark_busy();
+        assert!(slot.is_busy());
+
+        // Cancellation stops the wait immediately: the slot stays busy and is
+        // not retired (the worker is exiting).
+        let stop = AtomicBool::new(true);
+        slot.wait_free(&stop);
+        assert!(slot.is_busy());
     }
 }
