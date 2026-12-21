@@ -52,3 +52,11 @@ vulkan = ["burn/vulkan"]
 # -> `cubecl-wgpu/spirv`, so kernels are assembled to SPIR-V and handed to
 # the driver instead of being translated from WGSL by naga first.
 wgpu = ["burn/wgpu", "burn/vulkan", "burn/extension", "dep:burn-wgpu", "dep:burn-dispatch", "dep:cubecl"]
+
+[dev-dependencies]
+env_logger = { workspace = true }
+
+# The offscreen burn phase-timing bench needs the Vulkan-pinned wgpu path.
+[[example]]
+name = "bench_4k_to_fhd"
+required-features = ["wgpu"]

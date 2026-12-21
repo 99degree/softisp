@@ -1330,6 +1330,7 @@ dependencies = [
  "cam-isp",
  "cam-types",
  "cubecl",
+ "env_logger 0.10.2",
  "libc",
  "log",
  "onnx-ir",
