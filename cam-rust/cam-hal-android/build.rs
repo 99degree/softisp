@@ -32,7 +32,7 @@ fn main() {
                 .join("linux-x86_64")
                 .join("sysroot");
             if sysroot.exists() {
-                println!("cargo:rustc-link-search-native={}", sysroot.display());
+                println!("cargo:rustc-link-search=native={}", sysroot.display());
             }
         }
     } else {
