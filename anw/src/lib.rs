@@ -36,6 +36,7 @@ pub mod wgpu_pack;
 pub mod wgpu_present;
 
 pub(crate) mod app;
+pub(crate) mod black_screen_trap;
 pub(crate) mod debug_capture;
 mod engine_loader;
 pub(crate) mod startup;

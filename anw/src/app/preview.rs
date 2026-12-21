@@ -1,7 +1,9 @@
 //! The preview engine, camera and presentation loop. Split out of `app.rs`.
 
 use super::*;
+use crate::black_screen_trap::{should_trap, BlackScreenConfig};
 use crate::startup::{self as startup, Phase};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How long the swapchain may own the window without presenting before the AHB
 /// layer is shown again.
@@ -21,12 +23,35 @@ fn ahb_sink_allowed(surface_owns_window: bool, surface_stalled: bool) -> bool {
     !surface_owns_window || surface_stalled
 }
 
+/// Whether the black-screen trap may log right now: at most once per second,
+/// so a sustained black period prints one line per second instead of spam.
+static LAST_BLACK_SCREEN_WARN: AtomicU64 = AtomicU64::new(0);
+
+fn black_screen_warn_due() -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    const NANOS_PER_SEC: u64 = 1_000_000_000;
+    let last = LAST_BLACK_SCREEN_WARN.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= NANOS_PER_SEC {
+        LAST_BLACK_SCREEN_WARN.store(now, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
 /// All per-window state, dropped and rebuilt when the window changes.
 pub(super) struct Preview {
     /// Two pinned ISP workers. The runner owns the camera and both engines;
     /// this struct only consumes ordered results and presents them.
     pub(super) runner: PipelineRunner,
     pub(super) config: PipelineConfig,
+    /// Shared 3A controller: engine A measures stats and advances it; the
+    /// preview reads the current AE/AWB/tone state for the black-screen trap.
+    pub(super) controller: Arc<Mutex<IspController>>,
+    /// Backend name of the built engine, for the trap's evidence line.
+    pub(super) engine_label: &'static str,
     pub(super) last_frame: Option<LastFrame>,
     /// Most recent present() error, so a persistent surface failure is logged
     /// once (and again only when the message changes) instead of per frame.
@@ -70,7 +95,7 @@ impl Preview {
     fn build_engines(
         engine_name: &str,
         ctx: &BuildContext,
-    ) -> Result<(EnginePair, PipelineProfile), String> {
+    ) -> Result<(EnginePair, PipelineProfile, Arc<Mutex<IspController>>), String> {
         let mut engine: Box<dyn IspEngine> = select_engine_by_name(engine_name)
             .or_else(cam_isp::engine::select_engine)
             .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
@@ -240,7 +265,7 @@ impl Preview {
             .map_err(|e| format!("engine.build failed: {e}"))?;
         log_build_resources("engine B build done");
 
-        Ok(((engine_a, engine_b), profile))
+        Ok(((engine_a, engine_b), profile, shared_controller))
     }
 }
 
@@ -373,7 +398,7 @@ impl Preview {
                 }
             }
         }
-        let Some(((engine_a, engine_b), profile)) = built else {
+        let Some(((engine_a, engine_b), profile, controller)) = built else {
             return Err(format!(
                 "no ISP engine could build the pipeline (tried {})",
                 candidates.join(", ")
@@ -420,6 +445,8 @@ impl Preview {
         Ok(Self {
             runner,
             config,
+            controller,
+            engine_label,
             last_frame: None,
             last_present_error: None,
             frames: 0,
@@ -797,6 +824,70 @@ impl Preview {
                         }
                     ),
                 );
+            }
+            // Black-screen trap: the input mean comes from the worker's raw
+            // stats (zero extra cost) and the output means are in `content`
+            // above. A lit input with a black output is a contradiction worth
+            // a loud, throttled diagnostic with the full AE/AWB/tone context.
+            // Rate-limited to once per second.
+            let cfg = BlackScreenConfig::from_flags();
+            if should_trap(
+                done.raw.mean,
+                (content.mean_r, content.mean_g, content.mean_b),
+                &cfg,
+            ) && black_screen_warn_due()
+            {
+                let controller = self
+                    .controller
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let awb = controller.get_awb_gains();
+                let ccm = controller.get_ccm();
+                let ae_gain = controller.get_effective_exposure_gain();
+                let exposure_gain = controller.exposure_gain;
+                let brightness = controller.get_brightness();
+                let contrast = controller.tone_contrast;
+                let gamma = controller.tone_gamma;
+                let highlight_ratio = controller.highlight_ratio;
+                drop(controller);
+                write_line(
+                    "WARN",
+                    "black_screen",
+                    &format!(
+                        "black-screen trap: seq={} engine={} input_mean={:.1} output_r={:.1} output_g={:.1} output_b={:.1} \
+                         ae_gain={:.2} exp_gain={:.2} awb=[{:.2},{:.2},{:.2}] \
+                         ccm=[{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}] \
+                         tone=[contrast={:.2} brightness={:.2} gamma={:.2}] highlight_ratio={:.2}",
+                        done.seq,
+                        self.engine_label,
+                        done.raw.mean,
+                        content.mean_r,
+                        content.mean_g,
+                        content.mean_b,
+                        ae_gain,
+                        exposure_gain,
+                        awb[0],
+                        awb[1],
+                        awb[2],
+                        ccm[0],
+                        ccm[1],
+                        ccm[2],
+                        ccm[3],
+                        ccm[4],
+                        ccm[5],
+                        ccm[6],
+                        ccm[7],
+                        ccm[8],
+                        contrast,
+                        brightness,
+                        gamma,
+                        highlight_ratio,
+                    ),
+                );
+                // Stash the frame via the existing debug-capture mechanism
+                // (best-effort: arms the next presented frame for capture;
+                // no behavior change in builds without a capture consumer).
+                crate::debug_capture::arm(1);
             }
             write_line(
                 "INFO",

@@ -112,6 +112,23 @@ pub(crate) const HAL_CONTROLLER: Flag = Flag::new(
     "debug.softisp.hal_controller",
     Some("/sdcard/download/softisp-hal-controller"),
 );
+/// Threshold (0..255) below which every output channel mean counts as black
+/// for the black-screen trap. Default 1.0; a fully black frame reports 0.
+/// See [`crate::black_screen_trap::BlackScreenConfig`].
+pub(crate) const BLACK_OUTPUT_FLOOR: Flag = Flag::new(
+    "SOFTISP_BLACK_OUTPUT_FLOOR",
+    "debug.softisp.black_output_floor",
+    Some("/sdcard/download/softisp-black-output-floor"),
+);
+/// Input raw mean (sensor counts) above which the input counts as carrying
+/// signal for the black-screen trap. Default 32.0; genuinely dark scenes stay
+/// below it and never trip the trap.
+/// See [`crate::black_screen_trap::BlackScreenConfig`].
+pub(crate) const INPUT_NONTRIVIAL_MEAN: Flag = Flag::new(
+    "SOFTISP_INPUT_NONTRIVIAL_MEAN",
+    "debug.softisp.input_nontrivial_mean",
+    Some("/sdcard/download/softisp-input-nontrivial-mean"),
+);
 /// Replace real camera capture with a deterministic synthetic RAW16 frame.
 /// Default OFF: real camera path. When enabled (env/prop/marker), the worker
 /// generates a Bayer-like frame instead of reading from the camera, so the
@@ -144,6 +161,8 @@ pub(crate) const ALL: &[(&str, &Flag)] = &[
     ("hal_3a_ref", &HAL_3A_REF),
     ("hal_controller", &HAL_CONTROLLER),
     ("fake_camera", &FAKE_CAMERA),
+    ("black_output_floor", &BLACK_OUTPUT_FLOOR),
+    ("input_nontrivial_mean", &INPUT_NONTRIVIAL_MEAN),
     ("verbose", &VERBOSE),
 ];
 
