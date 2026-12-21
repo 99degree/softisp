@@ -224,6 +224,136 @@ impl IspIo {
     }
 }
 
+// Shared fd mapping + validation helpers for the engine io folds.
+// `IoFdMapping` maps an io fd for the duration of a frame (munmap on drop);
+// `validate_io_handle` is the shared dead-handle guard (empty extent, default
+// fd, claimed length past what the fd backs) used by every engine before any
+// mmap. Both are the unified home for code that was previously duplicated in
+// cam-burn's `io_mapped_params`/`map_io_fd` and cam-isp's `mnn_io_plan`;
+// engines wrap the mmap error into their own `IspError::Memory` message. The
+// handle type itself (`IspIoBuffer`) stays backing-agnostic: validation never
+// branches on `IoBacking`, so Host (memfd) and Device (dma-buf) are checked by
+// the same fd-only rule.
+
+/// A CPU mapping of one io fd, munmap'd on drop.
+///
+/// The fd-only API hands the engine an fd; engines whose legacy fields are
+/// pointer+length (Burn's `input_buffer`/`output_buffer`/`*_ahb`) map the fd
+/// for the frame and own the mapping for the `process_with_io` call. The
+/// producer owns the fd itself (same contract as [`SyncFenceToken`]).
+///
+/// The fd-only handle itself is platform-agnostic; `mmap`/`munmap` are the
+/// unix backing (libc provides them on all unix targets cam-types compiles on).
+#[derive(Debug)]
+pub struct IoFdMapping {
+    /// The mapping's base. Raw so callers can derive slices without borrowing
+    /// the guard — the guard moves into the engine's option slot.
+    pub ptr: *mut u8,
+    /// The mapping's length in bytes.
+    pub len: usize,
+}
+
+impl IoFdMapping {
+    /// Map `len` bytes of `fd` read/write + shared.
+    ///
+    /// Read/write mirrors Burn: the input side only reads, but a WRITE
+    /// mapping costs nothing and keeps the guard compatible with any in-place
+    /// use. The producer owns `fd` and keeps it open for the frame, so the
+    /// mapping stays valid. A failed mmap surfaces as [`crate::error::IspError::Memory`].
+    pub fn map(fd: i32, len: usize) -> crate::error::IspResult<Self> {
+        // SAFETY: a fresh anonymous mapping request backed by `len` bytes of
+        // `fd`. The producer owns the fd and keeps it open for the frame.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(crate::error::IspError::Memory(format!(
+                "io fd {fd} mmap failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            len,
+        })
+    }
+}
+
+impl Drop for IoFdMapping {
+    fn drop(&mut self) {
+        // SAFETY: pointer and length come from a successful `mmap`.
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
+
+/// Size of the object behind `fd`, per `fstat`.
+///
+/// `None` when the fd cannot be stat'd; `0` for objects that report no size
+/// (dma-buf fds typically report `st_size` 0). Both skip the length guard,
+/// since only a positive size can prove a claimed `len` too large.
+pub fn io_fd_size(fd: i32) -> Option<u64> {
+    // SAFETY: `fstat` only writes into `stat`; any fd value is valid input.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    u64::try_from(stat.st_size).ok()
+}
+
+/// Fold a layout stride into an unset `input_row_stride`: the layout's row
+/// pitch is adopted only when the caller left the stride unset (`0`); an
+/// explicit caller value always wins.
+pub fn fold_input_row_stride(current: u32, layout_stride: u32) -> u32 {
+    if current == 0 && layout_stride > 0 {
+        layout_stride
+    } else {
+        current
+    }
+}
+
+/// Reject a handle that cannot be a live I/O buffer before any fd is mapped:
+/// zero extent, a default/placeholder fd (`<= 0`), or a claimed length the fd
+/// cannot back (a mapping past the object's end SIGBUSes on first touch).
+///
+/// This is the shared dead-handle guard used by every engine's io fold; it
+/// keeps the engines honest (a failed mmap would otherwise surface as a
+/// SIGBUS on first touch rather than a clear error). The fd-size guard skips
+/// when `fstat` cannot report a size. Validation never branches on
+/// `IoBacking`: Host (memfd) and Device (dma-buf) are checked by the same
+/// fd-only rule.
+pub fn validate_io_handle(side: &str, buffer: &IspIoBuffer) -> crate::error::IspResult<()> {
+    if buffer.len == 0 {
+        return Err(crate::error::IspError::InvalidInput(format!(
+            "IspIo {side} buffer is empty"
+        )));
+    }
+    if buffer.fd <= 0 {
+        return Err(crate::error::IspError::InvalidInput(format!(
+            "IspIo {side} buffer has fd {}: a default handle (fd 0) is never a live buffer",
+            buffer.fd
+        )));
+    }
+    if let Some(size) = io_fd_size(buffer.fd) {
+        if size > 0 && buffer.len as u64 > size {
+            return Err(crate::error::IspError::InvalidInput(format!(
+                "IspIo {side} buffer is {} bytes but fd {} backs only {size}",
+                buffer.len, buffer.fd
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
@@ -258,5 +388,89 @@ mod tests {
         let io = IspIoBuffer::memfd(&[], IoLayout::default()).expect("memfd");
         assert_eq!(io.len, 0);
         assert_eq!(io.backing, IoBacking::Host);
+    }
+
+    /// The layout stride is adopted only when `input_row_stride` is unset (0);
+    /// an explicit caller value always wins, and a layout without a stride
+    /// leaves the unset value at 0.
+    #[test]
+    fn fold_input_row_stride_adopts_only_when_unset() {
+        assert_eq!(fold_input_row_stride(0, 24), 24);
+        assert_eq!(fold_input_row_stride(20, 24), 20);
+        assert_eq!(fold_input_row_stride(0, 0), 0);
+        assert_eq!(fold_input_row_stride(16, 0), 16);
+    }
+
+    /// `validate_io_handle` is the shared dead-handle guard: empty extent,
+    /// default/placeholder fd, and a claimed length past what the fd backs are
+    /// all rejected before any mmap; a live handle passes.
+    #[test]
+    fn validate_io_handle_rejects_dead_handles() {
+        let live = IspIoBuffer::memfd(&[0u8; 64], IoLayout::default()).expect("memfd");
+        let live_fd = live.fd;
+
+        // Empty extent.
+        let empty = IspIoBuffer {
+            len: 0,
+            ..IspIoBuffer::default()
+        };
+        assert!(validate_io_handle("input", &empty).is_err());
+
+        // Default/placeholder fd.
+        let placeholder = IspIoBuffer {
+            fd: 0,
+            len: 64,
+            ..IspIoBuffer::default()
+        };
+        assert!(validate_io_handle("input", &placeholder).is_err());
+
+        // Claimed length past what the fd backs.
+        let lying = IspIoBuffer {
+            fd: live_fd,
+            len: 256,
+            ..IspIoBuffer::default()
+        };
+        assert!(validate_io_handle("input", &lying).is_err());
+
+        // A live Host handle passes (validation is backing-agnostic).
+        assert!(validate_io_handle("input", &live).is_ok());
+
+        // A live Device handle passes the same guard (zero-copy admission is
+        // the engine's decision, not the guard's).
+        let device = IspIoBuffer {
+            fd: live_fd,
+            backing: IoBacking::Device,
+            ..live
+        };
+        assert!(validate_io_handle("input", &device).is_ok());
+
+        // SAFETY: the test owns the fd.
+        unsafe { libc::close(live_fd) };
+    }
+
+    /// `IoFdMapping::map` maps a memfd's bytes and `Drop` munmaps it; the
+    /// mapped bytes read back exactly what was written.
+    #[test]
+    fn io_fd_mapping_maps_and_unmaps_the_memfd() {
+        let data: Vec<u8> = (0..64u32).map(|i| (i * 7 % 251) as u8).collect();
+        let buffer = IspIoBuffer::memfd(&data, IoLayout::default()).expect("memfd");
+        let mapping = IoFdMapping::map(buffer.fd, buffer.len).expect("map");
+        // SAFETY: the mapping owns the bytes until it drops at the block end.
+        let mapped = unsafe { std::slice::from_raw_parts(mapping.ptr, mapping.len) };
+        assert_eq!(mapped, &data[..]);
+        assert_eq!(mapping.len, data.len());
+        drop(mapping);
+        // SAFETY: the test owns the fd and the mapping is gone.
+        unsafe { libc::close(buffer.fd) };
+    }
+
+    /// `io_fd_size` reports the object's extent and `None` for a dead fd.
+    #[test]
+    fn io_fd_size_reports_extent_and_none_for_dead_fd() {
+        let buffer = IspIoBuffer::memfd(&[0u8; 64], IoLayout::default()).expect("memfd");
+        assert_eq!(io_fd_size(buffer.fd), Some(64));
+        assert_eq!(io_fd_size(i32::MAX), None);
+        // SAFETY: the test owns the fd.
+        unsafe { libc::close(buffer.fd) };
     }
 }
