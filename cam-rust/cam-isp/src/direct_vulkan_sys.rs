@@ -147,7 +147,8 @@ pub const DV_FLAG_CA: u32 = 1 << 16;
 /// The strength rides in `flags` rather than `config_y`: `config_y` is
 /// consumed through bit 30 by the established fields (Bayer pattern, LDCI
 /// strength, bilateral sigma/kernel, the auto-contrast gates and the black
-/// crush), while the flags word still has bits 14..31 free.
+/// crush), while the flags word has room — bits 25..31 stay free after this
+/// field.
 pub const DV_FLAG_CA_SHIFT: u32 = 17;
 /// `flags` mask for [`DV_FLAG_CA_SHIFT`].
 pub const DV_FLAG_CA_MASK: u32 = 0xFF;
