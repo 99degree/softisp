@@ -189,6 +189,9 @@ pub(crate) fn slot_debug(message: impl std::fmt::Display) {
 pub(crate) struct AhbAllocation {
     ahb: *mut sys::AHardwareBuffer,
     map: AtomicPtr<u8>,
+    /// Owner of the CPU mapping lock (`0` = unlocked). See [`MAP_OWNER_WORKER`]
+    /// / [`MAP_OWNER_PREVIEW`].
+    map_owner: AtomicU64,
     id: u64,
 }
 
@@ -205,6 +208,15 @@ fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Owner tokens for the AHB CPU mapping lock. `0` = unlocked. The mapping is
+/// locked/unlocked from both the inference worker and the preview (CPU blit)
+/// with no other synchronisation, so each context is tagged: a context may
+/// only unlock what it locked, which prevents the worker's relock from
+/// silently releasing the preview's read window (audit defect #10).
+pub(crate) const MAP_OWNER_FREE: u64 = 0;
+pub(crate) const MAP_OWNER_WORKER: u64 = 1;
+pub(crate) const MAP_OWNER_PREVIEW: u64 = 2;
+
 impl AhbAllocation {
     /// Unique id: the presenter keys its import cache on it, so a recycled
     /// AHB address can never hit an import of a different allocation.
@@ -220,11 +232,16 @@ impl AhbAllocation {
         &self.map
     }
 
+    fn map_owner(&self) -> &AtomicU64 {
+        &self.map_owner
+    }
+
     #[cfg(test)]
     fn detached() -> Arc<Self> {
         Arc::new(Self {
             ahb: null_mut(),
             map: AtomicPtr::new(null_mut()),
+            map_owner: AtomicU64::new(MAP_OWNER_FREE),
             id: next_id(),
         })
     }
@@ -321,11 +338,16 @@ impl AhbView {
     /// mapping is stable, but re-locking after the GPU fence makes the shader's
     /// writes visible. Only the CPU-blit fallback calls this; the AHB-present
     /// path must never wait on the fence.
-    pub(crate) fn begin_cpu_read(&self) -> Result<(), String> {
+    ///
+    /// `owner` identifies the context locking the mapping so a different
+    /// context cannot unlock it later (see [`MAP_OWNER_PREVIEW`]).
+    pub(crate) fn begin_cpu_read(&self, owner: u64) -> Result<(), String> {
         relock_cpu_window(
             self.allocation.ahb(),
             self.allocation.map(),
+            self.allocation.map_owner(),
             sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0,
+            owner,
         )
     }
 
@@ -335,16 +357,20 @@ impl AhbView {
     /// compositor until `AHardwareBuffer_unlock`, so Path B could otherwise
     /// show a black or stale buffer. A GPU-written AHB is already unlocked
     /// (the map is null) and this is a no-op.
-    pub(crate) fn end_cpu_write(&self) -> Result<(), String> {
+    ///
+    /// `owner` must be the context that locked the mapping (see
+    /// [`MAP_OWNER_WORKER`]); a different context is refused (audit defect
+    /// #10).
+    pub(crate) fn end_cpu_write(&self, owner: u64) -> Result<(), String> {
         if self.allocation.map().load(Ordering::Acquire).is_null() {
             return Ok(());
         }
-        let rc = unsafe { sys::AHardwareBuffer_unlock(self.allocation.ahb(), null_mut()) };
-        if rc != 0 {
-            return Err(format!("AHardwareBuffer_unlock(output) failed: rc={rc}"));
-        }
-        self.allocation.map().store(null_mut(), Ordering::Release);
-        Ok(())
+        unlock_map(
+            self.allocation.ahb(),
+            self.allocation.map(),
+            self.allocation.map_owner(),
+            owner,
+        )
     }
 
     /// Raw `AHardwareBuffer*` backing this view, for `ASurfaceTransaction_setBuffer`
@@ -381,10 +407,16 @@ impl AhbView {
 /// component allowed to clear it: the worker that marked it busy, the surface
 /// presenter it handed it to, or the compositor's release callback. A stale
 /// holder can therefore never clear a newer owner's lease.
+///
+/// `dropped` records that the owning `AhbOutputSlot` has been released while
+/// a compositor release callback may still run. The callback then closes its
+/// release fence itself instead of storing it for a drain that will never
+/// happen (audit defect #9).
 struct SlotLease {
     owner: AtomicU64,
     handoff: (Mutex<()>, Condvar),
     fence: AtomicI32,
+    dropped: AtomicBool,
 }
 
 impl SlotLease {
@@ -393,6 +425,7 @@ impl SlotLease {
             owner: AtomicU64::new(0),
             handoff: (Mutex::new(()), Condvar::new()),
             fence: AtomicI32::new(-1),
+            dropped: AtomicBool::new(false),
         }
     }
 
@@ -537,6 +570,21 @@ extern "C" fn buffer_released(context: *mut std::ffi::c_void, release_fence_fd: 
     let release = unsafe { Box::from_raw(context.cast::<BufferRelease>()) };
     let (lock, cv) = &release.lease.handoff;
     let _guard = lock.lock().unwrap();
+    if release.lease.dropped.load(Ordering::Acquire) {
+        // The slot that owns this lease was already dropped: nothing will ever
+        // drain a fence stored here, so softisp closes the fd itself (the NDK
+        // makes the recipient responsible for closing it). Clearing the lease
+        // still wakes any waiter, then return without storing the fd.
+        if release_fence_fd >= 0 {
+            unsafe { libc::close(release_fence_fd) };
+        }
+        release.lease.clear(release.token);
+        slot_debug(format!(
+            "buffer released after slot drop, fence fd={release_fence_fd} closed"
+        ));
+        cv.notify_all();
+        return;
+    }
     let pending = release.lease.fence.swap(release_fence_fd, Ordering::AcqRel);
     if pending != -1 {
         // Two releases in flight without an intervening drain: a protocol
@@ -591,10 +639,17 @@ impl std::fmt::Debug for AhbOutputSlot {
     }
 }
 
+/// Lock the mapping for `owner`, taking it over from any previous owner.
+///
+/// A relock is an explicit handoff: it force-unlocks a mapping held by another
+/// context, so callers must only use it when they intend to become the owner
+/// (the worker before inference, the preview before a CPU blit).
 fn relock_cpu_window(
     ahb: *mut sys::AHardwareBuffer,
     map: &AtomicPtr<u8>,
+    map_owner: &AtomicU64,
     usage: u64,
+    owner: u64,
 ) -> Result<(), String> {
     if !map.load(Ordering::Acquire).is_null() {
         let rc = unsafe { sys::AHardwareBuffer_unlock(ahb, null_mut()) };
@@ -602,6 +657,7 @@ fn relock_cpu_window(
             return Err(format!("AHardwareBuffer_unlock(output) failed: rc={rc}"));
         }
         map.store(null_mut(), Ordering::Release);
+        map_owner.store(MAP_OWNER_FREE, Ordering::Release);
     }
     let mut ptr = null_mut();
     let rc = unsafe { sys::AHardwareBuffer_lock(ahb, usage, -1, null_mut(), &mut ptr) };
@@ -609,6 +665,36 @@ fn relock_cpu_window(
         return Err(format!("AHardwareBuffer_lock(output) failed: rc={rc}"));
     }
     map.store(ptr as *mut u8, Ordering::Release);
+    map_owner.store(owner, Ordering::Release);
+    Ok(())
+}
+
+/// Unlock the mapping, but only if `owner` is the context that locked it.
+///
+/// A context must never release another context's window: the worker's
+/// `begin_gpu_window`/`end_cpu_write` must not unlock the preview's read
+/// window, and vice versa (audit defect #10). Returns `Ok` when already
+/// unlocked.
+fn unlock_map(
+    ahb: *mut sys::AHardwareBuffer,
+    map: &AtomicPtr<u8>,
+    map_owner: &AtomicU64,
+    owner: u64,
+) -> Result<(), String> {
+    if map.load(Ordering::Acquire).is_null() {
+        return Ok(());
+    }
+    if map_owner.load(Ordering::Acquire) != owner {
+        return Err(format!(
+            "AHB mapping is owned by another context; refusing to unlock for {owner}"
+        ));
+    }
+    let rc = unsafe { sys::AHardwareBuffer_unlock(ahb, null_mut()) };
+    if rc != 0 {
+        return Err(format!("AHardwareBuffer_unlock(output) failed: rc={rc}"));
+    }
+    map.store(null_mut(), Ordering::Release);
+    map_owner.store(MAP_OWNER_FREE, Ordering::Release);
     Ok(())
 }
 
@@ -754,26 +840,33 @@ impl AhbOutputSlot {
     /// the GPU. Keeping a CPU mapping open across that write violates the
     /// zero-copy contract, so the slot is unmapped here and reopened by the
     /// presenter after the fence wait.
-    pub(crate) fn begin_gpu_window(&self) -> Result<(), String> {
-        if !self.allocation.map().load(Ordering::Acquire).is_null() {
-            let rc = unsafe { sys::AHardwareBuffer_unlock(self.allocation.ahb(), null_mut()) };
-            if rc != 0 {
-                return Err(format!("AHardwareBuffer_unlock(output) failed: rc={rc}"));
-            }
-            self.allocation.map().store(null_mut(), Ordering::Release);
-        }
-        Ok(())
+    ///
+    /// `owner` must be the worker that locked the mapping (see
+    /// [`MAP_OWNER_WORKER`]); a different context is refused (audit defect
+    /// #10).
+    pub(crate) fn begin_gpu_window(&self, owner: u64) -> Result<(), String> {
+        unlock_map(
+            self.allocation.ahb(),
+            self.allocation.map(),
+            self.allocation.map_owner(),
+            owner,
+        )
     }
 
     /// Restore a CPU window for the worker before the next inference. The
     /// presenter leaves the slot mapped for reads; re-locking here invalidates
     /// stale mappings before MNN can write into the same AHB again.
-    pub(crate) fn begin_worker_window(&self) -> Result<(), String> {
+    ///
+    /// `owner` is the worker taking over the mapping (see
+    /// [`MAP_OWNER_WORKER`]); relocking force-releases a previous owner.
+    pub(crate) fn begin_worker_window(&self, owner: u64) -> Result<(), String> {
         relock_cpu_window(
             self.allocation.ahb(),
             self.allocation.map(),
+            self.allocation.map_owner(),
             sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0
                 | sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN.0,
+            owner,
         )
     }
 

@@ -727,12 +727,18 @@ impl Drop for InFlightPermit<'_> {
 /// Closed explicitly before the frame is handed to the presenter; `Drop`
 /// unlocks it on every early exit (`continue`/`break`) too, so a branch that
 /// skips the explicit close cannot leave the buffer locked.
-#[derive(Default)]
 struct CpuWindowGuard {
     view: Option<crate::ahb_output::AhbView>,
+    /// The context that locked the mapping: only it may unlock it (audit
+    /// defect #10). The worker owns its output slot's mapping.
+    owner: u64,
 }
 
 impl CpuWindowGuard {
+    fn new(owner: u64) -> Self {
+        Self { view: None, owner }
+    }
+
     fn is_open(&self) -> bool {
         self.view.is_some()
     }
@@ -741,7 +747,7 @@ impl CpuWindowGuard {
     /// AHB that was never CPU-locked, is a no-op.
     fn close(&mut self) -> Result<(), String> {
         match self.view.take() {
-            Some(view) => view.end_cpu_write(),
+            Some(view) => view.end_cpu_write(self.owner),
             None => Ok(()),
         }
     }
@@ -750,7 +756,7 @@ impl CpuWindowGuard {
 impl Drop for CpuWindowGuard {
     fn drop(&mut self) {
         if let Some(view) = self.view.take() {
-            if let Err(e) = view.end_cpu_write() {
+            if let Err(e) = view.end_cpu_write(self.owner) {
                 log::warn!("AHB unlock on exit path failed: {e}");
             }
         }
@@ -1292,7 +1298,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let mut ahb_lease: Option<AhbLease> = None;
         // The AHB CPU window (CPU-written frame), closed explicitly before the
         // handoff and unlocked by `Drop` on every early exit path.
-        let mut cpu_window = CpuWindowGuard::default();
+        let mut cpu_window = CpuWindowGuard::new(crate::ahb_output::MAP_OWNER_WORKER);
         let (data, width, height, kind, error) = if show_raw.load(Ordering::Relaxed) {
             state.prepared = None;
             (
@@ -1632,7 +1638,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                     }
                                 }
                                 if state.gpu_ahb.is_some() {
-                                    match slot.begin_gpu_window() {
+                                    match slot.begin_gpu_window(crate::ahb_output::MAP_OWNER_WORKER)
+                                    {
                                         Ok(()) => {
                                             let (binding, _) = slot.buffers();
                                             params.output_ahb = Some(binding);
@@ -1651,7 +1658,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     }
                 }
                 if !gpu_ahb_used && !gpu_image_used && (mnn.is_some() || burn_active) {
-                    match slot.begin_worker_window() {
+                    match slot.begin_worker_window(crate::ahb_output::MAP_OWNER_WORKER) {
                         Ok(()) => {
                             cpu_window.view = Some(slot.view());
                             let (binding, buf) = slot.buffers();
@@ -1668,7 +1675,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         }
                     }
                 } else if !gpu_ahb_used && !gpu_image_used && !burn_active && mnn.is_none() {
-                    match slot.begin_gpu_window() {
+                    match slot.begin_gpu_window(crate::ahb_output::MAP_OWNER_WORKER) {
                         Ok(()) => {
                             // Reuse the binding pre-prepared for this slot
                             // lifetime instead of re-deriving it per frame.
