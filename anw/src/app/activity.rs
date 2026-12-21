@@ -1,6 +1,7 @@
 //! NativeActivity entry point and storage diagnostics.
 
 use super::*;
+use crate::startup::{self as startup, Phase};
 
 /// Entry point the `NativeActivity` glue spawns on its own thread.
 ///
@@ -14,6 +15,9 @@ pub(super) fn android_main(app: AndroidApp) {
     // File first: the logger forwards into it, so the path has to be resolved
     // before any record is emitted or the early lines would be dropped.
     crashlog::install(fallback.as_deref());
+    // t0 of the startup timeline: process start, the same origin as the
+    // `{elapsed_ms}ms` prefix on every log line.
+    startup::mark(Phase::ProcessStart);
     init_logger();
     crate::runtime_config::log_resolved();
 
@@ -47,6 +51,9 @@ pub(super) fn android_main(app: AndroidApp) {
     // Every engine library the shim staged registers here (Burn, tract, MNN
     // when present); the runtime then picks one by name.
     crate::engine_loader::register();
+    // Engine registration done: every candidate `Preview::new` may probe is
+    // now in the registry.
+    startup::mark(Phase::EngineRegistered);
 
     let engine_name = engine_name();
     let sdk = AndroidApp::sdk_version();
@@ -122,6 +129,9 @@ pub(super) fn android_main(app: AndroidApp) {
                         // the first frame arrives.
                         unsafe { set_native_window(win.ptr().as_ptr() as *mut c_void) };
                         window = Some(win);
+                        // The window is available: the preview (and the engine
+                        // probe it runs) can now be built.
+                        startup::mark(Phase::InitWindow);
                     }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {

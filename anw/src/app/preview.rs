@@ -1,6 +1,7 @@
 //! The preview engine, camera and presentation loop. Split out of `app.rs`.
 
 use super::*;
+use crate::startup::{self as startup, Phase};
 
 /// How long the swapchain may own the window without presenting before the AHB
 /// layer is shown again.
@@ -267,6 +268,7 @@ impl Preview {
             candidates.len(),
             probe_t0.elapsed().as_millis()
         );
+        startup::mark(Phase::EngineProbe);
         if candidates.is_empty() {
             return Err("no ISP engine registered".to_string());
         }
@@ -296,6 +298,8 @@ impl Preview {
                         s.sensor_orientation(),
                         s.black_level()
                     );
+                // Camera open (capability probe): the first frame source is ready.
+                startup::mark(Phase::CameraOpen);
                 let props = (
                     s.is_raw(),
                     s.sensor_max(),
@@ -409,6 +413,8 @@ impl Preview {
                 (w, h) => format!(", RGB tail {w}x{h}"),
             }
         );
+        // Plan/build done: both engines and the block chain are constructed.
+        startup::mark(Phase::PlanBuild);
 
         Ok(Self {
             runner,
@@ -473,6 +479,7 @@ impl Preview {
                     self.config.sensor_max
                 );
                 self.runner.set_camera(s);
+                startup::mark(Phase::CameraOpen);
             }
             Err(e) => {
                 // Don't spam the log — only log once every ~1 second.
@@ -667,8 +674,15 @@ impl Preview {
                 lease.release();
             }
         }
+        let is_first_frame = self.frames == 0;
+        let presented_ok = presented.is_ok();
         match presented {
-            Ok(_) => self.last_present_error = None,
+            Ok(_) => {
+                self.last_present_error = None;
+                if is_first_frame {
+                    startup::mark(Phase::FirstPresent);
+                }
+            }
             Err(e) => {
                 if self.last_present_error.as_deref() != Some(e.as_str()) {
                     write_line("ERROR", "display", &format!("present failed: {e}"));
@@ -679,6 +693,10 @@ impl Preview {
 
         self.frames += 1;
         crate::camera::mark_frame_presented();
+        if is_first_frame && presented_ok {
+            startup::mark(Phase::FirstFrameShown);
+            startup::report_once();
+        }
         let stored_ahb = if source == PresentSource::Ahb {
             ahb_view
         } else {

@@ -312,6 +312,13 @@ impl PipelineRunner {
         let done = self.pending.pop();
         if done.is_some() {
             self.queued.fetch_sub(1, Ordering::AcqRel);
+            // The first frame out of the workers: capture and inference are
+            // complete for frame 1.
+            static FIRST_INFER: AtomicBool = AtomicBool::new(false);
+            if !FIRST_INFER.load(Ordering::Acquire) {
+                FIRST_INFER.store(true, Ordering::Release);
+                crate::startup::mark(crate::startup::Phase::FirstInfer);
+            }
         }
         if let Some(frame) = done.as_ref() {
             if worker::frame_dump_requested() {

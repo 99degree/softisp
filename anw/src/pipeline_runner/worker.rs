@@ -5,6 +5,7 @@ use super::*;
 use crate::camera::{
     comparison_due, format_comparison, hal_controller_input, latest_hal3a_ref, CtrlSnapshot,
 };
+use crate::startup::{self as startup, Phase};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Captured-frame cadence of the HAL 3A comparison line: the first frame,
@@ -497,6 +498,10 @@ fn capture_one(
     let frame = match captured {
         Ok(Some(frame)) => {
             state.frames_captured += 1;
+            if state.frames_captured == 1 {
+                // First camera frame acquired: capture is producing frames.
+                startup::mark(Phase::FirstAcquire);
+            }
             if state.frames_captured == 1 || state.frames_captured.is_multiple_of(100) {
                 log::info!(
                     "worker {worker}: captured frame {} ({}x{})",
