@@ -66,7 +66,7 @@ void run_inference() {
 #### Rust
 
 ```rust
-use cam_isp::mnn::memfd::{MemfdBuffer, MemfdBufferManager, Alignment};
+use cam_mnn::buffer::memfd::{MemfdBuffer, MemfdBufferManager, Alignment};
 
 fn run_inference() -> Result<(), Box<dyn std::error::Error>> {
     let mut manager = MemfdBufferManager::new();

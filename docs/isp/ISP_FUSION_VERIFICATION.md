@@ -72,8 +72,11 @@ Both are engine work, not client work. The shaders themselves are correct.
 
 ## Probes
 
-    cargo test -p cam-isp --test probe_fusion_stepwise   --features mnn -- --ignored --nocapture
-    cargo test -p cam-isp --test probe_ccm_isolated      --features mnn -- --ignored --nocapture
+    cargo test -p cam-mnn --test probe_fusion_stepwise   -- --ignored --nocapture
+    cargo test -p cam-mnn --test probe_ccm_isolated      -- --ignored --nocapture
+
+(Both probes moved to `cam-mnn` in the backend extraction — they need the MNN
+libs, `MNN_DIR` / `LD_LIBRARY_PATH`.)
 
 Both take `PROBE_FP32=1` to switch storage precision, since that is the variable
 that decides the outcome. The default is fp16, i.e. what the app runs.

@@ -548,7 +548,7 @@ cargo test -p cam-isp --lib --features "rectifier" --no-fail-fast
 cargo test -p cam-types --lib --no-fail-fast
 
 # 4. MNN / Android paths where available.
-cargo test -p cam-isp --lib --features "rectifier mnn" --no-fail-fast
+cargo test -p cam-mnn --lib --no-fail-fast   # needs the MNN libs (MNN_DIR / LD_LIBRARY_PATH)
 cargo clippy -p softisp-anw --all-features --no-deps -- -D warnings
 
 # 5. Commit. Repeat from (2).
@@ -656,7 +656,7 @@ Recommended order: quick wins → `pipeline` (B3) → `profile` (B2) →
 | unit | fmt | clippy | tests |
 |---|---|---|---|
 | `cam-isp/pipeline`, `profile` | yes | `cargo clippy -p cam-isp --lib --features rectifier -- -D warnings` | `cargo test -p cam-isp --lib --features rectifier` |
-| `cam-isp/mnnengine` | yes | same + `--features "rectifier mnn"` where MNN libs exist | `cargo test -p cam-isp --lib --features "rectifier mnn"` |
+| `cam-mnn/*` (ex-`cam-isp/mnnengine`) | yes | `cargo clippy -p cam-mnn --lib -- -D warnings` | `cargo test -p cam-mnn --lib` (needs the MNN libs) |
 | `cam-isp/control` | yes | same | same + `cam-burn`, `cam-ipa` builds |
 | `cam-burn/pipeline` | yes | `cargo clippy -p cam-burn -- -D warnings` | `cargo test -p cam-burn` |
 | `anw/*` | yes | `cargo clippy -p softisp-anw --all-features --no-deps -- -D warnings` | on-device shim smoke test |

@@ -244,11 +244,17 @@ let blended = neural.lerp(&rule_based, blend_factor); // 0.0 = all neural, 1.0 =
 cargo test -p cam-isp --features rectifier --lib        # 828 tests pass
 cargo test -p cam-isp --test test_neural_controller_onnx --features rectifier  # 6 pass
 cargo test -p cam-isp --test test_rectifier_integration --features rectifier   # 9 pass
-cargo test -p isp-rectifier --features mnn --lib  # 6 pass
+cargo test -p isp-rectifier --features onnx-runtime --lib  # 6 pass
 
 # Dual-GPU 4K→FHD benchmark (MNN Vulkan engines A/B):
 cargo run --release --example bench_4k_dual_engine -p cam-isp --features mnn
 ```
+
+> post-cut: the bench_4k_dual_engine example was deleted in the backend extraction
+> (C3, D6); the post-cut equivalents are the cam-mnn examples (bench_mnn_gpu,
+> dump_mnn_ops, runtime_params, test_mnn_crash, probe_convert_eq) or the
+> cam-isp rectifier probes. The dual-engine code itself moved to
+> `cam-mnn/src/dual.rs` (no benchmark example shipped with it).
 
 ## TODO
 

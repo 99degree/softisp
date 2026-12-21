@@ -466,11 +466,16 @@ This reduces GPU dispatches from 12+ to 4-5.
 
 ```bash
 # GPU benchmark
-ENGINE=vulkan cargo run --release --features mnn --example bench_e2e_pipeline -p cam-isp
+ENGINE=vulkan cargo run --release --example bench_e2e_pipeline -p cam-isp
 
 # CPU benchmark
-ENGINE=cpu cargo run --release --features mnn --example bench_e2e_pipeline -p cam-isp
+ENGINE=cpu cargo run --release --example bench_e2e_pipeline -p cam-isp
 ```
+
+> Post backend-extraction (C1-C3), `bench_e2e_pipeline` stays a cam-isp
+> example and runs the engines cam-isp registers itself (CPU/Vulkan) — the MNN
+> engines live in `cam-mnn` and are not linked into it. For the MNN GPU path,
+> run the cam-mnn examples instead (e.g. `bench_mnn_gpu`, needs the MNN libs).
 
 ---
 

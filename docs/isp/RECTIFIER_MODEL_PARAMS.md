@@ -254,11 +254,13 @@ Docs:
 # Neural controller unit tests (MNN CPU, isp-rectifier):
 cargo test -p cam-isp --features rectifier --lib
 cargo test -p cam-isp --test test_rectifier_integration --features rectifier
-cargo test -p isp-rectifier --features mnn --lib
+cargo test -p isp-rectifier --features onnx-runtime --lib
 
 # Controller API tests:
 cargo test -p cam-isp --lib controller_api
 
-# Full workspace (all crates, mnn feature):
-cargo test --workspace --features mnn --no-fail-fast
+# Full workspace (all crates; the MNN stack is the cam-mnn crate post
+# backend extraction — its lib tests need the MNN libs, MNN_DIR / LD_LIBRARY_PATH):
+cargo test --workspace --exclude cam-mnn --no-fail-fast
+cargo test -p cam-mnn --lib --no-fail-fast
 ```

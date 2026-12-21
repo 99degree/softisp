@@ -183,7 +183,7 @@ void run_inference_with_manager() {
 ### Pattern 3: Rust Usage
 
 ```rust
-use cam_isp::mnn::memfd::{MemfdBuffer, MemfdBufferManager, Alignment};
+use cam_mnn::buffer::memfd::{MemfdBuffer, MemfdBufferManager, Alignment};
 
 fn run_inference() -> Result<(), Box<dyn std::error::Error>> {
     // Create buffer manager with 64KB alignment

@@ -203,7 +203,7 @@ int main() {
 ### Rust Example
 
 ```rust
-use cam_isp::mnn::memfd::{MemfdBuffer, MemfdBufferManager, Alignment};
+use cam_mnn::buffer::memfd::{MemfdBuffer, MemfdBufferManager, Alignment};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create buffer manager

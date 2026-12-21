@@ -85,8 +85,10 @@ Integration tests (in `cam-isp/tests/`) are separate from unit tests:
 ```bash
 # Run integration tests
 cargo test --test pipeline_test -p cam-isp -- --include-ignored
-cargo test --test test_e2e_isp_pipeline --features mnn
-cargo test --test test_mnn_engine --features mnn
+# The MNN-driver tests moved to cam-mnn in the backend extraction —
+# they need the MNN libs (MNN_DIR / LD_LIBRARY_PATH)
+cargo test -p cam-mnn --test test_e2e_isp_pipeline
+cargo test -p cam-mnn --test test_mnn_engine
 cargo test --test test_neural_controller_onnx
 ```
 
@@ -145,6 +147,13 @@ test result: ok. 6 passed
 ```
 cargo run --release -p cam-isp --example stress_unified_4k --features mnn
 ```
+
+> post-cut: the stress_unified_4k example was deleted in the backend extraction
+> (C3, D6); the post-cut equivalents are the cam-mnn examples (bench_mnn_gpu,
+> dump_mnn_ops, runtime_params, test_mnn_crash, probe_convert_eq) or the
+> cam-isp rectifier probes. The 4K throughput probe is now
+> `PERF_FRAMES=N cargo test -p cam-mnn --test probe_4k_perf -- --ignored --nocapture`.
+
 **Results (30s):**
 - Frames: 4566
 - Average FPS: 152.2

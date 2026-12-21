@@ -123,6 +123,7 @@ bindings from the SPIR-V and the universal map assigns extra inputs from 5.
 ## Verification
 
 - `cargo test -p cam-isp --lib --features rectifier` — fused node emission tests.
-- `cargo check -p cam-isp --features "rectifier mnn"` — MNN-gated path compiles.
+- `cargo check -p cam-mnn` — the MNN path compiles (post backend-extraction the
+  MNN stack is the `cam-mnn` crate; no feature flag — needs the MNN libs).
 - On a device with the patched `libMNN_Vulkan.so`: run the FUSED profile and
   compare the tone/tonelut output against the primitive path pixel-by-pixel.

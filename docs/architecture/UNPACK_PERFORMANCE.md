@@ -187,8 +187,9 @@ cargo test --package cam-isp --test test_unpack_perf_logging
 # Run with performance output
 cargo test --package cam-isp --test test_unpack_performance -- --nocapture
 
-# Run MNN tests (requires mnn feature)
-cargo test --package cam-isp --features mnn --test test_unpack_mnn_performance
+# Run MNN tests (the test moved to cam-mnn in the backend extraction —
+# needs the MNN libs: MNN_DIR / LD_LIBRARY_PATH)
+cargo test --package cam-mnn --test test_unpack_mnn_performance
 ```
 
 ## Files Modified

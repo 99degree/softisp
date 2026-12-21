@@ -97,7 +97,7 @@ Concrete worlds in this repository:
 |---|---|---|---|---|---|
 | `cargo test -p cam-isp --lib --features rectifier` | `target/debug` | rectifier | default | default | test |
 | `cargo test -p cam-isp --lib` | `target/debug` | none | default | default | test |
-| `cargo test -p cam-isp --lib --features "rectifier mnn"` | `target/debug` | rectifier+mnn | default | default | test |
+| `cargo test -p cam-mnn --lib` | `target/debug` | n/a — MNN is the `cam-mnn` crate post-extraction | default | default | test |
 | `cargo test -p cam-burn --lib` | `target/debug` | depends on unification | default | default | test |
 | `cargo apk2 build -p softisp-anw` | `target/aarch64-linux-android/debug` | rectifier | apk2 link args | NDK | dev |
 | `cargo apk2 build -p softisp-anw --features direct_vulkan` | same | rectifier+direct_vulkan | same | NDK | dev |

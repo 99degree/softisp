@@ -154,8 +154,9 @@ https://github.com/99degree/softisp/releases
 # Run all tests
 cargo test -p cam-isp
 
-# Run with GPU
-cargo test -p cam-isp --features mnn
+# Run with GPU (the MNN stack is the cam-mnn crate post-extraction —
+# needs the MNN libs: MNN_DIR / LD_LIBRARY_PATH)
+cargo test -p cam-mnn
 
 # Run benchmarks
 cargo run --example bench_heavy --release

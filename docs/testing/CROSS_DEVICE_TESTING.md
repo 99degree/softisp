@@ -58,7 +58,10 @@ Each test produces a **row** in the comparison table. Run all tests on both phon
 
 ```bash
 RUSTFLAGS="-C link-arg=-Wl,--warn-unresolved-symbols -C link-arg=-Wl,--noinhibit-exec" \
-  cargo test -p cam-isp --features mnn --lib 2>&1
+  cargo test -p cam-isp --features rectifier --lib 2>&1
+
+# MNN engine stack lib tests (needs the MNN libs: MNN_DIR / LD_LIBRARY_PATH)
+cargo test -p cam-mnn --lib 2>&1
 ```
 
 | Metric | Phone 1 | Phone 2 |
@@ -74,15 +77,15 @@ RUSTFLAGS="-C link-arg=-Wl,--warn-unresolved-symbols -C link-arg=-Wl,--noinhibit
 ```bash
 # Integration test suite
 RUSTFLAGS="-C link-arg=-Wl,--warn-unresolved-symbols -C link-arg=-Wl,--noinhibit-exec" \
-  cargo test -p cam-isp --features mnn --test test_new_blocks 2>&1
+  cargo test -p cam-isp --test test_new_blocks 2>&1
 
-# Engine-specific tests
+# Engine-specific tests (moved to cam-mnn in the backend extraction — needs the MNN libs)
 RUSTFLAGS="-C link-arg=-Wl,--warn-unresolved-symbols -C link-arg=-Wl,--noinhibit-exec" \
-  cargo test -p cam-isp --features mnn --test test_mnn_engine 2>&1
+  cargo test -p cam-mnn --test test_mnn_engine 2>&1
 
-# Pipeline tests
+# Pipeline tests (the cam-mnn copy carries the mnn_vulkan arms — needs the MNN libs)
 RUSTFLAGS="-C link-arg=-Wl,--warn-unresolved-symbols -C link-arg=-Wl,--noinhibit-exec" \
-  cargo test -p cam-isp --features mnn --test pipeline_test 2>&1
+  cargo test -p cam-mnn --test pipeline_test 2>&1
 ```
 
 | Test Suite | Phone 1 | Phone 2 |
@@ -116,7 +119,7 @@ cargo run --release --example bench_4k_to_fhd -p cam-isp 2>&1
 #### C2 — Unified Pipeline ARGB
 
 ```bash
-cargo run --release --example bench_unified_argb -p cam-isp --features mnn 2>&1
+cargo run --release --example bench_unified_argb -p cam-isp 2>&1
 ```
 
 | Metric | Phone 1 | Phone 2 |
@@ -133,6 +136,11 @@ cargo run --release --example bench_unified_argb -p cam-isp --features mnn 2>&1
 RUSTFLAGS="-C link-arg=-Wl,--warn-unresolved-symbols -C link-arg=-Wl,--noinhibit-exec" \
   cargo run --release --example bench_profiles -p cam-isp --features mnn 2>&1
 ```
+
+> post-cut: the bench_profiles example was deleted in the backend extraction
+> (C3, D6); the post-cut equivalents are the cam-mnn examples (bench_mnn_gpu,
+> dump_mnn_ops, runtime_params, test_mnn_crash, probe_convert_eq) or the
+> cam-isp rectifier probes.
 
 | Profile | Phone 1 FPS | Phone 2 FPS | Speedup Factor |
 |---------|-------------|-------------|----------------|
@@ -152,7 +160,7 @@ grep -E "\[(LITE|MED|HEAVY|PRO|UNIFIED)" benchmark_output.log
 
 ```bash
 RUSTFLAGS="-C link-arg=-Wl,--warn-unresolved-symbols -C link-arg=-Wl,--noinhibit-exec" \
-  cargo run --release --example bench_8k_to_fhd -p cam-isp --features mnn 2>&1
+  cargo run --release --example bench_8k_to_fhd -p cam-isp 2>&1
 ```
 
 | Metric | Phone 1 | Phone 2 |
@@ -166,6 +174,11 @@ RUSTFLAGS="-C link-arg=-Wl,--warn-unresolved-symbols -C link-arg=-Wl,--noinhibit
 RUSTFLAGS="-C link-arg=-Wl,--warn-unresolved-symbols -C link-arg=-Wl,--noinhibit-exec" \
   cargo run --release --example bench_heavy_formats -p cam-isp --features mnn 2>&1
 ```
+
+> post-cut: the bench_heavy_formats example was deleted in the backend extraction
+> (C3, D6); the post-cut equivalents are the cam-mnn examples (bench_mnn_gpu,
+> dump_mnn_ops, runtime_params, test_mnn_crash, probe_convert_eq) or the
+> cam-isp rectifier probes.
 
 | Format | Phone 1 FPS | Phone 2 FPS |
 |--------|-------------|-------------|
@@ -259,32 +272,37 @@ echo ""
 
 # ---- A: Unit Tests ----
 echo "--- A: Unit Tests ---"
-cargo test -p cam-isp --features mnn --lib 2>&1 | tail -3
+cargo test -p cam-isp --features rectifier --lib 2>&1 | tail -3
+# MNN engine stack lib tests (needs the MNN libs: MNN_DIR / LD_LIBRARY_PATH)
+cargo test -p cam-mnn --lib 2>&1 | tail -3
 echo ""
 
 # ---- B: Integration Tests ----
 echo "--- B: Integration Tests ---"
-cargo test -p cam-isp --features mnn --test test_new_blocks 2>&1 | tail -3
+cargo test -p cam-isp --test test_new_blocks 2>&1 | tail -3
 echo ""
 
 # ---- C1: 4K→FHD ----
 echo "--- C1: 4K→FHD Benchmark ---"
-cargo run --release --example bench_4k_to_fhd -p cam-isp --features mnn 2>&1 | grep -E "Engine:|Average:|FPS:|===|tensor_assign needs_resize"
+cargo run --release --example bench_4k_to_fhd -p cam-isp 2>&1 | grep -E "Engine:|Average:|FPS:|===|tensor_assign needs_resize"
 echo ""
 
 # ---- C2: Unified ARGB ----
 echo "--- C2: Unified ARGB ---"
-cargo run --release --example bench_unified_argb -p cam-isp --features mnn 2>&1 | grep -E "Pipeline build:|Avg:|FPS:|==="
+cargo run --release --example bench_unified_argb -p cam-isp 2>&1 | grep -E "Pipeline build:|Avg:|FPS:|==="
 echo ""
 
 # ---- C3: Profile Comparison ----
 echo "--- C3: Profile Comparison ---"
-cargo run --release --example bench_profiles -p cam-isp --features mnn 2>&1 | grep -E "\[(LITE|MED|HEAVY|PRO|UNIFIED)"
+# post-cut: the bench_profiles example was deleted in the backend extraction
+# (C3, D6); the post-cut equivalents are the cam-mnn examples (bench_mnn_gpu,
+# dump_mnn_ops, runtime_params, test_mnn_crash, probe_convert_eq) or the
+# cam-isp rectifier probes.
 echo ""
 
 # ---- C4: 8K Pipeline ----
 echo "--- C4: 8K→FHD ---"
-cargo run --release --example bench_8k_to_fhd -p cam-isp --features mnn 2>&1 | grep -E "Average:|FPS:|==="
+cargo run --release --example bench_8k_to_fhd -p cam-isp 2>&1 | grep -E "Average:|FPS:|==="
 echo ""
 
 echo "============================================"

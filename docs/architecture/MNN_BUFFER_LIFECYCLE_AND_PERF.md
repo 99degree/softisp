@@ -169,8 +169,15 @@ shows up as slow first frames. Turn it on when you need to see which ops reached
 Vulkan creator:
 
 ```bash
-MNN_ISP_TRACE=1 cargo test -p cam-isp --test probe_fused_profile --features mnn -- --ignored --nocapture
+MNN_ISP_TRACE=1 cargo test -p cam-isp --test probe_fused_profile -- --ignored --nocapture
 ```
+
+> Post-extraction caveat: `probe_fused_profile` stayed a cam-isp probe (C3 kept
+> it as a registry-only probe), but cam-isp's test binaries no longer register
+> the MNN engine — its `mnn_vulkan` arm is dormant ("mnn_vulkan engine not
+> registered") until the P2/P3 bulk revival phase (ROADMAP C3 follow-up 2).
+> The trace switch itself lives in the MNN fork (`libMNN_Vulkan.so`), which is
+> unaffected.
 
 Measured on device: with the switch off, four profiles over ~250 frames add **0
 bytes** to the trace file and emit **0** `[VulkanFuse-PERF]` lines. With

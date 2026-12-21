@@ -150,7 +150,8 @@ done
 cargo clippy -p softisp-anw --all-features --no-deps -- -D warnings
 
 # Tests
-cargo test -p cam-isp --lib --features "rectifier mnn"
+cargo test -p cam-isp --lib --features rectifier
+cargo test -p cam-mnn --lib   # needs the MNN libs (MNN_DIR / LD_LIBRARY_PATH)
 ```
 
 ## Key Implementation Notes

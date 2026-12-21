@@ -21,8 +21,9 @@ cargo test --lib -p cam-isp
 # Run all tests including CPU pipeline (slow)
 cargo test --lib -p cam-isp -- --include-ignored
 
-# With MNN (Vulkan GPU backend)
-cargo test -p cam-isp --features mnn --lib --no-fail-fast
+# With MNN (Vulkan GPU backend — the MNN stack is the cam-mnn crate post
+# backend extraction; needs the MNN libs: MNN_DIR / LD_LIBRARY_PATH)
+cargo test -p cam-mnn --lib --no-fail-fast
 ```
 
 ## Test Organization
@@ -61,14 +62,15 @@ Tests that invoke `CpuEngine::process()`:
 | Feature | Crate Flag | Dependency | Status |
 |---------|------------|------------|--------|
 | ONNX Runtime | `ort` | `libonnxruntime.so` | ⚠️ Not installed (feature flag present, lib missing) |
-| MNN | `mnn` | `libMNN.so` + headers | ✅ `libMNN.so` in `cam-rust/lib/aarch64-v8a/` |
-| MNN Vulkan backend | `mnn` | `libMNN_Vulkan.so` + `libsoftisp_vulkan.so` | ✅ Both in `cam-rust/lib/aarch64-v8a/` |
-| MNN Buffer | `mnn_buffer` | (optional) | Code present |
+| MNN | `cam-mnn` crate | `libMNN.so` + headers | ✅ `libMNN.so` in `cam-rust/lib/aarch64-v8a/` |
+| MNN Vulkan backend | `cam-mnn` crate | `libMNN_Vulkan.so` + `libsoftisp_vulkan.so` | ✅ Both in `cam-rust/lib/aarch64-v8a/` |
+| MNN Buffer | `cam-mnn` buffer stack | (always built with cam-mnn) | Code present |
 
 To enable MNN/ONNX:
 1. Native libraries already present: `cam-rust/lib/aarch64-v8a/libMNN.so`, `libMNN_Vulkan.so`, `libsoftisp_vulkan.so`
 2. Set library path: `LD_LIBRARY_PATH=$PWD/cam-rust/lib/aarch64-v8a`
-3. Build with `--features mnn`
+3. Build the MNN stack: `cargo build -p cam-mnn` (the backend extraction moved
+   MNN out of `cam-isp` — there is no `mnn` feature flag anymore)
 
 ## Examples
 
@@ -76,7 +78,7 @@ To enable MNN/ONNX:
 |---------|--------|-------|
 | `pipeline` | ⚠️ Hangs | Full CPU pipeline, slow even for tiny frames |
 | `bench` | ⚠️ Hangs | Same issue |
-| `mnn_memfd_test` | Needs MNN | Requires `mnn` feature + libMNN |
+| `mnn_memfd_test` | Needs MNN | Lives in `cam-mnn/examples` (backend extraction) — needs libMNN |
 
 All examples that call `CpuEngine::process()` suffer from the same performance issue.
 

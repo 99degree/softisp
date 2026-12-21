@@ -168,19 +168,19 @@ are continuous without ConvertTensor.
 
 ## Testing
 ```bash
-# Run all lib tests (432)
-cargo test --lib -p cam-isp --features mnn
+# Run all lib tests (rectifier suite + the cam-mnn MNN stack)
+cargo test --lib -p cam-isp --features rectifier
+cargo test -p cam-mnn --lib   # needs the MNN libs (MNN_DIR / LD_LIBRARY_PATH)
 
-# E2E (serial, requires Vulkan)
-cargo test --test test_e2e_isp_pipeline -p cam-isp --features mnn -- --ignored --test-threads=1
+# E2E (serial, requires Vulkan + the MNN libs)
+cargo test --test test_e2e_isp_pipeline -p cam-mnn -- --ignored --test-threads=1
 
-# Integration (35)
-cargo test --test test_new_blocks -p cam-isp --features mnn
+# Integration
+cargo test --test test_new_blocks -p cam-isp
 
 # 4K→FHD benchmark
-LD_LIBRARY_PATH=$PWD/lib/aarch64-v8a \
-  cargo run --release --example bench_4k_to_fhd -p cam-isp --features mnn
+cargo run --release --example bench_4k_to_fhd -p cam-isp
 
-# Camera ISP example
-cargo run --example camera_isp --features mnn -p cam-isp -- --width 640 --height 480
+# Camera ISP example (MNN engines live in cam-mnn, not linked here)
+cargo run --example camera_isp -p cam-isp -- --width 640 --height 480
 ```

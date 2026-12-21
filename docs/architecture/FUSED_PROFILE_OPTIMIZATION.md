@@ -5,9 +5,10 @@
 > incidental, and what to change next — ordered by measured impact, not by how
 > interesting the change is.
 >
-> **Basis**: probes in `cam-rust/cam-isp/tests/` that are runnable on the device.
-> Every number below comes from one of them; nothing here is extrapolated from a
-> smaller frame unless it says so.
+> **Basis**: probes in `cam-rust/cam-mnn/tests/` (pre-extraction:
+> `cam-isp/tests/`) that are runnable on the device. Every number below comes
+> from one of them; nothing here is extrapolated from a smaller frame unless it
+> says so.
 
 ---
 
@@ -16,7 +17,7 @@
 Measured end to end — raw Bayer in, planar RGB out, 8 frames warmup, `p50` of
 20–30 frames.
 
-**3840×2160** (`PERF_FRAMES=20 cargo test -p cam-isp --test probe_4k_perf --features mnn -- --ignored --nocapture`)
+**3840×2160** (`PERF_FRAMES=20 cargo test -p cam-mnn --test probe_4k_perf -- --ignored --nocapture`)
 
 | Profile | Blocks | p50 | p95 | FPS |
 |---|---|---|---|---|
@@ -260,24 +261,28 @@ handed the sensor size instead of the pooled one. It runs during composition.
 
 ## 6. How to reproduce
 
+The 4K probes moved to `cam-mnn` in the backend extraction — they need the MNN
+libs (`MNN_DIR` / `LD_LIBRARY_PATH`). `probe_op_inventory` stayed a cam-isp
+probe (no MNN dependency).
+
 ```bash
 cd cam-rust
 
 # throughput, all profiles
-PERF_FRAMES=30 cargo test -p cam-isp --test probe_4k_perf --features mnn -- --ignored --nocapture
+PERF_FRAMES=30 cargo test -p cam-mnn --test probe_4k_perf -- --ignored --nocapture
 
 # the statistics lever
-PERF_FRAMES=25 cargo test -p cam-isp --test probe_4k_stats_shared --features mnn -- --ignored --nocapture
+PERF_FRAMES=25 cargo test -p cam-mnn --test probe_4k_stats_shared -- --ignored --nocapture
 
 # attribution — read the drift probe first, it says how much to trust these
-PERF_FRAMES=20 cargo test -p cam-isp --test probe_4k_drift --features mnn -- --ignored --nocapture
-PERF_FRAMES=20 cargo test -p cam-isp --test probe_4k_stages --features mnn -- --ignored --nocapture
+PERF_FRAMES=20 cargo test -p cam-mnn --test probe_4k_drift -- --ignored --nocapture
+PERF_FRAMES=20 cargo test -p cam-mnn --test probe_4k_stages -- --ignored --nocapture
 
 # host vs GPU
-PERF_FRAMES=20 cargo test -p cam-isp --test probe_4k_prep --features mnn -- --ignored --nocapture
+PERF_FRAMES=20 cargo test -p cam-mnn --test probe_4k_prep -- --ignored --nocapture
 
 # what the graph is made of
-cargo test -p cam-isp --test probe_op_inventory --features mnn -- --nocapture
+cargo test -p cam-isp --test probe_op_inventory -- --nocapture
 ```
 
 `PERF_W` / `PERF_H` override the geometry on all of them.

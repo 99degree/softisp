@@ -196,8 +196,9 @@ cargo check -p cam-burn --all-features --all-targets
 **Device probes (user-side, needs Vulkan + the bundled MNN runtime):**
 ```bash
 # critical-path instrumentation, 4K, stats on/off
-PERF_FRAMES=40 cargo test -p cam-isp --test probe_4k_perf perf_critical_path \
-  --features mnn -- --ignored --nocapture
+# (the probe moved to cam-mnn in the backend extraction — needs the MNN libs)
+PERF_FRAMES=40 cargo test -p cam-mnn --test probe_4k_perf perf_critical_path \
+  -- --ignored --nocapture
 
 # burn vs mnn backend bench — build first, then run the binary directly
 # (cargo test's runner poisons the Mesa probe; see the findings doc)
