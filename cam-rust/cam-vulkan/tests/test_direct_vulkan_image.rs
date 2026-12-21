@@ -1,4 +1,4 @@
-#![cfg(all(feature = "direct_vulkan", target_os = "android"))]
+#![cfg(target_os = "android")]
 //! On-device perf/correctness proof for the AHB-backed storage `VkImage` path.
 //!
 //! The output AHB is RGBA_8888 with `GPU_FRAMEBUFFER`, exactly like the
@@ -7,11 +7,11 @@
 //!
 //! ```text
 //! LD_LIBRARY_PATH=$PWD/cam-rust/lib/aarch64-v8a \
-//!   cargo test -p cam-isp --test test_direct_vulkan_image --features direct_vulkan \
+//!   cargo test -p cam-vulkan --test test_direct_vulkan_image \
 //!   -- --ignored --nocapture --test-threads=1
 //! ```
 
-use cam_isp::direct_vulkan_sys::{probe_dmabuf_ahb, probe_opaque_fd_ahb, DirectVulkanContext};
+use cam_vulkan::sys::{probe_dmabuf_ahb, probe_opaque_fd_ahb, DirectVulkanContext};
 use std::ffi::c_void;
 use std::os::raw::{c_int, c_uint};
 use std::ptr::null_mut;

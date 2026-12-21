@@ -25,12 +25,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use worker::*;
 
-#[cfg(feature = "direct_vulkan")]
-use cam_isp::direct_vulkan::DirectVulkanEngine;
 use cam_isp::engine::{IspEngine, PrepareParams};
 #[cfg(feature = "mnn")]
 use cam_mnn::engine::{MnnEngine, PreparedFrame};
 use cam_types::frame_bytes::FrameBytes;
+#[cfg(feature = "direct_vulkan")]
+use cam_vulkan::engine::DirectVulkanEngine;
 
 /// Without the MNN feature the engine only exists in `libcam_mnn.so`, so the
 /// in-core prepared-frame bookkeeping stays but never holds anything.

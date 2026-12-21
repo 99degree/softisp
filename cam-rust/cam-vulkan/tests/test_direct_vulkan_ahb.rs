@@ -1,4 +1,4 @@
-#![cfg(all(feature = "direct_vulkan", target_os = "android"))]
+#![cfg(target_os = "android")]
 //! On-device proof of the standalone Vulkan AHB/VkBuffer path.
 //!
 //! The first two cases use BLOB AHBs, which are opaque byte containers holding
@@ -13,18 +13,18 @@
 //!
 //! ```text
 //! LD_LIBRARY_PATH=$PWD/cam-rust/lib/aarch64-v8a \
-//!   cargo test -p cam-isp --test test_direct_vulkan_ahb --features direct_vulkan \
+//!   cargo test -p cam-vulkan --test test_direct_vulkan_ahb \
 //!   -- --ignored --nocapture --test-threads=1
 //! ```
 
 use cam_isp::cpu::CpuEngine;
-use cam_isp::direct_vulkan::DirectVulkanEngine;
-use cam_isp::direct_vulkan_sys::DirectVulkanContext;
 use cam_isp::engine::{IspEngine, ProcessParams};
 use cam_isp::pipeline::IspBlock;
 use cam_isp::profile::PipelineProfile;
 use cam_isp::warp::generate_identity_grid;
 use cam_types::{AhbBinding, AhbFenceTokens, ToneParams};
+use cam_vulkan::engine::DirectVulkanEngine;
+use cam_vulkan::sys::DirectVulkanContext;
 use std::ffi::c_void;
 use std::os::raw::{c_int, c_uint};
 use std::ptr::null_mut;

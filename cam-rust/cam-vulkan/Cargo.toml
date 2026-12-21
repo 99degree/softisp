@@ -10,7 +10,12 @@ license = "GPL-3.0-or-later"
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[build-dependencies]
+cc = "1"
+cam-build-support = { path = "../cam-build-support" }
+
 [dependencies]
-cam-isp = { path = "../cam-isp", features = ["direct_vulkan"] }
+cam-isp = { path = "../cam-isp" }
 cam-types = { path = "../cam-types" }
+cam-native-android = { path = "../cam-native-android" }
 log = { workspace = true }
