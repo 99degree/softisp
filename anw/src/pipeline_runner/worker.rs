@@ -341,6 +341,76 @@ enum CaptureOutcome {
     Stop,
 }
 
+/// Default fake-camera frame size when no `WxH` value is given.
+const FAKE_CAMERA_DEFAULT: (u32, u32) = (1920, 1080);
+
+/// Parse `WxH` (e.g. `1920x1080`) into an even, non-zero size.
+fn parse_frame_size(value: &str) -> Option<(u32, u32)> {
+    let value = value.trim();
+    let (w, h) = value.split_once(['x', 'X', '*'])?;
+    let w: u32 = w.trim().parse().ok()?;
+    let h: u32 = h.trim().parse().ok()?;
+    Some(((w & !1).max(2), (h & !1).max(2)))
+}
+
+/// Requested fake-camera frame size, or `None` when real capture is active.
+///
+/// Enabled by `SOFTISP_FAKE_CAMERA` (env / `debug.softisp.fake_camera` prop /
+/// `/sdcard/download/softisp-fake-camera` marker) or by the plural
+/// `/sdcard/downloads/softisp-fake-camera` marker. Value `1` uses the default
+/// 1920x1080; a `WxH` value selects the frame size.
+fn fake_camera_size() -> Option<(u32, u32)> {
+    let flag = &crate::runtime_config::FAKE_CAMERA;
+    if flag.enabled() {
+        let size = flag
+            .value()
+            .and_then(|v| parse_frame_size(&v))
+            .unwrap_or(FAKE_CAMERA_DEFAULT);
+        return Some(size);
+    }
+    // Tolerate the plural /sdcard/downloads/ path (user-facing typo/variant).
+    if std::path::Path::new("/sdcard/downloads/softisp-fake-camera").exists() {
+        return Some(FAKE_CAMERA_DEFAULT);
+    }
+    None
+}
+
+/// Build one deterministic synthetic RAW16 Bayer frame.
+///
+/// Values follow a per-pixel LCG scaled into the sensor range so the ISP sees
+/// plausible levels. No camera/AHB handle is attached.
+fn generate_fake_frame(
+    width: u32,
+    height: u32,
+    config: &PipelineConfig,
+    seq: u64,
+) -> Option<RawFrame> {
+    let samples = width as usize * height as usize;
+    let Ok(mut data) = cam_types::mmap_buffer::MmapVec::<u16>::zeroed(samples) else {
+        log::warn!("fake camera: frame mmap failed for {}x{}", width, height);
+        return None;
+    };
+    let black = config.black_level.iter().copied().fold(0.0f32, f32::max);
+    let span = (config.sensor_max - black).max(1.0);
+    let scale = span / 16383.0;
+    // 32-bit LCG (Numerical Recipes) gives a deterministic, full-frame pattern.
+    let mut x: u32 = 0x9E37_79B9u32 ^ (width.wrapping_mul(31) ^ height);
+    for i in 0..samples {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let raw = ((x >> 8) & 0x3FFF) as f32; // 14-bit Bayer-like sample
+        data[i] = (black + raw * scale).clamp(0.0, config.sensor_max) as u16;
+    }
+    Some(RawFrame {
+        data,
+        width,
+        height,
+        // Monotonic synthetic timestamp (~30 fps cadence) so downstream timing is stable.
+        timestamp_ns: seq.saturating_mul(33_333_333),
+        ahb_capacity_bytes: 0,
+        ahb: None,
+    })
+}
+
 /// Poll the camera once, updating the capture counters and latching the
 /// geometry of a fresh frame.
 ///
@@ -353,6 +423,31 @@ fn capture_one(
     config: &PipelineConfig,
     stop: &AtomicBool,
 ) -> CaptureOutcome {
+    if let Some((w, h)) = fake_camera_size() {
+        if stop.load(Ordering::Acquire) {
+            return CaptureOutcome::Stop;
+        }
+        // Pace synthetic frames roughly like a real camera (~30 fps) so the
+        // worker does not spin and flood the presenter/logs.
+        thread::sleep(Duration::from_millis(33));
+        let seq = state.frames_captured;
+        let Some(frame) = generate_fake_frame(w, h, config, seq) else {
+            state.capture_errors += 1;
+            thread::sleep(Duration::from_millis(100));
+            return CaptureOutcome::Retry;
+        };
+        state.frames_captured += 1;
+        if state.frames_captured == 1 || state.frames_captured.is_multiple_of(100) {
+            log::info!(
+                "worker {worker}: fake camera frame {} ({}x{}, deterministic LCG RAW16)",
+                state.frames_captured,
+                frame.width,
+                frame.height
+            );
+        }
+        state.geometry = Some((frame.width, frame.height));
+        return CaptureOutcome::Frame(frame);
+    }
     let capture_t0 = Instant::now();
     let captured = {
         let guard = camera.lock().unwrap();
