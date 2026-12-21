@@ -20,7 +20,7 @@
 
 use crate::engine::{OutputFormat, ProcessParams};
 use crate::error::{IspError, IspResult};
-use cam_types::isp_io::{validate_io_handle, IoBacking, IoFdMapping, IspIo, IspIoBuffer};
+use cam_types::isp_io::{validate_io_handle, IoBacking, IspIo, IspIoBuffer};
 use cam_types::FrameFormat;
 
 // cam-mnn's executor imports `IoFdMapping` from this module; it is re-exported
