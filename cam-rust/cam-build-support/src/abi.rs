@@ -3,14 +3,49 @@
 
 use std::path::{Path, PathBuf};
 
-/// The `cam-rust/` directory: the parent of this crate's manifest dir
-/// (`env!("CARGO_MANIFEST_DIR")/..`). Native libraries are stored under
+/// The `cam-rust/` directory. Native libraries are stored under
 /// `cam-rust/lib/<abi>/` — despite the name, this is *not* the git root.
+///
+/// Resolved from the *invoking* crate's `CARGO_MANIFEST_DIR` at call time
+/// (cargo sets it for every build script), never from the `env!` value baked
+/// into this rlib: all worktrees share one cargo target dir, so a reused rlib
+/// can carry another worktree's manifest dir and emit wrong `-L` paths.
+/// Falls back to the baked manifest dir, then to its parent, so the old
+/// `CARGO_MANIFEST_DIR/..` behavior is preserved when the walk finds nothing.
 pub fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
+    let baked = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Some(invoking) = std::env::var_os("CARGO_MANIFEST_DIR") {
+        let invoking = PathBuf::from(invoking);
+        if let Some(root) = find_cam_rust_root(&invoking, |dir| dir.is_dir()) {
+            return root;
+        }
+    }
+    find_cam_rust_root(baked, |dir| dir.is_dir())
+        .or_else(|| baked.parent().map(Path::to_path_buf))
         .expect("cam-build-support must live under repo root")
-        .to_path_buf()
+}
+
+/// Walk up from `start` to the `cam-rust/` directory.
+///
+/// A directory qualifies when it *is* named `cam-rust` (the engine crates'
+/// manifest dirs are `cam-rust/<crate>`) or when it contains a `cam-rust`
+/// child (the workspace `anw` dir, or the repo root itself) — a naive
+/// `.parent()` is wrong for the latter. `is_dir` is injected so the walk is
+/// testable with synthetic paths.
+fn find_cam_rust_root<F>(start: &Path, is_dir: F) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+{
+    for dir in start.ancestors() {
+        if dir.file_name().is_some_and(|name| name == "cam-rust") {
+            return Some(dir.to_path_buf());
+        }
+        let candidate = dir.join("cam-rust");
+        if is_dir(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// The canonical native-lib directory: `repo_root()/lib/<abi_suffix()>`.
@@ -99,5 +134,65 @@ mod tests {
         assert_eq!(abi_suffix_for("powerpc64", "linux"), "powerpc64");
         // macOS is "other" for this table.
         assert_eq!(abi_suffix_for("aarch64", "macos"), "aarch64");
+    }
+
+    /// Synthetic filesystem: only the listed paths count as directories.
+    fn is_dir_in<'a>(dirs: &'a [&'a str]) -> impl Fn(&Path) -> bool + 'a {
+        move |path: &Path| dirs.iter().any(|dir| Path::new(dir) == path)
+    }
+
+    #[test]
+    fn cam_rust_root_from_engine_crate_manifest() {
+        // cam-rust/<crate>: the ancestor named cam-rust wins without any fs hit.
+        let start = Path::new("/home/u/softisp/cam-rust/cam-vulkan");
+        let root = find_cam_rust_root(start, is_dir_in(&[]));
+        assert_eq!(root.as_deref(), Some(Path::new("/home/u/softisp/cam-rust")));
+    }
+
+    #[test]
+    fn cam_rust_root_from_anw_workspace_dir() {
+        // anw sits at the workspace root: no ancestor is named cam-rust, so the
+        // root is found via the cam-rust child of its parent.
+        let start = Path::new("/home/u/softisp/anw");
+        let root = find_cam_rust_root(start, is_dir_in(&["/home/u/softisp/cam-rust"]));
+        assert_eq!(root.as_deref(), Some(Path::new("/home/u/softisp/cam-rust")));
+    }
+
+    #[test]
+    fn cam_rust_root_from_repo_root() {
+        let start = Path::new("/home/u/softisp");
+        let root = find_cam_rust_root(start, is_dir_in(&["/home/u/softisp/cam-rust"]));
+        assert_eq!(root.as_deref(), Some(Path::new("/home/u/softisp/cam-rust")));
+    }
+
+    #[test]
+    fn cam_rust_root_walks_deeply_nested_dir() {
+        let start = Path::new("/home/u/softisp/cam-rust/cam-mnn/third_party/MNN/source");
+        let root = find_cam_rust_root(start, is_dir_in(&[]));
+        assert_eq!(root.as_deref(), Some(Path::new("/home/u/softisp/cam-rust")));
+    }
+
+    #[test]
+    fn cam_rust_root_from_cam_rust_itself() {
+        let start = Path::new("/home/u/softisp/cam-rust");
+        let root = find_cam_rust_root(start, is_dir_in(&[]));
+        assert_eq!(root.as_deref(), Some(Path::new("/home/u/softisp/cam-rust")));
+    }
+
+    #[test]
+    fn cam_rust_root_none_without_cam_rust_ancestor() {
+        let start = Path::new("/home/u/other/project/crate");
+        assert_eq!(find_cam_rust_root(start, is_dir_in(&[])), None);
+    }
+
+    #[test]
+    fn repo_root_resolves_from_runtime_manifest_dir() {
+        // Under `cargo test` the runtime CARGO_MANIFEST_DIR is this crate's own
+        // dir, so the walk must land on the same cam-rust root as the old
+        // `env!(...)/..` did regardless of which worktree baked the rlib.
+        let expected = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("cam-build-support lives under cam-rust");
+        assert_eq!(repo_root(), expected);
     }
 }
