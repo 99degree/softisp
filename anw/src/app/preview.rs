@@ -771,12 +771,16 @@ impl Preview {
             || (self.frames > 0 && self.frames.is_multiple_of(STATS_INTERVAL_FRAMES))
         {
             let (w, h) = self.last_frame.as_ref().map_or((0, 0), |f| (f.1, f.2));
-            let content = self
+            // A zero-copy AHB frame has no host mapping (the worker unlocked it
+            // for the GPU write and the presenter owns the lease), so there are
+            // no bytes to summarize: that is "unmeasured", not "black". Only a
+            // frame with readable pixels can prove the output black.
+            let (content, measured) = self
                 .last_frame
                 .as_ref()
                 .map(|(data, _, _, kind, ahb)| {
                     let bytes = ahb.as_ref().map_or(data.as_slice(), |v| v.bytes());
-                    match kind {
+                    let content = match kind {
                         FrameKind::Bgra => frame_stats(bytes),
                         FrameKind::PlanarRgbF32 => {
                             let floats: Vec<f32> = bytes
@@ -787,7 +791,8 @@ impl Preview {
                                 .collect();
                             planar_rgb_stats(&floats)
                         }
-                    }
+                    };
+                    (content, !bytes.is_empty())
                 })
                 .unwrap_or_default();
             if self.frames.is_multiple_of(100) {
@@ -797,7 +802,8 @@ impl Preview {
                     self.runner.pending_len()
                 ));
             }
-            if content.max == 0 && (self.frames <= 30 || self.frames.is_multiple_of(10)) {
+            if content.max == 0 && measured && (self.frames <= 30 || self.frames.is_multiple_of(10))
+            {
                 let (src, data_len, ahb_len, alpha, head) = self.last_frame.as_ref().map_or(
                     ("none", 0, 0, 0, String::new()),
                     |(data, _, _, _, ahb)| {
@@ -893,14 +899,19 @@ impl Preview {
                 "INFO",
                 "stats",
                 &format!(
-                    "worker {} {} frames processed, last {w}x{h}, rgb mean [{:.1},{:.1},{:.1}], max {}, non-black {:.1}%",
+                    "worker {} {} frames processed, last {w}x{h}, rgb mean [{:.1},{:.1},{:.1}], max {}, non-black {:.1}%{}",
                     done.worker,
                     self.frames,
                     content.mean_r,
                     content.mean_g,
                     content.mean_b,
                     content.max,
-                    content.non_black_pct
+                    content.non_black_pct,
+                    if measured {
+                        ""
+                    } else {
+                        " (zero-copy AHB: content unmeasured)"
+                    }
                 ),
             );
         }

@@ -80,7 +80,7 @@ struct ImageKey {
 struct AhbImage {
     key: ImageKey,
     /// Kept alive with the view: the view does not own the texture.
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
 
@@ -121,6 +121,13 @@ fn image_extent(
         return Some(expected);
     }
     ((binding_width, binding_height) == expected).then_some(expected)
+}
+
+/// The `dims` uniform the pack shader reads: `.x/.y` destination extent,
+/// `.z` rotation mode, `.w` source width.
+fn pack_dims(width: u32, height: u32, rotate: i32) -> [u32; 4] {
+    let (target_width, target_height) = pack_extent(width, height, rotate);
+    [target_width, target_height, rotate as u32, width]
 }
 
 /// Validate the display tensor range before binding it.
@@ -317,17 +324,23 @@ impl DisplayPack {
         let alignment = device.limits().min_storage_buffer_offset_alignment as u64;
         check_source(offset, size, src.size(), width, height, alignment)?;
         let (target_width, target_height) = pack_extent(width, height, rotate);
+        if trace_enabled() {
+            static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if LOGGED.set(()).is_ok() {
+                log::info!(
+                    "burn AHB image: pack {width}x{height} rotate {rotate} -> \
+                     {target_width}x{target_height} ({} source floats)",
+                    width as u64 * height as u64 * 3
+                );
+            }
+        }
 
         queue.write_buffer(
             &self.dims,
             0,
-            &[
-                target_width.to_le_bytes(),
-                target_height.to_le_bytes(),
-                (rotate as u32).to_le_bytes(),
-                width.to_le_bytes(),
-            ]
-            .concat(),
+            pack_dims(width, height, rotate)
+                .map(u32::to_le_bytes)
+                .as_flattened(),
         );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ahb-pack"),
@@ -492,7 +505,7 @@ impl GpuOutput {
         // leaking the boxed buffer (a persistently failing import would leak
         // one Box<wgpu::Buffer> per frame otherwise).
         let src = unsafe { *Box::from_raw(buffer.raw as *mut wgpu::Buffer) };
-        let view = self.image_view(key)?;
+        let (texture, view) = self.image_view(key)?;
         let device = &self.setup.device;
         let queue = &self.setup.queue;
         let result = {
@@ -514,18 +527,22 @@ impl GpuOutput {
         drop(keep_alive);
         if result.is_ok() {
             trace_write(image_width, image_height, buffer.offset, buffer.size);
+            diagnose_pack(device, queue, &texture, image_width, image_height);
         }
         result.map(|()| Some((image_width, image_height)))
     }
 
     /// The render-target view for `key`, importing the AHB on first use.
-    fn image_view(&self, key: ImageKey) -> Result<wgpu::TextureView, String> {
+    ///
+    /// The texture handle is returned alongside the view for the one-shot
+    /// content probe: a view cannot be copied from, only the texture.
+    fn image_view(&self, key: ImageKey) -> Result<(wgpu::Texture, wgpu::TextureView), String> {
         let mut images = self
             .images
             .lock()
             .map_err(|_| "AHB image cache mutex poisoned")?;
         if let Some(image) = images.iter().find(|image| image.key == key) {
-            return Ok(image.view.clone());
+            return Ok((image.texture.clone(), image.view.clone()));
         }
         // SAFETY: the AHB is owned by the caller's output slot for the whole
         // run; the cache entry below keeps the imported texture alive with it.
@@ -550,10 +567,10 @@ impl GpuOutput {
         }
         images.push(AhbImage {
             key,
-            _texture: texture,
+            texture: texture.clone(),
             view: view.clone(),
         });
-        Ok(view)
+        Ok((texture, view))
     }
 }
 
@@ -693,6 +710,20 @@ unsafe fn import_ahb_texture(
         return Err(format!("vkBindImageMemory(AHB): {error:?}"));
     }
 
+    // The content probe is a device-test aid: only the traced run adds
+    // COPY_SRC, so the production image keeps exactly the usage the render
+    // pass needs.
+    let probe = trace_enabled();
+    let hal_usage = if probe {
+        wgpu::TextureUses::COLOR_TARGET | wgpu::TextureUses::COPY_SRC
+    } else {
+        wgpu::TextureUses::COLOR_TARGET
+    };
+    let wgpu_usage = if probe {
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+    } else {
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+    };
     let hal_texture = hal_device.texture_from_raw(
         raw_image,
         &hal::TextureDescriptor {
@@ -706,7 +737,7 @@ unsafe fn import_ahb_texture(
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: IMAGE_FORMAT,
-            usage: wgpu::TextureUses::COLOR_TARGET,
+            usage: hal_usage,
             memory_flags: hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
         },
@@ -726,12 +757,119 @@ unsafe fn import_ahb_texture(
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: IMAGE_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu_usage,
             view_formats: &[],
         },
         wgpu::TextureUses::COLOR_TARGET,
     );
     Ok(texture)
+}
+
+/// One-shot content probe for the written AHB image (device-test aid).
+///
+/// The zero-copy path leaves the display AHB with no host mapping (the worker
+/// unlocked it for the GPU write and the presenter holds the lease), so the
+/// app-side frame stats summarize zero bytes and report a black frame no
+/// matter what the AHB holds. Reading the render target back once says
+/// whether the pack really wrote the display tensor. The next device run
+/// should log non-zero means with `alpha_max 255`; a black readback means the
+/// pack (shader/dims) is at fault, not the stats.
+fn diagnose_pack(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) {
+    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if !trace_enabled() || DONE.set(()).is_err() || width == 0 || height == 0 {
+        return;
+    }
+    let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ahb-readback"),
+        size: row as u64 * height as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("ahb-readback"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    // Hand the image back in the state the next render pass and the presenter
+    // assume; the copy above leaves it in the transfer-source layout.
+    encoder.transition_resources(
+        std::iter::empty(),
+        std::iter::once(wgpu::TextureTransition {
+            texture,
+            selector: None,
+            state: wgpu::TextureUses::COLOR_TARGET,
+        }),
+    );
+    queue.submit(Some(encoder.finish()));
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    if !matches!(rx.recv(), Ok(Ok(()))) {
+        log::warn!("burn AHB image: readback probe map failed");
+        return;
+    }
+    let mapped = match slice.get_mapped_range() {
+        Ok(mapped) => mapped,
+        Err(error) => {
+            log::warn!("burn AHB image: readback probe map range failed: {error:?}");
+            return;
+        }
+    };
+    let mut sums = [0u64; 3];
+    let mut max = [0u8; 3];
+    let mut alpha_max = 0u8;
+    let mut count = 0u64;
+    for y in 0..height as usize {
+        let start = y * row as usize;
+        let pixels = &mapped[start..start + width as usize * 4];
+        for px in pixels.as_chunks::<4>().0 {
+            for (channel, value) in px[..3].iter().enumerate() {
+                sums[channel] += *value as u64;
+                max[channel] = max[channel].max(*value);
+            }
+            alpha_max = alpha_max.max(px[3]);
+            count += 1;
+        }
+    }
+    drop(mapped);
+    buffer.unmap();
+    let mean = |sum: u64| sum as f64 / count.max(1) as f64;
+    log::info!(
+        "burn AHB image: readback {width}x{height} mean [{:.1},{:.1},{:.1}] max {max:?} \
+         alpha_max {alpha_max}",
+        mean(sums[0]),
+        mean(sums[1]),
+        mean(sums[2]),
+    );
 }
 
 #[cfg(test)]
@@ -795,6 +933,31 @@ mod tests {
         }
         // No allocation extent: the expected rotated extent is assumed.
         assert_eq!(image_extent(0, 0, 1920, 1080, 3), Some((1080, 1920)));
+    }
+
+    #[test]
+    fn dims_uniform_matches_the_shader_contract() {
+        // `.x/.y` are the destination (AHB) extent, `.z` the rotation mode and
+        // `.w` the source width; the shader derives the source height from the
+        // destination extent (transposing modes swap the axes).
+        for width in [1u32, 64, 970, 1920] {
+            for height in [1u32, 32, 1296, 1080] {
+                for rotate in [0, 1, 2, 3, 4, 5] {
+                    let dims = pack_dims(width, height, rotate);
+                    assert_eq!((dims[0], dims[1]), pack_extent(width, height, rotate));
+                    assert_eq!(dims[2], rotate as u32);
+                    assert_eq!(dims[3], width);
+                    let src_h = if rotate == 1 || rotate == 3 {
+                        dims[0]
+                    } else {
+                        dims[1]
+                    };
+                    assert_eq!(src_h, height, "{width}x{height} rotate {rotate}");
+                    // Three planes of source pixels are what the shader reads.
+                    assert_eq!(dims[3] * src_h, width * height);
+                }
+            }
+        }
     }
 
     #[test]
