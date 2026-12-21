@@ -25,8 +25,9 @@ use crate::blocks::ColorSpace;
 use crate::controller::IspController;
 use crate::direct_vulkan_sys::{
     DvIspParams, DV_CS_HSV_TO_RGB, DV_CS_LAB_TO_RGB, DV_CS_RGB_TO_HSV, DV_CS_RGB_TO_LAB,
-    DV_CS_RGB_TO_YCBCR, DV_CS_YCBCR_TO_RGB, DV_FLAG_AUTO_CONTRAST, DV_FLAG_BILATERAL, DV_FLAG_EE,
-    DV_FLAG_ISP, DV_FLAG_LDCI, DV_FLAG_ROTATE_MASK, DV_FLAG_ROTATE_SHIFT, DV_FLAG_WAVELET,
+    DV_CS_RGB_TO_YCBCR, DV_CS_YCBCR_TO_RGB, DV_FLAG_AUTO_CONTRAST, DV_FLAG_BILATERAL, DV_FLAG_CROP,
+    DV_FLAG_EE, DV_FLAG_GRAYSCALE, DV_FLAG_ISP, DV_FLAG_LDCI, DV_FLAG_ROTATE_MASK,
+    DV_FLAG_ROTATE_SHIFT, DV_FLAG_WAVELET,
 };
 use crate::engine::ProcessParams;
 use crate::pipeline::{BlockKind, IspBlock, StageTuning};
@@ -129,6 +130,18 @@ pub struct DirectVulkanStages {
     /// Colour-space conversion (`ColorSpaceBlock`): the mode rides in the
     /// `flags` selector sub-field; the shader mirrors the block's helpers.
     pub colorspace: bool,
+    /// Grayscale (`GrayscaleBlock`): the block's Conv(1x1, 3→1) luma
+    /// (blocks/grayscale.rs:128-137) replicated into every channel — the
+    /// fused display contract is three-channel, so the single-channel luma
+    /// tensor has no other direct form.
+    pub grayscale: bool,
+    /// Crop geometry (`AspectCropBlock`): the block's Slice keeps the
+    /// top-left `target_h × target_w` sub-rectangle (the docstring says
+    /// "center-crop", the emitted ONNX is an origin slice — the shader
+    /// mirrors the ONNX). The output geometry maps 1:1 onto the input's
+    /// top-left corner; the caller declares the crop rectangle as the
+    /// output geometry.
+    pub crop: bool,
     /// Saturation around luma.
     pub saturation: bool,
     /// Display conversion to the output format.
@@ -156,6 +169,8 @@ impl DirectVulkanStages {
         rotate: true,
         bilateral: true,
         colorspace: true,
+        grayscale: true,
+        crop: true,
         saturation: true,
         display: true,
         downscale: true,
@@ -273,6 +288,10 @@ impl DirectVulkanPlan {
             stages.bilateral = true;
         } else if kind.is_a(BlockKind::Colorspace) {
             stages.colorspace = true;
+        } else if kind.is_a(BlockKind::Grayscale) {
+            stages.grayscale = true;
+        } else if kind.is_a(BlockKind::Crop) {
+            stages.crop = true;
         } else if kind.is_a(BlockKind::Saturation) {
             stages.saturation = true;
         } else if kind.is_a(BlockKind::Display) {
@@ -300,10 +319,10 @@ impl DirectVulkanPlan {
             // concrete reason. Fcs is no longer here: its gain/bias are the
             // CCM diagonal and the tone brightness, which the fused CCM +
             // tone stages already apply — see `DirectVulkanStages::fcs`.
-            // Ldci, WaveletDenoise, AutoContrast, Rotate, Bilateral and
-            // Colorspace are no longer here either: they landed as fused
-            // stages — see `DirectVulkanStages` and the shader's stage
-            // functions.
+            // Ldci, WaveletDenoise, AutoContrast, Rotate, Bilateral,
+            // Colorspace, Grayscale and Crop are no longer here either: they
+            // landed as fused stages — see `DirectVulkanStages` and the
+            // shader's stage functions.
             //   * Warp - the per-frame grid IS obtainable as data: the app's
             //     worker sets `ProcessParams::warp_grid` every frame from the
             //     EIS stabilizer (anw/src/pipeline_runner/worker.rs), and the
@@ -351,13 +370,13 @@ impl DirectVulkanPlan {
             //     its own stage set and approximations, so a WHOLE chain is
             //     reported unsupported rather than silently reinterpreted.
             //   * The remaining kinds (YuvInput, NoiseEstimate, BayerProc,
-            //     Crop, ChromaticAberration, Depth, Grayscale, Plugin,
-            //     Pyramid, SuperRes, TemporalDenoise, Watermark) are
-            //     specialised blocks no profile chain emits — `build_blocks`
-            //     never pushes them — each with its own algorithm and graph
-            //     requirements (a yuv input head, multi-level pyramids, plugin
-            //     dispatches, depth/stereo inputs) that have no direct-Vulkan
-            //     design yet. They are reported by label.
+            //     ChromaticAberration, Depth, Plugin, Pyramid, SuperRes,
+            //     TemporalDenoise, Watermark) are specialised blocks no
+            //     profile chain emits — `build_blocks` never pushes them —
+            //     each with its own algorithm and graph requirements (a yuv
+            //     input head, multi-level pyramids, plugin dispatches,
+            //     depth/stereo inputs) that have no direct-Vulkan design yet.
+            //     They are reported by label.
             //
             // With these entries the table is complete: every `BlockKind` is
             // either classified onto a stage above or covered by one of the
@@ -472,6 +491,12 @@ impl DirectVulkanPlan {
         }
         if self.stages.bilateral {
             flags |= DV_FLAG_BILATERAL;
+        }
+        if self.stages.grayscale {
+            flags |= DV_FLAG_GRAYSCALE;
+        }
+        if self.stages.crop {
+            flags |= DV_FLAG_CROP;
         }
         // The colour-space selector rides in its own flags sub-field; a chain
         // whose block did not report its mode (no stage tuning) leaves it at
@@ -805,6 +830,30 @@ mod tests {
         // Kernel 5 maps onto the 5x5 selector.
         assert_eq!(params.bilateral_kernel(), 1);
         assert_eq!(params.colorspace(), DV_CS_RGB_TO_HSV);
+    }
+
+    #[test]
+    fn grayscale_and_crop_reach_the_shader_flags() {
+        // The grayscale luma stage and the crop geometry stage are pure flag
+        // stages: no constructor tuning rides, the crop rectangle is the
+        // caller-declared output geometry.
+        let grayscale = crate::blocks::GrayscaleBlock::new();
+        let crop = crate::blocks::AspectCropBlock::ratio_16_9();
+        let plan = DirectVulkanPlan::from_blocks(&grayscale, &[Box::new(crop)]);
+        assert!(plan.stages.grayscale);
+        assert!(plan.stages.crop);
+        assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
+
+        let raw = vec![0u8; 16 * 8 * 2];
+        let params = plan.params(&ProcessParams::new(16, 8, &raw), None);
+        assert_eq!(params.flags & DV_FLAG_ISP, DV_FLAG_ISP);
+        assert_eq!(params.flags & DV_FLAG_GRAYSCALE, DV_FLAG_GRAYSCALE);
+        assert_eq!(params.flags & DV_FLAG_CROP, DV_FLAG_CROP);
+        // The legacy preview bits stay clear.
+        assert_eq!(
+            params.flags & (DV_FLAG_ROTATE_MASK << DV_FLAG_ROTATE_SHIFT),
+            0
+        );
     }
 
     #[test]
