@@ -21,6 +21,18 @@ layout(std430, set = 0, binding = 0) readonly buffer InBuf {
 
 layout(rgba8, set = 0, binding = 1) writeonly uniform image2D out_img;
 
+// Warp grid staging buffer (binding 2): u32 grid_w, u32 grid_h header followed
+// by grid_h * grid_w * 2 f32 (u, v) pairs in [-1, 1], one per output pixel, a
+// normalized position over the INPUT geometry. Backed by a persistent
+// host-visible staging buffer allocated once per context; the C++ entry points
+// copy the per-frame grid into it. Mirrored by DV_FLAG_WARP / the run_*_isp
+// FFI grid params in cam-vulkan/src/sys.rs and direct_vulkan.cpp.
+layout(std430, set = 0, binding = 2) readonly buffer WarpGrid {
+    uint grid_w;
+    uint grid_h;
+    float grid[];
+} warp_grid;
+
 // 128 bytes: the minimum maxPushConstantsSize every Vulkan device supports.
 // Mirrored by DvIspParams in cam-isp/src/direct_vulkan_sys.rs.
 layout(push_constant) uniform Params {
@@ -59,6 +71,10 @@ const uint FLAG_CA = 1u << 16;
 // 25..31 stay free after this field.
 const uint FLAG_CA_SHIFT = 17u;
 const uint FLAG_CA_MASK = 0xffu;
+// Warp stage flag (bit 25): bits 17..24 are the CA strength sub-field, so bit
+// 25 is the next free flag bit. Mirrored by DV_FLAG_WARP in
+// cam-vulkan/src/sys.rs and direct_vulkan.cpp; change all three together.
+const uint FLAG_WARP = 1u << 25;
 // Orientation permutation sub-field of flags (RotateBlock modes).
 const uint FLAG_ROTATE_SHIFT = 8u;
 const uint FLAG_ROTATE_MASK = 7u;
@@ -603,20 +619,62 @@ vec3 grayscale_stage(vec3 color) {
     return vec3(dot(color, vec3(0.299, 0.587, 0.114)));
 }
 
+// Warp stage: sample the tone-mapped domain through the per-output-pixel
+// grid (bilinear, border padding) — warp-after-demosaic, matching the CPU
+// warp_image / GridSample(mode=linear, padding=border, align_corners=0).
+// warp_bilinear samples isp_color (pre-rotation tone domain) at the warped
+// input-geometry position; the grid maps output pixel -> normalized source
+// position over the input extent (align_corners=0 inverse).
+vec3 warp_bilinear(float px, float py, float fw, float fh) {
+    vec2 pos = clamp(vec2(px, py), vec2(0.0), vec2(fw - 1.0, fh - 1.0));
+    int x0 = int(floor(pos.x));
+    int y0 = int(floor(pos.y));
+    int x1 = min(x0 + 1, int(fw) - 1);
+    int y1 = min(y0 + 1, int(fh) - 1);
+    vec2 frac = pos - vec2(float(x0), float(y0));
+    vec3 c00 = isp_color(uint(x0), uint(y0), uint(fw), uint(fh));
+    vec3 c10 = isp_color(uint(x1), uint(y0), uint(fw), uint(fh));
+    vec3 c01 = isp_color(uint(x0), uint(y1), uint(fw), uint(fh));
+    vec3 c11 = isp_color(uint(x1), uint(y1), uint(fw), uint(fh));
+    return mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y);
+}
+
+vec3 warp_stage(uint ox, uint oy) {
+    uint gw = warp_grid.grid_w;
+    uint gh = warp_grid.grid_h;
+    if (gw == 0u || gh == 0u) {
+        return isp_src_color(ox, oy);  // no grid: nominal sample
+    }
+    uint gx = min(ox, gw - 1u);
+    uint gy = min(oy, gh - 1u);
+    uint idx = (gy * gw + gx) * 2u;
+    float u = warp_grid.grid[idx];
+    float v = warp_grid.grid[idx + 1u];
+    if (isnan(u) || isnan(v)) {
+        return isp_src_color(ox, oy);  // NaN guard: fall back to nominal
+    }
+    float sx = (u + 1.0) * 0.5 * float(params.size.x) - 0.5;
+    float sy = (v + 1.0) * 0.5 * float(params.size.y) - 0.5;
+    return warp_bilinear(sx, sy, float(params.size.x), float(params.size.y));
+}
+
 // Stage order mirrors the chain's post-CCM tail as closely as one dispatch
-// allows: chromatic aberration (the geometric resample of the base tone
-// colour, ahead of the tail stages) -> LDCI (first tail stage after the
-// absorbed FCS slot) -> wavelet -> bilateral -> EE -> saturation -> colour
-// space -> auto contrast -> grayscale. Every neighbourhood stage evaluates
-// its neighbours in the shared tone-mapped domain (isp_src_color);
-// re-running an upstream spatial stage per neighbour would multiply the
-// evaluation count (LDCI alone is 81 taps), so a later
+// allows: warp (the output-frame geometric stage, replaces the base sample)
+// -> chromatic aberration (the geometric resample of the base tone colour,
+//   ahead of the tail stages; WARP takes precedence when both are set) ->
+// LDCI (first tail stage after the absorbed FCS slot) -> wavelet -> bilateral
+// -> EE -> saturation -> colour space -> auto contrast -> grayscale. Every
+// neighbourhood stage evaluates its neighbours in the shared tone-mapped
+// domain (isp_src_color); re-running an upstream spatial stage per neighbour
+// would multiply the evaluation count (LDCI alone is 81 taps), so a later
 // stage's neighbourhood does not carry an earlier stage's effect — a
 // documented approximation of the stacked chain, each stage individually
 // exact against its own block reference.
 vec3 isp_pixel(uint ox, uint oy) {
     vec3 color = isp_src_color(ox, oy);
-    if ((params.config.x & FLAG_CA) != 0u) {
+    if ((params.config.x & FLAG_WARP) != 0u) {
+        color = warp_stage(ox, oy);
+    } else if ((params.config.x & FLAG_CA) != 0u) {
         color = ca_stage(ox, oy);
     }
     if ((params.config.x & FLAG_LDCI) != 0u) {
