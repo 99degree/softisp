@@ -110,7 +110,7 @@ impl MnnEngine {
                     }
 
                     // Record whether the chain has fused display ops for output decoding.
-                    self.has_fused_display = crate::engine::chain_has_fused_op_for_display(&all);
+                    self.has_fused_display = crate::engine::chain_has_fused_op_for_display(&blocks);
 
                     // Collect default values for extra inputs from every block
                     // before we discard the block list.  These replace the
