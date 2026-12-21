@@ -101,7 +101,7 @@ The actual wgpu calls in burn's frame path (VERIFIED):
 With the line emitted per frame (format mirroring tract's, plus burn extras):
 
 ```
-burn-wgpu timing: fwd_ms=… wait_ms=… drain_ms=… display_ms=… stats_ms=… rect_ms=… \
+burn_wgpu timing: fwd_ms=… wait_ms=… drain_ms=… display_ms=… stats_ms=… rect_ms=… \
   dispatches≈… upload_bytes=… readback_bytes=… sync_points=… gpu_input=… gpu_display=…
 ```
 
@@ -143,7 +143,7 @@ The implementation follows §5's mechanical hook list with these deliberate addi
 2. **12th hook (beyond §5's list): gpu_input materialize readback** (`exec.rs` `begin_gpu_input` — `tensor.clone().into_data()` on first frame / resolution change): a real blocking device→host readback + sync point; bracketed with `note_wait` + `note_readback(shape·4)`. Not in §5's inventory; semantically sound and correctly gated (review finding 2).
 3. **Rectifier feature upload hooked** (`model.rs` `infer` — histogram [1,256] + metadata [1,52] f32, ~1232 B): §2.3 listed it as an `upload_bytes` site but §5's mechanical list omitted it; the implementation adds `telemetry::note_upload(...)` so `upload_bytes` is not under-reported on rectifier-infer frames (review finding 3).
 4. **`wait_ms` folding semantics** (deviation 5): `wait_ns = display + rect + drain + unattributed`; `stats_ms` stays a separate column. The §6 risk 6b comparison formula was corrected accordingly (finding 1) — `drain_ms` vs tract `wait_ms`, or `(wait_ms + stats_ms)` vs tract `wait_ms` + tract's unreported readback waits.
-5. **Known nits left as-is (ROADMAP-tracked):** `dispatches` can be stale on the runtime-graph-build-failure fallback (store, not accumulate; dual engines of different kinds overwrite); the emit block is not `cfg(wgpu)`-gated so a CPU-backend build emits a `burn-wgpu timing:` line with `drain_ms=0` (label caveat only); the accumulate test drives `VkTiming`'s methods directly, so the free wrappers' `enabled()` guards are not directly pinned (a free-fn test would race the env-var test's global latch — needs a serialization seam first).
+5. **Known nits — CLOSED 2026-12-21** (`ce13eb93`, branch `agent-burn-telemetry-nits`): `dispatches` staleness on the runtime-graph-build-failure fallback → `telemetry::reset_dispatches()` on the fallback arm (build-time, pre-frame — sound; the dual-engine overwrite stays the accepted artifact); the CPU-backend emit mislabel → the line is now backend-tagged via `BurnBackend::id()` (`burn_cpu`/`burn_vulkan`/`burn_wgpu timing:` — §4's format line below is superseded on the prefix token only; the 12 columns are unchanged); the free wrappers' `enabled()` guards → pinned by `free_note_wrappers_are_gated` under a shared cross-module `telemetry::test_lock()` that serializes it against the env-var test (the serialization seam this item asked for).
 
 ---
 
