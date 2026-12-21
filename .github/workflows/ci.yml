@@ -58,7 +58,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-build-support cam-engine-common cam-cpu cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx onnx-ir-burn-ir cam-motion cam-binder cam-disp cam-native-android cam-rectifier; do
+          for crate in cam-types cam-build-support cam-engine-common cam-cpu cam-hal cam-hal-android cam-hal-linux cam-isp cam-ipa cam-core cam-onnx onnx-ir-burn-ir cam-motion cam-binder cam-disp cam-native-android cam-rectifier cam-ipa-sk; do
             echo "=== clippy lib: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               cargo clippy -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier" -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
@@ -238,7 +238,7 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: |
           ERRORS=0
-          for crate in cam-types cam-build-support cam-engine-common cam-cpu cam-hal cam-hal-android cam-hal-linux cam-isp cam-mnn cam-core cam-onnx onnx-ir-burn-ir cam-motion cam-binder cam-disp cam-native-android cam-rectifier cam-vulkan; do
+          for crate in cam-types cam-build-support cam-engine-common cam-cpu cam-hal cam-hal-android cam-hal-linux cam-isp cam-ipa cam-mnn cam-core cam-onnx onnx-ir-burn-ir cam-motion cam-binder cam-disp cam-native-android cam-rectifier cam-ipa-sk cam-vulkan; do
             echo "=== clippy lib: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               # C2 (2026-12-21): the `mnn` feature is gone from cam-isp — the
@@ -306,7 +306,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-build-support cam-engine-common cam-cpu cam-hal cam-core cam-onnx onnx-ir-burn-ir cam-motion cam-binder cam-disp cam-native-android cam-rectifier cam-tract; do
+          for crate in cam-types cam-build-support cam-engine-common cam-cpu cam-hal cam-core cam-ipa cam-onnx onnx-ir-burn-ir cam-motion cam-binder cam-disp cam-native-android cam-rectifier cam-tract cam-ipa-sk; do
             echo "=== test: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --lib --no-fail-fast 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
@@ -342,11 +342,11 @@ jobs:
         # mnn_wrapper.cpp against an MNN tree only the with-MNN jobs have
         # (C2: the span moved out of cam-isp's mnn feature — cam-mnn has no
         # features, so it must be excluded here; it has no Rust doctests to
-        # lose — its doc blocks are text/bash/cpp). hardwires
-        # MNN-side deps; softisp-anw, libcamera-ipa and all
+        # lose — its doc blocks are text/bash/cpp). cam-ipa hardwires
+        # MNN-side deps; softisp-anw, libcamera-ipa and cam-ipa-sk all
         # depend on cam-ipa, so their doctests belong to the with-MNN job
         # (which runs --all-features).
-        run: cargo test --jobs $CARGO_TEST_JOBS --workspace --doc --no-default-features --exclude --exclude softisp-anw --exclude libcamera-ipa --exclude --exclude cam-mnn --no-fail-fast
+        run: cargo test --jobs $CARGO_TEST_JOBS --workspace --doc --no-default-features --exclude cam-ipa --exclude softisp-anw --exclude libcamera-ipa --exclude cam-ipa-sk --exclude cam-mnn --no-fail-fast
 
   # Burn engine: the app's default inference path.
   # Only the portable CPU (ndarray) backend is built here; the Vulkan backend
@@ -546,7 +546,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-engine-common cam-cpu cam-hal cam-core cam-onnx onnx-ir-burn-ir cam-motion cam-native-android cam-rectifier cam-tract cam-vulkan; do
+          for crate in cam-types cam-engine-common cam-cpu cam-hal cam-core cam-ipa cam-onnx onnx-ir-burn-ir cam-motion cam-native-android cam-rectifier cam-tract cam-vulkan cam-ipa-sk; do
             echo "=== test: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --lib --no-fail-fast 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
