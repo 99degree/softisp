@@ -74,7 +74,7 @@ impl IpaContext {
         sensor_info: &IpaSensorInfo,
     ) -> IpaResult<IpaInitResult> {
         if self.initialized {
-            return Err(IpaError::AlreadyInitialized.into());
+            return Err(IpaError::AlreadyInitialized);
         }
 
         // Update dimensions from sensor info
@@ -109,7 +109,7 @@ impl IpaContext {
     /// Start the IPA processing
     pub fn start(&mut self) -> IpaResult<()> {
         if !self.initialized {
-            return Err(IpaError::NotInitialized.into());
+            return Err(IpaError::NotInitialized);
         }
         if self.started {
             return Ok(());
@@ -156,7 +156,7 @@ impl IpaContext {
     /// Queue a request for processing
     pub fn queue_request(&mut self, frame: u32, controls: &ControlList) -> IpaResult<()> {
         if !self.started {
-            return Err(IpaError::NotInitialized.into());
+            return Err(IpaError::NotInitialized);
         }
 
         self.pending_frames.push(frame);
@@ -174,7 +174,7 @@ impl IpaContext {
     /// Compute parameters for a frame (3A update)
     pub fn compute_params(&mut self, _frame: u32) -> IpaResult<()> {
         if !self.started {
-            return Err(IpaError::NotInitialized.into());
+            return Err(IpaError::NotInitialized);
         }
 
         // Create a dummy frame for controller analysis
@@ -222,7 +222,7 @@ impl IpaContext {
         _buffer: &dyn Buffer,
     ) -> IpaResult<ControlList> {
         if !self.started {
-            return Err(IpaError::NotInitialized.into());
+            return Err(IpaError::NotInitialized);
         }
 
         // For now, return mock stats
@@ -242,6 +242,7 @@ impl IpaContext {
     }
 
     /// Process a frame through the full ISP pipeline
+    #[allow(clippy::too_many_arguments)] // frozen cross-frontend IPA API (libcamera-ipa FFI/JNI/ANW); callers outside this worktree
     pub fn process_frame(
         &mut self,
         frame: u32,
@@ -255,7 +256,7 @@ impl IpaContext {
         results: &ControlList,
     ) -> IpaResult<()> {
         if !self.started {
-            return Err(IpaError::NotInitialized.into());
+            return Err(IpaError::NotInitialized);
         }
 
         // Update controller with result controls

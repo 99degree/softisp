@@ -288,6 +288,7 @@ impl Buffer for MemBuffer {
 }
 
 /// Buffer manager for allocating and tracking buffers.
+#[derive(Default)]
 pub struct BufferManager {
     buffers: Vec<std::sync::Arc<dyn Buffer>>,
 }
@@ -344,12 +345,6 @@ impl BufferManager {
 
     pub fn clear(&mut self) {
         self.buffers.clear();
-    }
-}
-
-impl Default for BufferManager {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

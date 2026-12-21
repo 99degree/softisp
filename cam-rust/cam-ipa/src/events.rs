@@ -14,6 +14,7 @@ enum IpaEvent {
 }
 
 /// Thread-safe event emitter
+#[derive(Default)]
 pub struct EventEmitter {
     sender: Option<mpsc::Sender<IpaEvent>>,
     handle: Option<thread::JoinHandle<()>>,
@@ -100,12 +101,6 @@ impl EventEmitter {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-    }
-}
-
-impl Default for EventEmitter {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

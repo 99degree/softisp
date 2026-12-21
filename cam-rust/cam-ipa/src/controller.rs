@@ -1,5 +1,6 @@
 //! IpaController wrapping cam_isp::controller::IspController for 3A
 
+use crate::types::IspControllerRef;
 use crate::{ControlInfoMap, ControlList};
 use cam_isp::controller::IspController;
 use cam_isp::isp_params::{IspParams, ToneParams, WbParams};
@@ -7,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 /// Wrapper around IspController for IPA use
 pub struct IpaController {
-    inner: Arc<Mutex<IspController>>,
+    inner: IspControllerRef,
 }
 
 impl IpaController {

@@ -1,5 +1,6 @@
 //! Engine manager wrapping the selected IspEngine
 
+use crate::types::IspControllerRef;
 use crate::{EngineBackend, IpaConfig, IpaError, IpaResult};
 use cam_isp::{
     controller::IspController,
@@ -13,7 +14,7 @@ use std::sync::{Arc, Mutex};
 pub struct EngineManager {
     engine: Box<dyn IspEngine>,
     config: IpaConfig,
-    controller: Arc<Mutex<IspController>>,
+    controller: IspControllerRef,
     is_built: bool,
     profile: PipelineProfile,
 }
@@ -21,6 +22,10 @@ pub struct EngineManager {
 impl EngineManager {
     /// Create a new engine manager, selecting the engine from the registry.
     pub fn new(config: IpaConfig) -> IpaResult<Self> {
+        // Register the ISP library's built-in engines (CPU fallback) so context
+        // creation succeeds even in hermetic lib tests that link cam-isp but
+        // never call cam_isp::init() or link an engine crate.
+        cam_isp::init();
         let requested = match config.backend {
             EngineBackend::MnnVulkan => "mnn",
             EngineBackend::Cpu => "cpu",
@@ -77,7 +82,7 @@ impl EngineManager {
     /// Process a frame through the engine
     pub fn process(&self, params: ProcessParams) -> IpaResult<cam_isp::pipeline::IspFrame> {
         if !self.is_built {
-            return Err(IpaError::NotInitialized.into());
+            return Err(IpaError::NotInitialized);
         }
         self.engine.process(&params).map_err(|e| e.into())
     }

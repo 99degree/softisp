@@ -1,10 +1,20 @@
 //! Public types for cam-ipa stable API
 
+use cam_isp::controller::IspController;
 use cam_isp::profile::PipelineProfile;
 use cam_types::AhbFenceTokens;
 use serde::{Deserialize, Serialize};
 use std::os::fd::RawFd;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// Alias for the serializable control map shared by [`ControlList`] and
+/// [`ControlInfoMap`].
+pub type ControlMap = std::collections::HashMap<String, serde_json::Value>;
+
+/// Alias for the shared, mutex-guarded ISP controller used by the IPA context
+/// and the engine manager.
+type IspControllerRef = Arc<Mutex<IspController>>;
 
 /// Configuration for IPA context
 #[derive(Debug, Clone)]
@@ -128,13 +138,13 @@ pub struct Rectangle {
 pub struct ControlList {
     // For MVP, use JSON-serializable map
     // Real implementation would use proper control IDs
-    pub data: std::collections::HashMap<String, serde_json::Value>,
+    pub data: ControlMap,
 }
 
 impl ControlList {
     pub fn new() -> Self {
         Self {
-            data: std::collections::HashMap::new(),
+            data: ControlMap::new(),
         }
     }
 
@@ -197,7 +207,7 @@ impl ControlList {
 
     /// Create ControlList from ControlInfoMap
     pub fn from_info_map(info: &ControlInfoMap) -> Self {
-        let mut data = std::collections::HashMap::new();
+        let mut data = ControlMap::new();
         for (k, v) in &info.data {
             data.insert(k.clone(), v.clone());
         }
@@ -208,7 +218,7 @@ impl ControlList {
 /// Control info map - metadata about available controls
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ControlInfoMap {
-    pub data: std::collections::HashMap<String, serde_json::Value>,
+    pub data: ControlMap,
 }
 
 /// Buffer trait for zero-copy abstraction
@@ -216,6 +226,10 @@ pub trait Buffer: Send + Sync {
     fn as_ptr(&self) -> *const u8;
     fn as_mut_ptr(&mut self) -> *mut u8;
     fn len(&self) -> usize;
+    /// Returns `true` if the buffer contains no bytes.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     fn fd(&self) -> Option<RawFd>;
     fn is_ahb(&self) -> bool {
         false
@@ -234,22 +248,12 @@ pub trait Buffer: Send + Sync {
 }
 
 /// Callbacks for async events
+#[derive(Default)]
 pub struct IpaCallbacks {
     pub metadata_ready: Option<Box<dyn Fn(u32, &ControlList) + Send + Sync>>,
     pub frame_done: Option<Box<dyn Fn(u32, u32) + Send + Sync>>,
     pub set_sensor_controls: Option<Box<dyn Fn(&ControlList) + Send + Sync>>,
     pub set_isp_params: Option<Box<dyn Fn() + Send + Sync>>,
-}
-
-impl Default for IpaCallbacks {
-    fn default() -> Self {
-        Self {
-            metadata_ready: None,
-            frame_done: None,
-            set_sensor_controls: None,
-            set_isp_params: None,
-        }
-    }
 }
 
 #[cfg(test)]
