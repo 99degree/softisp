@@ -9,6 +9,7 @@
 //! migrated.
 
 use crate::controller::IspController;
+use log::info;
 
 /// One frame of decoded 3A statistics.
 ///
@@ -27,6 +28,41 @@ pub struct StatsFeed<'a> {
     pub histogram: Option<&'a [f32]>,
     /// Interleaved per-zone RGB triples, row-major (`zones * 3` values).
     pub zone_stats: Option<&'a [f32]>,
+}
+
+/// The source of the controller's per-frame 3A/metadata update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatsSource {
+    /// The engine decoded statistics from the picture it produced.
+    #[default]
+    Engine,
+    /// The camera SDK / HAL metadata (AE/AWB/lens) — a fallback used when the
+    /// engine cannot produce stats (stats-free tract chain, stats disabled).
+    ///
+    /// A fallback run is a BLEND, not pure HAL 3A: any engine that still feeds
+    /// its own stats writes the shared controller too, so AWB converges as two
+    /// EMAs toward different targets and the vendor CCM is pulled back toward
+    /// the CCT-derived model on the next stats frame. The HAL capture result
+    /// also lags the frame by 1-2 frames (stale by design), exposure/ISO are
+    /// deliberately not fed (no unit-consistent mapping), and the convergence
+    /// states (`awb_state`/`ae_state`) have no controller input.
+    CameraSdkFallback,
+}
+
+/// Pick the controller's stats source: engine stats when the engine can
+/// produce them, the camera-SDK / HAL metadata otherwise.
+///
+/// `engine_can_produce_stats` is `false` when the engine's graph has no stats
+/// branch or the feed was disabled (`set_stats_enabled(false)` /
+/// `stats_enabled() == false`). In that case the controller must not wait on
+/// engine stats and instead takes the camera-SDK metadata feed through
+/// [`IspController::update_from_hardware`].
+pub fn select_stats_source(engine_can_produce_stats: bool) -> StatsSource {
+    if engine_can_produce_stats {
+        StatsSource::Engine
+    } else {
+        StatsSource::CameraSdkFallback
+    }
 }
 
 impl IspController {
@@ -48,6 +84,26 @@ impl IspController {
         }
         if let Some(zone_stats) = feed.zone_stats {
             self.update_zone_stats(zone_stats);
+        }
+    }
+
+    /// The current stats source: `Engine` or `CameraSdkFallback`.
+    pub fn stats_source(&self) -> StatsSource {
+        self.stats_source
+    }
+
+    /// Select the controller's stats source. Logs once when the source
+    /// changes, so a device run can be told at a glance whether 3A is driven
+    /// by the engine's own stats or by the camera-SDK metadata fallback.
+    pub fn set_stats_source(&mut self, source: StatsSource) {
+        if self.stats_source != source {
+            self.stats_source = source;
+            match source {
+                StatsSource::Engine => info!("stats source: engine"),
+                StatsSource::CameraSdkFallback => {
+                    info!("stats source: camera-sdk fallback")
+                }
+            }
         }
     }
 }
@@ -88,5 +144,35 @@ mod tests {
             ..StatsFeed::default()
         });
         assert!(controller.zone_stats_enabled);
+    }
+
+    #[test]
+    fn select_stats_source_prefers_the_engine() {
+        assert_eq!(
+            select_stats_source(true),
+            StatsSource::Engine,
+            "engine stats available -> engine source"
+        );
+        assert_eq!(
+            select_stats_source(false),
+            StatsSource::CameraSdkFallback,
+            "engine stats unavailable -> camera-sdk fallback"
+        );
+    }
+
+    #[test]
+    fn set_stats_source_switches_and_logs_once() {
+        let mut controller = IspController::new();
+        assert_eq!(controller.stats_source(), StatsSource::Engine);
+        controller.set_stats_source(StatsSource::CameraSdkFallback);
+        assert_eq!(
+            controller.stats_source(),
+            StatsSource::CameraSdkFallback,
+            "fallback source sticks"
+        );
+        // Re-selecting the same source is a no-op: logged once, not per frame.
+        let before = controller.stats_source();
+        controller.set_stats_source(StatsSource::CameraSdkFallback);
+        assert_eq!(controller.stats_source(), before);
     }
 }

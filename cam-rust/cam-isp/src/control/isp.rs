@@ -9,6 +9,7 @@ pub use super::awb::guard_awb_gains;
 pub use super::smoothing::SmoothingMode;
 use crate::ae::AutoExposureState;
 use crate::ccm_engine::{self, select_ccm};
+use crate::control::stats_feed::StatsSource;
 use crate::rolling_stats::RollingStats;
 use crate::scene::SceneCategory;
 
@@ -29,6 +30,9 @@ pub struct IspController {
     pub smoothing_alpha: f32,
     /// Number of frames processed (for adaptive smoothing).
     pub frame_count: u32,
+    /// Where the controller's per-frame 3A/metadata update comes from:
+    /// the engine's own decoded statistics or the camera-SDK metadata fallback.
+    pub stats_source: StatsSource,
 
     // ── AWB state ──
     /// Target neutral color levels (default 1.0 for each channel).
@@ -174,6 +178,7 @@ impl IspController {
         Self {
             smoothing_alpha: 0.15,
             frame_count: 0,
+            stats_source: StatsSource::Engine,
             target_r: 1.0,
             target_g: 1.0,
             target_b: 1.0,
