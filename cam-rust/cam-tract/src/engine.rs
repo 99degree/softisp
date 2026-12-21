@@ -2349,6 +2349,121 @@ mod tests {
         );
     }
 
+    /// The no-stats FUSED perf profile end to end: the named entry point
+    /// (`PipelineProfile::with_stats(false)` in cam-isp) composes the
+    /// production FUSED display chain with an EMPTY aux list, the plan
+    /// exposes no stats outputs, and one synthetic frame still produces a
+    /// smooth display picture. The stats kernels are gone from the graph —
+    /// not merely unread — and dropping them cannot have damaged the display
+    /// path (the same smoothness discriminator as
+    /// `lite_profile_runs_without_the_stats_blocks`).
+    #[test]
+    fn fused_profile_runs_without_the_stats_blocks() {
+        let _cpu = CpuPlanGuard::new();
+
+        let (width, height) = (320u32, 240u32);
+        // The app's engine-facing setup for the no-stats FUSED perf profile.
+        // `use_gpu_split_head` is inert on FUSED (its fused MnnIspMin head
+        // wins the head selection); the output format is the pack the display
+        // decodes.
+        let mut profile = PipelineProfile::FUSED.with_stats(false);
+        profile.use_gpu_split_head = true;
+        profile.output_format = OutputFormat::PackedRgb;
+        let mut blocks = profile.build_blocks(width, height, 2);
+        // The entry point's guarantee: the aux/stats chain is empty, so
+        // engine/bench code that extends with `build_aux_blocks` unchanged
+        // composes the same display-only chain.
+        let aux = profile.build_aux_blocks(height as i64, width as i64);
+        assert!(
+            aux.is_empty(),
+            "with_stats(false) must leave no aux blocks: {:?}",
+            aux.iter().map(|b| b.id()).collect::<Vec<_>>()
+        );
+        let head = blocks.remove(0);
+        assert_eq!(
+            head.id(),
+            "isp_unpack32_blc",
+            "the production packed-INT32 head"
+        );
+        blocks.extend(aux);
+
+        let mut engine = TractEngine::new();
+        engine.set_normalizes_at_input(true);
+        engine.build(head, blocks, None, 21).expect("plan");
+
+        // Part A's assert: the plan exposes zero stats outputs.
+        assert!(
+            engine
+                .runtime
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("plan")
+                .stats
+                .is_empty(),
+            "the stats-free FUSED plan must expose no stats outputs"
+        );
+
+        // The same smooth gradient as the LITE no-stats run: every colour
+        // channel of a correct plan is a monotonic ramp after gamma.
+        let buf: Vec<u8> = (0..width as usize * height as usize)
+            .flat_map(|i| {
+                let x = i % width as usize;
+                ((1023 * x / (width as usize - 1)) as u16).to_le_bytes()
+            })
+            .collect();
+        let params = golden_params(&buf, width, height);
+
+        let first = engine.process(&params).expect("first frame");
+        let second = engine.process(&params).expect("second frame");
+        assert_eq!(
+            first.data, second.data,
+            "the stats-free engine moved between frames (a stats path leaked in?)"
+        );
+
+        // The CFA/demosaic pair halves both edges; the pack emits one BGRA
+        // word per display pixel.
+        assert_eq!(
+            (first.width, first.height),
+            (width / 2, height / 2),
+            "display geometry"
+        );
+        assert_eq!(
+            first.data.len(),
+            4 * (width / 2 * height / 2) as usize,
+            "one BGRA word per pixel"
+        );
+        assert!(
+            first.data.iter().any(|&byte| byte != 0),
+            "the display frame is all black"
+        );
+
+        let stats = display_channel_stats(&first.data);
+        eprintln!("stats-free FUSED smooth-gradient channel stats: {stats:#?}");
+        for (channel, stat) in stats.iter().enumerate().take(3) {
+            assert!(
+                stat.std > 20.0,
+                "channel {channel} is dead (std {:.1}): the stats-free plan collapsed the frame",
+                stat.std
+            );
+            assert!(
+                stat.rough / stat.std < 0.5,
+                "channel {channel} is not smooth (mean {:.1} std {:.1} rough {:.1})",
+                stat.mean,
+                stat.std,
+                stat.rough
+            );
+        }
+
+        // Nothing was ever fed: the controller stayed at its cold-start
+        // state across both frames.
+        assert_eq!(
+            engine.controller().lock().unwrap().frame_count,
+            0,
+            "the controller must not advance without stats outputs"
+        );
+    }
+
     fn f32_values(bytes: &[u8]) -> Vec<f32> {
         bytes
             .as_chunks::<4>()

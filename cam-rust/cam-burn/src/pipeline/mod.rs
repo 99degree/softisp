@@ -483,6 +483,31 @@ mod tests {
         assert!(error.to_string().contains("only supports"));
     }
 
+    /// The no-stats FUSED perf profile (`PipelineProfile::with_stats(false)`
+    /// in cam-isp — the R3 mirror: an engine that never reads the stats
+    /// reduces must not compute them) composes the FUSED display chain
+    /// WITHOUT the aux stats blocks. Burn validates against the canonical
+    /// LITE/MED/HEAVY/FUSED chains — aux blocks included — and so rejects
+    /// it today; running it on Burn needs a no-stats `PipelineKind` plus a
+    /// no-stats input/output contract and the runtime-graph decode branch
+    /// (flagged follow-up). Engines that compose arbitrary chains (CPU,
+    /// direct_vulkan, tract, MNN) run it unchanged. This test pins the gate
+    /// so that follow-up cannot land silently: it must update this test
+    /// together with the kind/validation change.
+    #[test]
+    fn rejects_the_stats_free_fused_chain_until_burn_grows_a_no_stats_kind() {
+        let profile = PipelineProfile::FUSED.with_stats(false);
+        let mut blocks = profile.build_blocks(64, 64, 0);
+        for block in &mut blocks {
+            block.set_opset_mode(BlockOpsetMode::Primitive);
+        }
+        let head = blocks.remove(0);
+        let error = detect_kind(head.as_ref(), &[]).expect_err(
+            "the stats-free FUSED chain must be rejected until Burn grows a no-stats kind",
+        );
+        assert!(error.to_string().contains("only supports"));
+    }
+
     #[test]
     fn rejects_custom_and_mnn_opsets_explicitly() {
         for mode in [BlockOpsetMode::Custom, BlockOpsetMode::MnnIspMin] {

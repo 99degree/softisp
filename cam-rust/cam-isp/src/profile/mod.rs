@@ -1037,6 +1037,48 @@ impl PipelineProfile {
         self.use_unpack = use_unpack;
         self
     }
+
+    /// Turn the statistics (aux) stage set off — the perf-profile lever.
+    ///
+    /// `false` clears the four stats flags ([`Self::use_zone_stats`],
+    /// [`Self::use_channel_means`], [`Self::use_tone_stats`],
+    /// [`Self::use_histogram`]) and zeroes `stats_downscale_max`, so
+    /// [`Self::build_aux_blocks`] returns an empty vector at any input size
+    /// and the profile composes the display chain alone. This is the R3
+    /// mirror (`docs/performance/20261220-tract-perf-targets.md`): an
+    /// engine that never reads the stats reduces must not compute them —
+    /// the stats kernels are absent from the graph, not merely unread.
+    ///
+    /// The main chain is unchanged — `build_blocks` reads no stats flag —
+    /// and the `aux_hook_src`/`aux_hook_out` identity taps stay in it as
+    /// unconsumed dead-end outputs (chain validation checks read-tensor
+    /// resolvability only, so they are harmless).
+    ///
+    /// [`Self::FUSED`].with_stats(false) is the no-stats FUSED perf chain:
+    /// the production display chain with zero stats overhead. The 3A loop
+    /// is open on it by design — the same stance as [`Self::WHOLE`]: a
+    /// chain that measures nothing should say so, not pretend to close the
+    /// loop.
+    ///
+    /// `true` is a no-op: the method exists to turn stats OFF, and which
+    /// stats a profile carries is the profile's own declaration.
+    ///
+    /// Engine acceptance: engines that compose arbitrary chains (CPU,
+    /// direct_vulkan, tract, MNN) run a no-aux chain unchanged. The Burn
+    /// engine validates against the canonical LITE/MED/HEAVY/FUSED chains —
+    /// aux blocks included — and rejects a no-aux chain until its validation
+    /// grows a no-stats kind (a flagged follow-up; the gate is pinned by a
+    /// test in `cam-burn/src/pipeline/mod.rs`).
+    pub fn with_stats(mut self, stats: bool) -> Self {
+        if !stats {
+            self.use_zone_stats = false;
+            self.use_channel_means = false;
+            self.use_tone_stats = false;
+            self.use_histogram = false;
+            self.stats_downscale_max = 0;
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -1358,6 +1400,124 @@ mod tests {
         assert!(
             onnx.is_ok(),
             "FUSED chain failed to compose: {:?}",
+            onnx.err()
+        );
+        assert!(!onnx.unwrap().is_empty());
+    }
+
+    /// The no-stats perf profile (the R3 mirror: an engine that never reads
+    /// the stats reduces must not compute them): `with_stats(false)` clears
+    /// the four stats flags and the stats downscale, so the flag-driven aux
+    /// builder returns nothing at any tap size — including the sizes where
+    /// the stats-enabled profile inserts the shared downscale.
+    #[test]
+    fn test_with_stats_false_clears_the_stats_stages() {
+        let no_stats = PipelineProfile::FUSED.with_stats(false);
+        assert!(!no_stats.use_zone_stats);
+        assert!(!no_stats.use_channel_means);
+        assert!(!no_stats.use_tone_stats);
+        assert!(!no_stats.use_histogram);
+        assert_eq!(no_stats.stats_downscale_max, 0);
+
+        for (h, w) in [(72i64, 128i64), (480, 640), (2160, 3840)] {
+            let aux = no_stats.build_aux_blocks(h, w);
+            assert!(
+                aux.is_empty(),
+                "with_stats(false) must build no aux blocks for {h}x{w}: {:?}",
+                aux.iter().map(|b| b.id()).collect::<Vec<_>>()
+            );
+        }
+        // Contrast: the stats-enabled FUSED profile builds its full aux
+        // chain (shared downscale + four reductions + calibration) at the
+        // size the perf profile stays empty for.
+        let aux = PipelineProfile::FUSED.build_aux_blocks(2160, 3840);
+        assert!(
+            !aux.is_empty(),
+            "FUSED must build its stats chain at 2160x3840"
+        );
+    }
+
+    /// `with_stats(true)` is a no-op — the method exists to turn stats OFF,
+    /// and which stats a profile carries is the profile's own declaration.
+    #[test]
+    fn test_with_stats_true_is_a_noop() {
+        let p = PipelineProfile::FUSED.with_stats(true);
+        assert!(p.use_zone_stats);
+        assert!(p.use_channel_means);
+        assert!(p.use_tone_stats);
+        assert!(p.use_histogram);
+        assert_eq!(
+            p.stats_downscale_max,
+            PipelineProfile::FUSED.stats_downscale_max
+        );
+        assert_eq!(
+            p.build_aux_blocks(480, 640).len(),
+            PipelineProfile::FUSED.build_aux_blocks(480, 640).len()
+        );
+    }
+
+    /// The stats flags drive `build_aux_blocks` only: the main chain is
+    /// identical with stats on or off — the `aux_hook_src`/`aux_hook_out`
+    /// taps stay as unconsumed dead-end outputs. The head remains the
+    /// production packed-INT32 head and the chain stays display-complete.
+    #[test]
+    fn test_with_stats_false_keeps_the_display_chain() {
+        let with_stats = PipelineProfile::FUSED.build_blocks(640, 480, 0);
+        let no_stats = PipelineProfile::FUSED
+            .with_stats(false)
+            .build_blocks(640, 480, 0);
+        let with_stats_ids: Vec<&str> = with_stats.iter().map(|b| b.id()).collect();
+        let ids: Vec<&str> = no_stats.iter().map(|b| b.id()).collect();
+        assert_eq!(
+            with_stats_ids, ids,
+            "the stats flags must not change the main chain"
+        );
+        assert_eq!(
+            ids.first(),
+            Some(&"isp_unpack32_blc"),
+            "the production packed-INT32 head"
+        );
+        assert_eq!(
+            ids.last(),
+            Some(&"display"),
+            "the chain must end at display"
+        );
+        for id in &ids {
+            for stats_stage in [
+                "zone_stats",
+                "channel_means",
+                "tone_stats",
+                "histogram",
+                "calibration",
+                "stats_downscale",
+            ] {
+                assert!(
+                    !id.starts_with(stats_stage),
+                    "a stats block leaked into the main chain: {id}"
+                );
+            }
+        }
+    }
+
+    /// The no-stats FUSED chain validates and composes with an empty aux
+    /// list: every read tensor resolves, the taps are dead ends, and the
+    /// composer emits the display graph (the plan-level proof an engine
+    /// builds).
+    #[test]
+    fn test_fused_no_stats_chain_validates_and_composes() {
+        let blocks = PipelineProfile::FUSED
+            .with_stats(false)
+            .build_blocks(640, 480, 0);
+        let refs: Vec<&dyn IspBlock> = blocks.iter().map(|b| b.as_ref()).collect();
+        let issues = crate::pipeline::validate_chain(&refs, &[]);
+        assert!(
+            issues.is_empty(),
+            "no-stats FUSED chain has unresolvable tensors: {issues:?}"
+        );
+        let onnx = crate::pipeline::GraphComposer::compose_from_vec(&refs, &[], 16);
+        assert!(
+            onnx.is_ok(),
+            "no-stats FUSED chain failed to compose: {:?}",
             onnx.err()
         );
         assert!(!onnx.unwrap().is_empty());
