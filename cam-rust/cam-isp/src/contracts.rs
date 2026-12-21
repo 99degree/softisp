@@ -85,6 +85,8 @@ mod tests {
             // The contracts-path ColorSpace must satisfy StageTuning's field
             // type (Option<crate::blocks::ColorSpace>) — cross-checks both.
             colorspace: Some(ColorSpace::RgbToHsv),
+            bayer_proc: None,
+            ca_strength: None,
         });
         takes_color_space(crate::blocks::ColorSpace::YCbCrToRgb);
     }
