@@ -56,7 +56,10 @@ wgpu = ["burn/wgpu", "burn/vulkan", "burn/extension", "dep:burn-wgpu", "dep:burn
 [dev-dependencies]
 env_logger = { workspace = true }
 
-# The offscreen burn phase-timing bench needs the Vulkan-pinned wgpu path.
-[[example]]
+# The offscreen burn 4K->FHD zero-copy perf test needs the Vulkan-pinned
+# wgpu path; the default (no-wgpu) gate skips it entirely. Its short variant
+# runs under `cargo test -p cam-burn --features wgpu`; the ~30 s long variant
+# is #[ignore]d (run explicitly with --ignored --nocapture).
+[[test]]
 name = "bench_4k_to_fhd"
 required-features = ["wgpu"]
