@@ -15,11 +15,13 @@
 //! Stage ORDER deviates from the chain's: the chain
 //! (`profile/chain/post.rs`) runs FCS → LDCI → EE → bilateral → … → sharpen →
 //! wavelet → auto-contrast, while the shader evaluates
-//! LDCI → wavelet → bilateral → EE → saturation → colorspace →
-//! auto-contrast (`isp_image_in.comp` `isp_pixel`). The swaps are documented
-//! approximations: wavelet and saturation commute exactly (both linear); EE,
-//! bilateral and colorspace do not — on real frames the output can differ
-//! from a literal chain replay by the size of those stages' neighbourhoods.
+//! CA (geometric resample) → LDCI → wavelet → bilateral → EE → saturation →
+//! colorspace → auto-contrast → grayscale (`isp_image_in.comp` `isp_pixel`;
+//! crop is a geometry change applied to the output window, not a per-pixel
+//! tail stage). The swaps are documented approximations: wavelet and
+//! saturation commute exactly (both linear); EE, bilateral and colorspace do
+//! not — on real frames the output can differ from a literal chain replay by
+//! the size of those stages' neighbourhoods.
 
 use crate::blocks::{BayerMode, ColorSpace};
 use crate::controller::IspController;
