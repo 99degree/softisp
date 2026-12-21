@@ -3269,11 +3269,15 @@ mod tests {
             tight.extend_from_slice(&base);
             padded[y * stride..y * stride + row_bytes].copy_from_slice(&base);
         }
-        let params = |buf: &[u8]| ProcessParams::new(width, height, buf);
+        // A helper fn, not a closure: the closure form cannot express the
+        // input-tied output lifetime (`ProcessParams<'a>`).
+        fn params<'a>(w: u32, h: u32, buf: &'a [u8]) -> ProcessParams<'a> {
+            ProcessParams::new(w, h, buf)
+        }
         // The legacy path reads the tight buffer directly.
         for layout in [FrameLayout::Verbatim, FrameLayout::Packed] {
-            let legacy =
-                frame_tensor(layout, DatumType::I32, &params(&tight)).expect("legacy tensor");
+            let legacy = frame_tensor(layout, DatumType::I32, &params(width, height, &tight))
+                .expect("legacy tensor");
             let io = IspIoBuffer::memfd(
                 &padded,
                 IoLayout {
@@ -3282,8 +3286,13 @@ mod tests {
                 },
             )
             .expect("memfd");
-            let via_io = frame_tensor_io(layout, DatumType::I32, &params(&tight), Some(&io))
-                .expect("io tensor");
+            let via_io = frame_tensor_io(
+                layout,
+                DatumType::I32,
+                &params(width, height, &tight),
+                Some(&io),
+            )
+            .expect("io tensor");
             let legacy: &Tensor = &legacy;
             let via_io: &Tensor = &via_io;
             assert_eq!(
@@ -3306,8 +3315,8 @@ mod tests {
     fn host_io_stride_below_one_row_is_rejected() {
         let width = 4u32;
         let height = 2u32;
-        let stride = 4; // smaller than one 8 B RAW16 row
-        let padded = vec![0u8; stride * height as usize]; // 8 bytes backs the handle
+        let stride: u32 = 4; // smaller than one 8 B RAW16 row
+        let padded = vec![0u8; stride as usize * height as usize]; // 8 bytes backs the handle
         let params = ProcessParams::new(width, height, &padded);
         let io = IspIoBuffer::memfd(
             &padded,
