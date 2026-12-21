@@ -454,6 +454,13 @@ and reloads the installed shim APK; see
 Local debug iterations do **not** need to go through the full CI gate; run only
 focused checks. The full gate in §3 is for release/upstream changesets.
 
+**Scope the build to what changed.** `--core-only` rebuilds the core *and every
+engine*; prefer the narrowest flag: a change touching only `libsoftisp.so`
+(the core) → `./build-test-libs.sh --core`; a change in one engine →
+`./build-test-libs.sh --engine NAME` (repeatable; NAME = burn|tract|mnn|cpu|
+vulkan|rectifier). Cargo skips unchanged packages, but the scoped flags keep
+the build short and the shared target free for the next job.
+
 `install-apk.sh` accepts an optional APK path as its first argument; the default is `target/debug/apk/softisp-camera.apk`. Do not use `pm install <path>` directly — Termux's private data dir is unreadable to `pm` under SELinux.
 
 ---
