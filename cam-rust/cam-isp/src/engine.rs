@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use crate::controller::IspController;
-use crate::pipeline::{IspBlock, IspFrame};
+use crate::pipeline::{BlockKind, IspBlock, IspFrame};
 
 /// Output pixel format selector.
 ///
@@ -457,6 +457,64 @@ impl Default for EngineCapabilities {
 /// 2. engine.build(blocks, ...)  → compiles pipeline
 /// 3. engine.process(params)  → IspFrame
 /// ```
+/// What an engine's built pipeline produces — the decode contract.
+///
+/// Derived at `build()` time from the chain's shape (does it contain a
+/// display block? stats blocks?) via [`derive_pipeline_mode`], and exposed
+/// through [`IspEngine::pipeline_mode`]. The engines' decode paths branch on
+/// it: `StatsOnly` skips the display decode (there is no display tensor — the
+/// output carries the stats for the controller feed), `FrameOnly` skips the
+/// stats-side processing (the graph has no stats tensors), `Full` is the
+/// traditional display+stats behaviour.
+///
+/// Orthogonal to [`EngineCapabilities`] (which classifies engines for
+/// SELECTION — the neural rectifier `extracts_stats` as its INPUT) and to the
+/// runtime `stats_enabled` readback gate (which controls whether stats are
+/// read back to the host, independent of the chain's shape).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PipelineMode {
+    /// Display chain + aux stats blocks — the traditional behaviour.
+    #[default]
+    Full,
+    /// Display chain only (no aux/stats blocks) — e.g. the no-stats FUSED
+    /// perf chain.
+    FrameOnly,
+    /// Stats chain only (no display block) — the output carries the stats
+    /// for the controller feed; the display fields stay empty.
+    StatsOnly,
+}
+
+/// Derive the [`PipelineMode`] from an assembled chain.
+///
+/// Scans every block's [`IspBlock::kinds`]: a display block present →
+/// display output; any stats-block kind present → stats output. The chain
+/// walk must mirror the engine's own assembly (head + `next()` links, then
+/// the aux blocks appended). A degenerate chain with neither falls back to
+/// [`PipelineMode::Full`] (the historical default).
+pub fn derive_pipeline_mode(chain: &[&dyn IspBlock]) -> PipelineMode {
+    let mut has_display = false;
+    let mut has_stats = false;
+    for block in chain {
+        for kind in block.kinds() {
+            match kind {
+                BlockKind::Display => has_display = true,
+                BlockKind::StatsDownscale
+                | BlockKind::ZoneStats
+                | BlockKind::ChannelMeans
+                | BlockKind::ToneStats
+                | BlockKind::Histogram
+                | BlockKind::Calibration => has_stats = true,
+                _ => {}
+            }
+        }
+    }
+    match (has_display, has_stats) {
+        (true, false) => PipelineMode::FrameOnly,
+        (false, true) => PipelineMode::StatsOnly,
+        _ => PipelineMode::Full,
+    }
+}
+
 pub trait IspEngine: Send + Sync {
     /// Backend identifier (e.g., "CPU", "MNN/Vulkan", "ONNX")
     fn backend_name(&self) -> &'static str;
@@ -471,6 +529,17 @@ pub trait IspEngine: Send + Sync {
     /// skips it.
     fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities::default()
+    }
+
+    /// What the built pipeline produces — the decode contract.
+    ///
+    /// Defaults to [`PipelineMode::Full`] so engines that do not override it
+    /// keep today's behaviour byte-identical. `build()` derives the mode from
+    /// the chain via [`derive_pipeline_mode`]; the decode paths consult it
+    /// (`StatsOnly` skips the display decode, `FrameOnly` the stats-side
+    /// processing).
+    fn pipeline_mode(&self) -> PipelineMode {
+        PipelineMode::Full
     }
 
     /// Whether the engine has been built and is ready for inference.
@@ -852,6 +921,32 @@ pub fn select_engine_by_name(name: &str) -> Option<Box<dyn IspEngine>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_mode_derives_from_chain_shape() {
+        use crate::blocks::{DisplayBlock, ZoneStatsBlock};
+        let display = DisplayBlock::new(960);
+        let stats = ZoneStatsBlock::new(8, 8);
+
+        // Full: display + stats blocks — the traditional chain.
+        let chain_full: Vec<&dyn IspBlock> = vec![&display, &stats];
+        assert_eq!(derive_pipeline_mode(&chain_full), PipelineMode::Full);
+
+        // FrameOnly: display only — the no-stats perf chain.
+        let chain_frame: Vec<&dyn IspBlock> = vec![&display];
+        assert_eq!(derive_pipeline_mode(&chain_frame), PipelineMode::FrameOnly);
+
+        // StatsOnly: stats only — the stats-only chain.
+        let chain_stats: Vec<&dyn IspBlock> = vec![&stats];
+        assert_eq!(derive_pipeline_mode(&chain_stats), PipelineMode::StatsOnly);
+
+        // Degenerate (empty) chain → Full, the historical default.
+        let chain_empty: Vec<&dyn IspBlock> = vec![];
+        assert_eq!(derive_pipeline_mode(&chain_empty), PipelineMode::Full);
+
+        // The trait accessor's default keeps non-overriding engines on Full.
+        assert_eq!(PipelineMode::default(), PipelineMode::Full);
+    }
 
     #[test]
     fn test_output_format_channel_count() {

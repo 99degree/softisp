@@ -22,8 +22,9 @@ pub use crate::error::{IspError, IspResult};
 // --- Engine contract ------------------------------------------------------
 
 pub use crate::engine::{
-    register_engine, select_engine_by_name, EngineCapabilities, EngineFactory, GpuBuffer,
-    GpuDisplay, GpuEngine, GpuHandles, IspEngine, OutputFormat, ProcessParams,
+    derive_pipeline_mode, register_engine, select_engine_by_name, EngineCapabilities,
+    EngineFactory, GpuBuffer, GpuDisplay, GpuEngine, GpuHandles, IspEngine, OutputFormat,
+    PipelineMode, ProcessParams,
 };
 
 // --- ISP parameters -------------------------------------------------------

@@ -136,6 +136,8 @@ pub(crate) struct BurnPipeline {
     last_forward_ns: AtomicU64,
     last_decode_ns: AtomicU64,
     last_stats_ns: AtomicU64,
+    /// Decode contract derived from the assembled chain at `build()`.
+    mode: cam_isp::contracts::PipelineMode,
 }
 
 /// A display tensor kept on the GPU until the caller's AHB pack pass reads it.

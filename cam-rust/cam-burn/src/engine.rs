@@ -7,8 +7,8 @@ use std::time::Instant;
 use burn::prelude::Device;
 use cam_engine_common::bayer::gains_by_plane;
 use cam_isp::contracts::{
-    register_engine, BlockOpsetMode, EngineFactory, IspBlock, IspController, IspEngine, IspError,
-    IspResult, OutputFormat, ProcessParams,
+    derive_pipeline_mode, register_engine, BlockOpsetMode, EngineFactory, IspBlock, IspController,
+    IspEngine, IspError, IspResult, OutputFormat, PipelineMode, ProcessParams,
 };
 use cam_types::frame::{FramePhaseTimings, IspAuxOutput, IspFrame};
 use cam_types::frame_bytes::FrameBytes;
@@ -277,6 +277,8 @@ pub struct BurnEngine {
     /// (`drop_gpu_display`).
     #[cfg(feature = "wgpu")]
     gpu_display_out: Mutex<Option<crate::GpuDisplay>>,
+    /// Decode contract derived from the assembled chain at `build()`.
+    mode: PipelineMode,
 }
 
 /// The wgpu runtime is process-wide: every `BurnEngine` shares one setup.
@@ -315,6 +317,7 @@ impl BurnEngine {
             wgpu: None,
             #[cfg(feature = "wgpu")]
             gpu_display_out: Mutex::new(None),
+            mode: PipelineMode::Full,
         }
     }
 
@@ -1118,6 +1121,18 @@ impl IspEngine for BurnEngine {
                 "Burn pixel pipeline does not support a GDC warp block".into(),
             ));
         }
+        // Derive the decode contract from the assembled chain shape (head +
+        // next() links, then aux blocks), mirroring BurnPipeline's assembly.
+        let mut chain: Vec<&dyn IspBlock> = Vec::with_capacity(1 + aux_blocks.len());
+        let mut current: Option<&dyn IspBlock> = Some(pipeline_head.as_ref());
+        while let Some(block) = current {
+            chain.push(block);
+            current = block.next();
+        }
+        for aux in &aux_blocks {
+            chain.push(aux.as_ref());
+        }
+        self.mode = derive_pipeline_mode(&chain);
         // Profiles request fused `isp.*` ops for the MNN path, but the committed
         // Burn models are generated from the primitive form of the same chains.
         // Retarget exactly like `build.rs` does before matching the chain.
@@ -1250,6 +1265,10 @@ impl IspEngine for BurnEngine {
 
     fn set_stats_enabled(&mut self, enabled: bool) {
         BurnEngine::set_stats_enabled(self, enabled)
+    }
+
+    fn pipeline_mode(&self) -> PipelineMode {
+        self.mode
     }
 
     fn warm_up(&self, width: u32, height: u32) {

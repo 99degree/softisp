@@ -44,6 +44,7 @@ impl BurnPipeline {
             current = block.next().map(|next| next.as_ref());
         }
         chain.extend(aux.iter().map(|block| block.as_ref()));
+        let mode = cam_isp::contracts::derive_pipeline_mode(&chain);
         if chain.iter().any(|block| {
             block.custom_op_types().is_some() && block.opset_mode() != BlockOpsetMode::Primitive
         }) {
@@ -88,6 +89,7 @@ impl BurnPipeline {
                         last_forward_ns: AtomicU64::new(0),
                         last_decode_ns: AtomicU64::new(0),
                         last_stats_ns: AtomicU64::new(0),
+                        mode,
                     });
                 }
                 Err(error) => {
@@ -162,6 +164,7 @@ impl BurnPipeline {
             last_forward_ns: AtomicU64::new(0),
             last_decode_ns: AtomicU64::new(0),
             last_stats_ns: AtomicU64::new(0),
+            mode,
         })
     }
 
@@ -886,8 +889,12 @@ impl BurnPipeline {
         // GPU display handoff: the caller imported the output AHB on this
         // device and asked for the raw display tensor instead of a readback.
         // Keep the tensor alive (allocation bound) until its pack pass ran.
+        // StatsOnly has no display tensor to decode — the stats readback below
+        // is the point of the frame.
+        let want_display = self.mode != cam_isp::contracts::PipelineMode::StatsOnly;
         #[cfg(feature = "wgpu")]
-        let gpu_output = if params.output_ahb.is_some()
+        let gpu_output = if want_display
+            && params.output_ahb.is_some()
             && params.output_buffer.is_none()
             && params.output_format == OutputFormat::PackedRgb
         {
@@ -898,16 +905,20 @@ impl BurnPipeline {
         #[cfg(not(feature = "wgpu"))]
         let gpu_output: Option<DecodedDisplay> = None;
 
-        let (data, float_data, width, height, written) = match gpu_output {
-            Some(output) => output,
-            None => decode_rgb(
-                rgb,
-                params.output_format,
-                self.rotate_mode,
-                self.quantize_on_gpu,
-                output_slice,
-                params.output_ahb.map_or(0, |ahb| ahb.row_stride as usize),
-            )?,
+        let (data, float_data, width, height, written) = if !want_display {
+            (FrameBytes::default(), None, 0usize, 0usize, None)
+        } else {
+            match gpu_output {
+                Some(output) => output,
+                None => decode_rgb(
+                    rgb,
+                    params.output_format,
+                    self.rotate_mode,
+                    self.quantize_on_gpu,
+                    output_slice,
+                    params.output_ahb.map_or(0, |ahb| ahb.row_stride as usize),
+                )?,
+            }
         };
 
         // Shapes come from tensor metadata, which needs no GPU sync; capture
@@ -917,14 +928,16 @@ impl BurnPipeline {
         //
         // Cadence: on frames that are not measured the tensors are dropped
         // instead of queued, so no host readback is paid. The graph still
-        // computed them; only the transfer is skipped.
+        // computed them; only the transfer is skipped. FrameOnly has no stats
+        // tensors in the graph, so skip the readback entirely.
         let stride = self.stats_stride.load(Ordering::Relaxed).max(1);
         let frame_idx = self.stats_frame.fetch_add(1, Ordering::Relaxed);
         // `scene_change` is the 3A controller's channel-mean trend (0..1):
         // measure every frame while it is above the noise floor so a rapid
         // change is followed, and let the cadence skip steady frames.
         let forced = params.scene_change > SCENE_CHANGE_THRESHOLD;
-        if forced || stride == 1 || frame_idx.is_multiple_of(stride) {
+        let want_stats = self.mode != cam_isp::contracts::PipelineMode::FrameOnly;
+        if want_stats && (forced || stride == 1 || frame_idx.is_multiple_of(stride)) {
             let layout = StatsLayout::new(&tensors, params.bayer_pattern);
             let mut parts = vec![
                 tensors.calibration.reshape([1, layout.cal_n]),

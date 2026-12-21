@@ -16,7 +16,9 @@ use log::{debug, error, info, warn};
 use crate::af::AfState;
 use crate::controller::IspController;
 use crate::eis::EisEngine;
-use crate::engine::{register_engine, EngineFactory, IspEngine, ProcessParams};
+use crate::engine::{
+    derive_pipeline_mode, register_engine, EngineFactory, IspEngine, PipelineMode, ProcessParams,
+};
 use crate::pipeline::{IspBlock, IspFrame};
 
 use crate::demosaic::{bayer_to_quads, demosaic_malvar};
@@ -45,6 +47,8 @@ pub struct CpuEngine {
     simd: &'static dyn SimdEngine,
     /// Cached raw Bayer buffer to avoid reallocation when frame dimensions are unchanged.
     raw_buffer: Mutex<Option<Vec<u16>>>,
+    /// Decode contract derived from the assembled chain at `build()`.
+    mode: PipelineMode,
 }
 
 impl Default for CpuEngine {
@@ -65,6 +69,7 @@ impl CpuEngine {
             eis_engine: Mutex::new(EisEngine::new()),
             simd,
             raw_buffer: Mutex::new(None),
+            mode: PipelineMode::Full,
         }
     }
 }
@@ -89,6 +94,10 @@ impl IspEngine for CpuEngine {
         &self.controller
     }
 
+    fn pipeline_mode(&self) -> PipelineMode {
+        self.mode
+    }
+
     fn build(
         &mut self,
         pipeline_head: Box<dyn IspBlock>,
@@ -98,7 +107,22 @@ impl IspEngine for CpuEngine {
     ) -> crate::error::IspResult<()> {
         let n_aux = aux_blocks.len();
         let head_id = pipeline_head.id();
-        info!("CpuEngine::build head={} aux={} blocks", head_id, n_aux);
+        // Derive the decode contract from the assembled chain shape (head, then
+        // its next() links, then aux blocks) before the blocks are consumed.
+        let mut chain: Vec<&dyn IspBlock> = Vec::with_capacity(1 + n_aux);
+        let mut current: Option<&dyn IspBlock> = Some(pipeline_head.as_ref());
+        while let Some(block) = current {
+            chain.push(block);
+            current = block.next();
+        }
+        for aux in &aux_blocks {
+            chain.push(aux.as_ref());
+        }
+        self.mode = derive_pipeline_mode(&chain);
+        info!(
+            "CpuEngine::build head={} aux={} blocks mode={:?}",
+            head_id, n_aux, self.mode
+        );
         // Blocks are consumed for compatibility with IspEngine trait
         // (CPU engine doesn't need block composition)
         self.loaded = true;
@@ -122,11 +146,14 @@ impl IspEngine for CpuEngine {
                 "Engine not initialized".into(),
             ));
         }
+        let mode = self.mode;
+        let want_stats = mode != PipelineMode::FrameOnly;
+        let want_display = mode != PipelineMode::StatsOnly;
         let t0 = Instant::now();
 
         debug!(
-            "CpuEngine::process start {}x{} → target {}",
-            width, height, target_width
+            "CpuEngine::process start {}x{} → target {} mode={:?}",
+            width, height, target_width, mode
         );
         macro_rules! stage_time {
             ($name:expr) => {
@@ -223,15 +250,17 @@ impl IspEngine for CpuEngine {
         stage_time!("2c. Denoise");
 
         // ── 2d. Calibration stats ──
-        let calibration_stats = {
+        let calibration_stats = if want_stats {
             let quads = bayer_to_quads(&denoised, width as usize, height as usize);
-            crate::calibration::compute_calibration_stats(
+            Some(crate::calibration::compute_calibration_stats(
                 &quads,
                 4,
                 (height as usize).div_ceil(2),
                 (width as usize).div_ceil(2),
                 cam_types::BayerPattern::Rggb,
-            )
+            ))
+        } else {
+            None
         };
 
         stage_time!("2d. Calibration");
@@ -239,7 +268,10 @@ impl IspEngine for CpuEngine {
         progress!();
 
         // ── 2e. AF engine ──
-        let focus_metric = AfState::focus_metric_from_calibration(&calibration_stats.0);
+        let focus_metric = calibration_stats
+            .as_ref()
+            .map(|s| AfState::focus_metric_from_calibration(&s.0))
+            .unwrap_or(0.0);
         if let Ok(mut af) = self.af_engine.try_lock() {
             af.feed_metric(focus_metric);
             if af.scan_phase == crate::af::AfScanPhase::Idle {
@@ -313,105 +345,139 @@ impl IspEngine for CpuEngine {
         stage_time!("5. Demosaic");
 
         // ── 5b. Stats → IspController ──
+        // FrameOnly: the graph/chain carries no stats blocks, so skip stats
+        // computation and controller update but keep the display path. StatsOnly:
+        // skip display stages but still compute/feed stats (CPU computes stats
+        // from the demosaiced rgb today, so demosaic above is intentional even
+        // without a display output). Full keeps both, unchanged.
         progress!();
-        let channel_means = compute_channel_means(&rgb);
-        let tone_stats = compute_tone_stats(&rgb);
-        let histogram = compute_histogram(&rgb);
-        let zone_stats = compute_zone_stats(&rgb, width as usize, height as usize, 6, 8);
-        progress!();
-        let ctrl_ccm = match self.controller.try_lock() {
-            Ok(mut ctrl) => {
-                if !ctrl.zone_stats_enabled {
-                    ctrl.init_zone_stats(6, 8);
-                }
-                ctrl.update_channel_stats(&channel_means);
-                if let Some(isp) = p.isp_params.as_ref() {
-                    ctrl.set_vcm_position(isp.vcm_position);
-                }
-                ctrl.update_tone_stats(&tone_stats);
-                ctrl.update_histogram(&histogram);
-                ctrl.update_zone_stats(&zone_stats);
-                let bias = ctrl.brightness_bias;
-                let _ = ctrl.compute_exposure(bias);
-                ctrl.get_ccm()
-            }
-            Err(_) => {
-                warn!("CpuEngine: controller lock contention, using fallback CCM");
-                [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-            }
-        };
+        let (channel_means, tone_stats, histogram, zone_stats, ctrl_ccm, stats_measured) =
+            if want_stats {
+                let channel_means = compute_channel_means(&rgb);
+                let tone_stats = compute_tone_stats(&rgb);
+                let histogram = compute_histogram(&rgb);
+                let zone_stats = compute_zone_stats(&rgb, width as usize, height as usize, 6, 8);
+                progress!();
+                let ctrl_ccm = match self.controller.try_lock() {
+                    Ok(mut ctrl) => {
+                        if !ctrl.zone_stats_enabled {
+                            ctrl.init_zone_stats(6, 8);
+                        }
+                        ctrl.update_channel_stats(&channel_means);
+                        if let Some(isp) = p.isp_params.as_ref() {
+                            ctrl.set_vcm_position(isp.vcm_position);
+                        }
+                        ctrl.update_tone_stats(&tone_stats);
+                        ctrl.update_histogram(&histogram);
+                        ctrl.update_zone_stats(&zone_stats);
+                        let bias = ctrl.brightness_bias;
+                        let _ = ctrl.compute_exposure(bias);
+                        ctrl.get_ccm()
+                    }
+                    Err(_) => {
+                        warn!("CpuEngine: controller lock contention, using fallback CCM");
+                        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+                    }
+                };
+                (
+                    Some(channel_means),
+                    Some(tone_stats),
+                    Some(histogram.to_vec()),
+                    Some(zone_stats),
+                    ctrl_ccm,
+                    true,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    None,
+                    None,
+                    [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    false,
+                )
+            };
 
         stage_time!("5b. Stats → Ctrl");
 
-        progress!();
+        let (out_width, out_bytes, ae_gain) = if want_display {
+            progress!();
 
-        // ── 6. AE ──
-        let ae_gain = if p.analog_gain <= 0.0 {
-            self.controller
-                .try_lock()
-                .map(|g| g.get_effective_exposure_gain())
-                .unwrap_or(1.0)
-        } else {
-            calculate_ae_gain(&rgb)
-        };
-
-        stage_time!("6. AE");
-
-        progress!();
-
-        // ── 7. CCM ──
-        let ccm: &[f32; 9] = ccm_matrix.unwrap_or(&ctrl_ccm);
-        let ccm_applied = self.simd.apply_ccm(&rgb, ccm);
-
-        progress!();
-
-        // ── 8. Tone + FCS + LDCI + Warp ──
-        let adjusted = self.simd.apply_ae_gain(&ccm_applied, ae_gain);
-        let mut toned = apply_tone(&adjusted, &p.tone_params, width as usize, height as usize);
-        apply_fcs(&mut toned, width as usize, height as usize, 0.4);
-        toned = apply_ldci(&toned, width as usize, height as usize, 0.3);
-
-        // Warp (EIS or external)
-        toned = {
-            if let Some(comp) = eis_compensation {
-                let identity = generate_identity_grid(height as usize, width as usize);
-                let mut warp = identity.clone();
-                let cos_r = comp[2].to_radians().cos();
-                let sin_r = comp[2].to_radians().sin();
-                let hf = height as f32 / 2.0;
-                let wf = width as f32 / 2.0;
-                for idx in (0..warp.len()).step_by(2) {
-                    if idx + 1 >= warp.len() {
-                        break;
-                    }
-                    let cy = warp[idx];
-                    let cx = warp[idx + 1];
-                    let ry = cy * cos_r - cx * sin_r;
-                    let rx = cy * sin_r + cx * cos_r;
-                    warp[idx] = (ry * hf - comp[1]) / hf;
-                    warp[idx + 1] = (rx * wf - comp[0]) / wf;
-                }
-                warp_image(&toned, &warp, height as usize, width as usize)
-            } else if let Some(grid) = p.warp_grid {
-                warp_image(&toned, grid, height as usize, width as usize)
+            // ── 6. AE ──
+            let ae_gain = if p.analog_gain <= 0.0 {
+                self.controller
+                    .try_lock()
+                    .map(|g| g.get_effective_exposure_gain())
+                    .unwrap_or(1.0)
             } else {
-                toned
-            }
-        };
-        stage_time!("8. Tone+FCS+LDCI+Warp");
-        progress!();
-        let _t_process = t0.elapsed();
+                calculate_ae_gain(&rgb)
+            };
 
-        // ── 9. Display ──
-        let out_width = if target_width > 0 {
-            target_width
+            stage_time!("6. AE");
+
+            progress!();
+
+            // ── 7. CCM ──
+            let ccm: &[f32; 9] = ccm_matrix.unwrap_or(&ctrl_ccm);
+            let ccm_applied = self.simd.apply_ccm(&rgb, ccm);
+
+            progress!();
+
+            // ── 8. Tone + FCS + LDCI + Warp ──
+            let adjusted = self.simd.apply_ae_gain(&ccm_applied, ae_gain);
+            let mut toned = apply_tone(&adjusted, &p.tone_params, width as usize, height as usize);
+            apply_fcs(&mut toned, width as usize, height as usize, 0.4);
+            toned = apply_ldci(&toned, width as usize, height as usize, 0.3);
+
+            // Warp (EIS or external)
+            toned = {
+                if let Some(comp) = eis_compensation {
+                    let identity = generate_identity_grid(height as usize, width as usize);
+                    let mut warp = identity.clone();
+                    let cos_r = comp[2].to_radians().cos();
+                    let sin_r = comp[2].to_radians().sin();
+                    let hf = height as f32 / 2.0;
+                    let wf = width as f32 / 2.0;
+                    for idx in (0..warp.len()).step_by(2) {
+                        if idx + 1 >= warp.len() {
+                            break;
+                        }
+                        let cy = warp[idx];
+                        let cx = warp[idx + 1];
+                        let ry = cy * cos_r - cx * sin_r;
+                        let rx = cy * sin_r + cx * cos_r;
+                        warp[idx] = (ry * hf - comp[1]) / hf;
+                        warp[idx + 1] = (rx * wf - comp[0]) / wf;
+                    }
+                    warp_image(&toned, &warp, height as usize, width as usize)
+                } else if let Some(grid) = p.warp_grid {
+                    warp_image(&toned, grid, height as usize, width as usize)
+                } else {
+                    toned
+                }
+            };
+            stage_time!("8. Tone+FCS+LDCI+Warp");
+            progress!();
+            let _t_process = t0.elapsed();
+
+            // ── 9. Display ──
+            let out_width = if target_width > 0 {
+                target_width
+            } else {
+                width
+            };
+            let out_bytes = self.simd.display_output(
+                &toned,
+                width as usize,
+                height as usize,
+                out_width as usize,
+            );
+            stage_time!("9. Display");
+            (out_width, out_bytes, Some(ae_gain))
         } else {
-            width
+            // StatsOnly: no display tensor to decode — the stats were the point.
+            (0, Vec::new(), None)
         };
-        let out_bytes =
-            self.simd
-                .display_output(&toned, width as usize, height as usize, out_width as usize);
-        stage_time!("9. Display");
         let t_total = t0.elapsed();
 
         progress!();
@@ -430,21 +496,22 @@ impl IspEngine for CpuEngine {
             Err(_) => (None, None),
         };
         let aux = Some(crate::pipeline::IspAuxOutput {
-            channel_means: Some(channel_means),
-            tone_stats: Some(tone_stats),
+            channel_means,
+            tone_stats,
             wb_gains: Some(awb_gains),
-            histogram: Some(histogram.to_vec()),
-            zone_stats: Some(zone_stats),
+            histogram,
+            zone_stats,
             focus_metric: Some(focus_metric),
             cct: None,
-            ae_gain: Some(ae_gain),
-            calibration_stats: Some(calibration_stats.0),
+            ae_gain,
+            calibration_stats: calibration_stats.map(|s| s.0),
             scene_category,
             af_phase,
             vcm_position,
             eis_compensation,
-            // The CPU engine measures every frame; it is the MNN path that skips.
-            stats_measured: true,
+            // Reflects this frame: true when stats were measured (Full/StatsOnly),
+            // false for FrameOnly (no stats chain / no controller update).
+            stats_measured,
             timing: None,
         });
 
@@ -465,7 +532,7 @@ impl IspEngine for CpuEngine {
         Ok(IspFrame {
             params: crate::isp_params::IspParams::default(),
             width: out_width,
-            height,
+            height: if want_display { height } else { 0 },
             format: cam_types::FrameFormat::Rgba8888,
             data: cam_types::frame_bytes::FrameBytes::from(out_bytes),
             float_data: None,

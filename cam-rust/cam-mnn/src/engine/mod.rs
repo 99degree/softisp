@@ -237,6 +237,8 @@ pub struct MnnEngine {
     /// MNN can drop the flag during tensor re-acquisition, which would silently
     /// reintroduce a host upload while the caller still expects zero-copy.
     ahb_input_rebind: bool,
+    /// Decode contract derived from the assembled chain at `build()`.
+    mode: cam_isp::contracts::PipelineMode,
 }
 
 impl Drop for MnnEngine {
@@ -307,6 +309,7 @@ impl MnnEngine {
             ahb_input_rebind: MNN_AHB_INPUT
                 .value()
                 .is_none_or(|value| cam_isp::runtime_config::Flag::is_enabled(Some(&value))),
+            mode: cam_isp::contracts::PipelineMode::Full,
         }
     }
 
@@ -1039,6 +1042,10 @@ impl IspEngine for MnnEngine {
 
     fn set_normalizes_at_input(&mut self, normalize: bool) {
         MnnEngine::set_normalizes_at_input(self, normalize)
+    }
+
+    fn pipeline_mode(&self) -> cam_isp::contracts::PipelineMode {
+        self.mode
     }
 }
 

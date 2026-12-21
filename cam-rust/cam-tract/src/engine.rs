@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cam_isp::contracts::{
-    BlockOpsetMode, GraphComposer, IspBlock, IspController, IspEngine, IspError, IspFrame,
-    IspResult, ProcessParams,
+    derive_pipeline_mode, BlockOpsetMode, GraphComposer, IspBlock, IspController, IspEngine,
+    IspError, IspFrame, IspResult, PipelineMode, ProcessParams,
 };
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::isp_io::{IoBacking, IspIo, IspIoBuffer};
@@ -282,6 +282,8 @@ pub struct TractEngine {
     /// (`docs/isp/20261126-upload-dedup-critical-path.md`); always on because
     /// tract's overrides are pure functions of controller state + params.
     param_tensor_cache: Mutex<HashMap<String, (Vec<u8>, TValue)>>,
+    /// Decode contract derived from the assembled chain at `build()`.
+    mode: PipelineMode,
 }
 
 impl Default for TractEngine {
@@ -301,6 +303,7 @@ impl TractEngine {
             previous_stats: Mutex::new(None),
             speckle_probe: AtomicU32::new(0),
             param_tensor_cache: Mutex::new(HashMap::new()),
+            mode: PipelineMode::Full,
         }
     }
 
@@ -793,6 +796,10 @@ impl IspEngine for TractEngine {
         self.stats_enabled = enabled;
     }
 
+    fn pipeline_mode(&self) -> PipelineMode {
+        self.mode
+    }
+
     fn build(
         &mut self,
         pipeline_head: Box<dyn IspBlock>,
@@ -803,6 +810,11 @@ impl IspEngine for TractEngine {
         let mut all: Vec<Box<dyn IspBlock>> = Vec::with_capacity(aux_blocks.len() + 1);
         all.push(pipeline_head);
         all.extend(aux_blocks);
+
+        // Derive the decode contract from the assembled chain shape (head then
+        // aux, mirroring this engine's composition order) before consuming it.
+        let chain: Vec<&dyn IspBlock> = all.iter().map(|b| b.as_ref()).collect();
+        self.mode = derive_pipeline_mode(&chain);
 
         // Profiles may request MNN's fused `isp.*` ops, but tract executes
         // standard ONNX only - an unknown op parses as an `UnimplementedOp`
@@ -1019,10 +1031,16 @@ impl IspEngine for TractEngine {
                     .is_some_and(|label| label == name)
             })
         };
-        let output = display_name
-            .as_ref()
-            .and_then(|name| labelled_output(name))
-            .unwrap_or(0);
+        let output = if self.mode == PipelineMode::StatsOnly {
+            // No display tensor by contract; do not fall back to output 0,
+            // which would decode a stats tensor as pixels.
+            0
+        } else {
+            display_name
+                .as_ref()
+                .and_then(|name| labelled_output(name))
+                .unwrap_or(0)
+        };
         let stats: Vec<(StatsKind, usize)> = [
             ("ChannelMeansBlock/frame", StatsKind::ChannelMeans),
             ("ZoneStatsBlock/frame", StatsKind::Zone),
@@ -1033,7 +1051,8 @@ impl IspEngine for TractEngine {
         .filter_map(|(name, kind)| labelled_output(name).map(|ix| (kind, ix)))
         .collect();
         log::info!(
-            "tract: plan ready on {backend:?} ({} inputs, {} outputs, display '{}' at {output}, {} stats)",
+            "tract: plan ready on {backend:?} mode={:?} ({} inputs, {} outputs, display '{}' at {output}, {} stats)",
+            self.mode,
             inputs.len(),
             plan.model().outputs.len(),
             display_name.as_deref().unwrap_or("?"),
@@ -1151,48 +1170,73 @@ impl TractEngine {
         let outputs = self.run_plan(runtime, values)?;
         let inference_ns = t_infer.elapsed().as_nanos() as u64;
 
-        let output = outputs
-            .get(runtime.output)
-            .ok_or_else(|| IspError::Onnx("tract: plan produced no output".into()))?;
         // The stats output indices (and the frame's bayer pattern) are needed
-        // after the guard drops; clone the (Copy) index list now. The display
-        // tensor borrow `output` below does not outlive `outputs`.
+        // after the guard drops; clone the (Copy) index list now.
         let stats_refs = runtime.stats.clone();
         let bayer_pattern = p.bayer_pattern;
+        let display_output = if self.mode == PipelineMode::StatsOnly {
+            None
+        } else {
+            Some(
+                outputs
+                    .get(runtime.output)
+                    .ok_or_else(|| IspError::Onnx("tract: plan produced no output".into()))?,
+            )
+        };
         drop(guard);
 
         // Phase 3: post — decode the display tensor into the presenter's byte
-        // layout.
+        // layout. StatsOnly has no display tensor (and must not decode a stats
+        // tensor as pixels), so it returns an empty frame carrying only stats.
         let t_post = Instant::now();
-        let mut frame = frame_from_output(output)?;
+        let mut frame = if let Some(output) = display_output {
+            let frame = frame_from_output(output)?;
+
+            // Silent-corruption guard: a backend kernel bug can leave whole
+            // display planes as stale device memory - per-pixel white noise with
+            // a perfectly healthy per-channel mean, which no byte-level assertion
+            // notices and which reaches the screen as chroma speckle (observed on
+            // device with the Wgpu plan: healthy rgb means, per-pixel green/
+            // magenta noise). Scan the first frames' display bytes once each and
+            // say out loud what a smooth and a corrupted frame look like.
+            if self.speckle_probe.fetch_add(1, Ordering::Relaxed) < SPECKLE_PROBE_FRAMES {
+                let stats = display_channel_stats(&frame.data);
+                let summary = stats
+                    .iter()
+                    .enumerate()
+                    .map(|(channel, s)| format!("ch{channel} {s}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if stats.iter().any(ChannelBytes::is_speckle) {
+                    log::warn!(
+                        "tract: display output carries per-pixel noise ({summary}); \
+                         compare against SOFTISP_TRACT_CPU=1 before trusting the picture"
+                    );
+                } else {
+                    log::info!("tract: display output is smooth ({summary})");
+                }
+            }
+            frame
+        } else {
+            IspFrame {
+                params: cam_isp::isp_params::IspParams::default(),
+                width: 0,
+                height: 0,
+                format: FrameFormat::Rgba8888,
+                data: FrameBytes::default(),
+                float_data: None,
+                aux: None,
+                timestamp_ns: 0,
+                prep_duration_ns: 0,
+                inference_duration_ns: 0,
+                post_duration_ns: 0,
+                total_duration_ns: 0,
+                external_data: None,
+            }
+        };
         let post_ns = t_post.elapsed().as_nanos() as u64;
 
         let elapsed_ns = prep_ns.saturating_add(inference_ns).saturating_add(post_ns);
-
-        // Silent-corruption guard: a backend kernel bug can leave whole
-        // display planes as stale device memory - per-pixel white noise with
-        // a perfectly healthy per-channel mean, which no byte-level assertion
-        // notices and which reaches the screen as chroma speckle (observed on
-        // device with the Wgpu plan: healthy rgb means, per-pixel green/
-        // magenta noise). Scan the first frames' display bytes once each and
-        // say out loud what a smooth and a corrupted frame look like.
-        if self.speckle_probe.fetch_add(1, Ordering::Relaxed) < SPECKLE_PROBE_FRAMES {
-            let stats = display_channel_stats(&frame.data);
-            let summary = stats
-                .iter()
-                .enumerate()
-                .map(|(channel, s)| format!("ch{channel} {s}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if stats.iter().any(ChannelBytes::is_speckle) {
-                log::warn!(
-                    "tract: display output carries per-pixel noise ({summary}); \
-                     compare against SOFTISP_TRACT_CPU=1 before trusting the picture"
-                );
-            } else {
-                log::info!("tract: display output is smooth ({summary})");
-            }
-        }
 
         // TODO(readback): per-frame mid-inference host readback. STATS HALF
         // IMPLEMENTED — the controller no longer blocks on a fresh stats
@@ -1268,7 +1312,7 @@ impl TractEngine {
         // with this hook on this platform. The readback therefore still
         // completes per-frame, but it now happens after the display decode
         // and feeds a frame late instead of blocking the critical path.
-        if self.stats_enabled {
+        if self.stats_enabled && self.mode != PipelineMode::FrameOnly {
             // Feed the previous frame's stats to the controller now: the
             // controller consumes stats decoded on the previous frame (one
             // frame late), never blocking on a fresh readback on this path.

@@ -12,6 +12,17 @@ impl MnnEngine {
     ) -> cam_isp::error::IspResult<()> {
         info!("MNN build backend={}", self.backend.id());
 
+        // Derive the decode contract from the assembled chain shape (head then
+        // aux, mirroring this engine's composition order).
+        self.mode = {
+            let mut chain: Vec<&dyn IspBlock> = Vec::with_capacity(1 + aux.len());
+            chain.push(head.as_ref());
+            for a in &aux {
+                chain.push(a.as_ref());
+            }
+            cam_isp::contracts::derive_pipeline_mode(&chain)
+        };
+
         {
             use crate::converter::{convert_onnx_buffer, MnnConvertOptions};
             use std::path::Path;

@@ -1068,7 +1068,10 @@ impl MnnEngine {
             }
         }
 
-        let measure_stats = self.stats_enabled.load(Ordering::Relaxed)
+        let want_stats = self.mode != cam_isp::contracts::PipelineMode::FrameOnly;
+        let want_display = self.mode != cam_isp::contracts::PipelineMode::StatsOnly;
+        let measure_stats = want_stats
+            && self.stats_enabled.load(Ordering::Relaxed)
             && if self.stats_countdown.load(Ordering::Relaxed) == 0 {
                 self.stats_countdown
                     .store(self.stats_interval.max(1) - 1, Ordering::Relaxed);
@@ -1097,17 +1100,24 @@ impl MnnEngine {
         // @1080p, ~33 MB @4K per frame), so the frame starts from an empty
         // `FrameBytes` and receives its payload once.
         let mut frame = IspFrame::new_external(ow as u32, oh as u32, FrameFormat::Rgba8888);
-        if meta.zero_copy {
-            if let Some(&(ptr, _)) = p.output_buffer.as_ref() {
-                frame.external_data = Some(ExternalBuffer {
-                    ptr,
-                    len: out_elems * graph_elem,
-                });
+        if want_display {
+            if meta.zero_copy {
+                if let Some(&(ptr, _)) = p.output_buffer.as_ref() {
+                    frame.external_data = Some(ExternalBuffer {
+                        ptr,
+                        len: out_elems * graph_elem,
+                    });
+                } else {
+                    frame.data = data_out;
+                }
             } else {
                 frame.data = data_out;
             }
         } else {
-            frame.data = data_out;
+            // StatsOnly: no display tensor to expose; stats readback below is
+            // the point of the frame.
+            frame.width = 0;
+            frame.height = 0;
         }
         frame.params = p.isp_params.clone().unwrap_or_default();
         frame.aux = Some(IspAuxOutput {
