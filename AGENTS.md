@@ -461,6 +461,12 @@ engine*; prefer the narrowest flag: a change touching only `libsoftisp.so`
 vulkan|rectifier). Cargo skips unchanged packages, but the scoped flags keep
 the build short and the shared target free for the next job.
 
+**Never wipe the shared dependency artifacts.** A bare `cargo clean` deletes
+every cached artifact, including the expensive static burn*/tract*/MNN
+dependency builds that all worktrees reuse (13+ minute rebuilds). Scope
+`cargo clean -p` to the workspace crate(s) you actually changed, never to a
+registry dependency, and never run a global clean on the shared target.
+
 `install-apk.sh` accepts an optional APK path as its first argument; the default is `target/debug/apk/softisp-camera.apk`. Do not use `pm install <path>` directly — Termux's private data dir is unreadable to `pm` under SELinux.
 
 ---
