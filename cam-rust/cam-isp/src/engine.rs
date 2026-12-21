@@ -634,6 +634,17 @@ pub trait IspEngine: Send + Sync {
     /// Whether this engine updates the shared controller from its statistics.
     fn set_stats_enabled(&mut self, _enabled: bool) {}
 
+    /// Whether this engine updates the shared controller from its statistics.
+    ///
+    /// Defaults to `true`. Engines whose graph has no stats branch (tract's R3
+    /// composition, `profile_blocks_without_stats`) or whose feed was disabled
+    /// with `set_stats_enabled(false)` return `false`, so the worker can select
+    /// the camera-SDK stats fallback instead of relying on the A/B slot
+    /// convention.
+    fn stats_enabled(&self) -> bool {
+        true
+    }
+
     /// Tell the engine whether its graph normalizes at input.
     ///
     /// With normalization at display there is no NormalizeBlock, so the graph

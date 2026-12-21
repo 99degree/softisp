@@ -796,6 +796,10 @@ impl IspEngine for TractEngine {
         self.stats_enabled = enabled;
     }
 
+    fn stats_enabled(&self) -> bool {
+        self.stats_enabled
+    }
+
     fn pipeline_mode(&self) -> PipelineMode {
         self.mode
     }
@@ -1049,6 +1053,7 @@ impl IspEngine for TractEngine {
         .into_iter()
         .filter_map(|(name, kind)| labelled_output(name).map(|ix| (kind, ix)))
         .collect();
+        let stats_empty = stats.is_empty();
         log::info!(
             "tract: plan ready on {backend:?} mode={:?} ({} inputs, {} outputs, display '{}' at {output}, {} stats)",
             self.mode,
@@ -1078,6 +1083,14 @@ impl IspEngine for TractEngine {
             stats,
             backend,
         });
+        // A chain without stats outputs cannot feed the controller: record
+        // that so `stats_enabled()` reports it and the worker selects the
+        // camera-SDK fallback instead of silently feeding nothing. This only
+        // ever disables the feed, so `set_stats_enabled(false)` ahead of
+        // `build()` is respected and a full chain keeps its stats.
+        if self.stats_enabled && stats_empty {
+            self.stats_enabled = false;
+        }
         // A new plan invalidates any stats snapshot held for the next frame.
         *self
             .previous_stats
@@ -2302,6 +2315,17 @@ mod tests {
             shared.lock().unwrap().frame_count > 0,
             "engine A feeds the controller (from frame 2 — stats pipelined one frame)"
         );
+    }
+
+    /// `stats_enabled()` reports the feed flag so the worker can select the
+    /// camera-SDK fallback without downcasting the engine (the trait default
+    /// is `true`; tract overrides it to mirror `set_stats_enabled`).
+    #[test]
+    fn stats_enabled_reports_the_feed_flag() {
+        let mut engine = TractEngine::new();
+        assert!(engine.stats_enabled(), "stats on by default");
+        engine.set_stats_enabled(false);
+        assert!(!engine.stats_enabled(), "stats off after disable");
     }
 
     /// The R3 composition as a hermetic test: the tract chain WITHOUT the
