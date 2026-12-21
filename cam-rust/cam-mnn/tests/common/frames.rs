@@ -19,7 +19,7 @@ pub use cam_isp::synth_bayer::{
 pub fn ramp(width: u32, height: u32) -> Vec<u8> {
     let mut v = vec![0u8; (width as usize) * (height as usize) * 2];
     for (i, row) in v.chunks_exact_mut(width as usize * 2).enumerate() {
-        for (x, px) in row.chunks_exact_mut(2).enumerate() {
+        for (x, px) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let s: u16 = ((x * 1023) / (width as usize).max(1)) as u16;
             let s = s.saturating_add((i % 256) as u16 * 2).min(1023);
             px[0] = (s & 0xFF) as u8;

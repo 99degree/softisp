@@ -16,7 +16,7 @@
 //!   cargo test -p cam-mnn --test probe_normalize_at_display \
 //!     -- --nocapture --ignored
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_mnn::engine::{MnnBackend, MnnEngine};
 
 fn render(defer: bool) -> Result<Vec<u8>, String> {

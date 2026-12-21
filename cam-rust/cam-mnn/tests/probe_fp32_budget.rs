@@ -12,7 +12,7 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_fp32_budget -- --nocapture --ignored
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::MnnEngine;
 
@@ -32,7 +32,7 @@ fn try_pool(pool: usize, w: u32, h: u32) -> Result<String, String> {
         .map_err(|e| format!("build: {e}"))?;
 
     let mut buf = vec![0u8; (w as usize) * (h as usize) * 2];
-    for c in buf.chunks_exact_mut(2) {
+    for c in buf.as_chunks_mut::<2>().0 {
         c[0] = 0x58;
         c[1] = 0x02;
     }

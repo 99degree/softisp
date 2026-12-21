@@ -7,7 +7,7 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_4k_stats_shared -- --nocapture --ignored
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};
 
@@ -38,7 +38,7 @@ fn measure(label: &str, stats_max: u32, w: u32, h: u32, frames: usize) -> Option
     let raw: Vec<u8> = {
         let mut v = vec![0u8; (w as usize) * (h as usize) * 2];
         for (i, row) in v.chunks_exact_mut(w as usize * 2).enumerate() {
-            for (x, px) in row.chunks_exact_mut(2).enumerate() {
+            for (x, px) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let s: u16 = ((x * 1023) / (w as usize).max(1)) as u16;
                 let s = s.saturating_add((i % 256) as u16 * 2).min(1023);
                 px[0] = (s & 0xFF) as u8;
