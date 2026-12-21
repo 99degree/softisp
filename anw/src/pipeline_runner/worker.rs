@@ -1581,7 +1581,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             // no output_buffer: the engine owns the write and
                             // reports it through the external buffer.
                             if !state.gpu_ahb_disabled && burn_active && !config.float_output() {
-                                match slot.begin_gpu_window() {
+                                match slot.begin_gpu_window(crate::ahb_output::MAP_OWNER_WORKER) {
                                     Ok(()) => {
                                         let (binding, _) = slot.buffers();
                                         params.output_ahb = Some(binding);
