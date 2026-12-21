@@ -442,10 +442,18 @@ impl DvIspParams {
 
     /// Quantise the chromatic-aberration strength into its `flags` field;
     /// the other flag bits are kept.
+    ///
+    /// A non-zero quantised strength also sets [`DV_FLAG_CA`] (the stage
+    /// enable), so the setter alone cannot leave the shader reading a
+    /// strength it never applies. It never clears the bit: disabling the
+    /// stage stays the caller's explicit choice.
     pub fn set_ca_strength(&mut self, strength: f32) {
         let shift = DV_FLAG_CA_SHIFT;
-        self.flags = (self.flags & !(DV_FLAG_CA_MASK << shift))
-            | ((ca_strength_q(strength) & DV_FLAG_CA_MASK) << shift);
+        let q = ca_strength_q(strength) & DV_FLAG_CA_MASK;
+        self.flags = (self.flags & !(DV_FLAG_CA_MASK << shift)) | (q << shift);
+        if q > 0 {
+            self.flags |= DV_FLAG_CA;
+        }
     }
 }
 
