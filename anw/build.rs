@@ -18,7 +18,7 @@ fn main() {
     // Termux / source-tree development build: derived from the crate manifest
     // dir via abi::abi_dir() so the rpath survives a repo move instead of
     // hardcoding the absolute Termux path.
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", abi_dir.display());
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", abi_dir().display());
     // Android platform fallbacks: system/vendor for liblog/libandroid and
     // the bionic APEX for libc/libdl/libm on newer releases. (The Vulkan
     // loader is not resolved from here — the project loader deploys as
