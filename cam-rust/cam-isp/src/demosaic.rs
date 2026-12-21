@@ -87,7 +87,7 @@ fn bayer_site_parity(pattern: i32) -> ((usize, usize), (usize, usize)) {
     let mut red = (0usize, 0usize);
     let mut blue = (0usize, 0usize);
     for (quad, &ch) in planes.iter().enumerate() {
-        let site = ((quad >> 1) as usize, (quad & 1usize));
+        let site = (quad >> 1, quad & 1usize);
         match ch {
             0 => red = site,
             2 => blue = site,
@@ -245,7 +245,6 @@ fn interpolate_red_at_green(
     let gp = (y % 2, x % 2);
     // Parity of the vertical neighbours (y±1, x) and horizontal neighbours (y, x±1).
     let vertical = (1 - gp.0, gp.1);
-    let horizontal = (gp.0, 1 - gp.1);
     let red_vertical = vertical == red_site; // otherwise red lies horizontally
 
     let mut sum = 0.0f32;
@@ -289,7 +288,6 @@ fn interpolate_blue_at_green(
 ) -> f32 {
     let gp = (y % 2, x % 2);
     let vertical = (1 - gp.0, gp.1);
-    let horizontal = (gp.0, 1 - gp.1);
     let blue_vertical = vertical == blue_site; // otherwise blue lies horizontally
 
     let mut sum = 0.0f32;

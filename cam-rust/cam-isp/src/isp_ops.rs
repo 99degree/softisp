@@ -607,10 +607,12 @@ mod tests {
     fn test_apply_blc_wb_raw_follows_pattern() {
         // Each physical quad plane must receive the blc/gain of the channel it
         // actually holds for the given pattern. Use distinct blc/gain per
-        // channel so a wrong plane mapping shows up as a wrong value.
-        let blc = [1.0, 2.0, 3.0, 4.0]; // [R, G, G, B] array
+        // channel so a wrong plane mapping shows up as a wrong value. The
+        // inputs are normalized ([0,1]) like the real call path - the output
+        // is clamped to that range.
+        let blc = [0.1, 0.2, 0.3, 0.4]; // [R, G, G, B] array
         let gains = [1.0, 1.0, 1.0, 1.0];
-        let raw = vec![10.0f32; 16]; // 4x4 uniform
+        let raw = vec![0.9f32; 16]; // 4x4 uniform
         for pattern in 0..4 {
             let planes = crate::bayer_planes::plane_channels(pattern);
             let result = apply_blc_wb_raw(&raw, 4, 4, &blc, &gains, pattern);
@@ -630,7 +632,7 @@ mod tests {
                             }
                         }
                     };
-                    let expected = (10.0 - blc[gi]) * gains[gi];
+                    let expected = ((0.9 - blc[gi]) * gains[gi]).clamp(0.0, 1.0);
                     assert!(
                         (result[idx] - expected).abs() < 1e-6,
                         "pattern {pattern} quad {quad:?} ch {ch} at ({x},{y}): got {}, expected {}",
@@ -642,10 +644,11 @@ mod tests {
         }
         // Pattern 0 (RGGB) keeps the historical per-plane indexing byte-for-byte.
         let rggb = apply_blc_wb_raw(&raw, 4, 4, &blc, &gains, 0);
-        assert!((rggb[0] - 9.0).abs() < 1e-6); // TL=R -> blc[0]
-        assert!((rggb[1] - 8.0).abs() < 1e-6); // TR=G -> blc[1]
-        assert!((rggb[2] - 7.0).abs() < 1e-6); // BL=G -> blc[2]
-        assert!((rggb[3] - 6.0).abs() < 1e-6); // BR=B -> blc[3]
+        // Quad positions in the 4-wide row-major buffer: TL=0, TR=1, BL=4, BR=5.
+        assert!((rggb[0] - 0.8).abs() < 1e-6); // TL=R -> blc[0]
+        assert!((rggb[1] - 0.7).abs() < 1e-6); // TR=G -> blc[1]
+        assert!((rggb[4] - 0.6).abs() < 1e-6); // BL=G -> blc[2]
+        assert!((rggb[5] - 0.5).abs() < 1e-6); // BR=B -> blc[3]
     }
 
     #[test]
