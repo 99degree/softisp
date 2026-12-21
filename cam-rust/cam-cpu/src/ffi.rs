@@ -13,7 +13,8 @@
 use cam_isp::cpu::CpuEngine;
 use cam_isp::engine::IspEngine;
 use cam_types::dynamic::{
-    abi_revision_matches, engine_box, EngineBox, EngineHost, ENGINE_ABI_REVISION,
+    abi_revision_matches, engine_box, EngineBox, EngineCapabilities, EngineHost,
+    ENGINE_ABI_REVISION,
 };
 
 /// Matches `cam_isp::cpu::register_cpu_engine`; the registry replaces the
@@ -41,6 +42,11 @@ pub unsafe extern "C" fn softisp_cpu_register(host: *const EngineHost) -> i32 {
     // This shared object has its own `log` facade: route its records to the
     // host logger, or every log call in this library is dropped.
     cam_types::dynamic::install_host_logger(host.log);
-    (host.register)(c"CPU".as_ptr(), CPU_PRIORITY, create_cpu);
+    (host.register)(
+        c"CPU".as_ptr(),
+        CPU_PRIORITY,
+        EngineCapabilities::image(),
+        create_cpu,
+    );
     0
 }

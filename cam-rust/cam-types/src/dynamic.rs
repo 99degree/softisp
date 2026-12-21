@@ -99,12 +99,56 @@ pub unsafe fn engine_box<T: ?Sized>(engine: Box<T>) -> EngineBox {
     EngineBox { data, vtable }
 }
 
+/// What an engine does with a frame, declared when it registers.
+///
+/// The ISP has two directions: image engines turn the controller's
+/// coefficients into pixels and statistics (metadata -> stats), while the
+/// neural rectifier turns statistics into the next frame's coefficients
+/// (stats -> metadata). Selection has to tell them apart: the rectifier
+/// registers with a high priority, so an unfiltered automatic selection would
+/// pick it as the image engine.
+///
+/// This is registry data, not a query: it crosses the shared-library ABI with
+/// the factory, so selection can filter engines without constructing them
+/// (constructing a GPU engine may initialize its device).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineCapabilities {
+    /// Whether the engine fills the frame with processed pixels.
+    pub processes_frames: bool,
+    /// Whether the engine reads frame statistics as its input.
+    pub extracts_stats: bool,
+    /// Whether the engine consumes the controller's ISP coefficients.
+    pub applies_coefficients: bool,
+}
+
+impl EngineCapabilities {
+    /// A normal ISP engine: processes frames and applies the controller's
+    /// coefficients.
+    pub const fn image() -> Self {
+        Self {
+            processes_frames: true,
+            extracts_stats: false,
+            applies_coefficients: true,
+        }
+    }
+
+    /// Whether `self` provides everything `required` asks for.
+    pub const fn satisfies(self, required: Self) -> bool {
+        (!required.processes_frames || self.processes_frames)
+            && (!required.extracts_stats || self.extracts_stats)
+            && (!required.applies_coefficients || self.applies_coefficients)
+    }
+}
+
+impl Default for EngineCapabilities {
+    fn default() -> Self {
+        Self::image()
+    }
+}
+
 /// Creates one plugin instance. Called once per registered name.
 pub type PluginFactory<Boxed> = unsafe extern "C" fn() -> Boxed;
-
-/// Registers a factory under `name` with `priority`.
-pub type RegisterPlugin<Boxed> =
-    unsafe extern "C" fn(name: *const c_char, priority: i32, factory: PluginFactory<Boxed>);
 
 /// Exported by a plugin shared object to fill the host's registry.
 ///
@@ -114,11 +158,19 @@ pub type RegisterPlugins<Host> = unsafe extern "C" fn(host: *const Host) -> i32;
 /// Creates one engine instance. Called once per registered name.
 pub type EngineFactory = PluginFactory<EngineBox>;
 
-/// Registers a factory under `name` with `priority`.
+/// Registers a factory under `name` with `priority` and its static
+/// capabilities.
 ///
 /// `priority` follows `cam_isp::engine::EngineFactory`: higher is preferred
-/// when an engine is selected by name or automatically.
-pub type RegisterEngine = RegisterPlugin<EngineBox>;
+/// when an engine is selected by name or automatically. `capabilities` lets
+/// the host filter engines without calling `factory` (which would construct
+/// the engine, and may initialize a GPU device).
+pub type RegisterEngine = unsafe extern "C" fn(
+    name: *const c_char,
+    priority: i32,
+    capabilities: EngineCapabilities,
+    factory: EngineFactory,
+);
 
 /// The host services a loaded plugin library may call.
 ///
@@ -148,7 +200,10 @@ pub type EngineHost = PluginHost<RegisterEngine>;
 /// Revision 3 added `process_with_metadata`, the statistics carrier of the
 /// neural-controller adapter - one more vtable slot, so the same rebuild
 /// applies.
-pub const ENGINE_ABI_REVISION: u32 = 3;
+/// Revision 4 added [`EngineCapabilities`] to the registration callback, so
+/// the host can filter engines by what they declare instead of constructing
+/// each one just to query it.
+pub const ENGINE_ABI_REVISION: u32 = 4;
 
 /// Forwards one log record from a loaded engine library to the host logger.
 ///

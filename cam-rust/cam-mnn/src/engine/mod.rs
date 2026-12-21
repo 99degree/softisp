@@ -519,11 +519,13 @@ impl MnnEngine {
         register_engine(EngineFactory {
             name: "mnn_vulkan_a",
             priority: b.priority(),
+            capabilities: cam_isp::engine::EngineCapabilities::image(),
             create_fn: create_fn_a,
         });
         register_engine(EngineFactory {
             name: "mnn_vulkan_b",
             priority: b.priority(),
+            capabilities: cam_isp::engine::EngineCapabilities::image(),
             create_fn: create_fn_b,
         });
         info!("Registered MNN engine factories mnn_vulkan_a and mnn_vulkan_b (default priority)");
@@ -1056,6 +1058,7 @@ macro_rules! register_mnn_engine {
         cam_isp::engine::register_engine(cam_isp::engine::EngineFactory {
             name: $backend.id(),
             priority: $backend.priority(),
+            capabilities: cam_isp::engine::EngineCapabilities::image(),
             // `$crate` so the engine type resolves to this crate no matter
             // which crate invokes the macro (the registry itself stays
             // cam-isp's — callers always have it in scope).

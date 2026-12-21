@@ -13,7 +13,8 @@
 use crate::engine::DirectVulkanEngine;
 use cam_isp::engine::IspEngine;
 use cam_types::dynamic::{
-    abi_revision_matches, engine_box, EngineBox, EngineHost, ENGINE_ABI_REVISION,
+    abi_revision_matches, engine_box, EngineBox, EngineCapabilities, EngineHost,
+    ENGINE_ABI_REVISION,
 };
 
 unsafe extern "C" fn create_vulkan_a() -> EngineBox {
@@ -44,7 +45,17 @@ pub unsafe extern "C" fn softisp_vulkan_register(host: *const EngineHost) -> i32
     let register = host.register;
     // Same names and priorities as `DirectVulkanEngine::register_factories`.
     // The engine reports priority 0, so only an explicit selection uses it.
-    register(c"direct_vulkan_a".as_ptr(), 98, create_vulkan_a);
-    register(c"direct_vulkan_b".as_ptr(), 97, create_vulkan_b);
+    register(
+        c"direct_vulkan_a".as_ptr(),
+        98,
+        EngineCapabilities::image(),
+        create_vulkan_a,
+    );
+    register(
+        c"direct_vulkan_b".as_ptr(),
+        97,
+        EngineCapabilities::image(),
+        create_vulkan_b,
+    );
     0
 }

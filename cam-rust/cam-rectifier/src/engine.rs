@@ -35,6 +35,16 @@ use crate::{abi_params, frame_metadata, load_bytes, load_default_model, load_pat
 /// is the shared helper both use.
 const SMOOTHING_ALPHA: f32 = 0.3;
 
+/// What the rectifier does with a frame: it reads statistics and predicts
+/// coefficients, producing no pixels.
+///
+/// Declared once so registration and [`IspEngine::capabilities`] cannot drift.
+pub const RECTIFIER_CAPABILITIES: EngineCapabilities = EngineCapabilities {
+    processes_frames: false,
+    extracts_stats: true,
+    applies_coefficients: true,
+};
+
 /// The neural controller as an ISP engine.
 ///
 /// `IspEngine::process` takes `&self` while the model is stateful, so the
@@ -167,11 +177,7 @@ impl IspEngine for RectifierEngine {
     }
 
     fn capabilities(&self) -> EngineCapabilities {
-        EngineCapabilities {
-            processes_frames: false,
-            extracts_stats: true,
-            applies_coefficients: true,
-        }
+        RECTIFIER_CAPABILITIES
     }
 
     fn is_loaded(&self) -> bool {

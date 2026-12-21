@@ -391,6 +391,12 @@ impl BackendCapabilities {
 pub struct EngineFactory {
     pub name: &'static str,
     pub priority: i32,
+    /// What engines this factory creates do with a frame.
+    ///
+    /// Declared here rather than queried from a created engine so selection
+    /// can filter factories without constructing one (a GPU engine may
+    /// initialize its device on construction).
+    pub capabilities: EngineCapabilities,
     pub create_fn: Box<dyn Fn() -> Box<dyn IspEngine> + Send>,
 }
 
@@ -399,52 +405,17 @@ impl fmt::Debug for EngineFactory {
         f.debug_struct("EngineFactory")
             .field("name", &self.name)
             .field("priority", &self.priority)
+            .field("capabilities", &self.capabilities)
             .finish()
     }
 }
 
 /// What an engine actually does with a frame.
 ///
-/// The ISP has two directions: image engines turn the controller's
-/// coefficients into pixels and statistics (metadata -> stats), while the
-/// neural rectifier turns statistics into the next frame's coefficients
-/// (stats -> metadata). Selection has to tell them apart: the rectifier
-/// registers with a high priority, so an unfiltered automatic selection would
-/// pick it as the image engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EngineCapabilities {
-    /// Whether the engine fills [`IspFrame::data`] with processed pixels.
-    pub processes_frames: bool,
-    /// Whether the engine reads frame statistics as its input.
-    pub extracts_stats: bool,
-    /// Whether the engine consumes [`ProcessParams::isp_params`].
-    pub applies_coefficients: bool,
-}
-
-impl EngineCapabilities {
-    /// A normal ISP engine: processes frames and applies the controller's
-    /// coefficients.
-    pub const fn image() -> Self {
-        Self {
-            processes_frames: true,
-            extracts_stats: false,
-            applies_coefficients: true,
-        }
-    }
-
-    /// Whether `self` provides everything `required` asks for.
-    pub const fn satisfies(self, required: Self) -> bool {
-        (!required.processes_frames || self.processes_frames)
-            && (!required.extracts_stats || self.extracts_stats)
-            && (!required.applies_coefficients || self.applies_coefficients)
-    }
-}
-
-impl Default for EngineCapabilities {
-    fn default() -> Self {
-        Self::image()
-    }
-}
+/// Lives in `cam-types` because it travels with a factory across the
+/// shared-library registration ABI; re-exported here where engine selection
+/// consumes it.
+pub use cam_types::dynamic::EngineCapabilities;
 
 /// Trait for an ISP processing engine.
 ///
@@ -866,17 +837,17 @@ pub fn unregister_engine(name: &str) -> bool {
 
 /// Every registered engine name that provides `caps`, highest priority first.
 ///
-/// Like [`select_engine_with`], this instantiates each engine to query its
-/// [`capabilities`](IspEngine::capabilities): the capability is a trait method,
-/// not registry data, because a factory registered across the shared-library
-/// ABI carries only a name, a priority and a constructor.
+/// Reads each factory's declared [`EngineCapabilities`]; it never constructs
+/// an engine. This runs on every startup (the candidate list), and creating a
+/// GPU engine can initialize its device - the DirectVulkan context takes
+/// minutes on device - even when another engine is selected.
 pub fn engine_names_with(caps: EngineCapabilities) -> Vec<&'static str> {
     let registry = REGISTRY
         .lock()
         .expect("Engine registry mutex poisoned - previous thread panicked during init");
     registry
         .all()
-        .filter(|factory| (factory.create_fn)().capabilities().satisfies(caps))
+        .filter(|factory| factory.capabilities.satisfies(caps))
         .map(|factory| factory.name)
         .collect()
 }
@@ -900,12 +871,18 @@ pub fn select_engine_with(caps: EngineCapabilities) -> Option<Box<dyn IspEngine>
         .lock()
         .expect("Engine registry mutex poisoned - previous thread panicked during init");
     for factory in registry.all() {
+        // Filter on the declared capabilities first: an engine whose factory
+        // cannot satisfy the request is never constructed (its device may
+        // initialize on construction).
+        if !factory.capabilities.satisfies(caps) {
+            continue;
+        }
         let engine = (factory.create_fn)();
         info!(
             "Trying engine: {} (priority={})",
             factory.name, factory.priority
         );
-        if engine.priority() > 0 && engine.capabilities().satisfies(caps) {
+        if engine.priority() > 0 {
             return Some(engine);
         }
     }
@@ -1190,6 +1167,7 @@ mod tests {
         register_engine(EngineFactory {
             name: "test_capability_image",
             priority: 0,
+            capabilities: EngineCapabilities::image(),
             create_fn: Box::new(|| {
                 Box::new(CapabilityProbe {
                     caps: EngineCapabilities::image(),
@@ -1200,6 +1178,11 @@ mod tests {
         register_engine(EngineFactory {
             name: "test_capability_stats",
             priority: 0,
+            capabilities: EngineCapabilities {
+                processes_frames: false,
+                extracts_stats: true,
+                applies_coefficients: true,
+            },
             create_fn: Box::new(|| {
                 Box::new(CapabilityProbe {
                     caps: EngineCapabilities {
@@ -1225,6 +1208,52 @@ mod tests {
 
         unregister_engine("test_capability_image");
         unregister_engine("test_capability_stats");
+    }
+
+    /// A capability set no other test asks for, so a concurrently registered
+    /// probe can only be constructed by its own test.
+    const PROBE_CAPS: EngineCapabilities = EngineCapabilities {
+        processes_frames: true,
+        extracts_stats: true,
+        applies_coefficients: false,
+    };
+
+    /// `engine_names_with` must read the factory's declared capabilities and
+    /// never call `create_fn` - constructing an engine can initialize a GPU
+    /// device.
+    #[test]
+    fn test_engine_names_with_does_not_construct() {
+        register_engine(EngineFactory {
+            name: "test_declared_caps_probe",
+            priority: 0,
+            capabilities: PROBE_CAPS,
+            create_fn: Box::new(|| panic!("engine_names_with must not construct engines")),
+        });
+
+        let names = engine_names_with(PROBE_CAPS);
+        assert!(names.contains(&"test_declared_caps_probe"));
+
+        unregister_engine("test_declared_caps_probe");
+    }
+
+    /// `select_engine_with` must filter on the declared capabilities before
+    /// constructing: a factory that cannot satisfy the request is skipped.
+    #[test]
+    fn test_select_engine_with_filters_before_constructing() {
+        register_engine(EngineFactory {
+            name: "test_select_caps_probe",
+            priority: i32::MAX,
+            capabilities: PROBE_CAPS,
+            create_fn: Box::new(|| {
+                panic!("select_engine_with must not construct an engine it can filter out")
+            }),
+        });
+
+        // PROBE_CAPS lacks `applies_coefficients`, so it cannot be an image
+        // engine; the probe's `create_fn` would panic if it were called.
+        let _ = select_engine_with(EngineCapabilities::image());
+
+        unregister_engine("test_select_caps_probe");
     }
 
     /// Minimal engine whose identity is its registered name, so the
@@ -1276,6 +1305,7 @@ mod tests {
         register_engine(EngineFactory {
             name,
             priority,
+            capabilities: EngineCapabilities::image(),
             create_fn: Box::new(move || {
                 Box::new(NamedProbe {
                     name,

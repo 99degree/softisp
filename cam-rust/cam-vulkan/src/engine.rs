@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cam_isp::controller::IspController;
-use cam_isp::engine::{EngineFactory, IspEngine, ProcessParams};
+use cam_isp::engine::{EngineCapabilities, EngineFactory, IspEngine, ProcessParams};
 use cam_isp::error::{IspError, IspResult};
 use cam_isp::pipeline::types::{IspAuxOutput, IspFrame};
 use cam_isp::pipeline::IspBlock;
@@ -99,11 +99,13 @@ impl DirectVulkanEngine {
         cam_isp::engine::register_engine(EngineFactory {
             name: "direct_vulkan_a",
             priority: 98,
+            capabilities: EngineCapabilities::image(),
             create_fn: Box::new(|| Box::new(DirectVulkanEngine::new())),
         });
         cam_isp::engine::register_engine(EngineFactory {
             name: "direct_vulkan_b",
             priority: 97,
+            capabilities: EngineCapabilities::image(),
             create_fn: Box::new(|| Box::new(DirectVulkanEngine::new())),
         });
     }

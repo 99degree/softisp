@@ -7,7 +7,8 @@ use std::sync::Once;
 
 use cam_isp::engine::{register_engine, EngineFactory as HostFactory, IspEngine};
 use cam_types::dynamic::{
-    trait_object_from_box, EngineBox, EngineFactory, EngineHost, LogRecord, ENGINE_ABI_REVISION,
+    trait_object_from_box, EngineBox, EngineCapabilities, EngineFactory, EngineHost, LogRecord,
+    ENGINE_ABI_REVISION,
 };
 
 pub mod engines;
@@ -129,6 +130,7 @@ unsafe extern "C" fn discard_log(_level: i32, _target: *const c_char, _message: 
 unsafe extern "C" fn register_engine_factory(
     name: *const c_char,
     priority: i32,
+    capabilities: EngineCapabilities,
     factory: EngineFactory,
 ) {
     if name.is_null() {
@@ -143,6 +145,7 @@ unsafe extern "C" fn register_engine_factory(
     register_engine(HostFactory {
         name,
         priority,
+        capabilities,
         create_fn: Box::new(move || {
             // SAFETY: the factory lives in the linked plugin, which stays
             // mapped for the process lifetime.

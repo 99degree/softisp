@@ -12,7 +12,8 @@
 
 use cam_isp::contracts::IspEngine;
 use cam_types::dynamic::{
-    abi_revision_matches, engine_box, EngineBox, EngineHost, ENGINE_ABI_REVISION,
+    abi_revision_matches, engine_box, EngineBox, EngineCapabilities, EngineHost,
+    ENGINE_ABI_REVISION,
 };
 
 use crate::engine::{TractEngine, TRACT_PRIORITY};
@@ -38,6 +39,11 @@ pub unsafe extern "C" fn softisp_tract_register(host: *const EngineHost) -> i32 
     // This shared object has its own `log` facade: route its records to the
     // host logger, or every log call in this library is dropped.
     cam_types::dynamic::install_host_logger(host.log);
-    (host.register)(c"tract".as_ptr(), TRACT_PRIORITY, create_tract);
+    (host.register)(
+        c"tract".as_ptr(),
+        TRACT_PRIORITY,
+        EngineCapabilities::image(),
+        create_tract,
+    );
     0
 }

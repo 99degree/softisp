@@ -356,6 +356,7 @@ macro_rules! register_onnx_engine {
         cam_isp::engine::register_engine(cam_isp::engine::EngineFactory {
             name: $backend.id(),
             priority: $backend.priority(),
+            capabilities: cam_isp::engine::EngineCapabilities::image(),
             create_fn: Box::new(|| Box::new(cam_isp::onnx::OnnxEngine::new($backend))),
         });
     };
@@ -376,6 +377,7 @@ pub fn register_factories() {
         register_engine(EngineFactory {
             name,
             priority: pri,
+            capabilities: crate::engine::EngineCapabilities::image(),
             create_fn,
         });
     }

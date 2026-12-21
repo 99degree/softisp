@@ -15,7 +15,9 @@
 pub mod engine;
 pub(crate) mod types;
 
-use cam_types::dynamic::{abi_revision_matches, EngineFactory, EngineHost, ENGINE_ABI_REVISION};
+use cam_types::dynamic::{
+    abi_revision_matches, EngineCapabilities, EngineFactory, EngineHost, ENGINE_ABI_REVISION,
+};
 use isp_rectifier::{
     AutoExposure, AutoFocus, AutoWhiteBalance, FrameMetadata, ISPOptimizedParams,
     OptimizedInference,
@@ -217,13 +219,19 @@ pub(crate) fn abi_params(params: &ISPOptimizedParams) -> RectifierParams {
 }
 
 /// Publishes one engine factory under `name`.
-fn register_engine_one(host: &EngineHost, name: &str, priority: i32, factory: EngineFactory) {
+fn register_engine_one(
+    host: &EngineHost,
+    name: &str,
+    priority: i32,
+    capabilities: EngineCapabilities,
+    factory: EngineFactory,
+) {
     let Ok(name) = CString::new(name) else {
         return;
     };
     // SAFETY: the host table is live for the process lifetime, and the
     // factory stays mapped because the host never unloads this library.
-    unsafe { (host.register)(name.as_ptr(), priority, factory) };
+    unsafe { (host.register)(name.as_ptr(), priority, capabilities, factory) };
 }
 
 /// Reports a host/plugin revision mismatch through the host logger.
@@ -276,12 +284,14 @@ pub unsafe extern "C" fn softisp_rectifier_register(host: *const EngineHost) -> 
             host,
             RECTIFIER_ENGINE,
             RECTIFIER_PRIORITY,
+            engine::RECTIFIER_CAPABILITIES,
             engine::create_default_engine,
         );
         register_engine_one(
             host,
             RECTIFIER_UNLOADED_ENGINE,
             RECTIFIER_UNLOADED_PRIORITY,
+            engine::RECTIFIER_CAPABILITIES,
             engine::create_unloaded_engine,
         );
         0
@@ -351,7 +361,12 @@ mod tests {
 
         static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-        unsafe extern "C" fn record(name: *const c_char, _priority: i32, _factory: EngineFactory) {
+        unsafe extern "C" fn record(
+            name: *const c_char,
+            _priority: i32,
+            _capabilities: EngineCapabilities,
+            _factory: EngineFactory,
+        ) {
             if name.is_null() {
                 return;
             }
@@ -385,7 +400,12 @@ mod tests {
 
         static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-        unsafe extern "C" fn record(name: *const c_char, _priority: i32, _factory: EngineFactory) {
+        unsafe extern "C" fn record(
+            name: *const c_char,
+            _priority: i32,
+            _capabilities: EngineCapabilities,
+            _factory: EngineFactory,
+        ) {
             if name.is_null() {
                 return;
             }

@@ -7,8 +7,9 @@ use std::time::Instant;
 use burn::prelude::Device;
 use cam_engine_common::bayer::gains_by_plane;
 use cam_isp::contracts::{
-    derive_pipeline_mode, register_engine, BlockOpsetMode, EngineFactory, IspBlock, IspController,
-    IspEngine, IspError, IspResult, OutputFormat, PipelineMode, ProcessParams,
+    derive_pipeline_mode, register_engine, BlockOpsetMode, EngineCapabilities, EngineFactory,
+    IspBlock, IspController, IspEngine, IspError, IspResult, OutputFormat, PipelineMode,
+    ProcessParams,
 };
 use cam_types::frame::{FramePhaseTimings, IspAuxOutput, IspFrame};
 use cam_types::frame_bytes::FrameBytes;
@@ -1716,6 +1717,7 @@ pub fn register_factories() {
     let factory = EngineFactory {
         name: BurnBackend::Cpu.id(),
         priority: BURN_PRIORITY,
+        capabilities: EngineCapabilities::image(),
         create_fn: Box::new(|| Box::new(BurnEngine::new(BurnBackend::Cpu)) as Box<dyn IspEngine>),
     };
     register_engine(factory);
@@ -1727,6 +1729,7 @@ pub fn register_factories() {
         let factory = EngineFactory {
             name: BurnBackend::Vulkan.id(),
             priority: BURN_PRIORITY,
+            capabilities: EngineCapabilities::image(),
             create_fn: Box::new(|| {
                 Box::new(BurnEngine::new(BurnBackend::Vulkan)) as Box<dyn IspEngine>
             }),
@@ -1739,6 +1742,7 @@ pub fn register_factories() {
         let factory = EngineFactory {
             name: BurnBackend::Wgpu.id(),
             priority: BURN_PRIORITY,
+            capabilities: EngineCapabilities::image(),
             create_fn: Box::new(|| {
                 Box::new(BurnEngine::new(BurnBackend::Wgpu)) as Box<dyn IspEngine>
             }),

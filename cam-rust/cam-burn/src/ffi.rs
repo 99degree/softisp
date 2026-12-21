@@ -12,7 +12,8 @@
 
 use cam_isp::contracts::IspEngine;
 use cam_types::dynamic::{
-    abi_revision_matches, engine_box, EngineBox, EngineHost, ENGINE_ABI_REVISION,
+    abi_revision_matches, engine_box, EngineBox, EngineCapabilities, EngineHost,
+    ENGINE_ABI_REVISION,
 };
 
 use crate::engine::{BurnBackend, BurnEngine};
@@ -55,17 +56,20 @@ pub unsafe extern "C" fn softisp_burn_register(host: *const EngineHost) -> i32 {
     register(
         c"burn_wgpu".as_ptr(),
         crate::engine::BURN_PRIORITY,
+        EngineCapabilities::image(),
         create_wgpu,
     );
     #[cfg(all(feature = "vulkan", not(feature = "wgpu")))]
     register(
         c"burn_vulkan".as_ptr(),
         crate::engine::BURN_PRIORITY,
+        EngineCapabilities::image(),
         create_vulkan,
     );
     register(
         c"burn_cpu".as_ptr(),
         crate::engine::BURN_PRIORITY,
+        EngineCapabilities::image(),
         create_cpu,
     );
     0

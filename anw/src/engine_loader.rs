@@ -24,8 +24,8 @@ use std::sync::OnceLock;
 use cam_isp::engine::{register_engine, EngineFactory as HostFactory, IspEngine};
 #[cfg(feature = "burn-dynamic")]
 use cam_types::dynamic::{
-    trait_object_from_box, EngineBox, EngineFactory, EngineHost, RegisterEngines,
-    ENGINE_ABI_REVISION,
+    trait_object_from_box, EngineBox, EngineCapabilities, EngineFactory, EngineHost,
+    RegisterEngines, ENGINE_ABI_REVISION,
 };
 
 /// Engine libraries loaded at startup, each with the registration entry point
@@ -109,20 +109,26 @@ fn log_library_rev(handle: *mut c_void, name: &str) {
 
 /// Host callback the engine libraries use to publish their factories.
 #[cfg(feature = "burn-dynamic")]
-unsafe extern "C" fn host_register(name: *const c_char, priority: i32, factory: EngineFactory) {
+unsafe extern "C" fn host_register(
+    name: *const c_char,
+    priority: i32,
+    capabilities: EngineCapabilities,
+    factory: EngineFactory,
+) {
     if name.is_null() {
         return;
     }
     let name = unsafe { CStr::from_ptr(name) }
         .to_string_lossy()
         .into_owned();
-    log::info!("dynamic engine: {name} (priority {priority})");
+    log::info!("dynamic engine: {name} (priority {priority}, caps {capabilities:?})");
     // The registry keeps a `&'static str`: leak the one name per engine rather
     // than inventing a lifetime for a library that never unloads.
     let name: &'static str = Box::leak(name.into_boxed_str());
     register_engine(HostFactory {
         name,
         priority,
+        capabilities,
         create_fn: Box::new(move || {
             // SAFETY: the factory lives in the loaded library, which stays
             // mapped for the process lifetime.

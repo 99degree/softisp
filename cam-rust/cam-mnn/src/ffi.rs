@@ -13,7 +13,8 @@
 use crate::engine::{MnnBackend, MnnEngine};
 use cam_isp::engine::IspEngine;
 use cam_types::dynamic::{
-    abi_revision_matches, engine_box, EngineBox, EngineHost, ENGINE_ABI_REVISION,
+    abi_revision_matches, engine_box, EngineBox, EngineCapabilities, EngineHost,
+    ENGINE_ABI_REVISION,
 };
 
 unsafe extern "C" fn create_mnn() -> EngineBox {
@@ -46,7 +47,17 @@ pub unsafe extern "C" fn softisp_mnn_register(host: *const EngineHost) -> i32 {
     let priority = MnnBackend::Vulkan.priority();
     // Two factories, like the linked path: the app's dual-GPU ping-pong wants
     // independent engines selectable as `mnn_vulkan_a` / `mnn_vulkan_b`.
-    register(c"mnn_vulkan_a".as_ptr(), priority, create_mnn);
-    register(c"mnn_vulkan_b".as_ptr(), priority, create_mnn);
+    register(
+        c"mnn_vulkan_a".as_ptr(),
+        priority,
+        EngineCapabilities::image(),
+        create_mnn,
+    );
+    register(
+        c"mnn_vulkan_b".as_ptr(),
+        priority,
+        EngineCapabilities::image(),
+        create_mnn,
+    );
     0
 }

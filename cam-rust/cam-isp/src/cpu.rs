@@ -17,7 +17,8 @@ use crate::af::AfState;
 use crate::controller::IspController;
 use crate::eis::EisEngine;
 use crate::engine::{
-    derive_pipeline_mode, register_engine, EngineFactory, IspEngine, PipelineMode, ProcessParams,
+    derive_pipeline_mode, register_engine, EngineCapabilities, EngineFactory, IspEngine,
+    PipelineMode, ProcessParams,
 };
 use crate::pipeline::{IspBlock, IspFrame};
 
@@ -565,6 +566,7 @@ pub fn register_cpu_engine() {
     let factory = EngineFactory {
         name: "CPU",
         priority: 70,
+        capabilities: EngineCapabilities::image(),
         create_fn: Box::new(|| Box::new(CpuEngine::new()) as Box<dyn IspEngine>),
     };
     register_engine(factory);
