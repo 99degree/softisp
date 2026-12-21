@@ -816,7 +816,7 @@ mod tests {
         assert!(heavy.stages.bilateral);
         assert!(heavy.is_shader_complete(), "{:?}", heavy.unsupported);
 
-        // PRO adds the warp slot — a CcmBlock instance, not a WarpBlock — and
+        // PRO adds the warp slot — a CcmBlock instance, not a warp block — and
         // its HDR flag feeds unified_pipeline only, so no HdrMerge kind reaches
         // the chain.
         let pro = walk(PipelineProfile::PRO);
@@ -1057,7 +1057,7 @@ mod tests {
                 Box::new(crate::blocks::PluginBlock::new("x.onnx", "plugin")),
             ),
             ("YuvInput", Box::new(crate::blocks::Yuv420InputBlock::new())),
-            ("Warp", Box::new(crate::blocks::WarpBlock::new(16, 8))),
+            ("Warp", Box::new(crate::blocks::WarpGridBlock::new(16, 8))),
             ("HdrMerge", Box::new(crate::blocks::HdrMergeBlock::new())),
             (
                 "Pipeline",
