@@ -78,6 +78,10 @@ struct BuildContext {
 /// The two ping-pong ISP engines (A / B) built for one pipeline attempt.
 type EnginePair = (Box<dyn IspEngine>, Box<dyn IspEngine>);
 
+/// One engine's assembled chain: the head, then the blocks handed to
+/// `IspEngine::build` as its `aux_blocks`.
+type BuiltChain = (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>);
+
 /// Assemble one engine's chain: the head, then the blocks passed to
 /// `IspEngine::build` as its `aux_blocks`.
 ///
@@ -90,7 +94,7 @@ fn build_chain(
     width: u32,
     height: u32,
     bayer_pattern: i32,
-) -> Result<(Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>), String> {
+) -> Result<BuiltChain, String> {
     let mut blocks = if profile.label == "STATS" {
         profile.build_stats_only_blocks(width, height, bayer_pattern)
     } else {
