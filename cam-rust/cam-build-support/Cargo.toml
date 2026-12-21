@@ -1,0 +1,15 @@
+[package]
+name = "cam-build-support"
+version = "0.1.0"
+edition = "2021"
+description = "Build-time NDK/ABI/stdlib support for softisp's C++ build spans"
+license = "GPL-3.0-or-later"
+
+[lib]
+doctest = false
+
+[dependencies]
+# The ONLY dependency (plus std). Leaf rule — see R2 in
+# docs/architecture/20261221-build-support-crate.md: this crate must never
+# depend on a workspace crate.
+cc = "1"

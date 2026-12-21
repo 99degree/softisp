@@ -1316,6 +1316,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-build-support"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "cam-burn"
 version = "0.1.0"
 dependencies = [
