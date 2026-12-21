@@ -1451,10 +1451,8 @@ version = "0.1.0"
 dependencies = [
  "cam-disp",
  "cam-engine-common",
- "cam-native-android",
  "cam-rectifier",
  "cam-types",
- "cc",
  "clap",
  "env_logger 0.10.2",
  "half",
@@ -1527,6 +1525,7 @@ dependencies = [
  "cam-engine-common",
  "cam-isp",
  "cam-types",
+ "env_logger 0.10.2",
  "libc",
  "log",
  "tract-core 0.23.11",
@@ -1550,8 +1549,11 @@ dependencies = [
 name = "cam-vulkan"
 version = "0.1.0"
 dependencies = [
+ "cam-build-support",
  "cam-isp",
+ "cam-native-android",
  "cam-types",
+ "cc",
  "log",
 ]
 
@@ -6896,6 +6898,7 @@ dependencies = [
  "cam-isp",
  "cam-mnn",
  "cam-types",
+ "cam-vulkan",
  "env_logger 0.10.2",
  "libc",
  "log",
