@@ -12,6 +12,7 @@
 //!   - libMNN.so in $PWD/lib/aarch64-v8a/  (prebuilt)
 //!   - MNNConvert binary at ~/MNN/build/MNNConvert
 
+use cam_isp::engine::IspEngine;
 use cam_isp::pipeline::IspBlock;
 
 /// Build a TEST-profile ONNX model, convert to .mnn, return path.
@@ -455,7 +456,8 @@ fn test_profile_via_mnn(
 fn run_mnn_profile_test(tag: &str, profile: cam_isp::profile::PipelineProfile) {
     use cam_mnn::engine::{MnnBackend, MnnEngine};
 
-    let mnn = test_profile_via_mnn(profile, tag).expect(&format!("{} model build + convert", tag));
+    let mnn = test_profile_via_mnn(profile, tag)
+        .unwrap_or_else(|e| panic!("{} model build + convert: {e}", tag));
     eprintln!("MNN model: {}", mnn);
 
     let mut engine = MnnEngine::new(MnnBackend::Vulkan);
@@ -539,7 +541,7 @@ fn stream_mnn_profile(w: u32, h: u32, n_frames: u32, profile_tag: &str) -> f64 {
     use std::time::Instant;
 
     let mnn = build_profile_mnn(&cam_isp::profile::PipelineProfile::LITE, profile_tag, w, h)
-        .expect(&format!("model build {}x{}", w, h));
+        .unwrap_or_else(|e| panic!("model build {}x{}: {e}", w, h));
 
     let mut engine = MnnEngine::new(MnnBackend::Vulkan);
     engine.set_model_path(&mnn);
@@ -830,7 +832,7 @@ fn test_mnn_packed_pipeline() {
         height: h as u32,
         stride_width: w as u32,
         input_row_stride: (w as u32) * 2,
-        buf: buf,
+        buf,
         sensor_max: 65536.0,
         target_width: w as u32,
         target_height: h as u32,

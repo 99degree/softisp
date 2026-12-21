@@ -96,15 +96,9 @@ fn run_warp(mnn_path: &str) -> Result<(f32, f32, f32), String> {
     // Fill input: R=1.0, G=0.5, B=0.25
     let total = h * w;
     let mut input_data = vec![0.0f32; c * total];
-    for i in 0..total {
-        input_data[0 * total + i] = 1.0;
-    }
-    for i in 0..total {
-        input_data[1 * total + i] = 0.5;
-    }
-    for i in 0..total {
-        input_data[2 * total + i] = 0.25;
-    }
+    input_data[..total].fill(1.0);
+    input_data[total..2 * total].fill(0.5);
+    input_data[2 * total..3 * total].fill(0.25);
 
     let max_out = c * total * 2;
     let mut output_data = vec![0.0f32; max_out];

@@ -14,6 +14,7 @@
 //!   PERF_W / PERF_H   frame size (default 3840x2160)
 //!   PERF_FRAMES       frames per probe after warmup (default 40)
 
+use cam_isp::engine::IspEngine;
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::dual::DualGpuEngine;

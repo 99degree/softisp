@@ -17,6 +17,7 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_fp16_storage -- --nocapture --ignored
 
+use cam_isp::engine::IspEngine;
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};
@@ -115,8 +116,8 @@ fn fp16_storage_ceiling() {
     cam_isp::init();
 
     eprintln!(
-        "\n{:<24} {:>9} {:>8}  {}",
-        "chain / storage", "ms", "mean", "state"
+        "\n{:<24} {:>9} {:>8}  state",
+        "chain / storage", "ms", "mean"
     );
     for (label, profile) in [
         ("MED", PipelineProfile::MED),

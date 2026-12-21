@@ -12,9 +12,13 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_tail_stage_cost -- --nocapture --ignored
 
+use cam_isp::engine::IspEngine;
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::{FuseStages, PipelineProfile};
 use cam_mnn::engine::{MnnBackend, MnnEngine};
+
+/// One (label, profile mutation) case for the sweep below.
+type Case = (&'static str, fn(&mut PipelineProfile));
 
 const W: u32 = 1296;
 const H: u32 = 970;
@@ -86,7 +90,7 @@ fn tail_stage_cost() {
     eprintln!("\nfull FUSED:");
     let full = render(base).expect("baseline failed");
 
-    let cases: [(&str, fn(&mut PipelineProfile)); 4] = [
+    let cases: [Case; 4] = [
         ("no tone", |p| {
             p.use_saturation = true;
         }),

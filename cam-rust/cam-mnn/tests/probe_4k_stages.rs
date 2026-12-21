@@ -11,9 +11,13 @@
 //!   PERF_W / PERF_H     frame size (default 3840x2160)
 //!   PERF_FRAMES         frames per configuration (default 20)
 
+use cam_isp::engine::IspEngine;
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};
+
+/// One (label, profile mutation) case for the sweep below.
+type Case = (&'static str, fn(&mut PipelineProfile));
 
 fn env_usize(key: &str, default: usize) -> usize {
     std::env::var(key)
@@ -110,7 +114,7 @@ fn stages_4k() {
     };
     eprintln!();
 
-    let cases: [(&str, fn(&mut PipelineProfile)); 6] = [
+    let cases: [Case; 6] = [
         ("no ee", |p| p.use_ee = false),
         ("no tone-shaped tail", |p| p.use_saturation = false),
         ("no stats", |p| {

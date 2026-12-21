@@ -142,8 +142,8 @@ engine_probe! {
         let raw = cam_isp::synth_bayer::bayer_color_diffuse(w, h);
 
         eprintln!(
-            "\n{:<14} {:>9} {:>8}  {:>9}  {}",
-            "stats", "ms", "frame", "measured", "calibration[0..3]"
+            "\n{:<14} {:>9} {:>8}  {:>9}  calibration[0..3]",
+            "stats", "ms", "frame", "measured"
         );
         let mut current = Some(engine);
         for stats_max in stats_variants(w) {

@@ -68,7 +68,7 @@ static ANDROID_LIB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 fn android_lib() -> *mut c_void {
     /* usize storage: raw pointers are not Send+Sync, and a static needs it. */
-    let addr = *ANDROID_LIB.get_or_init(|| android_lib_raw());
+    let addr = *ANDROID_LIB.get_or_init(android_lib_raw);
     addr as *mut c_void
 }
 
