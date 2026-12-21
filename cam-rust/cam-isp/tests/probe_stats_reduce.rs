@@ -11,9 +11,10 @@
 //!
 //! Run:
 //!   cargo test -p cam-isp --test probe_stats_reduce --features rectifier
-//!   # device session (MNN arm):
-//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_stats_reduce \
-//!       --features mnn -- --ignored --nocapture --test-threads=1
+//!
+//! (The `mnn_vulkan` arm skips here: MNN is not registered in cam-isp's test
+//! binaries after the backend extraction. The MNN-arm device session runs
+//! from the copy of this probe in `cam-mnn/tests/probe_stats_reduce.rs`.)
 //!
 //! Overrides:
 //!   STATS_W / STATS_H   frame size (default 256x192 — keep the CPU arm

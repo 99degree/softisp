@@ -5,16 +5,16 @@
 //!
 //! Usage:
 //!   # Stream from camera with ISP
-//!   cargo run --example stream_isp --features mnn -p cam-isp -- \
+//!   cargo run --example stream_isp -p cam-isp -- \
 //!     --v4l2 /dev/video0 --width 1920 --height 1080 --fps 30
 //!
 //!   # Test pattern streaming (no camera)
-//!   cargo run --example stream_isp --features mnn -p cam-isp -- \
+//!   cargo run --example stream_isp -p cam-isp -- \
 //!     --width 640 --height 480 --fps 30
 //!
-//!   # MNN Vulkan backend
-//!   cargo run --example stream_isp --features mnn -p cam-isp -- \
-//!     --engine mnn --v4l2 /dev/video0 --width 1920 --height 1080
+//!   # (The MNN Vulkan engines moved to `cam-mnn` in the backend extraction —
+//!   # this example links only cam-isp, so `--engine mnn` is no longer a
+//!   # registered value; `auto` resolves to the CPU engine.)
 
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,7 @@ struct Args {
     #[clap(long, default_value_t = 30)]
     fps: u32,
 
-    /// ISP engine: cpu, mnn, auto
+    /// ISP engine: cpu, auto (MNN engines live in cam-mnn, not linked here)
     #[clap(long, default_value = "auto")]
     engine: String,
 

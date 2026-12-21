@@ -15,7 +15,7 @@
 //! assumption.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_noop_nodes --features mnn -- --nocapture
+//!   cargo test -p cam-isp --test probe_noop_nodes -- --nocapture
 
 use cam_isp::pipeline::GraphComposer;
 use cam_isp::profile::{FuseStages, PipelineProfile};

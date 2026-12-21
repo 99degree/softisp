@@ -4,7 +4,7 @@
 //! with all correction blocks enabled.
 //!
 //! Usage:
-//!   cargo run --example bench_full_pipeline -p cam-isp --features mnn
+//!   cargo run --example bench_full_pipeline -p cam-isp
 
 use cam_isp::blocks::*;
 use cam_isp::pipeline::IspBlock;

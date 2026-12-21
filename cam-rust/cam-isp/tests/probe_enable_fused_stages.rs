@@ -13,9 +13,7 @@
 //! against a broken baseline.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_enable_fused_stages --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_enable_fused_stages -- --nocapture --ignored
 
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::{FuseStages, PipelineProfile};

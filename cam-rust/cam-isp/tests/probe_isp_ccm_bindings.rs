@@ -21,9 +21,7 @@
 //! frame and the CCM coefficients where the shader actually looks.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_isp_ccm_bindings --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_isp_ccm_bindings -- --nocapture --ignored
 
 use cam_isp::blocks::*;
 use cam_isp::engine::{OutputFormat, ProcessParams};

@@ -6,9 +6,7 @@
 //! primitive form.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_fusion_candidates --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_fusion_candidates -- --nocapture --ignored
 
 use std::path::PathBuf;
 

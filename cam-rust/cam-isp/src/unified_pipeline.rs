@@ -895,27 +895,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn test_unified_pipeline_with_gpu_warp() {
-        if !gpu_available() {
-            return;
-        }
-        crate::init();
-        let config = UnifiedConfig::hd().with_gpu_warp();
-        let pipeline = UnifiedPipeline::new(config);
-        match &pipeline {
-            Ok(p) => {
-                assert!(
-                    p.gpu_warp().is_some(),
-                    "gpu_warp() was None. Check warn log above for GpuWarpEngine::new error."
-                );
-                assert!(p.gpu_warp_onnx().is_some());
-            }
-            Err(e) => panic!("Build failed: {:?}", e),
-        }
-    }
-
-    #[test]
     fn test_gpu_warp_params() {
         assert!(!GpuWarpParams::identity().needs_warp());
         assert!(GpuWarpParams::gdc(-0.3, 0.0, 0.0).needs_warp());

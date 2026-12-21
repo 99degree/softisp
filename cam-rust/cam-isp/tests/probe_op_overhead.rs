@@ -13,9 +13,7 @@
 //! noise cancel instead of being attributed to a stage.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_op_overhead --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_op_overhead -- --nocapture --ignored
 
 use std::time::Instant;
 

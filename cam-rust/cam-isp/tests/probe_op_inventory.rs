@@ -6,7 +6,7 @@
 //! copies the tensor GPU→host→GPU around it.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_op_inventory --features mnn -- --nocapture
+//!   cargo test -p cam-isp --test probe_op_inventory -- --nocapture
 
 use cam_isp::pipeline::GraphComposer;
 use cam_isp::profile::PipelineProfile;

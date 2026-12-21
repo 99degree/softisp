@@ -6,7 +6,7 @@
 //! Or paste into https://dreampuf.github.io/GraphvizOnline/
 //!
 //! Usage:
-//!   cargo run --example visualize_pipeline -p cam-isp --features mnn
+//!   cargo run --example visualize_pipeline -p cam-isp
 
 use cam_isp::pipeline::PipelineBuilder;
 

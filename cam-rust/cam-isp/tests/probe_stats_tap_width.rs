@@ -16,9 +16,7 @@
 //! assertion is on the *direction* of the reported means.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_stats_tap_width --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_stats_tap_width -- --nocapture --ignored
 
 use cam_isp::blocks::*;
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};

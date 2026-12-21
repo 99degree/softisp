@@ -6,9 +6,7 @@
 //! session pool and one precision decision.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_fused_profile --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_fused_profile -- --nocapture --ignored
 
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::{FuseStages, PipelineProfile};

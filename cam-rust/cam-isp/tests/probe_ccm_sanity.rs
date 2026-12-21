@@ -15,7 +15,7 @@
 //!     large one.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_ccm_sanity --features mnn -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_ccm_sanity -- --nocapture --ignored
 
 use cam_isp::ccm_engine;
 

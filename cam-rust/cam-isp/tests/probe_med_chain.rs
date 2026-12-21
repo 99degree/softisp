@@ -7,9 +7,7 @@
 //! frame is identified rather than guessed.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_med_chain --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_med_chain -- --nocapture --ignored
 
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::pipeline::IspBlock;

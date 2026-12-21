@@ -1,11 +1,12 @@
 //! Engine registry helpers for engine-agnostic integration tests.
 //!
 //! Compile-trap guard: nothing in this module (or any `common/` module) may
-//! import an `mnn`-gated item at top level. The `mnn_vulkan` engine resolves
-//! at runtime from the registry — under `--features rectifier` it simply is
-//! not registered, and declared mnn arms skip-with-reason. Feature-gated code
-//! belongs inside function bodies, mirroring `cam_isp::init()`
-//! (cam-rust/cam-isp/src/lib.rs:157-180).
+//! import a cam-mnn item. The `mnn_vulkan` engine resolves at runtime from
+//! the registry — cam-isp no longer registers it (`cam_isp::init()` does not,
+//! and plan §9.5's optional `test-mnn` dev-dep is not implementable: Cargo
+//! rejects `optional = true` on a dev-dependency), so declared mnn arms here
+//! skip-with-reason. The MNN arms run from the copy of this suite in
+//! `cam-mnn/tests/`, where the engine is linked natively.
 
 use std::sync::Once;
 
@@ -71,14 +72,17 @@ const ENGINE_SPECS: &[EngineSpec] = &[
     EngineSpec {
         name: "mnn_vulkan",
         // build() composes head+aux+warp into an MNN session
-        // (mnnengine/mod.rs:1021-1029 -> session_build.rs).
+        // (cam-mnn/src/engine/session_build.rs).
         graph_engine: true,
         // Warp passes through to build_session; the only engine with a warp
-        // graph path (warp_engine::GpuWarpEngine is mnn-feature-only).
+        // graph path (cam-mnn/src/warp.rs `GpuWarpEngine` — cam-mnn has no
+        // feature gate; every target there is MNN-side by definition).
         warp_block: WarpBlockSupport::Supported,
-        // Graph stats blocks read back into aux (staged.rs:1111-1122).
+        // Graph stats blocks read back into aux
+        // (cam-mnn/src/engine/staged.rs:1114-1120).
         stats_aux: true,
-        // aux.timing: FramePhaseTimings on every frame (staged.rs:1113-1120).
+        // aux.timing: FramePhaseTimings on every frame
+        // (cam-mnn/src/engine/staged.rs:1115-1120).
         phase_timing: true,
         device_required: true,
     },
@@ -110,7 +114,10 @@ impl std::fmt::Display for EngineUnavailable {
 
 /// Register every engine a test may resolve: the built-ins via `cam_isp::init()`
 /// and the rectifier plugin. Once-guarded and idempotent — the registry must
-/// not be re-registered per test.
+/// not be re-registered per test. MNN is deliberately absent: the engines
+/// moved to `cam-mnn` (C2), and the MNN arms of this suite run from
+/// `cam-mnn/tests/` (plan §9.5 fallback — the optional dev-dep design was
+/// rejected by Cargo); declared `mnn_vulkan` arms skip-with-reason here.
 pub fn register_test_engines() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {

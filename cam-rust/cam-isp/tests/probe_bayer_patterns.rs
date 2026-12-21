@@ -11,9 +11,7 @@
 //!
 //! Runs as a normal test with the `mnn` feature; it takes about a second.
 //!
-//!   cargo test -p cam-isp --test probe_bayer_patterns --features mnn
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_bayer_patterns
 
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
@@ -103,7 +101,7 @@ fn render(pattern: i32) -> Option<(f64, f64, f64)> {
 }
 
 #[test]
-#[ignore = "renders all four Bayer patterns at 2592x1940"]
+#[ignore = "requires a registered mnn_vulkan engine (never registered in cam-isp test binaries after the backend extraction) and a Vulkan device — render() returns None without them"]
 fn every_pattern_renders_the_same_scene() {
     cam_isp::init();
 

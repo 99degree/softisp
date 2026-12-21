@@ -7,7 +7,7 @@
 //! Display
 //!
 //! Usage:
-//!   cargo run --example comprehensive_pipeline -p cam-isp --features mnn
+//!   cargo run --example comprehensive_pipeline -p cam-isp
 
 use cam_isp::blocks::*;
 use cam_isp::pipeline::{GraphComposer, IspBlock};

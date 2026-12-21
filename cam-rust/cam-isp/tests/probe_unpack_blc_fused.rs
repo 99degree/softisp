@@ -13,9 +13,7 @@
 //!     string, which no session can resolve.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_unpack_blc_fused --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_unpack_blc_fused -- --nocapture --ignored
 
 use cam_isp::blocks::{DemosaicBlock, DisplayBlock, NormalizeBlcUnpackCfa};
 use cam_isp::engine::{OutputFormat, ProcessParams};

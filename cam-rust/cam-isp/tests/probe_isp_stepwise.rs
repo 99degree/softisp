@@ -18,9 +18,7 @@
 //! `isp.ldci` are not turned on despite having entries in the op table.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_isp_stepwise --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_isp_stepwise -- --nocapture --ignored
 
 use std::path::PathBuf;
 use std::time::Instant;

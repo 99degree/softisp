@@ -10,9 +10,7 @@
 //! level and asserts the result is actually visible.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_black_frame --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_black_frame -- --nocapture --ignored
 
 use cam_isp::engine::{OutputFormat, ProcessParams};
 

@@ -1,10 +1,12 @@
-//! E2E benchmark: ONNX generation → MNN conversion → Vulkan inference.
+//! E2E benchmark: ONNX generation → graph build → inference.
 //!
-//! Measures the full pipeline throughput at HD, FHD, and 4K.
-//! Uses the engine abstraction (auto-selects Vulkan if available).
+//! Measures the full pipeline throughput at HD, FHD, and 4K. Uses the engine
+//! abstraction: `ENGINE` selects a registered engine by name, falling back to
+//! auto-selection. Post-C2, cam-isp registers the CPU engine — the MNN
+//! engines live in `cam-mnn` and are not linked into this example.
 //!
 //! Usage:
-//!   ENGINE=vulkan cargo run --example bench_e2e_pipeline -p cam-isp --features mnn
+//!   ENGINE=<name> cargo run --example bench_e2e_pipeline -p cam-isp
 
 use cam_isp::blocks::*;
 use cam_isp::engine::{OutputFormat, ProcessParams};
@@ -36,10 +38,6 @@ fn bench_resolution(name: &str, w: u32, h: u32, iterations: u32) {
 
     // Register engines
     cam_isp::cpu::register_cpu_engine();
-    #[cfg(feature = "mnn")]
-    {
-        cam_isp::register_mnn_engine!(cam_isp::mnnengine::MnnBackend::Vulkan);
-    }
 
     // Select engine
     let engine_name = std::env::var("ENGINE").unwrap_or_else(|_| "vulkan".to_string());

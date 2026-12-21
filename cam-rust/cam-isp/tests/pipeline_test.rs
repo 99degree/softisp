@@ -13,9 +13,11 @@
 //!
 //! Run:
 //!   cargo test -p cam-isp --test pipeline_test --features rectifier
-//!   # device session (MNN arms):
-//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test pipeline_test \
-//!       --features mnn -- --ignored --nocapture --test-threads=1
+//!
+//! (The `mnn_vulkan` arms skip here: MNN is not registered in cam-isp's test
+//! binaries after the backend extraction, and plan §9.5's optional dev-dep
+//! design was rejected by Cargo. The MNN-arm device session runs from the
+//! copy of this suite in `cam-mnn/tests/pipeline_test.rs`.)
 
 #[macro_use]
 mod common;
@@ -316,7 +318,7 @@ engine_probe! {
 
 /// Test FusedPipeline builds with LITE profile.
 #[test]
-#[ignore = "requires MNN Vulkan device: select_engine_by_name(\"mnn_vulkan\") returns None without the mnn feature, and the session build needs a Vulkan driver"]
+#[ignore = "requires MNN Vulkan device: the session build needs a Vulkan driver, and mnn_vulkan is never registered in the cam-isp binary post-extraction (the MNN-arm builds run from the cam-mnn copy of this suite)"]
 fn test_profile_pipeline_integration() {
     cam_isp::init();
     let blocks = PipelineProfile::LITE.build_blocks(32, 0, 0);
@@ -327,7 +329,7 @@ fn test_profile_pipeline_integration() {
 
 /// Test FusedPipeline builds with TEST profile.
 #[test]
-#[ignore = "requires MNN Vulkan device: select_engine_by_name(\"mnn_vulkan\") returns None without the mnn feature, and the session build needs a Vulkan driver"]
+#[ignore = "requires MNN Vulkan device: the session build needs a Vulkan driver, and mnn_vulkan is never registered in the cam-isp binary post-extraction (the MNN-arm builds run from the cam-mnn copy of this suite)"]
 fn test_profile_test_build() {
     cam_isp::init();
     let blocks = PipelineProfile::TEST.build_blocks(8, 2, 0);

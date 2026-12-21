@@ -4,7 +4,7 @@
 //! for the UnpackBLC stage. MNNConverter handles unknown ops → OpType_Extra.
 //!
 //! Usage:
-//!   cargo run --example gen_fused_isp_onnx --features mnn -- <spirv_dir> <output.onnx>
+//!   cargo run --example gen_fused_isp_onnx -- <spirv_dir> <output.onnx>
 
 use std::env;
 use std::fs;

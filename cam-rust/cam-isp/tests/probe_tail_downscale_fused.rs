@@ -10,9 +10,7 @@
 //! `with_aspect_mode` is what keeps them apart.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_tail_downscale_fused --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_tail_downscale_fused -- --nocapture --ignored
 
 use cam_isp::blocks::{AdaptiveDownscaleBlock, RgbDownscaleBlock};
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};

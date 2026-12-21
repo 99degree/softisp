@@ -9,7 +9,7 @@
 //! ops" was previously answered from memory, and the list had drifted.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_opset_coverage --features mnn -- --nocapture
+//!   cargo test -p cam-isp --test probe_opset_coverage -- --nocapture
 
 use cam_isp::pipeline::IspBlock;
 use cam_isp::profile::PipelineProfile;

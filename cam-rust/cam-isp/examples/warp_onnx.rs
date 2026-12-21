@@ -1,7 +1,7 @@
 //! WarpGrid ONNX emission test.
 //! Builds: Unpack → WarpGrid (identity grid) → Display → ONNX file.
 //!
-//! Usage: cargo run --example warp_onnx -p cam-isp --features mnn
+//! Usage: cargo run --example warp_onnx -p cam-isp
 
 use cam_isp::blocks::*;
 use cam_isp::pipeline::GraphComposer;

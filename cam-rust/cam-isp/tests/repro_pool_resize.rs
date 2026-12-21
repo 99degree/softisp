@@ -9,10 +9,8 @@
 //!
 //! Run:
 //!   cd cam-rust
-//!   cargo test -p cam-isp --test repro_pool_resize --features mnn \
+//!   cargo test -p cam-isp --test repro_pool_resize \
 //!     -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
 
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::error::IspError;

@@ -170,23 +170,3 @@ fn test_build_blocks_wires_internally() {
         first_out, second_in
     );
 }
-
-// ── MNN conversion (requires MNN library, ignored by default) ─────
-
-#[cfg(feature = "mnn")]
-#[test]
-#[ignore] // requires MNNConvert binary and MNN libraries on device
-fn test_lite_profile_mnn_conversion() {
-    let blocks = wired_blocks(PipelineProfile::LITE);
-    let model = compose_wired(&blocks);
-    std::fs::write("/data/local/tmp/test_lite_mnn.onnx", &model).unwrap();
-
-    use cam_isp::mnn_converter::{convert_onnx_to_mnn, MnnConvertOptions};
-    let opts = MnnConvertOptions::default();
-    let result = convert_onnx_to_mnn(
-        "/data/local/tmp/test_lite_mnn.onnx",
-        "/data/local/tmp/test_lite_mnn.mnn",
-        Some(&opts),
-    );
-    assert!(result.is_ok(), "MNN conversion failed: {:?}", result.err());
-}

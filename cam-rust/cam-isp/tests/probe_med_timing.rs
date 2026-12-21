@@ -13,9 +13,7 @@
 //! count. If `prep` dominates, it is the host-side upload path.
 //!
 //! Run on a device (needs the real Vulkan driver):
-//!   cargo test -p cam-isp --test probe_med_timing --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_med_timing -- --nocapture --ignored
 
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;

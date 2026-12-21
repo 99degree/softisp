@@ -13,9 +13,7 @@
 //! at 1/4 the pixels, where bandwidth-bound work must drop ~4x.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_op_vs_bandwidth --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_op_vs_bandwidth -- --nocapture --ignored
 
 use std::time::Instant;
 

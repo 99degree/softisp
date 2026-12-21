@@ -1,9 +1,11 @@
 //! Unified pipeline benchmark: 4K Bayer → FHD + ARGB8888 output.
 //!
-//! Tests the full pipeline with GPU format conversion.
+//! Exercises the engine-agnostic unified-pipeline path (C2 stripped the MNN
+//! branches in place; the GPU warp / format-conversion engines live in
+//! `cam-mnn` now and are not linked into this example).
 //!
 //! Usage:
-//!   cargo run --example bench_unified_argb -p cam-isp --features mnn
+//!   cargo run --example bench_unified_argb -p cam-isp
 
 use cam_isp::engine::OutputFormat;
 use cam_isp::unified_pipeline::UnifiedConfig;
@@ -14,10 +16,6 @@ fn main() {
 
     // Register engines
     cam_isp::cpu::register_cpu_engine();
-    #[cfg(feature = "mnn")]
-    {
-        cam_isp::register_mnn_engine!(cam_isp::mnnengine::MnnBackend::Vulkan);
-    }
 
     // 4K input, FHD output
     let input_w = 3840;

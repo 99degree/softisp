@@ -11,7 +11,7 @@
 //! sources rather than trusting the name.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_isp_shader_audit --features mnn -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_isp_shader_audit -- --nocapture --ignored
 
 use std::path::{Path, PathBuf};
 

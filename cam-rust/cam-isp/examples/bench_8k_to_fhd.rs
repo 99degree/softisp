@@ -22,7 +22,7 @@
 //!
 //! Run:
 //!   LD_LIBRARY_PATH=$PWD/lib/aarch64 \
-//!     RUST_LOG=warn cargo run --release --example bench_8k_to_fhd -p cam-isp --features mnn
+//!     RUST_LOG=warn cargo run --release --example bench_8k_to_fhd -p cam-isp
 
 use cam_isp::blocks::*;
 use cam_isp::engine::{IspEngine, ProcessParams};

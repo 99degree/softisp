@@ -4,7 +4,7 @@
 //! shader that writes constant values to output. Verifies VulkanFuse execution.
 //!
 //! Usage:
-//!   cargo run --example test_diag_shader --features mnn -- <spirv_path>
+//!   cargo run --example test_diag_shader -- <spirv_path>
 
 use cam_isp::onnx::proto::Proto;
 use std::env;

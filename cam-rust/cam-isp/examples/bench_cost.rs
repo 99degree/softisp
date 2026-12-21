@@ -3,7 +3,7 @@
 //! Measures how fast PipelineBuilder::cost() runs for different resolutions.
 //!
 //! Usage:
-//!   cargo run --example bench_cost -p cam-isp --features mnn
+//!   cargo run --example bench_cost -p cam-isp
 
 use cam_isp::pipeline::PipelineBuilder;
 use std::time::Instant;

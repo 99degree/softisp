@@ -7,9 +7,7 @@
 //! measuring anything.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_block_cost --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_block_cost -- --nocapture --ignored
 
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;

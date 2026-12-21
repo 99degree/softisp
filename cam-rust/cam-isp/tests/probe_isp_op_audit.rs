@@ -14,7 +14,7 @@
 //! Report both directions: what MNN can run, and what softisp emits.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_isp_op_audit --features mnn -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_isp_op_audit -- --nocapture --ignored
 
 use std::path::PathBuf;
 

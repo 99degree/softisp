@@ -7,9 +7,7 @@
 //! rendered brightness follows the controller's exposure decision.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_controller_tuning --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_controller_tuning -- --nocapture --ignored
 
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;

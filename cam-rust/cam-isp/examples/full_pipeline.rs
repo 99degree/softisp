@@ -4,7 +4,7 @@
 //!   ChromaticAberration → AutoContrast → TemporalDenoise → Display
 //!
 //! Usage:
-//!   cargo run --example full_pipeline -p cam-isp --features mnn
+//!   cargo run --example full_pipeline -p cam-isp
 
 use cam_isp::blocks::*;
 use cam_isp::pipeline::GraphComposer;

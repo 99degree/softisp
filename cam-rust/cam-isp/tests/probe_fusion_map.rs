@@ -5,7 +5,7 @@
 //! from what happens to have a shader.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_fusion_map --features mnn -- --nocapture
+//!   cargo test -p cam-isp --test probe_fusion_map -- --nocapture
 
 use cam_isp::pipeline::BlockOpsetMode;
 use cam_isp::profile::{FuseStages, PipelineProfile};

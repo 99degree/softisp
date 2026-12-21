@@ -1,5 +1,8 @@
-//! Test heavy pipeline profiling with MNN
-//! Uses profiler-enabled libMNN.so (MNN_PIPELINE_PROFILE=ON)
+//! Heavy ONNX pipeline composition smoke test.
+//!
+//! (The old header claimed MNN profiling via a profiler-enabled libMNN.so,
+//! but the body never touches an MNN API — it only composes the ONNX graph.
+//! C3 reclassified it engine-agnostic: it stays ungated in cam-isp.)
 
 #[cfg(test)]
 mod tests {

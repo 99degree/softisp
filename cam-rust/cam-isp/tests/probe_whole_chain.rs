@@ -1,7 +1,7 @@
 //! What does the whole-pipeline profile actually build?
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_whole_chain --features mnn -- --nocapture
+//!   cargo test -p cam-isp --test probe_whole_chain -- --nocapture
 
 use cam_isp::pipeline::IspBlock;
 use cam_isp::profile::{FuseStages, PipelineProfile};

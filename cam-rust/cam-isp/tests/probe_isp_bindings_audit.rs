@@ -6,7 +6,7 @@
 //! client-side map can be checked against reality instead of against comments.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_isp_bindings_audit --features mnn -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_isp_bindings_audit -- --nocapture --ignored
 
 use std::path::PathBuf;
 use std::process::Command;

@@ -5,16 +5,16 @@
 //!
 //! Usage:
 //!   # V4L2 camera with ISP
-//!   cargo run --example camera_isp --features mnn -p cam-isp -- \
+//!   cargo run --example camera_isp -p cam-isp -- \
 //!     --v4l2 /dev/video0 --width 1920 --height 1080 --frames 5
 //!
 //!   # Test pattern with ISP (no camera needed)
-//!   cargo run --example camera_isp --features mnn -p cam-isp -- \
+//!   cargo run --example camera_isp -p cam-isp -- \
 //!     --width 640 --height 480 --frames 3
 //!
-//!   # Use MNN Vulkan backend
-//!   cargo run --example camera_isp --features mnn -p cam-isp -- \
-//!     --engine mnn --width 1920 --height 1080 --frames 10
+//!   # (The MNN Vulkan engines moved to `cam-mnn` in the backend extraction —
+//!   # this example links only cam-isp, so `--engine mnn` is no longer a
+//!   # registered value; `auto` resolves to the CPU engine.)
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -47,7 +47,7 @@ struct Args {
     #[clap(long, default_value = "./isp_output")]
     out: String,
 
-    /// ISP engine: cpu, mnn, auto
+    /// ISP engine: cpu, auto (MNN engines live in cam-mnn, not linked here)
     #[clap(long, default_value = "auto")]
     engine: String,
 

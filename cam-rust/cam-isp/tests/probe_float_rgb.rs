@@ -9,8 +9,6 @@
 //! If `FloatRgb` is correct, the fix is to do the permutation in Rust and skip
 //! the Conv entirely.
 
-#![cfg(feature = "mnn")]
-
 use cam_isp::blocks::*;
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::pipeline::{GraphComposer, IspBlock};

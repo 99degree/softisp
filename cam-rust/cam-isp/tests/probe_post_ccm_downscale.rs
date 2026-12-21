@@ -11,9 +11,7 @@
 //! pointer and failed. `scales` is an initializer now.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_post_ccm_downscale --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_post_ccm_downscale -- --nocapture --ignored
 
 use cam_isp::engine::{OutputFormat, ProcessParams};
 

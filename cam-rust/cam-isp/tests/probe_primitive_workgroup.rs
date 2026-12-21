@@ -5,11 +5,9 @@
 //! This greps the MNN sources rather than trusting the docs, because the answer
 //! decides whether anything can be tuned from the model side.
 //!
-//! Run:
-//!   cargo test -p cam-isp --test probe_primitive_workgroup --features mnn -- --nocapture --ignored
-//!
-//! (`mnn` is only needed so the test lands in the same target as the rest; the
-//! analysis itself reads files.)
+//! Run (the analysis reads the MNN source tree from `$MNN_SOURCE` or `~/MNN`;
+//! no feature is required):
+//!   cargo test -p cam-isp --test probe_primitive_workgroup -- --nocapture --ignored
 
 use std::path::PathBuf;
 

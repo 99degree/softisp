@@ -11,9 +11,7 @@
 //! it is to find out which stages survive it.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_direct_opset --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_direct_opset -- --nocapture --ignored
 
 use std::time::Instant;
 

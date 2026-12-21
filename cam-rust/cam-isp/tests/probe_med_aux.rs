@@ -7,9 +7,7 @@
 //! 3A controller.
 //!
 //! Run:
-//!   cargo test -p cam-isp --test probe_med_aux --features mnn -- --nocapture --ignored
-
-#![cfg(feature = "mnn")]
+//!   cargo test -p cam-isp --test probe_med_aux -- --nocapture --ignored
 
 use std::time::Instant;
 
