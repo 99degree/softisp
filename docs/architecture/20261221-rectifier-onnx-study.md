@@ -1,0 +1,79 @@
+# Rectifier ONNX / model study (softisp)
+
+Date: 2026-12-21 (read-only analysis; no code changes). Scope: what the "rectifier" model/ONNX does in this repo, and whether there is any real algorithm inside it.
+
+## 1) What the "rectifier" is (role in the pipeline)
+
+- **It is a neural ISP *controller* (parameter predictor), not an image-processing block.** The module doc states: "Neural Controller — ISP parameter prediction via distilled model" and "adapts the registered neural engine (`IspEngine`, resolved as `\"rectifier\"`) to `ControllerApi` ... with automatic fallback to the rule-based `FrameAnalyzer` when the engine or model is unavailable, or inference fails" (`cam-rust/cam-isp/src/control/neural.rs:1-17`).
+- **Direction of data flow (the "reverse" of an image engine).** The rectifier-engine design notes the two directions close a loop: *image engine (burn/mnn/cpu): `metadata/params -> stats`* (process pixels with controller params, emit measured stats); *neural engine (rectifier): `stats -> metadata/params`* (take latest stats, run model, emit estimated controller output applied next frame). "The neural controller runs the opposite direction from an image engine..." (`docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md:1-12, 125-190`; `cam-rust/cam-rectifier/src/engine.rs:1-15`).
+- **Where it sits.** `UnifiedPipeline` owns a `ControllerApi` (`controller: Box<dyn ControllerApi>`). It defaults to rule-based (`FrameAnalyzer`) and can be switched to neural (`NeuralController::with_default_model()` when `rectifier` feature is on) (`cam-rust/cam-isp/src/unified_pipeline.rs:11, 157-239, 258-264`). Before processing, it builds an analysis `IspFrame` (carrying the previous frame's aux/stats for the 1-frame 3A lag) and calls `controller.analyze_and_update(&frame)` to obtain `IspParams` that feed the image engine (`unified_pipeline.rs:297-336, 451-470`; `FRAME_METADATA_UNIFICATION.md:161-175, 214-233`).
+- **What it outputs / owns.** The rectifier engine "returns only the model-owned fields (`wb`, `ccm`, `tone`, `zoom`); everything else stays the rule-based analyzer's" (`cam-rust/cam-isp/src/control/neural.rs:337-347`; merge in `analyze_inner` at 277-295). The rule-based `FrameAnalyzer` computes BLC/denoise/sharpen/saturation/lens/parametric tone (and can skip WB/tone when neural supplies them) (`cam-rust/cam-isp/src/control/analyzer.rs:3-16, 55-100`).
+- **Controller API surface.** `ControllerApi` exposes `analyze_and_update(&IspFrame)->IspParams`, `has_model()`, `load_model()`, `last_params()`; `Controller` enum is `RuleBased(FrameAnalyzer)` or `Neural(NeuralController)` (`cam-rust/cam-isp/src/controller_api.rs:10-139`).
+
+## 2) The ONNX model: what it represents (real shipped model)
+
+### 2.1 Shipped artifacts
+`isp-rectifier/models/` contains real ONNX files: `fusedispcontroller_light.onnx` (512902 B), `fusedispcontroller_light_fp16.onnx` (282322 B), `fusedispcontroller_light_int8.onnx` (512902 B), `fusedispcontroller_medium_fp16.onnx` (715221 B) (verified by `ls -la`). (`cam-rust/cam-rectifier/src/lib.rs` also embeds the light INT8/FP32 bytes as a device fallback, `EMBEDDED_MODEL_INT8/FP32`, lines ~96-140.)
+
+### 2.2 Declared interface (runtime code)
+- The tract-based loader runs the model as: inputs `hist` tensor `[1,256]` + `meta` tensor `[1,52]`; outputs `wb` `[1,3]`, `ccm` `[1,9]`, `tone` `[1,7]`, `zoom` `[1,1]` (`isp-rectifier/src/inference.rs:16-56`: "model expects hist [1,256] + meta [1,52]", reads 4 outputs into `ISPOptimizedParams`).
+- The feature vector: histogram = 256-bin luminance normalized to a fixed sum of 10,000; metadata = 52 floats (index 0 CCT/10000, 1-3 WB gains, 4 exposure_time clamped, 5 ISO log2/14, 6 AF position, 7 AF sharpness, 8 brightness, 9 contrast, 10 noise_level/0.3, 11-51 reserved zeros) (`isp-rectifier/src/types.rs:47-103`).
+- Output semantics / clamping: WB gains (clamped to [0.1,10] in `RegisterLimits`, and the plugin/controller also guards/sanitizes), 3x3 CCM row-major (clamped [-2,2] by `RegisterLimits`), 7-point tone curve LUT [0,1], zoom factor [1,4] (`isp-rectifier/src/types.rs:135-232`; plugin applies `clamp` then maps to `IspParams`).
+
+### 2.3 Actual architecture evidenced by the shipped ONNX (light model)
+Inspecting `isp-rectifier/models/fusedispcontroller_light.onnx` strings shows a PyTorch-exported graph (`torch.ops.aten.*`, node names `Conv/Relu/Gemm/...`) for class `__main__.ISPLightModel` with `hist_backbone` (Conv1d/BatchNorm/ReLU/MaxPool1d/AdaptiveAvgPool1d/Flatten stack) and `meta_backbone` (Linear/Gemm+BatchNorm+ReLU stack), then fusion/heads (string dump evidence). This matches the generator `isp-rectifier/gen_mock.py`, which defines:
+- `ISPLightModel` (~"118K params"): histogram backbone = Conv1d(1,8,k5)+BN+ReLU+MaxPool(2) -> Conv1d(8,16,k3)+BN+ReLU+MaxPool(2) -> Conv1d(16,32,k3)+BN+ReLU+AdaptiveAvgPool1d(16)+Flatten (512 dims); metadata backbone = Linear(52,64)+BN+ReLU -> Linear(64,128)+BN+ReLU; fusion = Linear(640,128)+BN+ReLU; heads = wb 128->32->3, ccm 128->64->9, tone 128->32->7, zoom 128->16->1 (`gen_mock.py:163-233`). (The file also defines `ISPDistilledModel` ~1.2M and `ISPMediumModel` ~350K variants.)
+- The script header: "Generate mock ONNX model..." but it actually builds these torch modules and (further below) exports them to ONNX; the shipped `fusedispcontroller_light*.onnx` names/structure match this light architecture.
+
+### 2.4 Spec/docs (and a drift)
+- `isp-rectifier/MODEL_SPECIFICATION.md` describes a (different, older/smaller) MLP: input 267 = hist[256]+meta[11], backbone 267->256->256->128->64->32 with LeakyReLU/Dropout, 4 linear heads producing wb/ccm/tone/zoom (20 dims) and gives example PyTorch (`ISPOptimizer`, lines ~30-120) plus training/loss/quantization notes ("Distilled... from teacher models (CCMNet, Time-Aware AWB)", MSE/log losses; INT8 quantization). It also documents an 11-field metadata layout.
+- **Drift:** the real shipped model + runtime code use **meta dim 52** (256+52 input) and a CNN+MLP light architecture, not the 267/11 MLP described in MODEL_SPECIFICATION. `isp-rectifier/src/types.rs` explicitly notes "52-dimensional metadata vector ... mirrors the Python teacher-training pipeline (gen_mock.py, ISPLightModel with metadata_dim=52)". The RUST_API_STATUS.md also still documents the older 11-meta/267 shape and claims "tract-onnx" integration with that layout, which diverges from current code (52-meta, 4 named outputs).
+
+## 3) The mock ONNX in code (`rectifier_model.rs`) — and "is there any algorithm inside the ONNX?"
+
+### 3.1 What the mock generator builds
+`cam-rust/cam-isp/src/rectifier_model.rs` ("Generates a mock ONNX model for the ISP Rectifier..." ) builds an ONNX ModelProto **by hand** via `Proto` helpers (no PyTorch, no training):
+- Graph inputs: `hist` [1,256] float, `meta` [1,52] float. Outputs: `wb` [1,3], `ccm` [1,9], `tone` [1,7], `zoom` [1,1] (lines ~27-112). (The header comment says "meta [1, 11]" / "267→20" but the actual built input is 52 and weights use 52 — an internal comment inconsistency; the code is authoritative.)
+- Ops: **one MatMul+Add per head**, no activations, no CNN, no normalization: `wb = hist * weights_wb + bias_wb`; `ccm = hist * weights_ccm + bias_ccm`; `tone = hist * weights_tone + bias_tone`; `zoom = meta * weights_zoom + bias_zoom` (lines ~43-62).
+- Weights/biases are deterministic hand-crafted constants:
+  - `create_wb_weights()` 256x3: R averages histogram bins 0..85, G 85..170, B 170..256 (uniform 1/N per band); bias [1,1,1] (lines ~132-160).
+  - `create_ccm_weights()` 256x9: near-zero with a few diagonal-1 entries; bias identity [1,0,0,0,1,0,0,0,1] (lines ~162-181).
+  - `create_tone_weights()` 256x7: a linear-ramp-shaped response `(1 - |hist_val-target|)/7`; bias linear ramp [0,1/6,...,1] (lines ~183-203).
+  - `create_zoom_weights()` 52x1: all zeros; bias [1.0] (lines ~205-214).
+- It's gated by `#[cfg(feature = "rectifier")]` for tests and exposed as `generate_rectifier_model()` / `save_model()` (lines ~216-293). `NeuralController::with_mock_model()` loads it for testing (`control/neural.rs:63-99`).
+
+### 3.2 Answer: is there any "real algorithm" inside the ONNX?
+- **The real shipped ONNX models (`fusedispcontroller_*.onnx`) contain a learned neural network, not a hand-coded analytic algorithm.** Their computation is standard NN operators (1D convolutions, GEMMs/linear layers, batch-norm, ReLU, pooling/avg-pool, concat) whose behavior is determined by **trained weights** (distilled from teacher models per MODEL_SPECIFICATION; the gen_mock.py defines the architecture that is exported). There is no explicit rule-based/physics formula inside the ONNX beyond those generic NN ops; the "algorithm" is the learned mapping encoded in weights.
+- **The mock ONNX (`rectifier_model.rs`) *does* contain an explicit, hand-coded (tiny) linear algorithm.** It is deterministic fixed-weight linear algebra: per-band histogram averaging -> WB gains, identity-ish CCM, a linear-ramp tone mapping, constant zoom=1.0. This is a simple heuristic/placeholder, not a trained model, and is used only for tests/CI.
+- **Surrounding the model there IS real algorithmic logic in Rust (outside the ONNX):** feature extraction/normalization (histogram to sum 10k, metadata packing) (`isp-rectifier/src/types.rs:51-103`), output clamping/safety (`types.rs:183-208`), EMA temporal smoothing of model outputs (`cam-rust/cam-rectifier/src/engine.rs:41-48, 90-104, 239-275`; `NeuralController::smooth_params`), CCM sanitization + AWB clamp feedback via controller (`engine.rs:139-162`; `params_from_optimized` guards WB via `guard_awb_gains` and sanitizes CCM), and the rule-based fallback/merge (`control/neural.rs`, `control/analyzer.rs`). The ONNX itself is just the learned (or mock-linear) mapping.
+
+## 4) How it connects to runtime (MNN / tract / burn / cpu) and "rectifier" vs controller/3A
+
+- **Inference runtime for the rectifier ONNX:** `isp-rectifier` runs it with **`tract-onnx`** (`isp-rectifier/src/inference.rs` uses `tract_onnx::prelude::*`, loads `model_for_path(...).into_optimized()?.into_runnable()?`, runs `hist[1,256]+meta[1,52]`). It is NOT executed via MNN.
+- **Plugin/engine packaging:** `cam-rust/cam-rectifier` wraps this as an `IspEngine` plugin (`RectifierEngine`) registered as `"rectifier"` / `"rectifier_unloaded"` (engine registry), loading the default/embedded ONNX (`lib.rs`, `engine.rs:create_default_engine`). It shares host logging/ABI with the engine plugin system (`dynamic::EngineHost/EngineFactory`). The model is loaded from file or from bytes (bytes bridged via a temp file for tract, then removed) (`lib.rs:153-203`).
+- **cam-isp integration:** `NeuralController` (behind `rectifier` feature) resolves the `"rectifier"` engine from the registry (`select_engine_by_name`), hands it the frame metadata (`IspFrame::metadata()` builds the common `FrameMetadata`; aux/stats preferred, pixel-parser fallback), calls `engine.process_with_metadata()`, then merges neural-owned fields over the rule-based analyzer result; on missing model/failure it falls back to pure rule-based (`control/neural.rs:101-336`). `Controller::neural()` / `neural_with_model()` construct this (`controller_api.rs:48-89`).
+- **MNN / burn / cpu relation:** MNN/burn/cpu/tract are the **image ISP engines** (they process pixels, produce frames+stats). The rectifier is a *different kind* of engine in the same registry (a stats->params/coefficients engine) — `EngineCapabilities { processes_frames: false, extracts_stats: true, applies_coefficients: true }` (`engine.rs:181-195`). It does not render images. The mock ONNX bytes in cam-isp are only for tests; production model inference is tract-onnx inside the rectifier plugin.
+- **"Rectifier" vs 3A/controller:** the 3A/control stack in cam-isp includes rule-based AWB/AE/AF/CCM/tone/scene logic (`control/` modules: `awb.rs`, `ae.rs`, `af.rs`, `ccm_engine.rs`, `tone.rs`, `analyzer.rs` FrameAnalyzer, etc.) which produces `IspParams` deterministically. The "rectifier" is the *neural* replacement/augmentation of that parameter decision (distilled model predicting WB/CCM/tone/zoom), wrapped behind the same `ControllerApi` and falling back to the rule-based 3A. So "rectifier" = neural controller model; "controller/3A" = the broader control system (rule-based and/or neural) that yields per-frame ISP params.
+
+## 5) Gaps / unknowns / inconsistencies (evidence-based)
+
+1. **Spec/impl drift (real):** `MODEL_SPECIFICATION.md` documents a 267-input (256 hist + 11 meta) small MLP and lists 11 metadata fields / specific clamp ranges; actual shipped model and code use 256+52 with a CNN+MLP (`ISPLightModel`) and 52-dim metadata (`types.rs`, `inference.rs`, `gen_mock.py`, ONNX strings). `RUST_API_STATUS.md` likewise describes 11-meta/267 and an older integration narrative.
+2. **Mock internal comment drift:** `rectifier_model.rs` header/comments say "meta [1, 11] FLOAT" and "267→20" but the code builds meta [1,52] and zoom weights length 52 (lines ~8-15, 90-100, 205-214). Behavior is 52-dim; comment is stale.
+3. **"Mock" naming:** `gen_mock.py` is named "mock" but defines the real (light/medium/full) trainable architectures and is consistent with the shipped light ONNX structure; the actual *hand-made placeholder* is `cam-rust/cam-isp/src/rectifier_model.rs`.
+4. **No on-device numeric validation here:** I did not run the model (no build/inference executed per task constraint) and did not parse ONNX tensor shapes beyond string/structure evidence; architecture is inferred from gen_mock.py + ONNX string dump + runtime loader contract.
+5. **Training provenance not in-repo as runnable proof:** MODEL_SPECIFICATION/gen_mock.py describe distillation/training, but reproducing the trained weights would require the Python training pipeline/datasets (present as scripts/specs under `isp-rectifier/`, not executed here). The shipped `.onnx` are treated as the pre-trained artifacts.
+6. **Output mapping is partly conventional:** `params_from_optimized` maps wb/ccm/tone_lut/zoom into `IspParams` and forces `tone.contrast=1, brightness=0, gamma=1` while carrying `curve_lut` and then re-sanitizes CCM (`cam-rust/cam-rectifier/src/engine.rs:239-275`); how `curve_lut` is consumed depends on downstream blocks (not re-verified here).
+7. **`grep` found no "rectifier" mention in `docs/architecture/PIPELINE_BLOCKS.md`** (image-block spec) — consistent with rectifier being a controller, not a pipeline image block.
+
+## Key evidence (files)
+- `cam-rust/cam-isp/src/rectifier_model.rs` — hand-built mock ONNX (MatMul+Add per head, fixed weights).
+- `cam-rust/cam-isp/src/controller_api.rs` — ControllerApi + rule/neural selection.
+- `cam-rust/cam-isp/src/control/neural.rs` — NeuralController: engine lookup, metadata handoff, fallback, EMA, merge of wb/ccm/tone/zoom.
+- `cam-rust/cam-isp/src/control/analyzer.rs` — rule-based FrameAnalyzer (what neural does NOT own).
+- `cam-rust/cam-isp/src/unified_pipeline.rs` — controller drives per-frame params before engine.
+- `cam-rust/cam-rectifier/src/lib.rs`, `src/engine.rs`, `src/types.rs` — plugin engine, default/embedded model loading, tract-driven inference wrapper use, EMA, param mapping, engine registration.
+- `isp-rectifier/src/lib.rs`, `src/inference.rs`, `src/types.rs` — tract-onnx inference (`hist[1,256]+meta[1,52]` -> 4 outputs), feature vector, clamping.
+- `isp-rectifier/gen_mock.py` — PyTorch ISPLight/Medium/Distilled model defs (CNN+MLP+heads) matching shipped light ONNX structure.
+- `isp-rectifier/models/` — shipped light/medium onnx (fp32/fp16/int8).
+- `isp-rectifier/MODEL_SPECIFICATION.md`, `RUST_API_STATUS.md`, `TEACHER_ANALYSIS.md` — design/training/status docs (partly drifted vs code).
+- `docs/architecture/RECTIFIER_ENGINE_UNIFICATION.md`, `docs/architecture/FRAME_METADATA_UNIFICATION.md`, `docs/architecture/RECTIFIER_PLUGIN_DESIGN.md` — role/architecture.
