@@ -108,7 +108,7 @@ constexpr uint32_t DV_STATS_WORDS = DV_STATS_MAX_BASE + 4u;
 constexpr VkDeviceSize DV_STATS_BYTES = DV_STATS_WORDS * sizeof(uint32_t);
 constexpr float DV_STATS_SUM_SCALE = 4095.0f;
 
-// `flags` bits, mirrored by DirectVulkanFlags in direct_vulkan_sys.rs.
+// `flags` bits, mirrored by the `DV_FLAG_*` constants in cam-vulkan/src/sys.rs.
 constexpr uint32_t DV_FLAG_ISP = 1u;      // run the fused ISP instead of the grey preview
 constexpr uint32_t DV_FLAG_AVERAGE = 2u;  // legacy preview: average each packed pair
 constexpr uint32_t DV_FLAG_INVERT = 4u;   // legacy strided preview: invert the sample
