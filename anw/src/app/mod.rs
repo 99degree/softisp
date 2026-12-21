@@ -23,6 +23,7 @@ mod activity;
 mod engine_select;
 use engine_select::*;
 mod preview;
+mod profile_select;
 pub(crate) use crate::frame_stats::*;
 use crate::geometry::*;
 use crate::pipeline::PipelineConfig;
@@ -39,6 +40,7 @@ use cam_isp::{release_native_window, set_native_window};
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::mmap_buffer::MmapVec;
 use preview::*;
+use profile_select::{configured_profile, profile_runs_on_engine};
 
 /// Frames processed between two stat lines.
 ///

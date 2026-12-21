@@ -116,6 +116,29 @@ impl Preview {
             log::info!("Camera supports RAW16, using RAW Bayer pipeline (fused isp.* opset)");
             PipelineProfile::FUSED
         };
+        // Runtime override: /sdcard/download/softisp-profile first, then
+        // SOFTISP_PROFILE (env) or debug.softisp.profile (property). An engine
+        // that cannot execute the requested chain keeps its default instead of
+        // building a graph it will fail to run.
+        if let Some(requested) = configured_profile() {
+            if profile_runs_on_engine(requested.profile, engine.backend_name()) {
+                log::info!(
+                    "profile override from {}: {} (was {})",
+                    requested.source,
+                    requested.profile.label,
+                    profile.label
+                );
+                profile = requested.profile;
+            } else {
+                log::warn!(
+                    "ignoring {} profile from {}: the {} engine cannot run it; keeping {}",
+                    requested.profile.label,
+                    requested.source,
+                    engine.backend_name(),
+                    profile.label
+                );
+            }
+        }
         // LITE declares the packed32 gpu_split head
         // (PipelineProfile::use_gpu_split_head): graph input is packed INT32
         // [1,1,H,W/2] handed over verbatim, the GPU splits each word into two

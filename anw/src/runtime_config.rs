@@ -83,6 +83,13 @@ pub(crate) const VERBOSE: Flag = Flag::new(
 );
 /// ISP backend name (`burn`, `tract`, `mnn`, `cpu`, `auto`, ...).
 pub(crate) const ENGINE: Flag = Flag::new("SOFTISP_ENGINE", "debug.softisp.engine", None);
+/// ISP pipeline profile name (`FUSED`, `LITE`, `HEAVY`, `MED`, `PRO`,
+/// `UNIFIED`, `YUV`), matched case-insensitively. Unset keeps the
+/// capability default. A plain `/sdcard/download/softisp-profile` file
+/// carrying the name is read *before* this flag (a `Flag` marker can only
+/// enable, it cannot carry a value), exactly like `SOFTISP_ENGINE` and
+/// `/sdcard/download/softisp-engine`; see `anw/src/app/profile_select.rs`.
+pub(crate) const PROFILE: Flag = Flag::new("SOFTISP_PROFILE", "debug.softisp.profile", None);
 /// Marker-gated HAL/vendor 3A reference capture + comparison log. Default
 /// OFF: the capture session installs no capture callback and no line is
 /// logged. When enabled, each capture result's standard 3A metadata (AWB
@@ -158,6 +165,7 @@ pub(crate) const ALL: &[(&str, &Flag)] = &[
     ("raw_ahb_skip_cpu", &RAW_AHB_SKIP_CPU),
     ("burn_warm_up", &BURN_WARM_UP),
     ("engine", &ENGINE),
+    ("profile", &PROFILE),
     ("hal_3a_ref", &HAL_3A_REF),
     ("hal_controller", &HAL_CONTROLLER),
     ("fake_camera", &FAKE_CAMERA),
