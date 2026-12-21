@@ -1645,8 +1645,9 @@ fn frame_tensor_from_bytes(
 /// [`frame_tensor_from_bytes`], so the legacy and the io paths cannot drift.
 ///
 /// The Host fallback follows the engine's own frame contract
-/// (`p.width`/`p.height`); `io.layout` describes the memory region for the
-/// future Device bind and is not consumed here.
+/// (`p.width`/`p.height`); `io.layout.stride` is the memfd's real row pitch
+/// and is honored (padded rows are repacked tight); the rest of `io.layout`
+/// describes the memory region for the future Device bind.
 fn frame_tensor_io(
     layout: FrameLayout,
     datum: DatumType,
@@ -1659,6 +1660,14 @@ fn frame_tensor_io(
     match io.backing {
         IoBacking::Host => {
             let bytes = io_host_frame_bytes(io)?;
+            // Honor the memfd's real row pitch (`layout.stride`, `0` = tight):
+            // the graph reads tightly packed rows, so a padded memfd is
+            // repacked row-by-row (padding skipped) instead of being read as
+            // one flat buffer — a flat read would shear the picture, consuming
+            // row N's padding as row N+1's head. A stride smaller than one
+            // row cannot hold a row and is rejected.
+            let bytes =
+                host_rows_tight(io.layout.stride, p.width as usize, p.height as usize, bytes)?;
             frame_tensor_from_bytes(layout, datum, p.width as usize, p.height as usize, &bytes)
         }
         IoBacking::Device => {
@@ -1694,6 +1703,43 @@ fn frame_tensor_io(
 /// caller's fd). Feeds the SAME tensor arms as the legacy path.
 fn io_host_frame_bytes(io: &IspIoBuffer) -> IspResult<Vec<u8>> {
     io_fd_frame_bytes(io.fd, io.len)
+}
+
+/// Read a `Host`-backed io handle's rows at the real row pitch.
+///
+/// `layout.stride` is the memfd's row pitch in bytes (`0` = tightly packed).
+/// The graph and the legacy `p.buf` path read tightly packed RAW16 rows
+/// (`width * 2` bytes per row, shared by the Planar/Packed/Verbatim arms), so
+/// a padded memfd is repacked row-by-row (padding skipped) instead of being
+/// interpreted as one flat contiguous buffer — a flat read would shear the
+/// picture. A stride of `0` or exactly one row is already tight; a stride
+/// smaller than one row cannot hold a row and is rejected.
+fn host_rows_tight(stride: u32, width: usize, height: usize, bytes: Vec<u8>) -> IspResult<Vec<u8>> {
+    let row_bytes = width.saturating_mul(2);
+    match stride as usize {
+        s if s == 0 || s == row_bytes => Ok(bytes),
+        s if s > row_bytes => {
+            let needed = (height.saturating_sub(1))
+                .saturating_mul(s)
+                .saturating_add(row_bytes);
+            if bytes.len() < needed {
+                return Err(IspError::InvalidInput(format!(
+                    "tract: io host handle backs {} bytes, but {height} rows at stride {s} B \
+                     need {needed} B",
+                    bytes.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(height.saturating_mul(row_bytes));
+            for row in 0..height {
+                let start = row * s;
+                out.extend_from_slice(&bytes[start..start + row_bytes]);
+            }
+            Ok(out)
+        }
+        s => Err(IspError::InvalidInput(format!(
+            "tract: io host layout stride {s} B is smaller than one {row_bytes} B RAW16 row"
+        ))),
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -3199,6 +3245,84 @@ mod tests {
             .is_err(),
             "Device-backed io must stay a stub until B2b"
         );
+    }
+
+    /// A `Host` memfd whose `layout.stride` pads the rows must produce the
+    /// same tensor as the legacy tightly packed path: the padding is skipped,
+    /// not consumed as pixel data. Both the verbatim and packed arms route
+    /// through the same row repack.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn host_io_padded_stride_is_repacked_to_the_legacy_tensor() {
+        let width = 4u32;
+        let height = 2u32;
+        let row_bytes = width as usize * 2; // 8 B per RAW16 row
+        let stride = row_bytes + 8; // 8 B of padding per row (0xFF sentinel)
+                                    // Row-major RAW16 data rows; each padded row is `row_bytes` of data
+                                    // followed by sentinel padding.
+        let mut padded = vec![0xFFu8; stride * height as usize];
+        let mut tight = Vec::new();
+        for y in 0..height as usize {
+            let base: Vec<u8> = (0..width as usize)
+                .flat_map(|x| ((y * width as usize + x) as u16).to_le_bytes())
+                .collect();
+            tight.extend_from_slice(&base);
+            padded[y * stride..y * stride + row_bytes].copy_from_slice(&base);
+        }
+        let params = |buf: &[u8]| ProcessParams::new(width, height, buf);
+        // The legacy path reads the tight buffer directly.
+        for layout in [FrameLayout::Verbatim, FrameLayout::Packed] {
+            let legacy =
+                frame_tensor(layout, DatumType::I32, &params(&tight)).expect("legacy tensor");
+            let io = IspIoBuffer::memfd(
+                &padded,
+                IoLayout {
+                    stride: stride as u32,
+                    ..Default::default()
+                },
+            )
+            .expect("memfd");
+            let via_io = frame_tensor_io(layout, DatumType::I32, &params(&tight), Some(&io))
+                .expect("io tensor");
+            let legacy: &Tensor = &legacy;
+            let via_io: &Tensor = &via_io;
+            assert_eq!(
+                legacy.shape().to_vec(),
+                via_io.shape().to_vec(),
+                "{layout:?} shape drifted between legacy and padded-stride io paths"
+            );
+            assert_eq!(
+                legacy.view().as_slice::<i32>().expect("i32 values"),
+                via_io.view().as_slice::<i32>().expect("i32 values"),
+                "{layout:?} padded-stride io must match the legacy tight tensor"
+            );
+        }
+    }
+
+    /// A `Host` memfd whose stride is smaller than one RAW16 row cannot hold
+    /// a row and is rejected instead of being read as tightly packed.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn host_io_stride_below_one_row_is_rejected() {
+        let width = 4u32;
+        let height = 2u32;
+        let stride = 4; // smaller than one 8 B RAW16 row
+        let padded = vec![0u8; stride * height as usize]; // 8 bytes backs the handle
+        let params = ProcessParams::new(width, height, &padded);
+        let io = IspIoBuffer::memfd(
+            &padded,
+            IoLayout {
+                stride,
+                ..Default::default()
+            },
+        )
+        .expect("memfd");
+        for layout in [FrameLayout::Verbatim, FrameLayout::Packed] {
+            assert!(
+                frame_tensor_io(layout, DatumType::I32, &params, Some(&io)).is_err(),
+                "{layout:?} a sub-row stride must be rejected"
+            );
+        }
     }
 
     #[test]
