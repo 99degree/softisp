@@ -258,7 +258,15 @@ impl Preview {
         // Engine candidates, best first: the requested one, then every
         // registered engine by priority. A high-priority engine that fails to
         // build the pipeline falls through to the next.
+        // Cold-start attribution: the probe instantiates every registered
+        // factory; time the window (docs/isp/20261221-engine-probe-cost.md §2d).
+        let probe_t0 = Instant::now();
         let candidates = crate::engine_loader::candidate_names(engine_name);
+        log::info!(
+            "engine probe: {} candidates in {} ms",
+            candidates.len(),
+            probe_t0.elapsed().as_millis()
+        );
         if candidates.is_empty() {
             return Err("no ISP engine registered".to_string());
         }
