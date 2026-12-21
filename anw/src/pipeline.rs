@@ -39,6 +39,10 @@ pub struct PipelineConfig {
     pub black_level: [f32; 4],
     /// CFA phase, as the ISP's `bayer_pattern` encoding.
     pub bayer_pattern: i32,
+    /// Input extent the pipeline graph was built for (the sensor's active
+    /// array), or `None` when unknown. Synthetic frame sources use it so their
+    /// frames match the fixed input geometry every ISP block is sized from.
+    pub input_geometry: Option<(u32, u32)>,
 }
 
 impl PipelineConfig {
@@ -158,6 +162,7 @@ mod tests {
             sensor_max: 4095.0,
             black_level: [0.0; 4],
             bayer_pattern: 2,
+            input_geometry: None,
         };
         let staged = [0u8; 8];
         let p = cfg.params(2, 1, &staged, 1234);

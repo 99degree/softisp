@@ -389,6 +389,7 @@ impl Preview {
             sensor_max,
             black_level,
             bayer_pattern,
+            input_geometry: Some((pipeline_width, pipeline_height)),
         };
         // Configure the swapchain at startup: it runs on the presenter's own
         // device, so inference submissions can never block its configure.
@@ -473,6 +474,9 @@ impl Preview {
                     sensor_max: s.sensor_max(),
                     black_level: s.black_level(),
                     bayer_pattern: s.bayer_pattern(),
+                    // The graph was built from the geometry probed at startup;
+                    // a later open must not move the synthetic frame size off it.
+                    input_geometry: self.config.input_geometry,
                 };
                 log::info!(
                     "camera open (raw={raw}, sensor_max={})",

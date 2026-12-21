@@ -513,6 +513,7 @@ mod tests {
                 sensor_max: 1023.0,
                 black_level: [0.0; 4],
                 bayer_pattern: 0,
+                input_geometry: None,
             },
             Arc::new(AtomicBool::new(false)),
         );
@@ -545,6 +546,7 @@ mod tests {
             sensor_max: 1023.0,
             black_level: [0.0; 4],
             bayer_pattern: 0,
+            input_geometry: None,
         };
         let show_raw = Arc::new(AtomicBool::new(false));
         let make_engine = || -> Box<dyn IspEngine> {
@@ -625,6 +627,7 @@ mod tests {
             sensor_max: 1023.0,
             black_level: [64.0; 4],
             bayer_pattern: 2,
+            input_geometry: None,
         };
         let show_raw = Arc::new(AtomicBool::new(false));
         let make_engine = || -> Box<dyn IspEngine> {

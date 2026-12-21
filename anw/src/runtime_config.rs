@@ -115,8 +115,11 @@ pub(crate) const HAL_CONTROLLER: Flag = Flag::new(
 /// Replace real camera capture with a deterministic synthetic RAW16 frame.
 /// Default OFF: real camera path. When enabled (env/prop/marker), the worker
 /// generates a Bayer-like frame instead of reading from the camera, so the
-/// pipeline can run without camera capture. The value may be `1` (default
-/// 1920x1080) or `WxH` (e.g. `1600x1200`).
+/// pipeline can run without camera capture. Frames are generated at the
+/// pipeline's input geometry (the sensor extent the graph was built for) so
+/// they can never mismatch it. The value may be `1` (pipeline geometry) or
+/// `WxH` (e.g. `1600x1200`), which is honored only when it matches that
+/// geometry and ignored with a warning otherwise.
 pub(crate) const FAKE_CAMERA: Flag = Flag::new(
     "SOFTISP_FAKE_CAMERA",
     "debug.softisp.fake_camera",

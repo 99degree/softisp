@@ -369,7 +369,8 @@ enum CaptureOutcome {
     Stop,
 }
 
-/// Default fake-camera frame size when no `WxH` value is given.
+/// Fallback fake-camera frame size when neither an explicit `WxH` value nor
+/// the pipeline input geometry is known.
 const FAKE_CAMERA_DEFAULT: (u32, u32) = (1920, 1080);
 
 /// Parse `WxH` (e.g. `1920x1080`) into an even, non-zero size.
@@ -381,26 +382,65 @@ fn parse_frame_size(value: &str) -> Option<(u32, u32)> {
     Some(((w & !1).max(2), (h & !1).max(2)))
 }
 
-/// Requested fake-camera frame size, or `None` when real capture is active.
+/// Choose the fake-camera frame size from an explicit request and the pipeline
+/// geometry, returning the size to generate and any request it overrode.
+///
+/// The pipeline graph is built for one fixed input extent, so a synthetic
+/// frame of any other size aborts inside the engine on a mismatched tensor
+/// shape (the device crash: a 1920x1080 frame against a 2592x1940 graph). The
+/// geometry therefore wins over a disagreeing request, which is returned so
+/// the caller can warn instead of silently generating the wrong size. A
+/// request is honored while the geometry is unknown, and the default covers
+/// both being absent.
+fn resolve_fake_size(
+    requested: Option<(u32, u32)>,
+    geometry: Option<(u32, u32)>,
+) -> ((u32, u32), Option<(u32, u32)>) {
+    match (requested, geometry) {
+        (Some(requested), Some(geometry)) if requested != geometry => (geometry, Some(requested)),
+        (Some(requested), _) => (requested, None),
+        (None, Some(geometry)) => (geometry, None),
+        (None, None) => (FAKE_CAMERA_DEFAULT, None),
+    }
+}
+
+/// Fake-camera frame size for this pipeline, or `None` when real capture is
+/// active.
 ///
 /// Enabled by `SOFTISP_FAKE_CAMERA` (env / `debug.softisp.fake_camera` prop /
 /// `/sdcard/download/softisp-fake-camera` marker) or by the plural
-/// `/sdcard/downloads/softisp-fake-camera` marker. Value `1` uses the default
-/// 1920x1080; a `WxH` value selects the frame size.
-fn fake_camera_size() -> Option<(u32, u32)> {
+/// `/sdcard/downloads/softisp-fake-camera` marker. Frames are generated at the
+/// pipeline's input geometry (the sensor extent the graph was built for); a
+/// `WxH` value is honored only when it matches that geometry, and is ignored
+/// with a warning otherwise. Without a known geometry, the value (or the
+/// 1920x1080 default) is used as before.
+fn fake_camera_size(config: &PipelineConfig) -> Option<(u32, u32)> {
     let flag = &crate::runtime_config::FAKE_CAMERA;
-    if flag.enabled() {
-        let size = flag
-            .value()
-            .and_then(|v| parse_frame_size(&v))
-            .unwrap_or(FAKE_CAMERA_DEFAULT);
-        return Some(size);
+    let plural_marker = std::path::Path::new("/sdcard/downloads/softisp-fake-camera").exists();
+    if !flag.enabled() && !plural_marker {
+        return None;
     }
-    // Tolerate the plural /sdcard/downloads/ path (user-facing typo/variant).
-    if std::path::Path::new("/sdcard/downloads/softisp-fake-camera").exists() {
-        return Some(FAKE_CAMERA_DEFAULT);
+    let requested = if flag.enabled() {
+        flag.value().and_then(|v| parse_frame_size(&v))
+    } else {
+        None
+    };
+    let geometry = config.input_geometry.filter(|&(w, h)| w > 0 && h > 0);
+    let (size, ignored) = resolve_fake_size(requested, geometry);
+    if let Some(ignored) = ignored {
+        // Latched: this runs once per frame, and the mismatch cannot change.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::warn!(
+                "fake camera: ignoring requested {}x{}; the pipeline was built for {}x{}",
+                ignored.0,
+                ignored.1,
+                size.0,
+                size.1
+            );
+        });
     }
-    None
+    Some(size)
 }
 
 /// Build one deterministic synthetic RAW16 Bayer frame.
@@ -451,7 +491,7 @@ fn capture_one(
     config: &PipelineConfig,
     stop: &AtomicBool,
 ) -> CaptureOutcome {
-    if let Some((w, h)) = fake_camera_size() {
+    if let Some((w, h)) = fake_camera_size(config) {
         if stop.load(Ordering::Acquire) {
             return CaptureOutcome::Stop;
         }
@@ -1952,5 +1992,40 @@ mod tests {
         assert!(should_log_measure(MEASURE_EVERY, MEASURE_EVERY));
         assert!(!should_log_measure(MEASURE_EVERY + 1, MEASURE_EVERY));
         assert!(should_log_measure(2 * MEASURE_EVERY, MEASURE_EVERY));
+    }
+
+    #[test]
+    fn fake_size_follows_the_pipeline_geometry() {
+        // The graph is built for the sensor extent: an absent or `1` request
+        // must generate exactly that size (the device pipeline was 2592x1940).
+        assert_eq!(
+            resolve_fake_size(None, Some((2592, 1940))),
+            ((2592, 1940), None)
+        );
+        // A matching explicit request is honored as-is.
+        assert_eq!(
+            resolve_fake_size(Some((2592, 1940)), Some((2592, 1940))),
+            ((2592, 1940), None)
+        );
+    }
+
+    #[test]
+    fn fake_size_rejects_an_override_the_pipeline_cannot_process() {
+        // A 1920x1080 override against a 2592x1940 pipeline was the device
+        // crash: the geometry wins and the ignored request is reported so the
+        // caller warns instead of silently generating the wrong size.
+        assert_eq!(
+            resolve_fake_size(Some((1920, 1080)), Some((2592, 1940))),
+            ((2592, 1940), Some((1920, 1080)))
+        );
+    }
+
+    #[test]
+    fn fake_size_falls_back_when_geometry_is_unknown() {
+        assert_eq!(
+            resolve_fake_size(Some((1600, 1200)), None),
+            ((1600, 1200), None)
+        );
+        assert_eq!(resolve_fake_size(None, None), (FAKE_CAMERA_DEFAULT, None));
     }
 }
