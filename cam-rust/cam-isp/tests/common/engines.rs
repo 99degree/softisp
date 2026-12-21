@@ -129,8 +129,9 @@ pub fn register_test_engines() {
 /// Resolve a declared engine name to its exact registered factory name.
 ///
 /// The registry's own `select_engine_by_name` matches case-insensitively and
-/// *partially* (engine.rs:835-837: `"mnn_vulkan"` matches any factory name
-/// containing it), so resolution here is exact-first:
+/// *partially* (the query is a substring of the factory name: `"mnn_vulkan"`
+/// matches any factory name containing it — see the function's doc comment),
+/// so resolution here is exact-first:
 /// 1. exact name;
 /// 2. case-insensitive exact name (`cpu` -> `CPU`);
 /// 3. case-insensitive prefix, first hit in priority order (`mnn_vulkan` ->
