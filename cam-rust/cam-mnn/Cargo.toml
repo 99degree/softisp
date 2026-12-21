@@ -14,6 +14,9 @@ crate-type = ["rlib", "cdylib"]
 # stack in backend extraction C2 (from cam-isp's build.rs).
 [build-dependencies]
 cc = "1"
+# The shared NDK/ABI/cc/stdlib helpers (M1 of the build-support plan);
+# extracted verbatim from this crate's build.rs, so the switch is a rename.
+cam-build-support = { path = "../cam-build-support" }
 
 [dependencies]
 # C2 (backend extraction): the engine stack, FFI and build span moved here
