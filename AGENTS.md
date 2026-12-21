@@ -259,6 +259,14 @@ branches under a running build:
   first, then `git fetch origin` + rebase the next branch onto the new
   `origin/master` before verifying/landing it. Disjoint file sets still rebase
   cleanly, but always re-fetch — `origin/master` moves with every landing.
+* **Mainline PENDING branches one by one.** When ROADMAP lists unlanded
+  branches/tasks that lack fmt/clippy/test verification, pick them one by one
+  in dependency order: fetch, create/reuse a worktree from the branch (or the
+  branch rebased onto latest `origin/master`), run the scoped gate (fmt +
+  clippy `-D warnings` + tests per §3/§1.10, including the feature combos the
+  change touches), fix verification findings, land (ff-only + §1.4 one-line
+  push), then move to the next. Do not batch-land unverified branches; each
+  lands only after its own green gate.
 * **Doc/ROADMAP conflicts are routine — never commit conflict markers.**
   Nearly every branch appends to the same `docs/overview/ROADMAP.md` batch /
   status block, so rebasing onto a moved `origin/master` almost always
