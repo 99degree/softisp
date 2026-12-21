@@ -291,7 +291,7 @@ void save_pipeline_cache(VkDevice device, VkPipelineCache cache, const char* pat
         written = fclose(file) == 0 && n == data.size();
     }
     size_t used = strlen(note);
-    if (!written || rename(tmp.c_str(), path.c_str()) != 0) {
+    if (!written || rename(tmp.c_str(), path) != 0) {
         remove(tmp.c_str());
         if (used < note_len) {
             snprintf(note + used, note_len - used, " save-failed");
