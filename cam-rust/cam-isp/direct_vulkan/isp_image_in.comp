@@ -53,8 +53,8 @@ const uint FLAG_CROP = 1u << 15;
 const uint FLAG_CA = 1u << 16;
 // Chromatic-aberration corner strength sub-field of flags (q/64,
 // 0..3.98 px). The strength rides in flags, not config.y: config.y
-// is consumed through bit 30 and the flags word still has bits
-// 14..31 free.
+// is consumed through bit 30 and the flags word has room — bits
+// 25..31 stay free after this field.
 const uint FLAG_CA_SHIFT = 17u;
 const uint FLAG_CA_MASK = 0xffu;
 // Orientation permutation sub-field of flags (RotateBlock modes).
