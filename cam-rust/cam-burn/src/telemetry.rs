@@ -260,6 +260,19 @@ pub fn note_dispatch(ops: u64) {
     }
 }
 
+/// Clear the dispatch bound when a runtime-graph session build fails and the
+/// pipeline falls back to a generated model (`pipeline/exec.rs`): the failed
+/// session may have stored its op count before the initializer upload failed
+/// ([`note_dispatch`] fires up front in `RuntimeSession::from_lowered`), and
+/// the bound must not be reported for a graph that never runs. The generated
+/// model's op count is not tracked, so the bound reads as 0 ("unknown") until
+/// the next successful session build stores one.
+pub fn reset_dispatches() {
+    if enabled() {
+        TIMING.dispatches.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Add the forward wall to `fwd_ms` (bridged from the pipeline's
 /// `last_forward_ns` phase timing).
 pub fn note_forward(ns: u64) {
@@ -351,6 +364,18 @@ pub fn take_frame() -> FrameSnapshot {
     TIMING.snapshot()
 }
 
+/// Test-only serialization seam for the process-global `ENABLED` gate: the
+/// tests that flip it — `vk_timing_follows_env_var` in `engine.rs` and the
+/// wrapper-guard pin in the tests module below — run in parallel threads
+/// (cargo's default), so they take this lock to keep their gate mutations
+/// from interleaving. Poison-safe like the engine's `WGPU_INIT` lock: a
+/// panicked holder must not wedge the other test.
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +441,69 @@ mod tests {
         assert_eq!(empty.sync_points, 0);
         assert!(!empty.gpu_input);
         assert!(!empty.gpu_display);
+    }
+
+    /// Pin the `enabled()` guards inside the free `note_*` wrappers: with the
+    /// gate latched OFF, every wrapper must be a no-op on the process-wide
+    /// accumulator. The test above drives a LOCAL `VkTiming` and never calls
+    /// the wrappers, so a dropped guard would go unnoticed there. The shared
+    /// `test_lock` serializes this test's gate flip against the engine's
+    /// env-var test, which drives the same global `ENABLED`.
+    ///
+    /// Residual race window (documented; the marker/prop exposure predates
+    /// this test): a device run with the `/sdcard/download/softisp-vk-timing`
+    /// marker latches the gate for every engine build, and a concurrent
+    /// engine test can read the env-var test's `SOFTISP_VK_TIMING=1` inside
+    /// its brief ON window — an engine frame landing between the priming
+    /// drain and the assertion would fail it. Hermetic runs (no marker, no
+    /// prop) have no gate-ON writer outside the locked env-var test, whose
+    /// critical section this test serializes against.
+    #[test]
+    fn free_note_wrappers_are_gated() {
+        let _lock = test_lock();
+        let prior = enabled();
+        set_enabled(false);
+        // Prime the process-wide accumulator: discard anything a gate-ON run
+        // left behind before the guards are exercised (read-and-reset). The
+        // dispatch bound survives the reset (it is a per-graph constant that
+        // `take_frame` reads without clearing), so capture it to compare
+        // against below instead of assuming zero.
+        let primed = take_frame();
+        note_upload(999);
+        note_readback(999);
+        note_wait(999);
+        note_sync();
+        note_dispatch(999);
+        note_forward(999);
+        note_flush(999);
+        note_display(999, 999);
+        note_stats(999, 999);
+        note_rect(999, 999);
+        note_drain(999);
+        note_gpu_input();
+        note_gpu_display();
+        let snapshot = take_frame();
+        // Every accumulating field zero: the priming take_frame above reset
+        // them, and no wrapper wrote while the gate was off.
+        assert_eq!(snapshot.fwd_ns, 0);
+        assert_eq!(snapshot.wait_ns, 0);
+        assert_eq!(snapshot.drain_ns, 0);
+        assert_eq!(snapshot.display_ns, 0);
+        assert_eq!(snapshot.stats_ns, 0);
+        assert_eq!(snapshot.rect_ns, 0);
+        // `note_dispatch` stores (not accumulates) and `take_frame` reads the
+        // bound WITHOUT resetting it, so it is the one field that can carry a
+        // value in from an earlier gate-ON run: compare against the primed
+        // value instead of assuming zero. A dropped guard would overwrite it
+        // with the distinctive 999 (never a real lowered-graph op count).
+        assert_eq!(snapshot.dispatches, primed.dispatches);
+        assert_eq!(snapshot.upload_bytes, 0);
+        assert_eq!(snapshot.upload_count, 0);
+        assert_eq!(snapshot.readback_bytes, 0);
+        assert_eq!(snapshot.readback_count, 0);
+        assert_eq!(snapshot.sync_points, 0);
+        assert!(!snapshot.gpu_input);
+        assert!(!snapshot.gpu_display);
+        set_enabled(prior);
     }
 }

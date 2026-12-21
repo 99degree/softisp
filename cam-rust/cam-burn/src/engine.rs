@@ -961,13 +961,21 @@ impl BurnEngine {
         // waits (tract's known under-count) — never summing display/rect on top
         // of wait (design §6 risk 6b, corrected 2026-12-20). `fwd_ms` is the
         // phase-1 submit proxy: forward wall + `cube.client.flush()` wall.
+        // The label carries the engine's backend id (`burn_cpu` /
+        // `burn_vulkan` / `burn_wgpu`): the columns are recorded on every
+        // backend, but only the GPU backends' drain/sync columns describe GPU
+        // waits — a CPU line's `drain_ms=0` is the wgpu-only drain probe being
+        // absent, not a free drain — so the tag keeps the CPU phase walls
+        // visible without letting their lines be compared against tract's
+        // wgpu-only ones.
         if telemetry::enabled() {
             let snapshot = telemetry::take_frame();
             let ms = |ns: u64| ns as f64 / 1e6;
             log::info!(
-                "burn-wgpu timing: fwd_ms={:.3} wait_ms={:.3} drain_ms={:.3} \
+                "{} timing: fwd_ms={:.3} wait_ms={:.3} drain_ms={:.3} \
                  display_ms={:.3} stats_ms={:.3} rect_ms={:.3} dispatches≈{} \
                  upload_bytes={} readback_bytes={} sync_points={} gpu_input={} gpu_display={}",
+                self.backend.id(),
                 ms(snapshot.fwd_ns),
                 ms(snapshot.wait_ns),
                 ms(snapshot.drain_ns),
@@ -1811,8 +1819,12 @@ mod tests {
     /// the gate latches into `crate::telemetry::enabled`. Mirrors tract's
     /// `vk_timing_follows_env_var` (the accumulator test in `telemetry.rs`
     /// drives a local `VkTiming`, so it never touches this process-wide gate).
+    /// The shared `telemetry::test_lock` serializes this test's gate flips
+    /// against the wrapper-guard pin in `telemetry.rs`, which drives the free
+    /// `note_*` wrappers with the same global gate.
     #[test]
     fn vk_timing_follows_env_var() {
+        let _lock = telemetry::test_lock();
         let prior = std::env::var_os("SOFTISP_VK_TIMING");
         std::env::set_var("SOFTISP_VK_TIMING", "1");
         telemetry::set_enabled(burn_vk_timing());

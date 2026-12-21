@@ -90,9 +90,17 @@ impl BurnPipeline {
                         last_stats_ns: AtomicU64::new(0),
                     });
                 }
-                Err(error) => log::warn!(
-                    "Burn runtime graph could not be built; using generated model fallback (maintenance-only): {error}"
-                ),
+                Err(error) => {
+                    // The failed session may have stored its dispatch bound
+                    // before the initializer upload failed (`from_lowered`
+                    // records the op count up front); the generated model runs
+                    // now, so clear the stale bound rather than report a graph
+                    // that never executes.
+                    telemetry::reset_dispatches();
+                    log::warn!(
+                        "Burn runtime graph could not be built; using generated model fallback (maintenance-only): {error}"
+                    );
+                }
             }
         }
         #[cfg(not(feature = "burn-runtime-graph"))]
