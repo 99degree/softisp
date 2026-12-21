@@ -22,6 +22,10 @@ ndk-sys = { workspace = true, features = ["nativewindow"] }
 android-activity = { workspace = true }
 log = { workspace = true }
 
+[build-dependencies]
+# Build-script-only: the NDK/ABI/rpath helpers consumed by build.rs below.
+cam-build-support = { path = "../cam-rust/cam-build-support" }
+
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = { workspace = true }
 # AHardwareBuffer → Vulkan buffer import for the zero-copy output path.

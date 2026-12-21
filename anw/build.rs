@@ -1,3 +1,4 @@
+use cam_build_support::abi::abi_dir;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,8 +15,10 @@ fn main() {
     // in case a future APK keeps libs in an ABI subdir instead of flat.
     println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib/arm64-v8a");
     println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib/aarch64-v8a");
-    // Termux / source-tree development build.
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/data/data/com.termux/files/home/softisp/cam-rust/lib/aarch64-v8a");
+    // Termux / source-tree development build: derived from the crate manifest
+    // dir via abi::abi_dir() so the rpath survives a repo move instead of
+    // hardcoding the absolute Termux path.
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", abi_dir.display());
     // Android platform fallbacks: system/vendor for liblog/libandroid and
     // the bionic APEX for libc/libdl/libm on newer releases. (The Vulkan
     // loader is not resolved from here — the project loader deploys as
@@ -39,10 +42,6 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib=camera2ndk");
     // Proximity/gyroscope EIS uses ASensorManager/ALooper from libandroid.so.
     println!("cargo:rustc-link-lib=dylib=android");
-    // Add rpath for MNN libraries when building tests
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/data/data/com.termux/files/home/softisp/cam-rust/lib/aarch64-v8a");
-    // Also the alternate arm64-v8a name that build-apk.sh copies to.
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/data/data/com.termux/files/home/softisp/cam-rust/lib/arm64-v8a");
     // Device system libraries (/system/lib64/libvulkan.so lives here, but the
     // project loader deploys as vulkan.system.so and must win).
     println!("cargo:rustc-link-arg=-Wl,-rpath,/system/lib64");
