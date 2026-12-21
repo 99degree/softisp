@@ -52,8 +52,9 @@ pub mod params;
 /// }
 /// ```
 // Test binaries that include `common` but declare no engine-agnostic probe
-// (e.g. the rectifier integration tests) never expand this macro.
-#[allow(unused_macros)]
+// (e.g. the rectifier integration tests) never expand this macro. The macro
+// is used by other test binaries (via `#[macro_use]`), so `unused_macros`
+// does not fire here.
 macro_rules! engine_probe {
     (
         engines: [

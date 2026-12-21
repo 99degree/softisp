@@ -1527,6 +1527,7 @@ dependencies = [
  "cam-engine-common",
  "cam-isp",
  "cam-types",
+ "env_logger 0.10.2",
  "libc",
  "log",
  "tract-core 0.23.11",

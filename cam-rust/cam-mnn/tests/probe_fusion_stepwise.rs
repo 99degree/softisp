@@ -25,7 +25,7 @@
 use std::time::Instant;
 
 use cam_isp::blocks::*;
-use cam_isp::engine::{OutputFormat, ProcessParams};
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::pipeline::{BlockOpsetMode, GraphComposer, IspBlock};
 
 fn mode(on: bool) -> BlockOpsetMode {

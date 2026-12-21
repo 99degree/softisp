@@ -15,8 +15,9 @@
 //!     -- --nocapture --ignored
 
 // `select_engine_by_name` hands back a `Box<dyn IspEngine>`, so `build` and
-// `as_any` resolve through the trait object's vtable — the trait itself does
-// not need to be imported here.
+// `as_any` resolve through the trait object's vtable — the `IspEngine` trait
+// must be in scope to call its methods on the trait object.
+use cam_isp::engine::IspEngine;
 
 #[test]
 #[ignore]

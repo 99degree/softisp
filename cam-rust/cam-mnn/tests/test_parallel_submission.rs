@@ -5,11 +5,6 @@
 //! With 1 session (Mutex), total wall time would be 4×.
 
 mod parallel_test {
-    use cam_isp::engine::{IspEngine, ProcessParams};
-    use cam_mnn::engine::{MnnBackend, MnnEngine};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
     #[test]
     #[ignore]
     fn test_parallel_submission() {
