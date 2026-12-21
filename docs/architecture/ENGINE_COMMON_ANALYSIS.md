@@ -11,11 +11,12 @@ Five engine crates, three of which are FFI shims:
 
 | Crate | Real engine? | Contents |
 |---|---|---|
-| `cam-isp` | yes — 2 engines | `CpuEngine` (`src/cpu.rs`), `DirectVulkanEngine` (`src/direct_vulkan.rs`) (`OnnxEngine` dormant, `ort` feature) |
+| `cam-isp` | yes — 1 engine | `CpuEngine` (`src/cpu.rs`) (`OnnxEngine` dormant, `ort` feature) |
 | `cam-burn` | yes | `BurnEngine` (burn_cpu / burn_vulkan / burn_wgpu), `src/engine.rs` + `src/pipeline/*` |
 | `cam-tract` | yes | `TractEngine`, `src/engine.rs` |
 | `cam-mnn` | yes (backend extraction C1-C3) | `MnnEngine` (`src/engine/`, was `cam-isp/src/mnnengine/`), FFI (`src/sys.rs` + `mnn_sys/` C++ wrapper), buffer stack, converter/session pool, `DualGpuEngine` (`src/dual.rs`); no feature gates |
-| `cam-cpu` / `cam-vulkan` | no — shims | ~60-line `src/ffi.rs` packaging an engine as `libcam_<name>.so`; the `engine_box` transmute is copy-pasted across the shim `ffi.rs` files |
+| `cam-cpu` | no — shim | ~60-line `src/ffi.rs` packaging an engine as `libcam_cpu.so`; the `engine_box` transmute is copy-pasted across the shim `ffi.rs` files |
+| `cam-vulkan` | yes | `DirectVulkanEngine` (`src/engine.rs`, `src/sys.rs`, `src/plan.rs`) + FFI (`src/ffi.rs`); ~2.5k Rust + 3.4k C++ + shaders, packaged as `libcam_vulkan.so` |
 | `onnx-ir-burn-ir` | no — support lib | ONNX→Burn IR lowerer, consumed only by cam-burn's runtime graph |
 
 `IspEngine`/`GpuEngine` traits, the registry and `ProcessParams` live in

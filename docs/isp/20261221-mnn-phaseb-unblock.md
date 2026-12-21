@@ -250,7 +250,7 @@ where the AHB-handle import is the only working external-memory path.
   import path** and gains nothing directly from an AHB pointer field; what it
   needs is the AHB→fd extraction the policy's rung 1 already describes.
 - **Direct Vulkan** (C++): has its own fd import (`dv_supports_dma_buf_external_memory`,
-  `cam-rust/cam-isp/direct_vulkan/direct_vulkan.cpp:2704`) that works where
+  `cam-rust/cam-vulkan/direct_vulkan/direct_vulkan.cpp:2704`) that works where
   the driver exposes dma_buf (Turnip), with the AHB-import path opt-in
   (`docs/build/20261130-shim-freedreno-session-oom.md:600-625`).
 
@@ -551,7 +551,7 @@ mnn_io_plan.rs       → Device handles route to the new FFI instead of
 mnnengine/io.rs      → call mnn_import_dmabuf_as_device_memory per frame
                         (or at prepare time, mirroring staged.rs:156-199)
 + worker-side capability check: the engine/device must advertise dma_buf
-  support (cf. direct_vulkan's supports_dma_buf, direct_vulkan.rs:118-121)
+  support (cf. direct_vulkan's supports_dma_buf, cam-vulkan/src/engine.rs:118-121)
   or Adreno frames fall back to the legacy AHB path anyway — i.e. the worker
   carries BOTH paths in production
 ```

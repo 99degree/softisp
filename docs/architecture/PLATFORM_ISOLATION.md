@@ -24,7 +24,6 @@ final link differ.
 | `mnn` | 98 | MNN engine, FFI, session pool, converter, C++ build |
 | `rectifier` | 22 | `isp-rectifier` |
 | `ort` | 7 | ONNX Runtime inference |
-| `direct_vulkan` | 4 | direct Vulkan engine |
 | `mnn_buffer` | 2 | MNN buffer helpers |
 | `cabi` | 1 | C ABI surface |
 

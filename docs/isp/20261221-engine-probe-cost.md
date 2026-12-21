@@ -51,7 +51,7 @@ Contrast with the **selection** paths, which are *not* wasteful:
 Note for any future refactor: `select_engine_with`'s `engine.priority() > 0`
 gate reads the **instance** priority, which deliberately differs from the
 factory priority for direct Vulkan (instance returns `0` —
-`cam-isp/src/direct_vulkan.rs:157-163` — while the factories register at
+`cam-vulkan/src/engine.rs:159-163` — while the factories register at
 98/97, `cam-vulkan/src/ffi.rs:47-48`). The gate is an opt-in filter, not
 registry metadata; it must not be folded into a registration-time descriptor
 without an explicit opt-in flag. It is out of scope here: the probe never
@@ -89,8 +89,10 @@ after the first pays it again, and nothing about it is reused.
 ### 1.3 What the probe actually constructs
 
 Production registration (shim build) yields **10 factories**. `cam_isp::init()`
-statically registers `CPU` and (feature-gated) direct Vulkan
-(`cam-isp/src/lib.rs:157-176`); `cam_mnn::register()` registers MNN statically
+statically registers `CPU` only (`cam-isp/src/lib.rs:142-168`, `lib.rs:160`);
+`direct_vulkan` registers via `cam-vulkan` (`cam-vulkan/src/lib.rs:26-28` static,
+`cam-vulkan/src/ffi.rs:34-50` dlopen via `engine_loader::register()`);
+`cam_mnn::register()` registers MNN statically
 when the `mnn` feature is on (`activity.rs:40-41`); then the six staged engine
 libs register, **replacing same-name entries** (`engine.rs:706-712`). The
 device registration log confirms all of them present on device: burn_wgpu /
@@ -159,17 +161,17 @@ dormant; noted so a future change to the factory keeps it in view.
 
 ### 1.5 The direct Vulkan contexts are also heavy
 
-`DirectVulkanEngine::new` (`cam-isp/src/direct_vulkan.rs:61-75`) eagerly calls
-`DirectVulkanContext::new().ok()` (`:66`), which (`direct_vulkan_sys.rs:420-456`):
+`DirectVulkanEngine::new` (`cam-vulkan/src/engine.rs:61-75`) eagerly calls
+`DirectVulkanContext::new().ok()` (`:66`), which (`cam-vulkan/src/sys.rs:420-456`):
 
 - `dv_context_create()` — a C++ FFI call creating a Vulkan instance + device
   (`direct_vulkan_sys.rs:11`, `:421`);
 - allocates a stand-in AHB and runs a **guarded driver probe** of
-  `vkGetAndroidHardwareBufferPropertiesANDROID` (`:438-446`);
-- builds the `dv_profile_summary` string (`:447-454`).
+  `vkGetAndroidHardwareBufferPropertiesANDROID` (`cam-vulkan/src/sys.rs:438-446`);
+- builds the `dv_profile_summary` string (`cam-vulkan/src/sys.rs:447-454`).
 
 The dropped temp engines destroy both contexts on drop
-(`direct_vulkan_sys.rs:747-754`, `dv_context_destroy`). So each probe creates
+(`cam-vulkan/src/sys.rs:747-754`, `dv_context_destroy`). So each probe creates
 **and destroys two Vulkan contexts**. No measurement of this exists in the
 repo (UNVERIFIED, §8); on Adreno, instance+device creation is commonly
 tens of ms.
@@ -240,7 +242,7 @@ added `process_with_metadata` — both bumped and forced a full rebuild
 is type-level, so the unloaded factory declares stats too). The host side:
 `host_register` (`engine_loader.rs:112-136`) forwards caps into the host
 `EngineFactory`; the in-tree `EngineFactory` constructors update —
-`direct_vulkan::register_factories` (`direct_vulkan.rs:98-109`),
+`direct_vulkan::register_factories` (`cam-vulkan/src/engine.rs:98-109`),
 `cpu::register_cpu_engine`, the cam-mnn static register, and the test mocks
 (`cam-isp/tests/common/mod.rs:129-154`, `engine.rs:1060-1083`,
 `cam-rectifier/src/lib.rs:354-362` mock). All in-workspace; no external

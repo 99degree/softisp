@@ -2,7 +2,7 @@
 
 Date: 2026-12-18
 
-The direct Vulkan engine (`DirectVulkanEngine`, `cam-rust/cam-isp/src/direct_vulkan.rs`)
+The direct Vulkan engine (`DirectVulkanEngine`, `cam-rust/cam-vulkan/src/engine.rs`)
 bypasses MNN and runs the pipeline on Vulkan directly. The app enables it with the
 `direct_vulkan` feature (`anw/Cargo.toml`) and it is packaged as `libcam_vulkan.so` by
 `cam-rust/cam-vulkan` (`src/ffi.rs`). This document records how it compares to the fused
@@ -34,7 +34,7 @@ sharpen, wavelet, auto contrast) are identities in the FUSED profile and are eli
 
 **Direct Vulkan engine.** It owns its own `VkDevice`, imports the camera AHB and the
 display AHB (or dma_buf fds) as external memory, and runs one compute dispatch
-(`cam-rust/cam-isp/direct_vulkan/direct_vulkan.cpp`, shaders `raw16_bgra*.comp`).
+(`cam-rust/cam-vulkan/direct_vulkan/direct_vulkan.cpp`, shaders `raw16_bgra*.comp`).
 
 ## Parity matrix
 
@@ -71,25 +71,25 @@ display AHB (or dma_buf fds) as external memory, and runs one compute dispatch
 
 ## What changed
 
-- `cam-rust/cam-isp/src/direct_vulkan_plan.rs` (new): `DirectVulkanPlan` reads the block
+- `cam-rust/cam-vulkan/src/plan.rs` (new): `DirectVulkanPlan` reads the block
   chain the engine was built with (head plus the remaining blocks), classifies each block
   through `IspBlock::kinds()`, and
   records the stages the fused shader can apply plus the stages that have no direct-Vulkan
   form. `DirectVulkanPlan::params` turns one frame's `ProcessParams` (plus the shared
   `IspController` as fallback) into the shader parameter block. Unit-tested; no device.
-- `cam-rust/cam-isp/src/direct_vulkan.rs`: `build()` now reads the chain instead of
+- `cam-rust/cam-vulkan/src/engine.rs`: `build()` now reads the chain instead of
   discarding it, warns about unsupported stages, and `process()` dispatches the ISP entry
   points with the parameter block and the target geometry.
-- `cam-rust/cam-isp/src/direct_vulkan_sys.rs`: `DvIspParams` (128-byte push-constant
+- `cam-rust/cam-vulkan/src/sys.rs`: `DvIspParams` (128-byte push-constant
   payload, `#[repr(C)]`, size checked at compile time), the `DV_FLAG_*` bits, and
   `run_*_isp` wrappers around four new C entry points.
-- `cam-rust/cam-isp/direct_vulkan/*.comp`: the three shaders now share one fused ISP body
+- `cam-rust/cam-vulkan/direct_vulkan/*.comp`: the three shaders now share one fused ISP body
   covering the applied stage set (head/BLC, LSC, Bayer demosaic, WB, CCM, FCS-equivalent
   through the CCM + tone stages, tone/gamma, EE/unsharp, LDCI, wavelet, bilateral,
   colorspace, auto-contrast, grayscale, crop, chromatic aberration, saturation) next to the
   unchanged legacy grey preview. SPIR-V and the embedded `.spv.inc` headers were regenerated
   with `glslangValidator`.
-- `cam-rust/cam-isp/direct_vulkan/direct_vulkan.cpp`: `DvIspParams`, `DV_FLAG_*`, the ISP
+- `cam-rust/cam-vulkan/direct_vulkan/direct_vulkan.cpp`: `DvIspParams`, `DV_FLAG_*`, the ISP
   entry points (`dv_run_ahb_isp`, `dv_run_ahb_fd_isp`, `dv_run_ahb_image_isp`,
   `dv_run_ahb_fd_image_isp`), a 128-byte push-constant range on every pipeline, and
   dispatch geometry that follows the output size. The legacy entry points keep their
@@ -156,8 +156,8 @@ Per-site BLC/WB follow the existing engine convention (`ProcessParams::blc_value
 
 ## Tests
 
-- `direct_vulkan_plan.rs`: plan classification for FUSED/LITE, geometry and parameter
+- `cam-vulkan/src/plan.rs`: plan classification for FUSED/LITE, geometry and parameter
   folding, controller fallback.
-- `direct_vulkan_sys.rs`: push-constant size (128), identity defaults, preview mapping.
+- `cam-vulkan/src/sys.rs`: push-constant size (128), identity defaults, preview mapping.
 - Shader SPIR-V is regenerated and checked by `glslangValidator`; device tests stay
-  `#[ignore]`/`target_os = "android"` under `cam-rust/cam-isp/tests/test_direct_vulkan_*.rs`.
+  `#[ignore]`/`target_os = "android"` under `cam-vulkan/tests/test_direct_vulkan_*.rs`.

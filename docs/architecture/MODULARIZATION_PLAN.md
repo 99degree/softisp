@@ -31,7 +31,7 @@ boundaries affect build reuse).
 ```
 cam-types
 cam-isp        ~50 top-level modules: blocks, pipeline, profile, controller*,
-               engine, cpu, direct_vulkan*, onnx, warp, manager, optimizer,
+               engine, cpu, onnx, warp, manager, optimizer,
                genetic, ... (the MNN engine stack moved to cam-mnn)
 cam-mnn        MNN engine stack (backend extraction C1-C3): engine, sys,
                buffer, converter, session pool, dual, warp, integration
@@ -201,7 +201,7 @@ Status: `todo` · `doing` · `done` · `dropped`. Update on every boundary chang
 | M1 | Add an architecture check (dependency edges from `cargo metadata`) | todo | `cargo test -p cam-ci` (or cam-core) fails on a forbidden edge |
 | M2 | Split `cam-isp::graph` (pipeline, profile, profile_builder, tensor names) | todo | core API documented; no backend imports |
 | M3 | Consolidate `controller*`, `ae`, `af`, `ccm_engine`, `scene` under `control` with `ControllerApi` | todo | one public entry point; submodules private |
-| M4 | Extract `cam-vulkan` (direct Vulkan engine + sys + shaders) | todo | `cam-isp` has no `direct_vulkan` feature |
+| M4 | Extract `cam-vulkan` (direct Vulkan engine + sys + shaders) | done | `cam-isp` has no `direct_vulkan` feature — the engine + sys + shaders now live in `cam-vulkan` |
 | M5 | Move the ORT path into `cam-onnx` | todo | `cam-isp` has no `ort` feature/dependency |
 | M6 | Move the rectifier controller into `cam-burn` | todo | `cam-isp` has no `rectifier` feature |
 | M7 | Platform sweep: remaining `cfg(target_os)` into `cam-hal-*`/`cam-native-android` | todo | `grep cfg(target_os cam-isp` is empty |

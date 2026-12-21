@@ -132,7 +132,7 @@ stateful. The state goes behind a `Mutex` inside the plugin, like
 ```rust
 // cam-rectifier/src/engine.rs
 pub struct RectifierEngine {
-    // Required by IspEngine::controller(); same shape as direct_vulkan.rs:50.
+    // Required by IspEngine::controller(); same shape as cam-vulkan/src/engine.rs:50.
     controller: Arc<Mutex<IspController>>,
     state: Mutex<RectifierState>,
     loaded: AtomicBool,

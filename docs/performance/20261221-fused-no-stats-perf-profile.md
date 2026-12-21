@@ -66,7 +66,7 @@ Engines that compose **arbitrary chains** run the no-aux chain unchanged:
 | engine | acceptance | evidence |
 |---|---|---|
 | CPU (`cam-isp/src/cpu.rs`) | any chain (blocks consumed for trait compat; its own SIMD pipeline runs) | `CpuEngine::build` does no validation |
-| direct_vulkan (`cam-isp/src/direct_vulkan.rs`) | any chain (`DirectVulkanPlan::from_blocks`, warns on stages without a Vulkan form) | `build` reads the chain as-is |
+| direct_vulkan (`cam-vulkan/src/engine.rs`) | any chain (`DirectVulkanPlan::from_blocks`, warns on stages without a Vulkan form) | `build` reads the chain as-is |
 | tract (`cam-tract`) | any chain | the R3 tests already run no-aux chains end to end |
 | MNN (`cam-mnn`) | any chain (composes ONNX from the blocks; no canonical validation) | not run here — needs the MNN libs |
 | **Burn** (`cam-burn`) | **rejects** | `detect_kind` matches the canonical LITE/MED/HEAVY/FUSED ids — aux blocks **included** (`pipeline/kind.rs`); a no-aux chain has fewer ids and matches nothing |

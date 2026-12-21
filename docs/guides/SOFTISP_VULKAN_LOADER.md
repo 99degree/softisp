@@ -137,7 +137,7 @@ extension; Turnip does. See `docs/isp/20261128-raw16-fd-zero-copy.md`.
 ```bash
 cargo fmt --all -- --check
 cargo clippy -p softisp-anw --all-features --no-deps -- -D warnings
-cargo test -p cam-isp --lib --features "rectifier,direct_vulkan" --no-fail-fast
+cargo test -p cam-vulkan --lib --no-fail-fast
 cargo test -p softisp-anw --lib --no-default-features --features direct_vulkan --no-fail-fast
 DIRECT_VULKAN=1 ./build-test-libs.sh --core-only
 ./push-test-libs.sh
@@ -148,7 +148,7 @@ DIRECT_VULKAN=1 ./build-test-libs.sh --core-only
 Device-only probes (ignored by default):
 
 ```bash
-BIN=$(ls target/debug/build/cam-isp/*/out/test_direct_vulkan_image-* | head -1)
+BIN=$(ls target/debug/build/cam-vulkan/*/out/test_direct_vulkan_image-* | head -1)
 for t in raw16_ahb_explicit_vulkan_format_import \
          raw16_ahb_dmabuf_import \
          raw16_ahb_opaque_fd_import \
