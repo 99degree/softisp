@@ -450,7 +450,17 @@ fn process_or_skip(dv: &DirectVulkanEngine, p: &ProcessParams<'_>) -> bool {
 ///
 /// Every profile's chain is dispatched through the same fused shader, so the
 /// per-profile value is the plan it produces (FUSED enables EE + LSC + the
-/// full stats set, LITE has neither EE nor LSC, MED drops LSC).
+/// full stats set, LITE has neither EE nor LSC, MED drops LSC). HEAVY and PRO
+/// extend the coverage to the two richest chains: their extra tail stages
+/// (FCS, LDCI, EE, bilateral, sharpen; PRO adds wavelet, auto contrast and
+/// saturation) are each exactly identity on a flat field — a box mean, a
+/// bilateral, a laplacian and an edge-aware chroma attenuation all leave a
+/// constant field untouched — so the ±2 bound still holds.
+///
+/// PRO runs with its colorspace slot elided: the CPU engine's fixed pipeline
+/// has no colorspace stage, so a run with it on would compare the shader's
+/// HSV output against the CPU's RGB. The colorspace path itself is covered by
+/// the block's unit tests and the shader's exact mirror of them.
 #[test]
 #[ignore = "requires an Android device with Vulkan AHB image import support"]
 fn fused_chain_cpu_parity_flat_field() {
@@ -488,10 +498,17 @@ fn fused_chain_cpu_parity_flat_field() {
         println!("skip: driver does not expose VK_ANDROID_external_memory_android_hardware_buffer");
         return;
     }
+    // PRO's colorspace slot is elided for the parity run (see the test doc):
+    // the CPU reference has no colorspace stage, so the shader's RGB->HSV
+    // output would have nothing to be compared against.
+    let mut pro = PipelineProfile::PRO;
+    pro.use_colorspace = false;
     for profile in [
         PipelineProfile::FUSED,
         PipelineProfile::LITE,
         PipelineProfile::MED,
+        PipelineProfile::HEAVY,
+        pro,
     ] {
         // The display slot is an RGBA8888 graphics image: the production
         // shape, and what the image-input ISP entry point writes through.
@@ -538,6 +555,14 @@ fn fused_chain_cpu_parity_flat_field() {
 ///
 /// An offline simulation of both paths on this frame gives mean 1.4, p99 5,
 /// max 6 and region 3.2; the margin covers the CPU-only stages.
+///
+/// This case stays FUSED-only. HEAVY/PRO add stages on which the two engines
+/// differ structurally rather than in tolerance — the shader's LDCI takes its
+/// strength from `isp.sharpen.radius` (1.0 on the no-metadata path the CPU's
+/// fixed 0.3 is not), and its bilateral is the single-pass form against the
+/// block's box-cascade joint bilateral — so new bounds for them would need a
+/// device run, not a guess. The flat-field case above covers their plans
+/// exactly instead.
 #[test]
 #[ignore = "requires an Android device with Vulkan AHB image import support"]
 fn fused_chain_cpu_parity_smooth_frame() {
