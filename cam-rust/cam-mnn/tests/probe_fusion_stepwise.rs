@@ -237,8 +237,8 @@ fn fusion_one_stage_at_a_time() {
     cam_mnn::register();
 
     eprintln!(
-        "\n{:<18} {:>9} {:>8} {:>8} {:>9} {:>9}  {}",
-        "fused stages", "infer ms", "mean", "peak", "mean|Δ|", "peak|Δ|", "verdict"
+        "\n{:<18} {:>9} {:>8} {:>8} {:>9} {:>9}  verdict",
+        "fused stages", "infer ms", "mean", "peak", "mean|Δ|", "peak|Δ|"
     );
 
     let Some(base) = render(Fuse::default()) else {
@@ -246,8 +246,8 @@ fn fusion_one_stage_at_a_time() {
     };
     let (bm, bp, bn) = stats(&base.data);
     eprintln!(
-        "{:<18} {:>9.1} {:>8.4} {:>8.3} {:>9} {:>9}  {}",
-        "none (baseline)", base.infer_ms, bm, bp, "-", "-", "reference"
+        "{:<18} {:>9.1} {:>8.4} {:>8.3} {:>9} {:>9}  reference",
+        "none (baseline)", base.infer_ms, bm, bp, "-", "-"
     );
     assert!(bn == 0 && bp > 0.2, "baseline is not a picture");
 
@@ -325,16 +325,16 @@ fn fusion_one_stage_at_a_time() {
     //
     // Separate sweep because the chain shape changes: two blocks become one.
     eprintln!(
-        "\n{:<18} {:>9} {:>8} {:>8} {:>9} {:>9}  {}",
-        "demosaic path", "infer ms", "mean", "peak", "mean|Δ|", "peak|Δ|", "verdict"
+        "\n{:<18} {:>9} {:>8} {:>8} {:>9} {:>9}  verdict",
+        "demosaic path", "infer ms", "mean", "peak", "mean|Δ|", "peak|Δ|"
     );
     let Some(pair) = render(Fuse::default()) else {
         panic!("demosaic pair baseline failed");
     };
     let (pm, pp, _) = stats(&pair.data);
     eprintln!(
-        "{:<18} {:>9.1} {:>8.4} {:>8.3} {:>9} {:>9}  {}",
-        "demosaic + ccm", pair.infer_ms, pm, pp, "-", "-", "reference"
+        "{:<18} {:>9.1} {:>8.4} {:>8.3} {:>9} {:>9}  reference",
+        "demosaic + ccm", pair.infer_ms, pm, pp, "-", "-"
     );
     match render_demosaic_ccm(true) {
         Some(fused) => {
