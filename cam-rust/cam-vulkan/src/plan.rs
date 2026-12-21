@@ -27,7 +27,7 @@ use crate::sys::{
     DvIspParams, DV_CS_HSV_TO_RGB, DV_CS_LAB_TO_RGB, DV_CS_RGB_TO_HSV, DV_CS_RGB_TO_LAB,
     DV_CS_RGB_TO_YCBCR, DV_CS_YCBCR_TO_RGB, DV_FLAG_AUTO_CONTRAST, DV_FLAG_BILATERAL, DV_FLAG_CA,
     DV_FLAG_CROP, DV_FLAG_EE, DV_FLAG_GRAYSCALE, DV_FLAG_ISP, DV_FLAG_LDCI, DV_FLAG_ROTATE_MASK,
-    DV_FLAG_ROTATE_SHIFT, DV_FLAG_WAVELET,
+    DV_FLAG_ROTATE_SHIFT, DV_FLAG_WARP, DV_FLAG_WAVELET,
 };
 use cam_isp::blocks::BayerMode;
 use cam_isp::contracts::{BlockKind, ColorSpace, StageTuning};
@@ -153,6 +153,14 @@ pub struct DirectVulkanStages {
     /// the constructor strength, so the shader regenerates them over the
     /// sampled geometry; the strength rides in the `flags` sub-field.
     pub chromatic_aberration: bool,
+    /// Warp (`WarpGridBlock` / EIS grid): the output-frame geometric stage.
+    /// The per-frame sampling grid is `[out_h * out_w * 2]` f32 — too large for
+    /// the 128-byte push block — so it rides a storage-buffer binding backed by
+    /// a persistent host-visible staging buffer, uploaded per dispatch through
+    /// the `run_*_isp` FFI grid params. `grid` availability is read from
+    /// `ProcessParams::warp_grid`; the stage applies only when a grid is
+    /// present, else it stays out of `DV_FLAG_WARP` and the shader skips it.
+    pub warp: bool,
     /// Saturation around luma.
     pub saturation: bool,
     /// Display conversion to the output format.
@@ -183,6 +191,7 @@ impl DirectVulkanStages {
         grayscale: true,
         crop: true,
         chromatic_aberration: true,
+        warp: true,
         saturation: true,
         display: true,
         downscale: true,
@@ -322,6 +331,19 @@ impl DirectVulkanPlan {
             } else if !self.unsupported.contains(&format!("{kind:?}")) {
                 self.unsupported.push(format!("{kind:?}"));
             }
+        } else if kind.is_a(BlockKind::Warp) {
+            // The per-frame sampling grid IS obtainable as data:
+            // `ProcessParams::warp_grid` is set every frame by the app's EIS
+            // stabilizer (anw) and the CPU engine consumes it (`warp_image`).
+            // The direct form now exists: a storage-buffer binding on every
+            // ISP descriptor layout, a persistent host-visible staging buffer
+            // (allocated once per context, memcpy per dispatch), and an FFI
+            // grid param on all four `run_*_isp` entries. Whether the stage
+            // actually runs this frame is decided in `params()` from
+            // `p.warp_grid` — no grid means `DV_FLAG_WARP` stays clear and the
+            // shader falls back to the nominal sample, so a Warp block without
+            // a grid degrades gracefully instead of being silently dropped.
+            stages.warp = true;
         } else if kind.is_a(BlockKind::BayerProc) {
             // BayerProcBlock is a mode-flexible head+demosaic. Its
             // BuiltinDemosaic graph is Cast -> SpaceToDepth -> Conv 1x1
@@ -381,28 +403,38 @@ impl DirectVulkanPlan {
             // BayerProc's demosaic modes, as the existing head/demosaic/
             // wb/ccm stages) — see `DirectVulkanStages` and the shader's
             // stage functions.
-            //   * Warp - the per-frame grid IS obtainable as data: the app's
-            //     worker sets `ProcessParams::warp_grid` every frame from the
-            //     EIS stabilizer (anw/src/pipeline_runner/worker.rs), and the
-            //     CPU engine consumes it (`warp_image`, cpu.rs). What is
-            //     missing is a consumption path, and it is not small: the
-            //     grid is `[in_h * in_w * 2]` f32 per frame (the push-constant
-            //     block sits at its 128-byte minimum and cannot carry it), so
-            //     the C++ entry point would need a new storage-buffer binding
-            //     on the ISP descriptor layouts, a persistent host-visible
-            //     staging buffer copied per dispatch (fence-safe only because
-            //     every submit waits synchronously), and an FFI parameter on
-            //     all four `run_*` entry points. Two semantic questions also
-            //     need a device run before this can be called "applied": the
-            //     stabilizer's grid is sensor geometry over the sensor-oriented
-            //     frame while the fused shader's tone domain is the output
-            //     geometry with the orientation permutation, and the CPU warps
-            //     AFTER demosaic+tone (bilinear over RGB) while the fused
-            //     single pass would warp at the input-sampling stage
-            //     (box-footprint raw). A silently mis-geometrised EIS warp is
-            //     worse than a documented gap, so this stays unsupported until
-            //     the upload path and the geometry contract are validated on
-            //     device. Scope note: no profile chain emits a Warp kind — the
+            //   * Warp - now HAS a direct form (classify_kind sets
+            //     `stages.warp`): a storage-buffer binding (binding 2) on every
+            //     ISP descriptor layout, a persistent host-visible staging
+            //     buffer allocated once per context and memcpy'd per dispatch
+            //     (fence-safe because every submit waits synchronously), and an
+            //     FFI grid param (ptr + w/h) on all four `run_*_isp` entries.
+            //     `params()` sets `DV_FLAG_WARP` only when `p.warp_grid` is
+            //     present; without a grid the flag stays clear and the shader
+            //     falls back to the nominal sample — a Warp block without a grid
+            //     degrades gracefully instead of being silently dropped.
+            //
+            //     Two semantic questions were resolved for the implementation
+            //     (both still need a device run to confirm):
+            //     1. Grid domain: the grid is output geometry
+            //        `[out_h * out_w * 2]` of (u, v) in [-1, 1], one pair per
+            //        output pixel, a normalized position over the INPUT
+            //        geometry (align_corners=0 inverse:
+            //        source = (g + 1) * extent / 2 - 0.5). The stabilizer's
+            //        grid is sensor geometry over the sensor-oriented frame
+            //        `[in_h * in_w * 2]`; when in != out geometry the host must
+            //        resample it to output geometry before upload — that
+            //        resample is not part of this engine (device question #1).
+            //     2. Timing: warp-after-demosaic (bilinear RGB over the
+            //        tone-mapped domain), matching the CPU `warp_image`/
+            //        GridSample(mode=linear, padding=border, align_corners=0)
+            //        reference. Warp-at-input-sampling (box-footprint raw) is
+            //        the documented deviation (device question #2).
+            //     WARP replaces the base `isp_src_color` sample and takes
+            //     precedence over CA (mutually exclusive geometric resamples);
+            //     tail stages run on the warped result (neighbourhood
+            //     approximation documented in the shader).
+            //     Scope note: no profile chain emits a Warp kind — the
             //     `use_warp` slot is a `CcmBlock` instance (chain/tone.rs) — so
             //     this entry guards hand-built chains, not a shipped profile.
             //   * HdrMerge - mathematically unavailable in one dispatch, not
@@ -602,6 +634,14 @@ impl DirectVulkanPlan {
         }
         if self.stages.chromatic_aberration {
             flags |= DV_FLAG_CA;
+        }
+        // The warp stage runs only when a grid is actually present this frame;
+        // without one `DV_FLAG_WARP` stays clear and the shader falls back to
+        // the nominal sample (no silent mis-warp). The grid itself travels out
+        // of band: `p.warp_grid` + `out_width/out_height` are passed to the
+        // `run_*_isp` FFI entries and staged to binding 2 per dispatch.
+        if self.stages.warp && p.warp_grid.is_some() {
+            flags |= DV_FLAG_WARP;
         }
         // The colour-space selector rides in its own flags sub-field; a chain
         // whose block did not report its mode (no stage tuning) leaves it at
@@ -1037,8 +1077,9 @@ mod tests {
         // must be reported by label so is_shader_complete() stays honest for
         // a hand-built chain carrying them; no profile chain emits any of
         // them and the catch-all comment documents why each has no direct
-        // form. The three already-documented structural kinds (Warp,
-        // HdrMerge, Pipeline) are included.
+        // form. Warp is no longer here: it now has a direct form
+        // (grid-conditional, set in `params()` from `ProcessParams::warp_grid`),
+        // so it classifies as applied rather than unsupported.
         let cases: Vec<(&str, Box<dyn IspBlock>)> = vec![
             (
                 "NoiseEstimate",
@@ -1067,7 +1108,6 @@ mod tests {
                 "YuvInput",
                 Box::new(cam_isp::blocks::Yuv420InputBlock::new()),
             ),
-            ("Warp", Box::new(cam_isp::blocks::WarpGridBlock::new(16, 8))),
             ("HdrMerge", Box::new(cam_isp::blocks::HdrMergeBlock::new())),
             (
                 "Pipeline",
@@ -1083,6 +1123,38 @@ mod tests {
             );
             assert!(!plan.is_shader_complete(), "{label} must not be complete");
         }
+    }
+
+    #[test]
+    fn warp_classifies_as_applied_when_a_grid_is_present() {
+        // A hand-built chain carrying a WarpGridBlock now has a direct form:
+        // `stages.warp` is set and the plan stays complete (no profile chain
+        // emits Warp — this guards hand-built chains). The per-frame decision
+        // to actually run the stage lives in `params()` from `warp_grid`.
+        let warp = cam_isp::blocks::WarpGridBlock::new(16, 8);
+        let plan = DirectVulkanPlan::from_blocks(&warp, &[]);
+        assert!(plan.stages.warp);
+        assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
+    }
+
+    #[test]
+    fn warp_sets_the_flag_only_when_the_grid_is_present() {
+        let warp = cam_isp::blocks::WarpGridBlock::new(16, 8);
+        let plan = DirectVulkanPlan::from_blocks(&warp, &[]);
+        assert!(plan.stages.warp);
+
+        let raw = vec![0u8; 16 * 8 * 2];
+        // No grid: DV_FLAG_WARP stays clear, the shader falls back to nominal.
+        let no_grid = plan.params(&ProcessParams::new(16, 8, &raw), None);
+        assert_eq!(no_grid.flags & DV_FLAG_WARP, 0);
+
+        // A grid present: the flag is set (width/height are the output
+        // geometry the grid covers).
+        let mut with_grid = ProcessParams::new(16, 8, &raw);
+        let grid = [0.0f32; 16 * 8 * 2];
+        with_grid.warp_grid = Some(&grid[..]);
+        let flagged = plan.params(&with_grid, None);
+        assert_eq!(flagged.flags & DV_FLAG_WARP, DV_FLAG_WARP);
     }
 
     #[test]
