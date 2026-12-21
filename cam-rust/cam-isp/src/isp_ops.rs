@@ -248,6 +248,13 @@ pub(crate) fn apply_tone(rgb: &[f32], params: &ToneParams, w: usize, h: usize) -
 
 /// Apply unsharp mask edge enhancement — 3x3 Laplacian.
 pub(crate) fn apply_unsharp_mask(rgb: &mut [f32], w: usize, h: usize, strength: f32) {
+    if w < 3 || h < 3 {
+        return;
+    }
+    // The Laplacian must read the ORIGINAL image: convolving in place feeds
+    // each rewritten pixel back into its neighbours' taps, which oscillates
+    // and saturates (a constant field grew a CFA-period 0/1 checkerboard).
+    let source = rgb.to_vec();
     let laplacian: [f32; 9] = [0.0, -1.0, 0.0, -1.0, 4.0, -1.0, 0.0, -1.0, 0.0];
     for y in 1..h - 1 {
         for x in 1..w - 1 {
@@ -256,15 +263,12 @@ pub(crate) fn apply_unsharp_mask(rgb: &mut [f32], w: usize, h: usize, strength: 
                 let mut edge = 0.0f32;
                 for ky in 0..3 {
                     for kx in 0..3 {
-                        let px = (x + kx).wrapping_sub(1);
-                        let py = (y + ky).wrapping_sub(1);
-                        let p = (py * w + px) * 3 + c;
-                        if p < rgb.len() {
-                            edge += rgb[p] * laplacian[ky * 3 + kx];
-                        }
+                        let px = x + kx - 1;
+                        let py = y + ky - 1;
+                        edge += source[(py * w + px) * 3 + c] * laplacian[ky * 3 + kx];
                     }
                 }
-                rgb[idx + c] = (rgb[idx + c] + edge * strength).clamp(0.0, 1.0);
+                rgb[idx + c] = (source[idx + c] + edge * strength).clamp(0.0, 1.0);
             }
         }
     }
@@ -614,5 +618,17 @@ mod tests {
         let gains = calculate_awb_gains(&cfa, 2, 2);
         // All gains should be ~1.0 for uniform input
         assert!(gains[0] > 0.9 && gains[0] < 1.1, "R gain={}", gains[0]);
+    }
+
+    #[test]
+    fn unsharp_mask_keeps_a_constant_field_constant() {
+        // In-place convolution used to oscillate here (each rewritten pixel fed
+        // back into its neighbours' taps), growing a CFA-period 0/1 pattern.
+        let (w, h) = (64usize, 48usize);
+        let mut rgb = vec![0.4f32; w * h * 3];
+        apply_unsharp_mask(&mut rgb, w, h, 1.0);
+        for (i, v) in rgb.iter().enumerate() {
+            assert!((v - 0.4).abs() < 1e-6, "pixel {i} moved to {v}");
+        }
     }
 }
