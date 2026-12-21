@@ -46,6 +46,7 @@ pub mod manager;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod mnn_io_plan;
 pub mod onnx;
+pub mod onnx_startup;
 pub mod pipeline;
 pub mod postprocess;
 pub mod profile;
