@@ -20,6 +20,7 @@ pub mod ahb_input;
 pub mod ahb_output;
 pub mod ahb_output_probe;
 pub mod camera;
+pub(crate) mod capabilities;
 pub mod crashlog;
 pub mod pipeline;
 pub mod pipeline_runner;

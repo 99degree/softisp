@@ -74,98 +74,41 @@ impl CaptureSize {
 /// still bounding the backlog to ~60 MB of RAW16 buffers.
 const MAX_IMAGES: i32 = 6;
 
-/// Runtime capability probe for NDK media symbols (`libmediandk.so`).
-///
-/// This is the small seed of a configurator/auto-probe mechanism: probe which
-/// symbols are available on the running OS image, then pick the best supported
-/// rung automatically. Ladder: explicit override/config (future) > auto-probed
-/// best > safe fallback. Env options are debug overrides in that model, not the
-/// source of truth; the default is probe-and-pick-the-best. Today only two
-/// rungs are needed (link-time workaround for newer NDK symbols); new
-/// symbols/OS features should extend this table, not add ad-hoc scattered
-/// dlsym/env checks.
-struct MediaNdkCaps {
-    /// API 33+: non-blocking acquire (returns NO_BUFFER_AVAILABLE instead of
-    /// blocking on the HAL fence when the queue is empty). Preferred rung.
-    acquire_latest_async: Option<
-        unsafe extern "C" fn(
-            *mut sys::AImageReader,
-            *mut *mut sys::AImage,
-            *mut std::ffi::c_int,
-        ) -> sys::media_status_t,
-    >,
-    /// API 26+: zero-copy access to the backing AHardwareBuffer of an AImage.
-    /// When unavailable, callers fall back to the CPU plane-copy path.
-    image_get_hardware_buffer: Option<
-        unsafe extern "C" fn(
-            *const sys::AImage,
-            *mut *mut sys::AHardwareBuffer,
-        ) -> sys::media_status_t,
-    >,
-}
-
-impl MediaNdkCaps {
-    fn probe() -> Self {
-        // Resolve from libmediandk.so (NDK media API). A null handle or a
-        // missing symbol is not fatal: the caller takes the next ladder rung.
-        let lib = unsafe { libc::dlopen(c"libmediandk.so".as_ptr(), libc::RTLD_NOW) };
-        let caps = Self {
-            acquire_latest_async: unsafe {
-                resolve_sym(lib, c"AImageReader_acquireLatestImageAsync".as_ptr())
-            },
-            image_get_hardware_buffer: unsafe {
-                resolve_sym(lib, c"AImage_getHardwareBuffer".as_ptr())
-            },
-        };
-        // Intentionally leak the handle: resolved function pointers may be used
-        // for the process lifetime, so dlclose would be unsafe here.
-        let _ = lib;
-        caps
-    }
-}
-
-/// Resolve one symbol from a dlopen handle. `T` must be a function-pointer
-/// type with the matching signature.
-unsafe fn resolve_sym<T: Copy>(
-    lib: *mut std::ffi::c_void,
-    name: *const std::ffi::c_char,
-) -> Option<T> {
-    if lib.is_null() {
-        return None;
-    }
-    let sym = unsafe { libc::dlsym(lib, name) };
-    if sym.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute_copy(&sym) })
-    }
-}
-
-fn media_ndk_caps() -> &'static MediaNdkCaps {
-    static CAPS: std::sync::OnceLock<MediaNdkCaps> = std::sync::OnceLock::new();
-    CAPS.get_or_init(MediaNdkCaps::probe)
-}
+// Runtime capability probe for NDK media symbols (`libmediandk.so`).
+//
+// The probe logic lives in `crate::capabilities` (the auto-probe ladder:
+// explicit override/config > auto-probed best > safe fallback). This file
+// keeps the two call sites — `acquire_latest` and `image_get_hardware_buffer`
+// — which consume the `media_ndk/acquire` and `media_ndk/ahb_query` rungs.
+// Default selection is probe-and-pick-the-best, so behavior on devices where
+// the symbols exist is unchanged; env overrides (`SOFTISP_CAP_MEDIA_NDK_*`)
+// are DEBUG/FORCE only.
 
 /// Acquire the newest queued image without blocking.
 ///
 /// Ladder (auto-probed, best -> fallback):
-/// 1. `AImageReader_acquireLatestImageAsync` (API 33, non-blocking) when the
-///    symbol resolves at runtime — returns `NO_BUFFER_AVAILABLE` immediately
-///    instead of blocking on the HAL acquire fence when the queue is empty.
+/// 1. `AImageReader_acquireLatestImageAsync` (API 33, non-blocking) — selected
+///    when the symbol resolves on this OS image, or forced through the
+///    `SOFTISP_CAP_MEDIA_NDK_ACQUIRE` debug override. Returns
+///    `NO_BUFFER_AVAILABLE` immediately instead of blocking on the HAL acquire
+///    fence when the queue is empty.
 /// 2. `AImageReader_acquireLatestImage` (stable baseline, link-time symbol) —
 ///    blocking acquire, always available at this binary's NDK link target.
 ///
-/// The async symbol is resolved via dlsym (no link-time reference) so the
-/// binary links on older NDK targets; the probe result is cached. The worker
-/// already polls, so both rungs behave identically when a frame is ready.
+/// The probe is cached and logged once by `crate::capabilities`. The worker
+/// already polls, so both rungs behave identically when a frame is ready. A
+/// forced-but-absent async symbol degrades to the baseline instead of
+/// dereferencing a null pointer.
 fn acquire_latest(
     reader: *mut sys::AImageReader,
     image: &mut *mut sys::AImage,
 ) -> sys::media_status_t {
-    if let Some(acquire_async) = media_ndk_caps().acquire_latest_async {
-        // The third argument is the acquire fence fd; null means the image is
-        // already usable by the caller.
-        return unsafe { acquire_async(reader, image, null_mut()) };
+    if crate::capabilities::media_ndk_acquire_rung() == "async" {
+        if let Some(acquire_async) = crate::capabilities::media_ndk_acquire_async() {
+            // The third argument is the acquire fence fd; null means the image
+            // is already usable by the caller.
+            return unsafe { acquire_async(reader, image, null_mut()) };
+        }
     }
     unsafe { sys::AImageReader_acquireLatestImage(reader, image) }
 }
@@ -173,13 +116,19 @@ fn acquire_latest(
 /// Query an AImage's backing AHardwareBuffer (zero-copy rung).
 ///
 /// Auto-probed: uses `AImage_getHardwareBuffer` (API 26) when the symbol is
-/// present. Returns `false` when the symbol is unavailable or the call fails,
-/// so the caller falls back to the CPU plane-copy path (no handle fabricated).
+/// present and the `media_ndk/ahb_query` capability selects the `ahb` rung
+/// (or the `SOFTISP_CAP_MEDIA_NDK_AHB_QUERY` debug override forces it).
+/// Returns `false` when the rung is not selected, the symbol is unavailable,
+/// or the call fails, so the caller falls back to the CPU plane-copy path (no
+/// handle fabricated).
 fn image_get_hardware_buffer(
     image: *const sys::AImage,
     out: &mut *mut sys::AHardwareBuffer,
 ) -> bool {
-    let Some(get_hwb) = media_ndk_caps().image_get_hardware_buffer else {
+    if crate::capabilities::media_ndk_ahb_query_rung() != "ahb" {
+        return false;
+    }
+    let Some(get_hwb) = crate::capabilities::media_ndk_get_hardware_buffer() else {
         return false;
     };
     let status = unsafe { get_hwb(image, out) };
