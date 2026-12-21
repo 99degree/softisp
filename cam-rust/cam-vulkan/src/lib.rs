@@ -7,6 +7,11 @@
 //! and consumes cam-isp's contract surface exclusively through
 //! `cam_isp::contracts`.
 
+// FFI glue mirrors cam-isp's own allowances: the C ABI wrappers take raw
+// pointers from the host, and the ISP entry points need every parameter.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![allow(clippy::too_many_arguments)]
+
 pub mod engine;
 pub mod ffi;
 pub mod plan;
