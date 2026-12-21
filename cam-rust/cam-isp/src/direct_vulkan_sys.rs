@@ -138,6 +138,19 @@ pub const DV_FLAG_GRAYSCALE: u32 = 1 << 14;
 /// (`ProcessParams::target_width/height`), the same contract
 /// [`RotateBlock::out_dims`](crate::blocks::RotateBlock) declares for rotate.
 pub const DV_FLAG_CROP: u32 = 1 << 15;
+/// `flags` bit: chromatic-aberration stage (`ChromaticAberrationBlock`).
+pub const DV_FLAG_CA: u32 = 1 << 16;
+
+/// `flags` shift: chromatic-aberration corner strength, 8 bits (`q / 64`,
+/// range 0..3.984 px).
+///
+/// The strength rides in `flags` rather than `config_y`: `config_y` is
+/// consumed through bit 30 by the established fields (Bayer pattern, LDCI
+/// strength, bilateral sigma/kernel, the auto-contrast gates and the black
+/// crush), while the flags word still has bits 14..31 free.
+pub const DV_FLAG_CA_SHIFT: u32 = 17;
+/// `flags` mask for [`DV_FLAG_CA_SHIFT`].
+pub const DV_FLAG_CA_MASK: u32 = 0xFF;
 
 /// `flags` shift: orientation permutation, 3 bits.
 ///
@@ -213,6 +226,17 @@ pub fn bilateral_kernel_q(kernel: u32) -> u32 {
 /// Quantise the black crush into its 8-bit `config_y` field.
 pub fn black_crush_q(value: f32) -> u32 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u32
+}
+
+/// Quantise a chromatic-aberration strength into its 8-bit `flags` field.
+///
+/// Strengths above 255/64 ≈ 3.98 px clamp: the field is 8 bits at q/64,
+/// and the block's own grids are generated for corner shifts of a few
+/// pixels (`with_radial_correction`'s doc example is 2.0). Negative
+/// strengths (the reversed outward/inward pattern) clamp to 0 — the fused
+/// stage carries the sign in the per-channel constants, not in the value.
+pub fn ca_strength_q(strength: f32) -> u32 {
+    (strength.clamp(0.0, 255.0 / 64.0) * 64.0).round() as u32
 }
 
 /// Push-constant payload shared with `direct_vulkan/direct_vulkan.cpp`.
@@ -407,6 +431,20 @@ impl DvIspParams {
     pub fn set_colorspace(&mut self, conversion: u32) {
         self.flags = (self.flags & !(DV_FLAG_COLORSPACE_MASK << DV_FLAG_COLORSPACE_SHIFT))
             | ((conversion & DV_FLAG_COLORSPACE_MASK) << DV_FLAG_COLORSPACE_SHIFT);
+    }
+
+    /// The chromatic-aberration corner strength (8-bit `flags` field,
+    /// `q / 64`).
+    pub fn ca_strength(&self) -> f32 {
+        ((self.flags >> DV_FLAG_CA_SHIFT) & DV_FLAG_CA_MASK) as f32 / 64.0
+    }
+
+    /// Quantise the chromatic-aberration strength into its `flags` field;
+    /// the other flag bits are kept.
+    pub fn set_ca_strength(&mut self, strength: f32) {
+        let shift = DV_FLAG_CA_SHIFT;
+        self.flags = (self.flags & !(DV_FLAG_CA_MASK << shift))
+            | ((ca_strength_q(strength) & DV_FLAG_CA_MASK) << shift);
     }
 }
 
@@ -1012,6 +1050,27 @@ mod tests {
         assert_eq!(p.flags, DV_FLAG_AVERAGE);
         assert_eq!(p.input_stride_bytes, 1280);
         assert_eq!(DvIspParams::preview(640, 480, 0).flags, 0);
+    }
+
+    #[test]
+    fn ca_strength_rides_flags_and_keeps_the_other_fields() {
+        let mut p = DvIspParams::default();
+        p.set_rotate_mode(5);
+        p.set_colorspace(6);
+        p.set_ca_strength(2.0);
+        assert_eq!(p.flags & DV_FLAG_CA, DV_FLAG_CA);
+        // 2.0 quantises exactly into the q/64 field.
+        assert!((p.ca_strength() - 2.0).abs() < 1e-4);
+        // The rotate and colorspace sub-fields survive the write.
+        assert_eq!(p.rotate_mode(), 5);
+        assert_eq!(p.colorspace(), 6);
+        // The field clamps at its 8-bit q/64 maximum.
+        p.set_ca_strength(100.0);
+        assert!((p.ca_strength() - 255.0 / 64.0).abs() < 1e-4);
+        // Negative strengths clamp to 0 (the fused stage carries the
+        // per-channel signs in its constants, not in the value).
+        p.set_ca_strength(-1.0);
+        assert_eq!(p.ca_strength(), 0.0);
     }
 
     #[test]

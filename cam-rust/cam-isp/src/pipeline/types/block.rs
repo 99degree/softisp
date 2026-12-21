@@ -311,6 +311,17 @@ pub struct StageTuning {
     /// lives on the block and `IspBlock` has no downcast, so this is the
     /// channel a fused engine reads it through.
     pub colorspace: Option<crate::blocks::ColorSpace>,
+    /// `BayerProcBlock`: the processing mode the block carries. Like the
+    /// colorspace mode it lives on the block and `IspBlock` has no
+    /// downcast; a fused engine reads the mode through this channel to
+    /// decide whether the block's head/demosaic math has a direct form
+    /// (the `Int16Direct` raw-forwarding mode does not).
+    pub bayer_proc: Option<crate::blocks::BayerMode>,
+    /// `ChromaticAberrationBlock`: the constructor corner strength its
+    /// radial grids are generated from (`with_radial_correction`); `None`
+    /// when the block was built without correction grids — its `GridSample`
+    /// nodes then reference grid inputs the block never declares.
+    pub ca_strength: Option<f32>,
 }
 
 /// Whether a block's ONNX fragment uses custom or primitive ops.

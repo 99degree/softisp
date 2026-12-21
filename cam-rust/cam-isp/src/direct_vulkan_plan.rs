@@ -21,12 +21,12 @@
 //! bilateral and colorspace do not — on real frames the output can differ
 //! from a literal chain replay by the size of those stages' neighbourhoods.
 
-use crate::blocks::ColorSpace;
+use crate::blocks::{BayerMode, ColorSpace};
 use crate::controller::IspController;
 use crate::direct_vulkan_sys::{
     DvIspParams, DV_CS_HSV_TO_RGB, DV_CS_LAB_TO_RGB, DV_CS_RGB_TO_HSV, DV_CS_RGB_TO_LAB,
-    DV_CS_RGB_TO_YCBCR, DV_CS_YCBCR_TO_RGB, DV_FLAG_AUTO_CONTRAST, DV_FLAG_BILATERAL, DV_FLAG_CROP,
-    DV_FLAG_EE, DV_FLAG_GRAYSCALE, DV_FLAG_ISP, DV_FLAG_LDCI, DV_FLAG_ROTATE_MASK,
+    DV_CS_RGB_TO_YCBCR, DV_CS_YCBCR_TO_RGB, DV_FLAG_AUTO_CONTRAST, DV_FLAG_BILATERAL, DV_FLAG_CA,
+    DV_FLAG_CROP, DV_FLAG_EE, DV_FLAG_GRAYSCALE, DV_FLAG_ISP, DV_FLAG_LDCI, DV_FLAG_ROTATE_MASK,
     DV_FLAG_ROTATE_SHIFT, DV_FLAG_WAVELET,
 };
 use crate::engine::ProcessParams;
@@ -66,6 +66,9 @@ pub struct DirectVulkanStages {
     /// `DemosaicBlock` is a Conv 1x1 `[3,4,1,1]` over the CFA quad
     /// (blocks/demosaic.rs) and `DemosaicCcmBlock` fuses that with the CCM —
     /// and the fused shader's per-plane box footprint reproduces both exactly.
+    /// `BayerProcBlock` (BuiltinDemosaic/FullProc modes) lands here too: its
+    /// Conv 1x1 weights are the same `[3,4,1,1]` box form
+    /// (blocks/bayer_proc.rs demosaic_weights) — see its classify arm.
     /// Neither carries an edge-directed option, so there is no quality mode to
     /// replicate for chain parity: the edge-directed algorithms that exist
     /// (`demosaic_malvar` in src/demosaic.rs, which `CpuEngine` uses; the MHC
@@ -142,6 +145,11 @@ pub struct DirectVulkanStages {
     /// top-left corner; the caller declares the crop rectangle as the
     /// output geometry.
     pub crop: bool,
+    /// Chromatic aberration (`ChromaticAberrationBlock`): the per-channel
+    /// radial resample. The block's grids are analytically derivable from
+    /// the constructor strength, so the shader regenerates them over the
+    /// sampled geometry; the strength rides in the `flags` sub-field.
+    pub chromatic_aberration: bool,
     /// Saturation around luma.
     pub saturation: bool,
     /// Display conversion to the output format.
@@ -171,6 +179,7 @@ impl DirectVulkanStages {
         colorspace: true,
         grayscale: true,
         crop: true,
+        chromatic_aberration: true,
         saturation: true,
         display: true,
         downscale: true,
@@ -229,6 +238,12 @@ impl DirectVulkanPlan {
         }
         if self.tuning.colorspace.is_none() {
             self.tuning.colorspace = tuning.colorspace;
+        }
+        if self.tuning.bayer_proc.is_none() {
+            self.tuning.bayer_proc = tuning.bayer_proc;
+        }
+        if self.tuning.ca_strength.is_none() {
+            self.tuning.ca_strength = tuning.ca_strength;
         }
         if self.rotate_mode == 0 {
             if let Some(mode) = block.rotate_mode() {
@@ -292,6 +307,44 @@ impl DirectVulkanPlan {
             stages.grayscale = true;
         } else if kind.is_a(BlockKind::Crop) {
             stages.crop = true;
+        } else if kind.is_a(BlockKind::ChromaticAberration) {
+            // The radial grids are analytically derivable from the
+            // constructor strength (generate_ca_grids), so the shader
+            // regenerates them over the sampled geometry. A block built
+            // without with_radial_correction reports no strength and emits
+            // GridSample nodes referencing grid inputs it never declares —
+            // no direct form.
+            if self.tuning.ca_strength.is_some() {
+                stages.chromatic_aberration = true;
+            } else if !self.unsupported.contains(&format!("{kind:?}")) {
+                self.unsupported.push(format!("{kind:?}"));
+            }
+        } else if kind.is_a(BlockKind::BayerProc) {
+            // BayerProcBlock is a mode-flexible head+demosaic. Its
+            // BuiltinDemosaic graph is Cast -> SpaceToDepth -> Conv 1x1
+            // [3,4,1,1] box weights — identical to DemosaicBlock's
+            // (blocks/demosaic.rs conv_weights) — then Clip, so the fused
+            // head+demosaic stages ARE its direct form. FullProc folds the
+            // same BLC/WB/CCM values the fused head/wb/ccm stages apply
+            // from the push constants (blocks/bayer_proc.rs nodes(),
+            // full_weights()), so it satisfies those slots too. The
+            // Int16Direct mode is the exception: it forwards the raw CFA
+            // quad as INT16 [1,4,H/2,W/2] — an input/output-format variant
+            // the BGRA display path has no form for.
+            match self.tuning.bayer_proc {
+                Some(BayerMode::Int16Direct) => {
+                    if !self.unsupported.contains(&format!("{kind:?}")) {
+                        self.unsupported.push(format!("{kind:?}"));
+                    }
+                }
+                _ => {
+                    stages.demosaic = true;
+                    if self.tuning.bayer_proc == Some(BayerMode::FullProc) {
+                        stages.white_balance = true;
+                        stages.ccm = true;
+                    }
+                }
+            }
         } else if kind.is_a(BlockKind::Saturation) {
             stages.saturation = true;
         } else if kind.is_a(BlockKind::Display) {
@@ -320,9 +373,11 @@ impl DirectVulkanPlan {
             // CCM diagonal and the tone brightness, which the fused CCM +
             // tone stages already apply — see `DirectVulkanStages::fcs`.
             // Ldci, WaveletDenoise, AutoContrast, Rotate, Bilateral,
-            // Colorspace, Grayscale and Crop are no longer here either: they
-            // landed as fused stages — see `DirectVulkanStages` and the
-            // shader's stage functions.
+            // Colorspace, Grayscale, Crop and ChromaticAberration are no
+            // longer here either: they landed as fused stages (or, for
+            // BayerProc's demosaic modes, as the existing head/demosaic/
+            // wb/ccm stages) — see `DirectVulkanStages` and the shader's
+            // stage functions.
             //   * Warp - the per-frame grid IS obtainable as data: the app's
             //     worker sets `ProcessParams::warp_grid` every frame from the
             //     EIS stabilizer (anw/src/pipeline_runner/worker.rs), and the
@@ -369,14 +424,14 @@ impl DirectVulkanPlan {
             //     The direct shader is a different fused implementation with
             //     its own stage set and approximations, so a WHOLE chain is
             //     reported unsupported rather than silently reinterpreted.
-            //   * The remaining kinds (YuvInput, NoiseEstimate, BayerProc,
-            //     ChromaticAberration, Depth, Plugin, Pyramid, SuperRes,
-            //     TemporalDenoise, Watermark) are specialised blocks no
-            //     profile chain emits — `build_blocks` never pushes them —
-            //     each with its own algorithm and graph requirements (a yuv
-            //     input head, multi-level pyramids, plugin dispatches,
-            //     depth/stereo inputs) that have no direct-Vulkan design yet.
-            //     They are reported by label.
+            //   * The remaining kinds (YuvInput, NoiseEstimate, Depth,
+            //     Plugin, Pyramid, SuperRes, TemporalDenoise, Watermark)
+            //     are specialised blocks no profile chain emits —
+            //     `build_blocks` never pushes them — each with its own
+            //     algorithm and graph requirements (a yuv input head,
+            //     multi-level pyramids, plugin dispatches, depth/stereo
+            //     inputs) that have no direct-Vulkan design yet. They are
+            //     reported by label.
             //
             // With these entries the table is complete: every `BlockKind` is
             // either classified onto a stage above or covered by one of the
@@ -498,6 +553,9 @@ impl DirectVulkanPlan {
         if self.stages.crop {
             flags |= DV_FLAG_CROP;
         }
+        if self.stages.chromatic_aberration {
+            flags |= DV_FLAG_CA;
+        }
         // The colour-space selector rides in its own flags sub-field; a chain
         // whose block did not report its mode (no stage tuning) leaves it at
         // DV_CS_NONE rather than guessing a conversion.
@@ -542,6 +600,14 @@ impl DirectVulkanPlan {
             if let Some((sigma, kernel)) = self.tuning.bilateral {
                 params.set_bilateral_sigma(sigma);
                 params.set_bilateral_kernel(kernel);
+            }
+        }
+        if self.stages.chromatic_aberration {
+            // The stage flag is only set when the block reported its
+            // constructor strength (the classify arm), so the value is
+            // always present here.
+            if let Some(strength) = self.tuning.ca_strength {
+                params.set_ca_strength(strength);
             }
         }
         if let Some(selector) = colorspace {
@@ -854,6 +920,66 @@ mod tests {
             params.flags & (DV_FLAG_ROTATE_MASK << DV_FLAG_ROTATE_SHIFT),
             0
         );
+    }
+
+    #[test]
+    fn chromatic_aberration_strength_rides_the_flags_field() {
+        // The radial grids are analytically derivable, so a block built
+        // with with_radial_correction reports its strength and the stage
+        // applies: the flag rides bit 16, the strength the q/64 sub-field.
+        let ca = crate::blocks::ChromaticAberrationBlock::new().with_radial_correction(8, 16, 1.5);
+        let plan = DirectVulkanPlan::from_blocks(&ca, &[]);
+        assert!(plan.stages.chromatic_aberration);
+        assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
+
+        let raw = vec![0u8; 16 * 8 * 2];
+        let params = plan.params(&ProcessParams::new(16, 8, &raw), None);
+        assert_eq!(params.flags & DV_FLAG_ISP, DV_FLAG_ISP);
+        assert_eq!(params.flags & DV_FLAG_CA, DV_FLAG_CA);
+        // 1.5 quantises exactly into the q/64 field.
+        assert!((params.ca_strength() - 1.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn chromatic_aberration_without_grids_is_unsupported() {
+        // A bare ChromaticAberrationBlock emits GridSample nodes referencing
+        // grid inputs it never declares: no strength, no direct form.
+        let ca = crate::blocks::ChromaticAberrationBlock::new();
+        let plan = DirectVulkanPlan::from_blocks(&ca, &[]);
+        assert!(!plan.stages.chromatic_aberration);
+        assert!(plan
+            .unsupported
+            .contains(&"ChromaticAberration".to_string()));
+        assert!(!plan.is_shader_complete());
+    }
+
+    #[test]
+    fn bayer_proc_modes_classify() {
+        // BuiltinDemosaic (the default): the Cast -> SpaceToDepth -> Conv
+        // 1x1 box weights -> Clip graph is the fused head+demosaic.
+        let plan = DirectVulkanPlan::from_blocks(&crate::blocks::BayerProcBlock::new(), &[]);
+        assert!(plan.stages.demosaic);
+        assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
+
+        // FullProc folds the WB/CCM the fused stages apply from the same
+        // push-constant values, so it satisfies those slots too.
+        let plan = DirectVulkanPlan::from_blocks(
+            &crate::blocks::BayerProcBlock::new().with_mode(BayerMode::FullProc),
+            &[],
+        );
+        assert!(plan.stages.demosaic);
+        assert!(plan.stages.white_balance);
+        assert!(plan.stages.ccm);
+        assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
+
+        // Int16Direct forwards the raw CFA quad as INT16: no display form.
+        let plan = DirectVulkanPlan::from_blocks(
+            &crate::blocks::BayerProcBlock::new().with_mode(BayerMode::Int16Direct),
+            &[],
+        );
+        assert!(!plan.stages.demosaic);
+        assert!(plan.unsupported.contains(&"BayerProc".to_string()));
+        assert!(!plan.is_shader_complete());
     }
 
     #[test]

@@ -181,6 +181,13 @@ impl IspBlock for BayerProcBlock {
         &self.id
     }
 
+    fn stage_tuning(&self) -> crate::pipeline::StageTuning {
+        crate::pipeline::StageTuning {
+            bayer_proc: Some(self.mode),
+            ..Default::default()
+        }
+    }
+
     fn tensor_ns(&self) -> String {
         "BayerProcBlock".to_string()
     }
