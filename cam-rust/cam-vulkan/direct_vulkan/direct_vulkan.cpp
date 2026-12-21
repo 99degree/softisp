@@ -126,6 +126,10 @@ constexpr uint32_t DV_FLAG_INVERT = 4u;   // legacy strided preview: invert the 
 [[maybe_unused]] constexpr uint32_t DV_FLAG_CA = 1u << 16;
 [[maybe_unused]] constexpr uint32_t DV_FLAG_CA_SHIFT = 17u;
 [[maybe_unused]] constexpr uint32_t DV_FLAG_CA_MASK = 0xffu;
+// Warp stage flag (bit 25): bits 17..24 are the CA strength sub-field, so
+// bit 25 is the next free flag bit. Mirrored by DV_FLAG_WARP in
+// cam-vulkan/src/sys.rs; change both together.
+[[maybe_unused]] constexpr uint32_t DV_FLAG_WARP = 1u << 25;
 [[maybe_unused]] constexpr uint32_t DV_FLAG_ROTATE_SHIFT = 8u;
 [[maybe_unused]] constexpr uint32_t DV_FLAG_ROTATE_MASK = 0x7u;
 [[maybe_unused]] constexpr uint32_t DV_FLAG_COLORSPACE_SHIFT = 11u;
@@ -295,6 +299,17 @@ struct Context {
     VkBuffer stats_buffer = VK_NULL_HANDLE;
     VkDeviceMemory stats_memory = VK_NULL_HANDLE;
     void* stats_map = nullptr;
+
+    // Warp grid: a persistent host-visible staging buffer allocated once per
+    // context and reused (memcpy) every ISP dispatch. Every ISP shader reads it
+    // through binding 2 of its descriptor set. Layout: u32 grid_w, u32 grid_h,
+    // then grid_h * grid_w * 2 f32 (u, v) pairs in [-1, 1] over the input
+    // geometry. Host-coherent: no flush needed, and every submit waits on its
+    // fence so the new grid is visible to the next dispatch.
+    VkBuffer grid_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory grid_memory = VK_NULL_HANDLE;
+    void* grid_map = nullptr;
+    VkDeviceSize grid_size = 0;
 
     VkBuffer bound_input = VK_NULL_HANDLE;
     VkBuffer bound_output = VK_NULL_HANDLE;
@@ -1511,16 +1526,22 @@ bool create_pipeline(Context* ctx) {
         return fail("vkCreateShaderModule failed");
     }
 
-    VkDescriptorSetLayoutBinding bindings[2]{};
-    for (uint32_t i = 0; i < 2; ++i) {
-        bindings[i].binding = i;
-        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        bindings[i].descriptorCount = 1;
-        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    }
+    VkDescriptorSetLayoutBinding bindings[3]{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[2].binding = 2;
+    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[2].descriptorCount = 1;
+    bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; // binding 2: warp grid staging buffer
     VkDescriptorSetLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layout_info.bindingCount = 2;
+    layout_info.bindingCount = 3;
     layout_info.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(ctx->device, &layout_info, nullptr, &ctx->descriptor_layout) !=
         VK_SUCCESS) {
@@ -1530,7 +1551,7 @@ bool create_pipeline(Context* ctx) {
 
     VkDescriptorPoolSize pool_size{};
     pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_size.descriptorCount = 2;
+    pool_size.descriptorCount = 3; // input, output, warp grid
     VkDescriptorPoolCreateInfo pool_info{};
     pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pool_info.maxSets = 1;
@@ -1549,6 +1570,21 @@ bool create_pipeline(Context* ctx) {
     if (vkAllocateDescriptorSets(ctx->device, &alloc_info, &ctx->descriptor_set) != VK_SUCCESS) {
         vkDestroyShaderModule(ctx->device, shader, nullptr);
         return fail("vkAllocateDescriptorSets failed");
+    }
+    // Binding 2: the persistent warp-grid staging buffer (constant handle, its
+    // payload is copied coherently per frame).
+    {
+        VkDescriptorBufferInfo grid_info{};
+        grid_info.buffer = ctx->grid_buffer;
+        grid_info.range = ctx->grid_size;
+        VkWriteDescriptorSet grid_write{};
+        grid_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        grid_write.dstSet = ctx->descriptor_set;
+        grid_write.dstBinding = 2;
+        grid_write.descriptorCount = 1;
+        grid_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        grid_write.pBufferInfo = &grid_info;
+        vkUpdateDescriptorSets(ctx->device, 1, &grid_write, 0, nullptr);
     }
 
     VkPushConstantRange range{};
@@ -1595,7 +1631,7 @@ bool create_image_pipeline(Context* ctx) {
         return fail("vkCreateShaderModule(image) failed");
     }
 
-    VkDescriptorSetLayoutBinding bindings[2]{};
+    VkDescriptorSetLayoutBinding bindings[3]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[0].descriptorCount = 1;
@@ -1604,9 +1640,13 @@ bool create_image_pipeline(Context* ctx) {
     bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     bindings[1].descriptorCount = 1;
     bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[2].binding = 2;
+    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[2].descriptorCount = 1;
+    bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; // binding 2: warp grid staging buffer
     VkDescriptorSetLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layout_info.bindingCount = 2;
+    layout_info.bindingCount = 3;
     layout_info.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(ctx->device, &layout_info, nullptr,
                                     &ctx->image_descriptor_layout) != VK_SUCCESS) {
@@ -1614,9 +1654,9 @@ bool create_image_pipeline(Context* ctx) {
         return fail("vkCreateDescriptorSetLayout(image) failed");
     }
 
-    VkDescriptorPoolSize sizes[2]{};
+    VkDescriptorPoolSize sizes[3]{};
     sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    sizes[0].descriptorCount = 1;
+    sizes[0].descriptorCount = 2; // input buffer + warp grid
     sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     sizes[1].descriptorCount = 1;
     VkDescriptorPoolCreateInfo pool_info{};
@@ -1638,6 +1678,21 @@ bool create_image_pipeline(Context* ctx) {
         VK_SUCCESS) {
         vkDestroyShaderModule(ctx->device, shader, nullptr);
         return fail("vkAllocateDescriptorSets(image) failed");
+    }
+    // Binding 2: the persistent warp-grid staging buffer (constant handle, its
+    // payload is copied coherently per frame).
+    {
+        VkDescriptorBufferInfo grid_info{};
+        grid_info.buffer = ctx->grid_buffer;
+        grid_info.range = ctx->grid_size;
+        VkWriteDescriptorSet grid_write{};
+        grid_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        grid_write.dstSet = ctx->image_descriptor_set;
+        grid_write.dstBinding = 2;
+        grid_write.descriptorCount = 1;
+        grid_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        grid_write.pBufferInfo = &grid_info;
+        vkUpdateDescriptorSets(ctx->device, 1, &grid_write, 0, nullptr);
     }
 
     VkPushConstantRange range{};
@@ -1815,7 +1870,7 @@ bool create_isp_in_pipeline(Context* ctx) {
         return fail("vkCreateShaderModule(isp image in) failed");
     }
 
-    VkDescriptorSetLayoutBinding bindings[2]{};
+    VkDescriptorSetLayoutBinding bindings[3]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     bindings[0].descriptorCount = 1;
@@ -1824,9 +1879,13 @@ bool create_isp_in_pipeline(Context* ctx) {
     bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     bindings[1].descriptorCount = 1;
     bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[2].binding = 2;
+    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[2].descriptorCount = 1;
+    bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; // binding 2: warp grid staging buffer
     VkDescriptorSetLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layout_info.bindingCount = 2;
+    layout_info.bindingCount = 3;
     layout_info.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(ctx->device, &layout_info, nullptr,
                                     &ctx->isp_in_descriptor_layout) != VK_SUCCESS) {
@@ -1834,15 +1893,17 @@ bool create_isp_in_pipeline(Context* ctx) {
         return fail("vkCreateDescriptorSetLayout(isp image in) failed");
     }
 
-    VkDescriptorPoolSize sizes[2]{};
+    VkDescriptorPoolSize sizes[3]{};
     sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     sizes[0].descriptorCount = 1;
     sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     sizes[1].descriptorCount = 1;
+    sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    sizes[2].descriptorCount = 1;
     VkDescriptorPoolCreateInfo pool_info{};
     pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pool_info.maxSets = 1;
-    pool_info.poolSizeCount = 2;
+    pool_info.poolSizeCount = 3;
     pool_info.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(ctx->device, &pool_info, nullptr,
                                &ctx->isp_in_descriptor_pool) != VK_SUCCESS) {
@@ -1858,6 +1919,21 @@ bool create_isp_in_pipeline(Context* ctx) {
         VK_SUCCESS) {
         vkDestroyShaderModule(ctx->device, shader, nullptr);
         return fail("vkAllocateDescriptorSets(isp image in) failed");
+    }
+    // Binding 2: the persistent warp-grid staging buffer (constant handle, its
+    // payload is copied coherently per frame).
+    {
+        VkDescriptorBufferInfo grid_info{};
+        grid_info.buffer = ctx->grid_buffer;
+        grid_info.range = ctx->grid_size;
+        VkWriteDescriptorSet grid_write{};
+        grid_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        grid_write.dstSet = ctx->isp_in_descriptor_set;
+        grid_write.dstBinding = 2;
+        grid_write.descriptorCount = 1;
+        grid_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        grid_write.pBufferInfo = &grid_info;
+        vkUpdateDescriptorSets(ctx->device, 1, &grid_write, 0, nullptr);
     }
 
     VkPushConstantRange range{};
@@ -2021,6 +2097,76 @@ bool create_stats_buffer(Context* ctx) {
              "vkBindBufferMemory(stats)");
     DV_CHECK(vkMapMemory(ctx->device, ctx->stats_memory, 0, DV_STATS_BYTES, 0, &ctx->stats_map),
              "vkMapMemory(stats)");
+    return true;
+}
+
+// Persistent host-visible staging buffer for the per-frame warp grid: allocated
+// once at context creation, reused (memcpy) every ISP dispatch. Bound to binding
+// 2 of every ISP descriptor set. Layout: u32 grid_w, u32 grid_h, then
+// grid_h * grid_w * 2 f32 (u, v) pairs in [-1, 1] over the input geometry.
+// Host-coherent: no flush needed; every submit waits on its fence so the new
+// grid is visible to the next dispatch. The grid is capped at DV_WARP_GRID_MAX_*
+// pixels; frames exceeding it run without warp (nominal output) rather than
+// sample a stale or out-of-range grid.
+bool create_grid_buffer(Context* ctx) {
+    constexpr uint32_t DV_WARP_GRID_MAX_W = 1920u;
+    constexpr uint32_t DV_WARP_GRID_MAX_H = 1080u;
+    constexpr uint32_t DV_WARP_GRID_MAX_PIXELS = DV_WARP_GRID_MAX_W * DV_WARP_GRID_MAX_H;
+    // grid_w + grid_h header + grid_h * grid_w * 2 f32 samples.
+    VkDeviceSize size = 2u * sizeof(uint32_t) + DV_WARP_GRID_MAX_PIXELS * 2u * sizeof(float);
+
+    VkBufferCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size = size;
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(ctx->device, &info, nullptr, &ctx->grid_buffer) != VK_SUCCESS) {
+        return fail("vkCreateBuffer(warp grid staging) failed");
+    }
+
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(ctx->device, ctx->grid_buffer, &req);
+    VkPhysicalDeviceMemoryProperties mem_props{};
+    vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mem_props);
+    const VkMemoryPropertyFlags want =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t chosen = UINT32_MAX;
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+        if ((req.memoryTypeBits & (1u << i)) != 0 &&
+            (mem_props.memoryTypes[i].propertyFlags & want) == want) {
+            chosen = i;
+            break;
+        }
+    }
+    if (chosen == UINT32_MAX) {
+        vkDestroyBuffer(ctx->device, ctx->grid_buffer, nullptr);
+        ctx->grid_buffer = VK_NULL_HANDLE;
+        return fail("no host-visible coherent memory type for warp grid staging");
+    }
+    VkMemoryAllocateInfo alloc{};
+    alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = chosen;
+    if (vkAllocateMemory(ctx->device, &alloc, nullptr, &ctx->grid_memory) != VK_SUCCESS) {
+        vkDestroyBuffer(ctx->device, ctx->grid_buffer, nullptr);
+        ctx->grid_buffer = VK_NULL_HANDLE;
+        return fail("vkAllocateMemory(warp grid staging) failed");
+    }
+    if (vkBindBufferMemory(ctx->device, ctx->grid_buffer, ctx->grid_memory, 0) != VK_SUCCESS) {
+        vkFreeMemory(ctx->device, ctx->grid_memory, nullptr);
+        ctx->grid_memory = VK_NULL_HANDLE;
+        vkDestroyBuffer(ctx->device, ctx->grid_buffer, nullptr);
+        ctx->grid_buffer = VK_NULL_HANDLE;
+        return fail("vkBindBufferMemory(warp grid staging) failed");
+    }
+    if (vkMapMemory(ctx->device, ctx->grid_memory, 0, size, 0, &ctx->grid_map) != VK_SUCCESS) {
+        vkFreeMemory(ctx->device, ctx->grid_memory, nullptr);
+        ctx->grid_memory = VK_NULL_HANDLE;
+        vkDestroyBuffer(ctx->device, ctx->grid_buffer, nullptr);
+        ctx->grid_buffer = VK_NULL_HANDLE;
+        return fail("vkMapMemory(warp grid staging) failed");
+    }
+    ctx->grid_size = size;
     return true;
 }
 
@@ -2265,6 +2411,18 @@ void dv_context_destroy(void* handle) {
         if (ctx->stats_memory != VK_NULL_HANDLE) {
             vkFreeMemory(ctx->device, ctx->stats_memory, nullptr);
         }
+        if (ctx->grid_map != nullptr) {
+            vkUnmapMemory(ctx->device, ctx->grid_memory);
+            ctx->grid_map = nullptr;
+        }
+        if (ctx->grid_buffer != VK_NULL_HANDLE) {
+            vkDestroyBuffer(ctx->device, ctx->grid_buffer, nullptr);
+            ctx->grid_buffer = VK_NULL_HANDLE;
+        }
+        if (ctx->grid_memory != VK_NULL_HANDLE) {
+            vkFreeMemory(ctx->device, ctx->grid_memory, nullptr);
+            ctx->grid_memory = VK_NULL_HANDLE;
+        }
         if (ctx->command_pool != VK_NULL_HANDLE) {
             vkDestroyCommandPool(ctx->device, ctx->command_pool, nullptr);
         }
@@ -2449,7 +2607,7 @@ void* dv_context_create(void) {
     }
     ctx->destroy_ycbcr_conversion = destroy_conversion;
 
-    if (!create_pipeline(ctx) || !create_image_pipeline(ctx) ||
+    if (!create_grid_buffer(ctx) || !create_pipeline(ctx) || !create_image_pipeline(ctx) ||
         !create_strided_image_pipeline(ctx) || !create_stats_pipeline(ctx) ||
         !create_isp_in_pipeline(ctx) || !create_stats_in_pipeline(ctx) ||
         !create_stats_buffer(ctx)) {
@@ -2525,7 +2683,8 @@ int dv_run_ahb(void* handle, void* input_ahb, size_t input_len, void* output_ahb
 // ISP variant of dv_run_ahb: `params` carries the fused-profile stage
 // parameters and the output geometry.
 int dv_run_ahb_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
-                   size_t output_len, const DvIspParams* params, DvStats* stats) {
+                   size_t output_len, const DvIspParams* params, const float* grid,
+                   uint32_t grid_w, uint32_t grid_h, DvStats* stats) {
     g_last_error.clear();
     auto* ctx = static_cast<Context*>(handle);
     if (!ctx || !ctx->device) {
@@ -2560,6 +2719,28 @@ int dv_run_ahb_isp(void* handle, void* input_ahb, size_t input_len, void* output
     DvIspParams p = *params;
     p.flags |= DV_FLAG_ISP;
     p.input_stride_bytes = stride_bytes;
+    // Upload the per-frame warp grid to the persistent staging buffer when the
+    // WARP stage is enabled. Binding 2 of the descriptor set already points at
+    // the staging buffer (written at context creation); only the payload
+    // changes per frame. If the grid cannot be staged (null, too large, or no
+    // buffer), drop the stage rather than sample a stale grid.
+    bool warp_uploaded = false;
+    if ((p.flags & DV_FLAG_WARP) != 0u && grid != nullptr && ctx->grid_buffer != VK_NULL_HANDLE) {
+        const VkDeviceSize grid_samples = (VkDeviceSize)grid_w * grid_h * 2u;
+        const VkDeviceSize grid_bytes = grid_samples * sizeof(float);
+        if (grid_w > 0 && grid_h > 0 &&
+            grid_bytes + 2u * sizeof(uint32_t) <= ctx->grid_size) {
+            uint32_t* header = static_cast<uint32_t*>(ctx->grid_map);
+            header[0] = grid_w;
+            header[1] = grid_h;
+            std::memcpy(static_cast<uint8_t*>(ctx->grid_map) + 2u * sizeof(uint32_t), grid,
+                        (size_t)grid_bytes);
+            warp_uploaded = true;
+        }
+    }
+    if ((p.flags & DV_FLAG_WARP) != 0u && !warp_uploaded) {
+        p.flags &= ~DV_FLAG_WARP;
+    }
     if (!submit(ctx, *input, *output, p, stats)) {
         return -1;
     }
@@ -2603,7 +2784,8 @@ int dv_run_ahb_fd(void* handle, void* input_ahb, size_t input_len, void* output_
 
 // ISP variant of dv_run_ahb_fd.
 int dv_run_ahb_fd_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
-                      size_t output_len, const DvIspParams* params, DvStats* stats) {
+                      size_t output_len, const DvIspParams* params, const float* grid,
+                      uint32_t grid_w, uint32_t grid_h, DvStats* stats) {
     g_last_error.clear();
     auto* ctx = static_cast<Context*>(handle);
     if (!ctx || !ctx->device) {
@@ -2641,6 +2823,23 @@ int dv_run_ahb_fd_isp(void* handle, void* input_ahb, size_t input_len, void* out
     DvIspParams p = *params;
     p.flags |= DV_FLAG_ISP;
     p.input_stride_bytes = stride_bytes;
+    bool warp_uploaded = false;
+    if ((p.flags & DV_FLAG_WARP) != 0u && grid != nullptr && ctx->grid_buffer != VK_NULL_HANDLE) {
+        const VkDeviceSize grid_samples = (VkDeviceSize)grid_w * grid_h * 2u;
+        const VkDeviceSize grid_bytes = grid_samples * sizeof(float);
+        if (grid_w > 0 && grid_h > 0 &&
+            grid_bytes + 2u * sizeof(uint32_t) <= ctx->grid_size) {
+            uint32_t* header = static_cast<uint32_t*>(ctx->grid_map);
+            header[0] = grid_w;
+            header[1] = grid_h;
+            std::memcpy(static_cast<uint8_t*>(ctx->grid_map) + 2u * sizeof(uint32_t), grid,
+                        (size_t)grid_bytes);
+            warp_uploaded = true;
+        }
+    }
+    if ((p.flags & DV_FLAG_WARP) != 0u && !warp_uploaded) {
+        p.flags &= ~DV_FLAG_WARP;
+    }
     if (!submit(ctx, *input, *output, p, stats)) {
         return -1;
     }
@@ -2682,7 +2881,8 @@ int dv_run_ahb_image(void* handle, void* input_ahb, size_t input_len, void* outp
 // no VkBuffer is created for either. `input_len` is still checked against the
 // packed plane so a truncated slot is refused before the import.
 int dv_run_ahb_image_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
-                         const DvIspParams* params, DvStats* stats) {
+                         const DvIspParams* params, const float* grid, uint32_t grid_w,
+                         uint32_t grid_h, DvStats* stats) {
     g_last_error.clear();
     auto* ctx = static_cast<Context*>(handle);
     if (!ctx || !ctx->device) {
@@ -2714,6 +2914,23 @@ int dv_run_ahb_image_isp(void* handle, void* input_ahb, size_t input_len, void* 
     uint32_t scale_bits = 0;
     std::memcpy(&scale_bits, &input->scale, sizeof(scale_bits));
     p.reserved = scale_bits;
+    bool warp_uploaded = false;
+    if ((p.flags & DV_FLAG_WARP) != 0u && grid != nullptr && ctx->grid_buffer != VK_NULL_HANDLE) {
+        const VkDeviceSize grid_samples = (VkDeviceSize)grid_w * grid_h * 2u;
+        const VkDeviceSize grid_bytes = grid_samples * sizeof(float);
+        if (grid_w > 0 && grid_h > 0 &&
+            grid_bytes + 2u * sizeof(uint32_t) <= ctx->grid_size) {
+            uint32_t* header = static_cast<uint32_t*>(ctx->grid_map);
+            header[0] = grid_w;
+            header[1] = grid_h;
+            std::memcpy(static_cast<uint8_t*>(ctx->grid_map) + 2u * sizeof(uint32_t), grid,
+                        (size_t)grid_bytes);
+            warp_uploaded = true;
+        }
+    }
+    if ((p.flags & DV_FLAG_WARP) != 0u && !warp_uploaded) {
+        p.flags &= ~DV_FLAG_WARP;
+    }
     if (!submit_isp_image(ctx, *input, *output, p, stats)) {
         return -1;
     }
@@ -2852,7 +3069,8 @@ int dv_run_ahb_fd_image(void* handle, void* input_ahb, size_t input_len, void* o
 // stride, the output image is created at the parameter block's output
 // geometry, and the shader runs the fused ISP.
 int dv_run_ahb_fd_image_isp(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
-                            const DvIspParams* params, DvStats* stats) {
+                            const DvIspParams* params, const float* grid, uint32_t grid_w,
+                            uint32_t grid_h, DvStats* stats) {
     g_last_error.clear();
     auto* ctx = static_cast<Context*>(handle);
     if (!ctx || !ctx->device) {
@@ -2897,6 +3115,23 @@ int dv_run_ahb_fd_image_isp(void* handle, void* input_ahb, size_t input_len, voi
     DvIspParams p = *params;
     p.flags |= DV_FLAG_ISP;
     p.input_stride_bytes = desc.stride * 2u;
+    bool warp_uploaded = false;
+    if ((p.flags & DV_FLAG_WARP) != 0u && grid != nullptr && ctx->grid_buffer != VK_NULL_HANDLE) {
+        const VkDeviceSize grid_samples = (VkDeviceSize)grid_w * grid_h * 2u;
+        const VkDeviceSize grid_bytes = grid_samples * sizeof(float);
+        if (grid_w > 0 && grid_h > 0 &&
+            grid_bytes + 2u * sizeof(uint32_t) <= ctx->grid_size) {
+            uint32_t* header = static_cast<uint32_t*>(ctx->grid_map);
+            header[0] = grid_w;
+            header[1] = grid_h;
+            std::memcpy(static_cast<uint8_t*>(ctx->grid_map) + 2u * sizeof(uint32_t), grid,
+                        (size_t)grid_bytes);
+            warp_uploaded = true;
+        }
+    }
+    if ((p.flags & DV_FLAG_WARP) != 0u && !warp_uploaded) {
+        p.flags &= ~DV_FLAG_WARP;
+    }
     if (!submit_strided_image(ctx, *input, *output, p, stats)) {
         return -1;
     }

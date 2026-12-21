@@ -255,6 +255,9 @@ impl IspEngine for DirectVulkanEngine {
                 input.len,
                 output.ptr,
                 &params,
+                p.warp_grid,
+                params.out_width,
+                params.out_height,
                 want_stats.then_some(&mut stats),
             )
             .map_err(IspError::Pipeline)?;
@@ -264,6 +267,9 @@ impl IspEngine for DirectVulkanEngine {
                 input.len,
                 output.ptr,
                 &params,
+                p.warp_grid,
+                params.out_width,
+                params.out_height,
                 want_stats.then_some(&mut stats),
             )
             .map_err(IspError::Pipeline)?;
@@ -274,6 +280,9 @@ impl IspEngine for DirectVulkanEngine {
                 output.ptr,
                 output.len,
                 &params,
+                p.warp_grid,
+                params.out_width,
+                params.out_height,
                 want_stats.then_some(&mut stats),
             )
             .map_err(IspError::Pipeline)?;
@@ -284,6 +293,9 @@ impl IspEngine for DirectVulkanEngine {
                 output.ptr,
                 output.len,
                 &params,
+                p.warp_grid,
+                params.out_width,
+                params.out_height,
                 want_stats.then_some(&mut stats),
             )
             .map_err(IspError::Pipeline)?;

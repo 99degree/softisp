@@ -4,7 +4,7 @@
 //! handles as Vulkan external memory and binds them to `VkBuffer` objects, so
 //! the input and output remain opaque byte containers.
 
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_float, c_int, c_void, CStr};
 use std::ptr;
 
 extern "C" {
@@ -84,6 +84,9 @@ extern "C" {
         output_ahb: *mut c_void,
         output_len: usize,
         params: *const DvIspParams,
+        grid: *const c_float,
+        grid_w: u32,
+        grid_h: u32,
         stats: *mut DvStats,
     ) -> c_int;
     fn dv_run_ahb_fd_isp(
@@ -93,6 +96,9 @@ extern "C" {
         output_ahb: *mut c_void,
         output_len: usize,
         params: *const DvIspParams,
+        grid: *const c_float,
+        grid_w: u32,
+        grid_h: u32,
         stats: *mut DvStats,
     ) -> c_int;
     fn dv_run_ahb_image_isp(
@@ -101,6 +107,9 @@ extern "C" {
         input_len: usize,
         output_ahb: *mut c_void,
         params: *const DvIspParams,
+        grid: *const c_float,
+        grid_w: u32,
+        grid_h: u32,
         stats: *mut DvStats,
     ) -> c_int;
     fn dv_run_ahb_fd_image_isp(
@@ -109,6 +118,9 @@ extern "C" {
         input_len: usize,
         output_ahb: *mut c_void,
         params: *const DvIspParams,
+        grid: *const c_float,
+        grid_w: u32,
+        grid_h: u32,
         stats: *mut DvStats,
     ) -> c_int;
 }
@@ -140,6 +152,27 @@ pub const DV_FLAG_GRAYSCALE: u32 = 1 << 14;
 pub const DV_FLAG_CROP: u32 = 1 << 15;
 /// `flags` bit: chromatic-aberration stage (`ChromaticAberrationBlock`).
 pub const DV_FLAG_CA: u32 = 1 << 16;
+
+/// `flags` bit: warp stage (`WarpGridBlock` / EIS grid). The per-frame
+/// sampling grid is supplied out of band through a storage-buffer binding
+/// (a persistent host-visible staging buffer allocated once per context)
+/// because the push-constant block is fixed at the 128-byte Vulkan minimum
+/// and cannot carry a per-frame `[out_h * out_w * 2]` grid. The grid pointer
+/// plus dimensions ride in the `run_*_isp` FFI entry points; the shader reads
+/// the grid through binding 2 of every ISP descriptor layout.
+///
+/// Grid domain: output geometry `[out_h x out_w x 2]` of (u, v) pairs in
+/// [-1, 1], one per output pixel, a normalized position over the INPUT
+/// (sensor) geometry (align_corners=0 inverse:
+/// source = (g + 1) * extent / 2 - 0.5). The shader samples the tone-mapped
+/// domain bilinearly at that position — warp-after-demosaic, matching the CPU
+/// `warp_image`/GridSample reference — see the geometry contract in
+/// `direct_vulkan/direct_vulkan.cpp` and `plan.rs`.
+///
+/// Bits 25..31 were free after the chromatic-aberration strength field
+/// (bits 17..24); this is bit 25. `config_y` is untouched (still consumed
+/// through bit 30); `DvIspParams` stays 128 bytes.
+pub const DV_FLAG_WARP: u32 = 1 << 25;
 
 /// `flags` shift: chromatic-aberration corner strength, 8 bits (`q / 64`,
 /// range 0..3.984 px).
@@ -904,6 +937,9 @@ impl DirectVulkanContext {
         output: *mut c_void,
         output_len: usize,
         params: &DvIspParams,
+        grid: Option<&[f32]>,
+        grid_w: u32,
+        grid_h: u32,
         stats: Option<&mut DvStats>,
     ) -> Result<(), String> {
         if input.is_null() || output.is_null() {
@@ -917,6 +953,9 @@ impl DirectVulkanContext {
                 output,
                 output_len,
                 params,
+                grid.map_or(ptr::null(), |g| g.as_ptr()),
+                grid_w,
+                grid_h,
                 stats_ptr(stats),
             )
         };
@@ -935,6 +974,9 @@ impl DirectVulkanContext {
         output: *mut c_void,
         output_len: usize,
         params: &DvIspParams,
+        grid: Option<&[f32]>,
+        grid_w: u32,
+        grid_h: u32,
         stats: Option<&mut DvStats>,
     ) -> Result<(), String> {
         if input.is_null() || output.is_null() {
@@ -948,6 +990,9 @@ impl DirectVulkanContext {
                 output,
                 output_len,
                 params,
+                grid.map_or(ptr::null(), |g| g.as_ptr()),
+                grid_w,
+                grid_h,
                 stats_ptr(stats),
             )
         };
@@ -965,13 +1010,26 @@ impl DirectVulkanContext {
         input_len: usize,
         output: *mut c_void,
         params: &DvIspParams,
+        grid: Option<&[f32]>,
+        grid_w: u32,
+        grid_h: u32,
         stats: Option<&mut DvStats>,
     ) -> Result<(), String> {
         if input.is_null() || output.is_null() {
             return Err("null AHardwareBuffer in direct Vulkan image ISP run".to_string());
         }
         let rc = unsafe {
-            dv_run_ahb_image_isp(self.ctx, input, input_len, output, params, stats_ptr(stats))
+            dv_run_ahb_image_isp(
+                self.ctx,
+                input,
+                input_len,
+                output,
+                params,
+                grid.map_or(ptr::null(), |g| g.as_ptr()),
+                grid_w,
+                grid_h,
+                stats_ptr(stats),
+            )
         };
         if rc == 0 {
             Ok(())
@@ -988,13 +1046,26 @@ impl DirectVulkanContext {
         input_len: usize,
         output: *mut c_void,
         params: &DvIspParams,
+        grid: Option<&[f32]>,
+        grid_w: u32,
+        grid_h: u32,
         stats: Option<&mut DvStats>,
     ) -> Result<(), String> {
         if input.is_null() || output.is_null() {
             return Err("null AHardwareBuffer in direct Vulkan fd image ISP run".to_string());
         }
         let rc = unsafe {
-            dv_run_ahb_fd_image_isp(self.ctx, input, input_len, output, params, stats_ptr(stats))
+            dv_run_ahb_fd_image_isp(
+                self.ctx,
+                input,
+                input_len,
+                output,
+                params,
+                grid.map_or(ptr::null(), |g| g.as_ptr()),
+                grid_w,
+                grid_h,
+                stats_ptr(stats),
+            )
         };
         if rc == 0 {
             Ok(())
