@@ -13,6 +13,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::abi::abi_suffix;
+
 /// Emit `cargo:rustc-link-lib` and `cargo:rustc-link-search` for the NDK
 /// sysroot libraries when cross-compiling for Android. This ensures the
 /// linker can find libc++, liblog, libandroid, etc.
@@ -341,7 +343,7 @@ mod tests {
         );
         // A stale ANDROID_NDK_HOME falls through to NDK_HOME.
         assert_eq!(
-            find_ndk_in(&home, Some(home.join("gone")), Some(&fallback)),
+            find_ndk_in(&home, Some(&home.join("gone")), Some(&fallback)),
             Some(fallback.clone())
         );
         std::fs::remove_dir_all(&home).ok();

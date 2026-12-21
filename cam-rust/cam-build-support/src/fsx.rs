@@ -72,7 +72,7 @@ mod tests {
         std::fs::write(dir_b.join("probe-tool"), b"x").unwrap();
 
         let sep = if cfg!(windows) { ";" } else { ":" };
-        let path = format!("{dir_a}{sep}{dir_b}");
+        let path = format!("{}{sep}{}", dir_a.display(), dir_b.display());
         assert_eq!(
             which_in("probe-tool", OsStr::new(&path)),
             Some(dir_b.join("probe-tool"))
@@ -82,7 +82,7 @@ mod tests {
         assert_eq!(which_in("missing-tool", OsStr::new(&path)), None);
         // A non-existent PATH entry is skipped without failing the probe.
         let dir_c = scratch("which-c");
-        let joined = format!("{}{sep}{dir_b}", dir_c.join("gone").display());
+        let joined = format!("{}{sep}{}", dir_c.join("gone").display(), dir_b.display());
         assert_eq!(
             which_in("probe-tool", OsStr::new(&joined)),
             Some(dir_b.join("probe-tool"))
