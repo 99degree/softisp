@@ -38,16 +38,41 @@ fn colorspace_selector(mode: ColorSpace) -> u32 {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DirectVulkanStages {
     /// RAW unpack, black level, normalisation and CFA quad extraction.
+    ///
+    /// A chain may carry more than one `Blc` slot — HEAVY/PRO emit a second
+    /// `BlcBlock` ("dpc", the bad-pixel slot) next to the black-level one —
+    /// and both are the same block class: a `Sub(cfa, blc_vals)+Clip`
+    /// subtraction, not a median filter (blocks/blc.rs). The head applies
+    /// the subtraction once, which is the physically correct single
+    /// subtraction; the primitive chain's two BlcBlocks subtract twice, the
+    /// same double-subtraction the fused head avoids by folding BLC into
+    /// itself (profile/chain/core.rs).
     pub head: bool,
     /// Lens-shading correction on the Bayer quad.
     pub lsc: bool,
     /// Bayer demosaic (box footprint, includes the CFA quad).
     ///
-    /// An edge-directed form (Malvar-style gradient correction over a 5x5 CFA
-    /// neighbourhood) is not a small addition: the fused window is also the
-    /// downscaler, so it would need a separate 1:1 code path, per-site
-    /// correction kernels and a device-validated parity run against the
-    /// reference `isp.demosaic_ccm`.
+    /// The chain's demosaic blocks are point/box reconstructions —
+    /// `DemosaicBlock` is a Conv 1x1 `[3,4,1,1]` over the CFA quad
+    /// (blocks/demosaic.rs) and `DemosaicCcmBlock` fuses that with the CCM —
+    /// and the fused shader's per-plane box footprint reproduces both exactly.
+    /// Neither carries an edge-directed option, so there is no quality mode to
+    /// replicate for chain parity: the edge-directed algorithms that exist
+    /// (`demosaic_malvar` in src/demosaic.rs, which `CpuEngine` uses; the MHC
+    /// `BayerDemosaicBlock`; `DemosaicInterpBlock`) are outside the profile
+    /// chains — `build_blocks` never pushes them, and `DemosaicQuality::Edge`
+    /// is a profile field the chain builder does not consume. An edge-directed
+    /// form in the fused window would also need a separate 1:1 code path
+    /// (the window is also the downscaler), per-site correction kernels and a
+    /// device-validated parity run. Note the classifier maps every demosaic
+    /// subtype onto this stage via `is_a`; a chain that starts emitting
+    /// `BayerDemosaicBlock` (MHC) would be classified here while the shader
+    /// still runs the box form — revisit then.
+    ///
+    /// The quality gap is measured, not hidden: the CPU engine's reference
+    /// demosaic IS the edge-directed Malvar form, and the device parity test
+    /// compares box-vs-Malvar on a smooth frame with explicit difference
+    /// bounds (tests/test_direct_vulkan_ahb.rs).
     pub demosaic: bool,
     /// White balance folded into the demosaic.
     pub white_balance: bool,
@@ -267,15 +292,64 @@ impl DirectVulkanPlan {
             // Colorspace are no longer here either: they landed as fused
             // stages — see `DirectVulkanStages` and the shader's stage
             // functions.
-            //   * Warp - the per-frame grid IS obtainable
-            //     (`ProcessParams::warp_grid`), but the direct path has no
-            //     runtime input upload: the C++ entry point would need a new
-            //     storage-buffer binding plus a fence-safe per-grid copy, and
-            //     the push-constant block (already at its 128-byte minimum)
-            //     cannot carry a grid.
-            //   * HdrMerge - the block blends three exposures (its under /
-            //     neutral / over graph inputs); the direct engine processes
-            //     one frame per dispatch and has no multi-frame input path.
+            //   * Warp - the per-frame grid IS obtainable as data: the app's
+            //     worker sets `ProcessParams::warp_grid` every frame from the
+            //     EIS stabilizer (anw/src/pipeline_runner/worker.rs), and the
+            //     CPU engine consumes it (`warp_image`, cpu.rs). What is
+            //     missing is a consumption path, and it is not small: the
+            //     grid is `[in_h * in_w * 2]` f32 per frame (the push-constant
+            //     block sits at its 128-byte minimum and cannot carry it), so
+            //     the C++ entry point would need a new storage-buffer binding
+            //     on the ISP descriptor layouts, a persistent host-visible
+            //     staging buffer copied per dispatch (fence-safe only because
+            //     every submit waits synchronously), and an FFI parameter on
+            //     all four `run_*` entry points. Two semantic questions also
+            //     need a device run before this can be called "applied": the
+            //     stabilizer's grid is sensor geometry over the sensor-oriented
+            //     frame while the fused shader's tone domain is the output
+            //     geometry with the orientation permutation, and the CPU warps
+            //     AFTER demosaic+tone (bilinear over RGB) while the fused
+            //     single pass would warp at the input-sampling stage
+            //     (box-footprint raw). A silently mis-geometrised EIS warp is
+            //     worse than a documented gap, so this stays unsupported until
+            //     the upload path and the geometry contract are validated on
+            //     device. Scope note: no profile chain emits a Warp kind — the
+            //     `use_warp` slot is a `CcmBlock` instance (chain/tone.rs) — so
+            //     this entry guards hand-built chains, not a shipped profile.
+            //   * HdrMerge - mathematically unavailable in one dispatch, not
+            //     merely unwired: the block's blend is
+            //     `under*w_under + neutral*w_neutral + over*w_over` with the
+            //     weight maps `w_over = clip(2*lum_neutral)`,
+            //     `w_under = 1 - w_over`, `w_neutral = 1 - 2*|lum_neutral -
+            //     0.5|` taken from THREE distinct exposure frames (neutral is
+            //     the graph input; under/over are extra inputs,
+            //     blocks/hdr_merge.rs). A single-pass approximation over one
+            //     frame can only evaluate the identity — one exposure has
+            //     nothing to merge with — which is the absence of the stage,
+            //     not an approximation of it. The direct engine processes one
+            //     frame per dispatch and has no multi-frame input path. The
+            //     product HDR flow does not need it here either: the HDR
+            //     profile merges on the async capture worker (HdrCaptureQueue:
+            //     Align -> Merge -> Neural Enhance -> Encode) outside the ISP
+            //     chain, and no profile chain emits an HdrMergeBlock.
+            //   * Pipeline - the WHOLE profile's single-dispatch shape: the
+            //     chain IS one `isp.pipeline` op (MNN's own fused op, with its
+            //     stage mask, white-level scaling and fit/letterbox resample).
+            //     The direct shader is a different fused implementation with
+            //     its own stage set and approximations, so a WHOLE chain is
+            //     reported unsupported rather than silently reinterpreted.
+            //   * The remaining kinds (YuvInput, NoiseEstimate, BayerProc,
+            //     Crop, ChromaticAberration, Depth, Grayscale, Plugin,
+            //     Pyramid, SuperRes, TemporalDenoise, Watermark) are
+            //     specialised blocks no profile chain emits — `build_blocks`
+            //     never pushes them — each with its own algorithm and graph
+            //     requirements (a yuv input head, multi-level pyramids, plugin
+            //     dispatches, depth/stereo inputs) that have no direct-Vulkan
+            //     design yet. They are reported by label.
+            //
+            // With these entries the table is complete: every `BlockKind` is
+            // either classified onto a stage above or covered by one of the
+            // documented reasons here.
             let label = format!("{kind:?}");
             if !self.unsupported.contains(&label) {
                 self.unsupported.push(label);
@@ -443,6 +517,7 @@ impl DirectVulkanPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::direct_vulkan_sys::DV_CS_NONE;
     use crate::profile::PipelineProfile;
 
     fn walk(profile: PipelineProfile) -> DirectVulkanPlan {
@@ -580,6 +655,64 @@ mod tests {
         let raw = vec![0u8; 16 * 8 * 2];
         let params = plan.params(&ProcessParams::new(16, 8, &raw), None);
         assert_eq!(params.flags & DV_FLAG_EE, DV_FLAG_EE);
+    }
+
+    #[test]
+    fn heavy_and_pro_chains_carry_the_new_tail_stages() {
+        // HEAVY enables fcs/ldci/ee/bilateral; every kind its chain emits now
+        // has a direct form (bad-pixel correction is a BlcBlock, the LSC a
+        // VignettingBlock, the sharpen a SharpenBlock — all classified).
+        let heavy = walk(PipelineProfile::HEAVY);
+        assert!(heavy.stages.fcs);
+        assert!(heavy.stages.ldci);
+        assert!(heavy.stages.ee);
+        assert!(heavy.stages.bilateral);
+        assert!(heavy.is_shader_complete(), "{:?}", heavy.unsupported);
+
+        // PRO adds the warp slot — a CcmBlock instance, not a WarpBlock — and
+        // its HDR flag feeds unified_pipeline only, so no HdrMerge kind reaches
+        // the chain.
+        let pro = walk(PipelineProfile::PRO);
+        assert!(pro.stages.fcs);
+        assert!(pro.stages.ldci);
+        assert!(pro.stages.bilateral);
+        assert!(pro.stages.ccm);
+        assert!(pro.is_shader_complete(), "{:?}", pro.unsupported);
+    }
+
+    #[test]
+    fn heavy_and_pro_params_pack_the_tail_stage_flags() {
+        // The same two chains through the parameter pack: every stage the
+        // chain carries sets its flag, the stages it does not carry stay
+        // off, and the constructor tuning rides config_y.
+        let raw = vec![0u8; 16 * 8 * 2];
+        let p = ProcessParams::new(16, 8, &raw);
+
+        let heavy = walk(PipelineProfile::HEAVY).params(&p, None);
+        assert_eq!(heavy.flags & DV_FLAG_ISP, DV_FLAG_ISP);
+        assert_eq!(heavy.flags & DV_FLAG_EE, DV_FLAG_EE);
+        assert_eq!(heavy.flags & DV_FLAG_LDCI, DV_FLAG_LDCI);
+        assert_eq!(heavy.flags & DV_FLAG_BILATERAL, DV_FLAG_BILATERAL);
+        // HEAVY carries neither wavelet, auto contrast nor a colorspace.
+        assert_eq!(heavy.flags & DV_FLAG_WAVELET, 0);
+        assert_eq!(heavy.flags & DV_FLAG_AUTO_CONTRAST, 0);
+        assert_eq!(heavy.colorspace(), DV_CS_NONE);
+        // The bilateral constructor (sigma_range 0.1, kernel 5) reaches
+        // config_y through the stage-tuning channel.
+        assert!((heavy.bilateral_sigma() - 0.1).abs() < 0.01);
+        assert_eq!(heavy.bilateral_kernel(), 1);
+        // No frame metadata: the MNN-binder default path feeds LDCI 1.0.
+        assert!((heavy.ldci_strength() - 1.0).abs() < 1e-4);
+
+        let pro = walk(PipelineProfile::PRO).params(&p, None);
+        assert_eq!(pro.flags & DV_FLAG_ISP, DV_FLAG_ISP);
+        assert_eq!(pro.flags & DV_FLAG_WAVELET, DV_FLAG_WAVELET);
+        // PRO's AutoContrastBlock::new(1.0) is all-neutral: no phase gate
+        // opens, so the flag stays off like HEAVY's.
+        assert_eq!(pro.flags & DV_FLAG_AUTO_CONTRAST, 0);
+        // PRO's chain carries the RGB->HSV colorspace block; its mode rides
+        // the flags selector sub-field.
+        assert_eq!(pro.colorspace(), DV_CS_RGB_TO_HSV);
     }
 
     #[test]
