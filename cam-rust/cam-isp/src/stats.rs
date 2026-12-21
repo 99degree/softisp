@@ -90,7 +90,7 @@ pub fn normalize_histogram_counts(bins: &mut [f32]) {
 }
 
 /// Compute 6x8 zone stats from RGB for multi-illuminant AWB.
-pub(crate) fn compute_zone_stats(
+pub fn compute_zone_stats(
     rgb: &[f32],
     width: usize,
     height: usize,

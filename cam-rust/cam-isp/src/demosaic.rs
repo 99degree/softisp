@@ -306,7 +306,7 @@ fn set_rgb(rgb: &mut [f32], x: usize, y: usize, width: usize, r: f32, g: f32, b:
 /// Takes a flat `[H*W]` float array of raw Bayer pixels (RGGB pattern)
 /// and produces a flat `[4 * ((H+1)/2) * ((W+1)/2)]` array where each of
 /// the 4 channels represents one Bayer quadrant.
-pub(crate) fn bayer_to_quads(bayer: &[f32], w: usize, h: usize) -> Vec<f32> {
+pub fn bayer_to_quads(bayer: &[f32], w: usize, h: usize) -> Vec<f32> {
     let qh = h.div_ceil(2);
     let qw = w.div_ceil(2);
     let mut quads = vec![0.0f32; 4 * qh * qw];
