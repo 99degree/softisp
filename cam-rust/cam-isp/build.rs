@@ -420,6 +420,74 @@ fn setup_cc_for_android(build: &mut cc::Build) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
+//  ORT / direct_vulkan linking
+// ═══════════════════════════════════════════════════════════════════
+//
+// Restored verbatim from pre-C2 (21afb60a): the C2 span move deleted these
+// two definitions along with the MNN span while their call sites in `main()`
+// stayed — breaking every `ort`/`direct_vulkan` build (cam-vulkan, the
+// production APK's engine-libs step, `--all-features`, CI ci.yml:589). The
+// local gate missed it: no gate combo enabled ort/direct_vulkan.
+
+#[cfg(feature = "direct_vulkan")]
+fn link_direct_vulkan() {
+    println!("cargo:rerun-if-changed=direct_vulkan/direct_vulkan.cpp");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra.comp");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_spv.inc");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_image.comp");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_image_spv.inc");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided.comp");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided.spv");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_bgra_strided_spv.inc");
+    println!("cargo:rerun-if-changed=direct_vulkan/stats.comp");
+    println!("cargo:rerun-if-changed=direct_vulkan/stats_spv.inc");
+
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .std("c++17")
+        .file("direct_vulkan/direct_vulkan.cpp");
+    setup_cc_for_android(&mut build);
+    build.compile("direct_vulkan");
+
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "android" {
+        // Bind the final cdylib to the project loader. The link-time name is
+        // libsoftisp_vulkan.so (built by anw/build.rs into cam-rust/lib/<abi>)
+        // but its SONAME is vulkan.system.so, so DT_NEEDED records
+        // vulkan.system.so and resolves to the wrapper the shim preselected.
+        // The APK must never DT_NEED the platform loader's name: a bundled
+        // libvulkan.so would shadow /system/lib64/libvulkan.so for the whole
+        // process, and the project loader is what hands off to the Adreno HAL.
+        println!("cargo:rustc-link-search=native={}", abi_dir().display());
+        println!("cargo:rustc-link-lib=softisp_vulkan");
+        println!("cargo:rustc-link-lib=c++_shared");
+        // direct_vulkan.cpp calls AHardwareBuffer_getNativeHandle, exported by
+        // libandroid.so on device. Without this the engine cdylib (libcam_vulkan)
+        // records the symbol as undefined and the loader rejects it at dlopen.
+        println!("cargo:rustc-link-lib=android");
+    } else {
+        // Desktop Linux: link the system loader from libvulkan-dev.
+        println!("cargo:rustc-link-lib=vulkan");
+        println!("cargo:rustc-link-lib=stdc++");
+    }
+}
+
+#[cfg(feature = "ort")]
+fn link_onnxruntime() {
+    let abi_dir = abi_dir();
+    println!(
+        "cargo:rerun-if-changed={}/libonnxruntime.so",
+        abi_dir.display()
+    );
+    let ort_lib_dir = std::env::var_os("ORT_LIB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| abi_dir.clone());
+    println!("cargo:rustc-link-search=native={}", ort_lib_dir.display());
+    println!("cargo:rustc-link-lib=onnxruntime");
+}
+
+// ═══════════════════════════════════════════════════════════════════
 //  Path helpers
 // ═══════════════════════════════════════════════════════════════════
 
