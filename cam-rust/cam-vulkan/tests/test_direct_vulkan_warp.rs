@@ -95,11 +95,9 @@ fn cpu_bgra_reference(grid: &[f32], rgb: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-/// Build params with `warp_grid` plumbed; `input_ahb`/`output_ahb` must be
-/// supplied by the device-run harness before `process()`.
-fn warp_params<'a>(rgb: &'a [f32], grid: &'a [f32]) -> ProcessParams<'a> {
-    // RAW16 words whose Bayer sites reproduce `rgb` (RGGB): even=red,
-    // odd=green/blue, so both engines share an input.
+/// RAW16 words whose Bayer sites reproduce `rgb` (RGGB): even=red,
+/// odd=green/blue, so both engines share an input.
+fn raw16_for(rgb: &[f32]) -> Vec<u8> {
     let n = (PARITY_W * PARITY_H) as usize;
     let mut raw = Vec::with_capacity(n);
     for y in 0..PARITY_H {
@@ -114,9 +112,13 @@ fn warp_params<'a>(rgb: &'a [f32], grid: &'a [f32]) -> ProcessParams<'a> {
             raw.push((v.clamp(0.0, 1.0) * PARITY_SENSOR_MAX).round() as u16);
         }
     }
-    let raw_bytes: Vec<u8> = raw.iter().flat_map(|s| s.to_le_bytes()).collect();
+    raw.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
 
-    let mut p = ProcessParams::new(PARITY_W, PARITY_H, &raw_bytes);
+/// Build params with `warp_grid` plumbed; `input_ahb`/`output_ahb` must be
+/// supplied by the device-run harness before `process()`.
+fn warp_params<'a>(raw_bytes: &'a [u8], grid: &'a [f32]) -> ProcessParams<'a> {
+    let mut p = ProcessParams::new(PARITY_W, PARITY_H, raw_bytes);
     p.target_width = PARITY_W;
     p.target_height = PARITY_H;
     p.sensor_max = PARITY_SENSOR_MAX;
@@ -140,7 +142,8 @@ fn warp_parity_identity_grid() {
     let grid = generate_identity_grid(PARITY_H as usize, PARITY_W as usize);
     let rgb = synth_rgb();
     let _cpu_ref = cpu_bgra_reference(&grid, &rgb);
-    let params = warp_params(&rgb, &grid);
+    let raw = raw16_for(&rgb);
+    let params = warp_params(&raw, &grid);
     assert_eq!(params.warp_grid, Some(&grid[..]));
     let _ = (PARITY_W, PARITY_H, PARITY_SENSOR_MAX);
 }
@@ -157,7 +160,8 @@ fn warp_parity_eis_shift() {
     }
     let rgb = synth_rgb();
     let _cpu_ref = cpu_bgra_reference(&grid, &rgb);
-    let params = warp_params(&rgb, &grid);
+    let raw = raw16_for(&rgb);
+    let params = warp_params(&raw, &grid);
     assert_eq!(params.warp_grid, Some(&grid[..]));
 }
 
@@ -172,6 +176,7 @@ fn warp_parity_nan_grid_entry_degrades() {
     grid[mid + 1] = f32::NAN;
     let rgb = synth_rgb();
     let _cpu_ref = cpu_bgra_reference(&grid, &rgb);
-    let params = warp_params(&rgb, &grid);
+    let raw = raw16_for(&rgb);
+    let params = warp_params(&raw, &grid);
     assert_eq!(params.warp_grid, Some(&grid[..]));
 }
