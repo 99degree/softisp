@@ -33,6 +33,72 @@ pub(super) fn rotate_frame<T: Pod>(
         .map_err(|error| IspError::Memory(format!("frame rotation mmap failed: {error}")))
 }
 
+/// Copy packed i32 BGRA words into `out` as little-endian BGRA bytes.
+///
+/// On little-endian targets this is a single contiguous memcpy because the
+/// GPU-produced word layout (`B | G<<8 | R<<16 | A<<24`) is already `[B,G,R,A]`
+/// in native memory — no per-pixel scalar conversion.
+#[inline]
+fn copy_i32_words_as_bgra_bytes(words: &[i32], out: &mut [u8]) {
+    debug_assert_eq!(out.len(), std::mem::size_of_val(words));
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: i32 is plain data with no padding, u8 alignment is 1, and
+        // the slice covers exactly `words.len() * 4` contiguous bytes. On
+        // little-endian targets the native i32 representation matches the
+        // little-endian BGRA bytes the presenter consumes.
+        let src = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), out.len()) };
+        out.copy_from_slice(src);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *chunk = word.to_le_bytes();
+        }
+    }
+}
+
+/// Extend `out` with the little-endian bytes of `values`.
+///
+/// On little-endian targets this is a single contiguous memcpy instead of a
+/// per-element `to_le_bytes()` loop.
+#[inline]
+fn extend_le_bytes_f32(out: &mut Vec<u8>, values: &[f32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: f32 is plain data with no padding, u8 alignment is 1.
+        let src = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        out.extend_from_slice(src);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+/// Extend `out` with the little-endian bytes of `values` (u16 elements).
+#[inline]
+fn extend_le_bytes_u16(out: &mut Vec<u8>, values: &[u16]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: u16 is plain data with no padding, u8 alignment is 1.
+        let src = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        out.extend_from_slice(src);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
 /// Pack the 3-plane float display tensor into one BGRA word per pixel on the
 /// GPU, matching the fused `isp.display_uint32_bgra` layout MNN presents.
 ///
@@ -108,6 +174,8 @@ pub(super) fn decode_rgb(
             // tight write shears the picture whenever row_stride > width*4.
             // A rotation swaps width/height and cannot fit the unrotated
             // allocation, so it falls through to the owned mmap path below.
+            // Output format/stride is a pipeline/display concern supplied by
+            // the caller; this decode only packs into that layout.
             let row_bytes = width * 4;
             let stride = if row_stride >= row_bytes {
                 row_stride
@@ -118,15 +186,15 @@ pub(super) fn decode_rgb(
                 .saturating_mul(height.saturating_sub(1))
                 .saturating_add(row_bytes);
             if out.len() >= span {
-                for (row, words) in values.chunks(width).enumerate() {
-                    let start = row * stride;
-                    for (chunk, word) in out[start..start + row_bytes]
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(words)
-                    {
-                        *chunk = word.to_le_bytes();
+                // Copy packed BGRA words in bulk: one contiguous memcpy for
+                // tight rows, one per row when gralloc pads the stride.
+                let byte_len = row_bytes * height;
+                if stride == row_bytes {
+                    copy_i32_words_as_bgra_bytes(values, &mut out[..byte_len]);
+                } else {
+                    for (row, words_row) in values.chunks_exact(width).enumerate() {
+                        let start = row * stride;
+                        copy_i32_words_as_bgra_bytes(words_row, &mut out[start..start + row_bytes]);
                     }
                 }
                 return Ok((FrameBytes::default(), None, width, height, Some(span)));
@@ -136,12 +204,7 @@ pub(super) fn decode_rgb(
         // the pages return to the kernel when the frame drops.
         let mut map = MmapVec::<u8>::zeroed(values.len() * 4)
             .map_err(|error| IspError::Memory(format!("decode output mmap failed: {error}")))?;
-        map.as_mut_slice()
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(values)
-            .for_each(|(chunk, word)| *chunk = word.to_le_bytes());
+        copy_i32_words_as_bgra_bytes(values, map.as_mut_slice());
         return Ok((FrameBytes::from_mmap(map), None, width, height, None));
     }
 
@@ -261,9 +324,7 @@ pub(super) fn decode_rgb(
     match format {
         OutputFormat::FloatRgb => {
             let mut raw = Vec::with_capacity(values.len() * 4);
-            for value in values {
-                raw.extend_from_slice(&value.to_le_bytes());
-            }
+            extend_le_bytes_f32(&mut raw, values);
             bytes = FrameBytes::from(raw);
             floats = Some(values.to_vec());
         }
@@ -274,18 +335,15 @@ pub(super) fn decode_rgb(
             planar.extend(r.iter().map(|value| value * 255.0));
             planar.extend(std::iter::repeat_n(255.0, plane));
             let mut raw = Vec::with_capacity(planar.len() * 4);
-            for value in &planar {
-                raw.extend_from_slice(&value.to_le_bytes());
-            }
+            extend_le_bytes_f32(&mut raw, &planar);
             bytes = FrameBytes::from(raw);
             floats = Some(planar);
         }
         OutputFormat::Float16Rgb => {
             let planar: Vec<f32> = values.iter().map(|value| value * 255.0).collect();
-            let mut raw = Vec::with_capacity(planar.len() * 2);
-            for value in &planar {
-                raw.extend_from_slice(&f32_to_f16(*value).to_le_bytes());
-            }
+            let halfs: Vec<u16> = planar.iter().map(|value| f32_to_f16(*value)).collect();
+            let mut raw = Vec::with_capacity(halfs.len() * 2);
+            extend_le_bytes_u16(&mut raw, &halfs);
             bytes = FrameBytes::from(raw);
             floats = Some(planar);
         }
@@ -295,10 +353,9 @@ pub(super) fn decode_rgb(
             planar.extend(g.iter().map(|value| value * 255.0));
             planar.extend(r.iter().map(|value| value * 255.0));
             planar.extend(std::iter::repeat_n(255.0, plane));
-            let mut raw = Vec::with_capacity(planar.len() * 2);
-            for value in &planar {
-                raw.extend_from_slice(&f32_to_f16(*value).to_le_bytes());
-            }
+            let halfs: Vec<u16> = planar.iter().map(|value| f32_to_f16(*value)).collect();
+            let mut raw = Vec::with_capacity(halfs.len() * 2);
+            extend_le_bytes_u16(&mut raw, &halfs);
             bytes = FrameBytes::from(raw);
             floats = Some(planar);
         }
