@@ -2013,7 +2013,11 @@ something to notice by eye. This case should not happen.
   teardown runs after the activity's JavaVM is gone. Report the error and
   recover (or exit cleanly) instead of panicking.
 
-### P1a — Synthetic known-pattern end-to-end validation (color maze) (TODO, high priority)
+### P1a — Synthetic known-pattern end-to-end validation (color maze) (LANDED 2026-12-21, 2 display-path probes BLOCKED)
+
+- **LANDED 2026-12-21** (`8708a877`, branch `agent-p1a`): `tests/test_color_maze.rs` (301 ln, hermetic CpuEngine): gray-neutrality on the stats path, tone monotonicity on a ramp, R↔B site ordering, plus generator tests; failures name the blamed stage. **DISCOVERED FINDING (PENDING, unattributed)**: the CPU display path turns a CONSTANT gray field into a CFA-period checkerboard over rows 2..46 of a 64×48 frame (max channel split 0.992, e.g. rgb=(0.00,0.78,1.00) at pixel 580; rows 0-1 and 47 stay neutral; reproduced at input 257 and 4000; the stats path on the same frame is neutral). Two assertions are `#[ignore]`d with the quoted blocker, not weakened. *Dependencies:* none known; attribute before trusting CPU display output on real frames.
+
+### P1a-OLD — Synthetic known-pattern end-to-end validation (color maze) (original entry)
 
 Testing-first item: feed a frame with *known* pixel values through the whole
 pipeline and inspect the output, so a bad output can be blamed on the ISP graph
