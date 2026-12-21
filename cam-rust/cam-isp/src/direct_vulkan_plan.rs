@@ -11,6 +11,15 @@
 //! folds all of those into one pass; the stages it has no form for (the extra
 //! statistics branches, cosmetic tail blocks) are reported as unsupported
 //! rather than silently dropped.
+//!
+//! Stage ORDER deviates from the chain's: the chain
+//! (`profile/chain/post.rs`) runs FCS → LDCI → EE → bilateral → … → sharpen →
+//! wavelet → auto-contrast, while the shader evaluates
+//! LDCI → wavelet → bilateral → EE → saturation → colorspace →
+//! auto-contrast (`isp_image_in.comp` `isp_pixel`). The swaps are documented
+//! approximations: wavelet and saturation commute exactly (both linear); EE,
+//! bilateral and colorspace do not — on real frames the output can differ
+//! from a literal chain replay by the size of those stages' neighbourhoods.
 
 use crate::blocks::ColorSpace;
 use crate::controller::IspController;
@@ -164,7 +173,10 @@ pub struct DirectVulkanPlan {
     /// Stages present in the chain with no direct-Vulkan form yet.
     pub unsupported: Vec<String>,
     /// Constructor tuning reported by the chain's blocks (first non-`None`
-    /// value per field wins; a real chain carries at most one of each).
+    /// value per field wins; a real chain carries at most one of each —
+    /// `profile/chain/post.rs` pushes every slot once). A hand-built chain
+    /// with two blocks of a tuned kind (e.g. two `ColorSpaceBlock`s) applies
+    /// only the first mode and still reports the stage applied.
     pub tuning: StageTuning,
     /// The `RotateBlock` mode the chain declares (0 = none). Read through
     /// [`IspBlock::rotate_mode`], the same channel the Burn engine uses.

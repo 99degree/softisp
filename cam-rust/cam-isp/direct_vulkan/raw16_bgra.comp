@@ -210,18 +210,23 @@ vec3 ee_stage(vec3 color, uint ox, uint oy) {
     return clamp(color, 0.0, 1.0);
 }
 
-// Local Dynamic Contrast Improvement (LdciBlock). The Primitive reference is
-// AveragePool + Sub + Mul + Add per channel (blocks/ldci.rs:176-212); the
-// fused MNN form and the CPU engine widen the box to radius 4 (9x9)
-// (vulkan_isp/shader5_ldci.comp, isp_ops.rs apply_ldci). The fused shader
-// runs the 9x9 box over the tone-mapped colour domain every spatial stage
-// shares: out = center + strength * (center - mean), per channel. Out-of-
-// frame neighbours are skipped and the mean divides by the in-frame count
-// (the truncated-box convention of shader5/apply_ldci). The strength rides
-// in config.y (q/32), fed from isp.sharpen.radius like the MNN binder. Each
-// output pixel pays 81 isp_color() evaluations, so the stage only runs when
-// the chain carries an LDCI block; a workgroup-shared tile would cut that to
-// ~1.3 evaluations per pixel (tracked as a follow-up optimization).
+// Local Dynamic Contrast Improvement (LdciBlock). The FORMULA source is the
+// Primitive graph — AveragePool + Sub + Mul + Add per channel
+// (blocks/ldci.rs:176-212) — which the fused MNN form also runs per channel
+// (vulkan_isp/shader5_ldci.comp). isp_ops.rs apply_ldci (the CpuEngine
+// reference) is cited for the BOX convention only (radius 4, truncated,
+// in-frame count): its formula family differs — luma-based multiplicative
+// boost with the strength clamped to [0,1] — so non-flat HEAVY/PRO frames
+// diverge structurally from the CpuEngine reference by design (the smooth-
+// frame parity bounds exist for FUSED only). The fused shader runs the 9x9
+// box over the tone-mapped colour domain every spatial stage shares:
+// out = center + strength * (center - mean), per channel. Out-of-frame
+// neighbours are skipped and the mean divides by the in-frame count. The
+// strength rides in config.y (q/32), fed from isp.sharpen.radius like the
+// MNN binder. Each output pixel pays 81 isp_color() evaluations, so the
+// stage only runs when the chain carries an LDCI block; a workgroup-shared
+// tile would cut that to ~1.3 evaluations per pixel (tracked as a follow-up
+// optimization).
 vec3 ldci_stage(vec3 color, uint ox, uint oy) {
     float strength = float((params.config.y >> Y_LDCI_SHIFT) & 0xffu) / 32.0;
     if (strength <= 0.0) {
