@@ -139,9 +139,16 @@ impl ControlList {
     }
 
     pub fn set_f32(&mut self, key: &str, value: f32) {
+        // serde_json::Number cannot represent non-finite floats (NaN/inf); ignore them.
+        if !value.is_finite() {
+            return;
+        }
         self.data.insert(
             key.to_string(),
-            serde_json::Value::Number(serde_json::Number::from_f64(value as f64).unwrap()),
+            serde_json::Value::Number(
+                serde_json::Number::from_f64(value as f64)
+                    .expect("finite f32 must convert to serde_json::Number"),
+            ),
         );
     }
 
@@ -151,13 +158,18 @@ impl ControlList {
     }
 
     pub fn set_f32_array(&mut self, key: &str, values: &[f32]) {
+        // Filter non-finite floats (NaN/inf) — serde_json::Number cannot represent them.
         self.data.insert(
             key.to_string(),
             serde_json::Value::Array(
                 values
                     .iter()
+                    .filter(|v| v.is_finite())
                     .map(|v| {
-                        serde_json::Value::Number(serde_json::Number::from_f64(*v as f64).unwrap())
+                        serde_json::Value::Number(
+                            serde_json::Number::from_f64(*v as f64)
+                                .expect("finite f32 must convert to serde_json::Number"),
+                        )
                     })
                     .collect(),
             ),
@@ -298,5 +310,46 @@ mod tests {
         assert_eq!(config.stats_interval, 1);
         assert_eq!(config.profile.label, PipelineProfile::FUSED.label);
         assert!(!config.neural_enabled);
+    }
+
+    #[test]
+    fn control_list_set_f32_ignores_non_finite() {
+        let mut controls = ControlList::new();
+        controls.set_f32("nan", f32::NAN);
+        controls.set_f32("pos_inf", f32::INFINITY);
+        controls.set_f32("neg_inf", f32::NEG_INFINITY);
+
+        assert_eq!(controls.get_f32("nan"), None);
+        assert_eq!(controls.get_f32("pos_inf"), None);
+        assert_eq!(controls.get_f32("neg_inf"), None);
+        assert!(controls.is_empty());
+
+        // Non-finite must not overwrite an existing finite value.
+        controls.set_f32("exposure", 1.5);
+        controls.set_f32("exposure", f32::NAN);
+        controls.set_f32("exposure", f32::INFINITY);
+        assert_eq!(controls.get_f32("exposure"), Some(1.5));
+
+        // Finite values still work after ignored non-finite writes.
+        controls.set_f32("gain", 2.0);
+        assert_eq!(controls.get_f32("gain"), Some(2.0));
+    }
+
+    #[test]
+    fn control_list_set_f32_array_filters_non_finite() {
+        let mut controls = ControlList::new();
+        controls.set_f32_array("bad", &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+        assert_eq!(controls.get_f32_array("bad"), Some(vec![]));
+
+        // Mixed finite/non-finite: keep finite values only, no panic.
+        controls.set_f32_array("mixed", &[1.0, f32::NAN, 2.5, f32::INFINITY, -3.0]);
+        assert_eq!(controls.get_f32_array("mixed"), Some(vec![1.0, 2.5, -3.0]));
+
+        // Finite values still work.
+        controls.set_f32_array("wb_gains", &[1.2, 1.0, 1.8]);
+        assert_eq!(
+            controls.get_f32_array("wb_gains"),
+            Some(vec![1.2, 1.0, 1.8])
+        );
     }
 }
