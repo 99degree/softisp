@@ -92,8 +92,10 @@ pub(crate) fn mark(phase: Phase) {
 /// not completed yet. Pure: no logging.
 pub(crate) fn elapsed(phase: Phase) -> Option<u64> {
     let marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
-    let origin = START.get()?;
-    marks[phase as usize].map(|t| t.duration_since(*origin).as_millis() as u64)
+    // t0 is the ProcessStart mark specifically (by definition 0ms): the
+    // first-mark origin is only a fallback for phases latched before it.
+    let origin = marks[Phase::ProcessStart as usize].or_else(|| START.get().copied())?;
+    marks[phase as usize].map(|t| t.duration_since(origin).as_millis() as u64)
 }
 
 /// Build the one-line startup summary (pure, used by [`report_once`]).
