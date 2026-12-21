@@ -3263,6 +3263,8 @@ cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height
 
 ## PENDING (handoff — branches pushed to origin, awaiting central verification + landing) 2026-12-20
 
+> **Lint cleanup LANDED 2026-12-21** (`6b8af1ad`, branch `agent-mnn-lint-clean`, 4 commits + a parent tail-fix round): cam-mnn's moved test targets + examples now pass `cargo clippy -p cam-mnn --all-targets -- -D warnings` (the C3 follow-up 3 gap) — the CI `rust-lint-full` can now carry that step. The cleanup fixed: unused trait imports (removing where the receiver is `Box<dyn IspEngine>` via vtable, keeping where concrete), constant-size `chunks_exact(_mut)` → `as_chunks`, empty format literals, needless `mut`, redundant closures, needless range loops, type aliases for complex tuples, `&PathBuf`→`&Path`, expect-with-format → unwrap_or_else/panic, contains-vs-any, drain-collect → mem::take, doc-list indentation, dead allows. Behavior unchanged (probe measurements identical).
+
 Each branch below is pushed to `origin` and must be verified by the receiving session (AGENTS.md §1.10: rebase onto `origin/master`, `touch` sources, `cargo clean -p` the crates, run the gate, then land). Worktrees for them live under `~/worktree/` until removed.
 
 > **Handoff consolidation 2026-12-21 (user directive: push all subagent work, mark pending, clear the branches):** every subagent branch is now on `origin` and its local worktree/branch is cleared as soon as no gate is consuming it. Pickup state per branch:
