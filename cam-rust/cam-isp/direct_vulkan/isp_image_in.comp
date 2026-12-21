@@ -46,6 +46,10 @@ const uint FLAG_LDCI = 16u;
 const uint FLAG_BILATERAL = 32u;
 const uint FLAG_WAVELET = 64u;
 const uint FLAG_AUTO_CONTRAST = 128u;
+// Pure flag tail stages, mirrored by the DV_FLAG_* constants in
+// cam-isp/src/direct_vulkan_sys.rs.
+const uint FLAG_GRAYSCALE = 1u << 14;
+const uint FLAG_CROP = 1u << 15;
 // Orientation permutation sub-field of flags (RotateBlock modes).
 const uint FLAG_ROTATE_SHIFT = 8u;
 const uint FLAG_ROTATE_MASK = 7u;
@@ -97,10 +101,24 @@ vec3 isp_color(uint ox, uint oy, uint out_width, uint out_height) {
     // The Bayer cell is 2x2, so a window narrower than that cannot
     // reconstruct all three colours; below half resolution the window is
     // the output pixel's source footprint (demosaic + downscale together).
-    float sx = max(in_w / out_w, 2.0);
-    float sy = max(in_h / out_h, 2.0);
-    float cx = (float(ox) + 0.5) * in_w / out_w;
-    float cy = (float(oy) + 0.5) * in_h / out_h;
+    // With the crop stage (FLAG_CROP, AspectCropBlock's Slice) the output
+    // geometry maps 1:1 onto the input's top-left corner instead of
+    // stretching the whole frame, and the window stays at the 2x2 Bayer
+    // cell — the crop is a geometry change, not a resample. Output pixels
+    // past the input geometry get an empty window (black); the caller
+    // declares the crop rectangle as the output geometry.
+    float sx, sy, cx, cy;
+    if ((params.config.x & FLAG_CROP) != 0u) {
+        sx = 2.0;
+        sy = 2.0;
+        cx = float(ox) + 0.5;
+        cy = float(oy) + 0.5;
+    } else {
+        sx = max(in_w / out_w, 2.0);
+        sy = max(in_h / out_h, 2.0);
+        cx = (float(ox) + 0.5) * in_w / out_w;
+        cy = (float(oy) + 0.5) * in_h / out_h;
+    }
     // Snap the window to the Bayer grid (even offsets) so every CFA site
     // gets the same number of samples and no colour is biased by parity.
     int x0 = max(int(floor(cx - sx * 0.5)) & ~1, 0);
@@ -480,11 +498,23 @@ vec3 colorspace_stage(vec3 c) {
     return c;
 }
 
+// Grayscale (GrayscaleBlock). The block is a Conv(1x1, 3->1) with the fixed
+// luminance weights [0.299, 0.587, 0.114] (blocks/grayscale.rs:128-137),
+// whose [1,1,H,W] luma tensor feeds the pyramid/deshake pre-processing.
+// The fused display contract is three-channel, so the direct form
+// replicates the luma into every channel — the grayscale-display form of
+// the block's single-channel output. It runs last: the block is a tail
+// stage (is_tail).
+vec3 grayscale_stage(vec3 color) {
+    return vec3(dot(color, vec3(0.299, 0.587, 0.114)));
+}
+
 // Stage order mirrors the chain's post-CCM tail as closely as one dispatch
 // allows: LDCI (first tail stage after the absorbed FCS slot) -> wavelet ->
-// bilateral -> EE -> saturation -> colour space -> auto contrast. Every
-// neighbourhood stage evaluates its neighbours in the shared tone-mapped
-// domain (isp_src_color); re-running an upstream spatial stage per neighbour
+// bilateral -> EE -> saturation -> colour space -> auto contrast ->
+// grayscale. Every neighbourhood stage evaluates its neighbours in the
+// shared tone-mapped domain (isp_src_color); re-running an upstream spatial
+// stage per neighbour
 // would multiply the evaluation count (LDCI alone is 81 taps), so a later
 // stage's neighbourhood does not carry an earlier stage's effect — a
 // documented approximation of the stacked chain, each stage individually
@@ -510,6 +540,9 @@ vec3 isp_pixel(uint ox, uint oy) {
     }
     if ((params.config.x & FLAG_AUTO_CONTRAST) != 0u) {
         color = auto_contrast_stage(color);
+    }
+    if ((params.config.x & FLAG_GRAYSCALE) != 0u) {
+        color = grayscale_stage(color);
     }
     return color;
 }

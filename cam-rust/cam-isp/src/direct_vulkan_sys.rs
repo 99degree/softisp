@@ -129,6 +129,15 @@ pub const DV_FLAG_BILATERAL: u32 = 1 << 5;
 pub const DV_FLAG_WAVELET: u32 = 1 << 6;
 /// `flags` bit: auto-contrast stage (`AutoContrastBlock`).
 pub const DV_FLAG_AUTO_CONTRAST: u32 = 1 << 7;
+/// `flags` bit: grayscale stage (`GrayscaleBlock`): the luma of the final
+/// colour replicated into every channel.
+pub const DV_FLAG_GRAYSCALE: u32 = 1 << 14;
+/// `flags` bit: crop geometry stage (`AspectCropBlock`): the output geometry
+/// maps 1:1 onto the input's top-left corner instead of stretching the whole
+/// frame. The caller declares the crop rectangle as the output geometry
+/// (`ProcessParams::target_width/height`), the same contract
+/// [`RotateBlock::out_dims`](crate::blocks::RotateBlock) declares for rotate.
+pub const DV_FLAG_CROP: u32 = 1 << 15;
 
 /// `flags` shift: orientation permutation, 3 bits.
 ///
