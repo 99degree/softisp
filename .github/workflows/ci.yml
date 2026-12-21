@@ -334,12 +334,15 @@ jobs:
 
       - name: Run doc tests
         working-directory: ./cam-rust
-        # No external deps in this job. The mnn feature compiles
-        # mnn_wrapper.cpp against an MNN tree only the with-MNN jobs have,
-        # and cam-ipa hardwires cam-isp's mnn feature; softisp-anw,
-        # libcamera-ipa and cam-ipa-sk all depend on cam-ipa, so their
-        # doctests belong to the with-MNN job (which runs --all-features).
-        run: cargo test --jobs $CARGO_TEST_JOBS --workspace --doc --no-default-features --exclude cam-ipa --exclude softisp-anw --exclude libcamera-ipa --exclude cam-ipa-sk --no-fail-fast
+        # No external deps in this job. cam-mnn's build.rs compiles
+        # mnn_wrapper.cpp against an MNN tree only the with-MNN jobs have
+        # (C2: the span moved out of cam-isp's mnn feature — cam-mnn has no
+        # features, so it must be excluded here; it has no Rust doctests to
+        # lose — its doc blocks are text/bash/cpp). cam-ipa hardwires
+        # MNN-side deps; softisp-anw, libcamera-ipa and cam-ipa-sk all
+        # depend on cam-ipa, so their doctests belong to the with-MNN job
+        # (which runs --all-features).
+        run: cargo test --jobs $CARGO_TEST_JOBS --workspace --doc --no-default-features --exclude cam-ipa --exclude softisp-anw --exclude libcamera-ipa --exclude cam-ipa-sk --exclude cam-mnn --no-fail-fast
 
   # Burn engine: the app's default inference path.
   # Only the portable CPU (ndarray) backend is built here; the Vulkan backend
