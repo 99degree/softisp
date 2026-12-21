@@ -33,6 +33,10 @@ pub struct ChromaticAberrationBlock {
     pub width: Option<i64>,
     /// Per-channel grids: `[grid_r, grid_g, grid_b]` each `[1, H, W, 2]`
     pub grids: Option<Vec<f32>>, // flattened all 3 grids
+    /// The corner strength the grids were generated from. The grids bake
+    /// the value in, but a fused engine regenerates them analytically and
+    /// needs the value back — reported through `stage_tuning`.
+    pub strength: Option<f32>,
 }
 
 impl Default for ChromaticAberrationBlock {
@@ -52,6 +56,7 @@ impl ChromaticAberrationBlock {
             height: None,
             width: None,
             grids: None,
+            strength: None,
         }
     }
 
@@ -63,6 +68,7 @@ impl ChromaticAberrationBlock {
         self.width = Some(w as i64);
         let grids = Self::generate_ca_grids(h, w, strength);
         self.grids = Some(grids);
+        self.strength = Some(strength);
         self
     }
 
@@ -115,6 +121,12 @@ impl IspBlock for ChromaticAberrationBlock {
     }
     fn id(&self) -> &str {
         &self.id
+    }
+    fn stage_tuning(&self) -> crate::pipeline::StageTuning {
+        crate::pipeline::StageTuning {
+            ca_strength: self.strength,
+            ..Default::default()
+        }
     }
     fn tensor_ns(&self) -> String {
         "ChromaticAberration".into()
