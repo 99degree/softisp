@@ -100,44 +100,45 @@ impl Preview {
         );
         log::info!("ISP engine: {}", engine.backend_name());
 
-        // Determine profile based on camera capabilities
-        let tract = engine.backend_name().starts_with("tract");
-        let mut profile = if !ctx.has_raw {
-            log::info!("Camera only supports YUV, using YUV input pipeline");
-            PipelineProfile::YUV
-        } else if tract {
-            // tract executes the composed graph as written, so the chain must
-            // be a primitive one: the MNN profiles emit `isp.*` custom ops that
-            // only MNN can run. LITE is the smallest primitive chain, and its
-            // short stats branch is what tract's type inference can digest.
-            log::info!("tract engine: RAW Bayer pipeline as ONNX primitives (LITE)");
-            PipelineProfile::LITE
-        } else {
-            log::info!("Camera supports RAW16, using RAW Bayer pipeline (fused isp.* opset)");
-            PipelineProfile::FUSED
-        };
+        // FUSED is the canonical default for every engine; it is demoted only
+        // when the camera or the engine cannot run it (see `default_profile`).
+        let (mut profile, demotion) = default_profile(engine.backend_name(), ctx.has_raw);
+        match demotion {
+            Some(reason) => log::info!(
+                "profile default {} for {}: demoted from FUSED ({reason})",
+                profile.label,
+                engine.backend_name()
+            ),
+            None => log::info!(
+                "profile default {} for {} (RAW Bayer fused isp.* opset)",
+                profile.label,
+                engine.backend_name()
+            ),
+        }
         // Runtime override: /sdcard/download/softisp-profile first, then
         // SOFTISP_PROFILE (env) or debug.softisp.profile (property). An engine
         // that cannot execute the requested chain keeps its default instead of
         // building a graph it will fail to run.
         if let Some(requested) = configured_profile() {
-            if profile_runs_on_engine(requested.profile, engine.backend_name()) {
-                log::info!(
-                    "profile override from {}: {} (was {})",
-                    requested.source,
-                    requested.profile.label,
-                    profile.label
-                );
-                profile = requested.profile;
-            } else {
+            let (resolved, rejected) =
+                apply_override(profile, engine.backend_name(), Some(requested.profile));
+            if rejected.is_some() {
                 log::warn!(
                     "ignoring {} profile from {}: the {} engine cannot run it; keeping {}",
                     requested.profile.label,
                     requested.source,
                     engine.backend_name(),
+                    resolved.label
+                );
+            } else {
+                log::info!(
+                    "profile override from {}: {} (was {})",
+                    requested.source,
+                    resolved.label,
                     profile.label
                 );
             }
+            profile = resolved;
         }
         // LITE declares the packed32 gpu_split head
         // (PipelineProfile::use_gpu_split_head): graph input is packed INT32

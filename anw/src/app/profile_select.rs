@@ -3,8 +3,8 @@
 //! Precedence matches [`super::engine_select`]: the plain marker file first
 //! (`echo LITE > /sdcard/download/softisp-profile`), then `SOFTISP_PROFILE`
 //! (environment) or `debug.softisp.profile` (Android property). With neither
-//! set, [`super::preview`] keeps the capability default (YUV without RAW,
-//! LITE on tract, FUSED otherwise).
+//! set, [`default_profile`] picks the baseline: FUSED for every engine that can
+//! run it, demoted to YUV without RAW and to LITE on tract.
 
 use cam_isp::profile::PipelineProfile;
 
@@ -50,6 +50,53 @@ pub(super) fn profile_runs_on_engine(profile: PipelineProfile, engine_name: &str
         return true;
     }
     matches!(profile.label, "LITE" | "YUV")
+}
+
+/// The baseline profile for `engine_name` on a camera with or without RAW.
+///
+/// FUSED is the canonical default for every engine. It is demoted only when
+/// required:
+/// - a camera without RAW only produces YUV, so the YUV pipeline is the only
+///   one that can consume it;
+/// - an engine that cannot execute FUSED's `isp.*` custom ops (opset_mode 2)
+///   keeps the primitive LITE chain it is validated on.
+///
+/// The reason is `Some` exactly when the result is a demotion from FUSED, so
+/// the caller can log why.
+pub(super) fn default_profile(
+    engine_name: &str,
+    has_raw: bool,
+) -> (PipelineProfile, Option<&'static str>) {
+    if !has_raw {
+        return (
+            PipelineProfile::YUV,
+            Some("camera has no RAW support (YUV only)"),
+        );
+    }
+    if !profile_runs_on_engine(PipelineProfile::FUSED, engine_name) {
+        return (
+            PipelineProfile::LITE,
+            Some("engine cannot execute the fused isp.* graph"),
+        );
+    }
+    (PipelineProfile::FUSED, None)
+}
+
+/// Apply a requested override to `default`.
+///
+/// An override the engine can run wins over the default; an incompatible one
+/// is refused and handed back to the caller (for its warning) so the engine is
+/// never given a chain it cannot execute.
+pub(super) fn apply_override(
+    default: PipelineProfile,
+    engine_name: &str,
+    requested: Option<PipelineProfile>,
+) -> (PipelineProfile, Option<PipelineProfile>) {
+    match requested {
+        Some(profile) if profile_runs_on_engine(profile, engine_name) => (profile, None),
+        Some(profile) => (default, Some(profile)),
+        None => (default, None),
+    }
 }
 
 /// Pure precedence helper: a non-empty marker-file value wins over the flag.
@@ -169,5 +216,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fused_is_the_default_for_every_capable_engine_with_raw() {
+        for engine in ["burn", "mnn", "cpu", "vulkan", "direct_vulkan_a"] {
+            let (profile, reason) = default_profile(engine, true);
+            assert_eq!(profile.label, "FUSED", "{engine}");
+            assert!(reason.is_none(), "{engine}");
+        }
+    }
+
+    #[test]
+    fn tract_is_demoted_to_the_primitive_chain() {
+        let (profile, reason) = default_profile("tract", true);
+        assert_eq!(profile.label, "LITE");
+        assert!(reason.is_some(), "a demotion must carry its reason");
+        assert!(profile_runs_on_engine(profile, "tract"));
+    }
+
+    #[test]
+    fn cameras_without_raw_default_to_yuv_on_every_engine() {
+        for engine in ["burn", "mnn", "cpu", "vulkan", "tract"] {
+            let (profile, reason) = default_profile(engine, false);
+            assert_eq!(profile.label, "YUV", "{engine}");
+            assert!(reason.is_some(), "{engine}");
+        }
+    }
+
+    #[test]
+    fn an_override_wins_over_the_default_when_compatible() {
+        // Compatible override replaces the default.
+        let (profile, rejected) =
+            apply_override(PipelineProfile::FUSED, "burn", Some(PipelineProfile::HEAVY));
+        assert_eq!(profile.label, "HEAVY");
+        assert!(rejected.is_none());
+
+        // Incompatible override is refused and the default is kept.
+        let (profile, rejected) =
+            apply_override(PipelineProfile::LITE, "tract", Some(PipelineProfile::FUSED));
+        assert_eq!(profile.label, "LITE");
+        assert_eq!(rejected.map(|p| p.label), Some("FUSED"));
+
+        // No override keeps the default.
+        let (profile, rejected) = apply_override(PipelineProfile::FUSED, "mnn", None);
+        assert_eq!(profile.label, "FUSED");
+        assert!(rejected.is_none());
     }
 }

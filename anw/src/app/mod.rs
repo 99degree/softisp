@@ -40,7 +40,7 @@ use cam_isp::{release_native_window, set_native_window};
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::mmap_buffer::MmapVec;
 use preview::*;
-use profile_select::{configured_profile, profile_runs_on_engine};
+use profile_select::{apply_override, configured_profile, default_profile};
 
 /// Frames processed between two stat lines.
 ///
