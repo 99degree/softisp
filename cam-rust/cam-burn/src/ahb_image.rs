@@ -53,6 +53,17 @@ fn trace_write(width: u32, height: u32, offset: u64, size: u64) {
     }
 }
 
+/// Log a fallback reason once per process.
+///
+/// A rejected image write falls back to the host decode every frame, so a
+/// per-frame line would rotate the log; one line per reason is enough to
+/// explain a device run.
+fn warn_once(slot: &'static std::sync::OnceLock<()>, message: std::fmt::Arguments<'_>) {
+    if slot.set(()).is_ok() {
+        log::warn!("{message}");
+    }
+}
+
 /// Identity of one imported AHB image.
 ///
 /// The AHB address alone is not unique over a session (gralloc can recycle
@@ -361,24 +372,37 @@ impl GpuOutput {
         }
         let (height, width) = (dims[2] as u32, dims[3] as u32);
         if binding.ptr.is_null() {
+            static NO_HANDLE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            warn_once(
+                &NO_HANDLE,
+                format_args!("burn: output AHB binding carries no handle; using the host decode"),
+            );
             return Ok(None);
         }
         let Some((image_width, image_height)) =
             image_extent(binding.width, binding.height, width, height)
         else {
-            log::debug!(
-                "burn: output AHB extent {}x{} follows the previous frame, not {width}x{height}; \
-                 using the host decode",
-                binding.width,
-                binding.height
+            static STALE_EXTENT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            warn_once(
+                &STALE_EXTENT,
+                format_args!(
+                    "burn: output AHB extent {}x{} follows the previous frame, not {width}x{height}; \
+                     using the host decode",
+                    binding.width,
+                    binding.height
+                ),
             );
             return Ok(None);
         };
         if binding.len < width as usize * height as usize * 4 {
-            log::debug!(
-                "burn: output AHB holds {} bytes, needs {}; using the host decode",
-                binding.len,
-                width as usize * height as usize * 4
+            static UNDERSIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            warn_once(
+                &UNDERSIZED,
+                format_args!(
+                    "burn: output AHB holds {} bytes, needs {}; using the host decode",
+                    binding.len,
+                    width as usize * height as usize * 4
+                ),
             );
             return Ok(None);
         }
@@ -397,6 +421,13 @@ impl GpuOutput {
         // cubecl's pool from reusing it for another allocation.
         let keep_alive = tensor.clone();
         let Some(buffer) = crate::wgpu_output::wgpu_tensor_buffer(tensor) else {
+            static NOT_WGPU: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            warn_once(
+                &NOT_WGPU,
+                format_args!(
+                    "burn: display tensor is not on the wgpu backend; using the host decode"
+                ),
+            );
             return Ok(None);
         };
         let key = ImageKey {

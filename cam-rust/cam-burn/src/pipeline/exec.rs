@@ -933,15 +933,36 @@ impl BurnPipeline {
         if want_display
             && params.output_buffer.is_none()
             && params.output_format == OutputFormat::PackedRgb
-            // Rotation is applied by the host decode; the image pass writes
-            // the tensor as-is (rotation ownership is a separate step).
-            && self.rotate_mode.unwrap_or(0) == 0
+            && params.output_ahb.is_some()
         {
-            if let Some(binding) = params.output_ahb {
+            // Rotation is applied by the host decode; the image pass writes
+            // the tensor as-is (rotation ownership is a separate step). Say so
+            // once: the fallback is otherwise silent, and the worker's AHB
+            // window log makes it look like the image path ran.
+            let rotate = self.rotate_mode.unwrap_or(0);
+            if rotate != 0 {
+                static ROTATE_FALLBACK: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                if ROTATE_FALLBACK.set(()).is_ok() {
+                    log::info!(
+                        "burn: output AHB image path skipped: rotate mode {rotate} (the graph \
+                         output is pre-rotate; the host decode replays the orientation)"
+                    );
+                }
+            } else if let Some(binding) = params.output_ahb {
                 let written = match self.gpu_output.lock() {
-                    Ok(output) => output
-                        .as_ref()
-                        .map(|output| output.write_display(rgb.clone(), binding)),
+                    Ok(output) => match output.as_ref() {
+                        Some(output) => Some(output.write_display(rgb.clone(), binding)),
+                        None => {
+                            static NO_SETUP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                            if NO_SETUP.set(()).is_ok() {
+                                log::warn!(
+                                    "burn: output AHB image path unavailable: the engine has no \
+                                     wgpu setup; using the host decode"
+                                );
+                            }
+                            None
+                        }
+                    },
                     Err(_) => None,
                 };
                 match written {
