@@ -46,7 +46,7 @@ status: resolved — hypothesis refuted; real defects identified below
      matches: the app never sets them.
    - The log line `path=raw_zero_copy` is a **misleading label** — the
      `InputMode::RawInt` branch names itself `raw_zero_copy`
-     unconditionally (mnnengine.rs:2220), regardless of zero-copy.
+     unconditionally (`cam-rust/cam-mnn/src/engine/staged.rs:698`), regardless of zero-copy.
 2. **No buffer is left un-freed in the app's real output path.**
    - `OutputBufferPool::release()` is a deliberate no-op (round-robin);
      the pool structurally cannot run dry. Log confirms 2 pools (one
@@ -81,7 +81,7 @@ status: resolved — hypothesis refuted; real defects identified below
    - Frame 80 black had `needs_resize=false` (no resize involved), so
      it is not a resize artifact; frame 5 coincides with AWB
      `Scene transition: Dark → Indoor`.
-   - Tail levers written per frame (`mnnengine.rs:1146-1158`):
+   - Tail levers written per frame (`cam-rust/cam-mnn/src/engine/tensors/binder.rs:77-79` + `engine/tensors/ccm.rs:28-68`):
      `ToneBlock/contrast|brightness|gamma_recip|exposure` (exposure
      floored at 0.05), plus `Gamma/*`, `AutoContrast/*` from
      `isp.tone.*`. Strongest hypothesis: **tone-controller feedback
@@ -137,13 +137,13 @@ strict alternation, round-robin within engine):
   - `ToneBlock/gamma_recip = 1/tone_gamma → inf → pow(x,inf)=0`: REFUTED —
     `sanitize_tone` clamps `tone_gamma` to [0.5, 4.0] (recip ∈ [0.25, 2]).
   - `packed_display` heuristic misfire (known blank-frame trap per comments
-    at mnnengine.rs:2447/2476): constant per engine (`has_fused_display`,
+    at `cam-rust/cam-mnn/src/engine/layout.rs:18,122-141`): constant per engine (`has_fused_display`,
     `out_type` are init-time/frame-constant) → cannot explain *intermittent*
     zeros. It IS the likely cause of the pre-existing
     `test_manager_build_and_process` 4×-bytes failure (f32 output read via
     packed branch → `valid_bytes = out_elems×4` returned un-narrowed).
   - Gain-map-stale-handles after resize: the fix already exists
-    (`slot.refresh_tensors(interp)` after `resize()`, mnnengine.rs:2003,
+    (`slot.refresh_tensors(interp)` after `resize()`, `cam-rust/cam-mnn/src/engine/staged.rs:219`,
     with the author comment "…or those writes land in freed memory and the
     frame comes back black") — yet frame 5 was still black, so either a
     handle path was missed or the zero originates elsewhere.
@@ -170,7 +170,10 @@ Interpretation:
   [155.7]; slots 1/2/3's first frames are exactly BLACK** (4038/4481/4892 ms).
   Frame 5 (slot 0 reused) dim [16.6]; frames 10+ normal [114.6].
 
-Cause: `MnnEngine::extra_input_cache` (mnnengine.rs:197) is a single
+Cause: `MnnEngine::extra_input_cache` (pre-split `mnnengine.rs:197`; the field
+no longer exists in the post-extraction tree — extra-input dedup now rides
+`cam_isp::upload_cache::UploadCache`, threaded through
+`cam-rust/cam-mnn/src/engine/tensors/binder.rs:37`) is a single
 `Mutex<HashMap<String, Vec<u8>>>` shared by ALL sessions, but each session
 in `SessionPool` has its own `tensor_pool` of independent tensors.
 `write_f32`/`write_f32_array`/`write_raw` skip an upload whenever the cached

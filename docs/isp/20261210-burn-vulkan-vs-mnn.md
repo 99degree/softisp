@@ -392,7 +392,7 @@ Why each observation fits:
 | CPU baseline works | fp32 storage, no overflow |
 
 The fp16→fp32 force-down that already exists only fires for **fused**
-`isp.*` chains (`chain_has_fused_op`, `mnnengine.rs:2096`), because
+`isp.*` chains (`chain_has_fused_op`, `cam-rust/cam-mnn/src/engine/mod.rs:945`), because
 fused shaders declare `float[]` buffers. The primitive PackedRgb path
 emits no fused op (`isp Extra ops=0`), so `fp16_storage` stays `true`
 and nothing guards these weights. `MNN_VULKAN_FORCE_FP32_CONV=1` fixes
@@ -436,7 +436,7 @@ Evidence:
   neutral input maps to negative output, clipped to 0 → black frame.
 * The mnn path never sees that matrix: `MnnEngine` sources
   `CCMBLOCK/CCM_MATRIX` from `p.ccm_matrix` or the rule-based
-  `IspController` snapshot (`mnnengine.rs:2386`, `ControllerState`), and
+  `IspController` snapshot (`cam-rust/cam-mnn/src/engine/staged.rs:21`; `ControllerState` at `engine/params.rs:9`), and
   every CCM entering the controller passes the goalkeeper
   `ccm_engine::sanitize_ccm` (`select_ccm`, `update_from_hardware`).
   Trace: `[1.5500,-0.3916,-0.1584 | -0.1926,1.4194,-0.2268 | -0.0499,-0.2480,1.2979]`,

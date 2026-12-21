@@ -16,7 +16,7 @@ code currently uses the two names for different values**:
 | `IspController::tone_gamma` | γ (clamped 2.0–2.6) | canonical source |
 | `cam_types::ToneParams::gamma_recip` (from `controller_tone.rs:120`) | `1/γ` (~0.4545) | consumers treat it as **γ** |
 | `cam_types::ToneParams::gamma_recip` (from `engine.rs:147`) | `2.2` (=γ) | consumers treat it as **γ** |
-| `cam_types::ToneParams::gamma_recip` (from `mnnengine.rs:1906`) | `isp.tone.gamma` (=γ) | consumers treat it as **γ** |
+| `cam_types::ToneParams::gamma_recip` (from pre-split `mnnengine.rs:1906` — historical: `gamma_recip` is absent from the post-extraction tree; the engine writes `ToneBlock/inv_gamma` at `cam-rust/cam-mnn/src/engine/tensors/binder.rs:79`) | `isp.tone.gamma` (=γ) | consumers treat it as **γ** |
 | `Gamma/inv_gamma` | `1/γ` | `log → mul(inv_gamma) → exp` |
 | `ToneLutBlock/inv_gamma` | `1/γ` | `Pow(x, inv_gamma)` |
 | `isp_pipeline/gamma` uniform | `tone.gamma_recip` | shader computes `1/uniform` |
@@ -28,7 +28,7 @@ shader inverts it before `pow`). Only the two producers
 reciprocal there, which makes controller-driven frames apply `pow(x, 2.2)`
 (dark) instead of `pow(x, 1/2.2)`.
 
-`ToneBlock/gamma_recip` written at `mnnengine.rs:1198` does not exist —
+`ToneBlock/gamma_recip` written at pre-split `mnnengine.rs:1198` does not exist —
 `ToneBlock` exposes only `contrast`, `brightness`, `exposure`, `zero`, `one`.
 The write is dropped by the session tensor filter and is dead code.
 

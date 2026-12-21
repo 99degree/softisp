@@ -38,7 +38,7 @@ inference — the correct home for small scalar derivations.
    `contrast`, `brightness`, `inv_gamma` are unchanged constants/defaults.
 3. A pure CPU helper `tone_curve_slopes(&[f32; 7]) -> [f32; 6]` is exposed from
    `tone_lut.rs`. `extra_input_defaults()` uses it for the built-in LUT, and
-   `mnnengine.rs::set_extra_inputs()` uses it on the per-frame neural curve
+   `set_extra_inputs()` (`cam-rust/cam-mnn/src/engine/tensors/mod.rs:19`) uses it on the per-frame neural curve
    before writing `ToneLutBlock/s0..s5`.
 4. Node count 42 → 30; extra-input count stays 19 (7 `y` → 1 `y0` + 6 `s`).
 

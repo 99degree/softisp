@@ -72,7 +72,7 @@ Burn pixel pipeline requires every block to emit primitive ONNX ops; custom or M
 
 `BurnPipeline::new` checked `block.opset_mode() != Primitive` for every block,
 but `IspBlock::opset_mode()` defaults to `Custom` for every block that does not
-override it (`cam-rust/cam-isp/src/mnnengine.rs:1816-1837` documents and relies
+override it (`cam-rust/cam-mnn/src/engine/mod.rs:935-948` documents and relies
 on that default). Only fusion-capable blocks implement `set_opset_mode`, so
 `canonical_blocks()` / `primitive_chain()` could not retarget standard blocks
 such as `RawInputPackedBlock`, `UnpackBlock`, `NormalizeBlock`,

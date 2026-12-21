@@ -20,7 +20,7 @@ Below is the complete inventory of remaining copy/stall points, ranked by impact
 
 ### 1.2 Lane-split scratch buffers (SplitInt32 / SplitInt16 / SplitFloat modes)
 
-`mnnengine.rs:1934-2007` — For packed INT32 / INT16 / float input modes, the engine allocates `split_scratch` / `split_scratch_i16` / `scratch_f32` (a `Mutex<Vec<...>>` per engine instance), loops over every pixel pair on CPU, and feeds the split lanes to MNN.
+`cam-rust/cam-mnn/src/engine/staged.rs:587-674` (scratch fields `engine/mod.rs:216-222`) — For packed INT32 / INT16 / float input modes, the engine allocates `split_scratch` / `split_scratch_i16` / `scratch_f32` (a `Mutex<Vec<...>>` per engine instance), loops over every pixel pair on CPU, and feeds the split lanes to MNN.
 
 ```
 SplitInt32:   guard[i]   = u16s[2*i];   guard[pairs+i] = u16s[2*i+1];  // per-pixel loop
@@ -46,15 +46,15 @@ This is an O(H×W) CPU pass with a mutex lock, just to rearrange lanes that MNN'
 
 ### 2.2 `f32_to_u8()` narrowing pass (host-side clamp + cast)
 
-`mnnengine.rs:400-409` — `f32_to_u8()` iterates every pixel, clamps `[0,255]`, casts to `u8`, and collects into a new `Vec<u8>`. This is O(H×W) on CPU.
+`f32_to_u8()` (now `cam-rust/cam-engine-common/src/display.rs:157`; pre-split `mnnengine.rs:400-409`) iterates every pixel, clamps `[0,255]`, casts to `u8`, and collects into a new `Vec<u8>`. This is O(H×W) on CPU.
 
-**Fix:** Already eliminated for zero-copy frames — `mnnengine.rs:2298-2308` returns `Vec::new()` when `zero_copy` is true and skips `set_len`/`f32_to_u8`. For non-zero-copy paths (CPU engine, non-MNN backends), this still applies.
+**Fix:** Already eliminated for zero-copy frames — `cam-rust/cam-mnn/src/engine/staged.rs:935-946` returns empty `FrameBytes` for the `OutputHome::Ahb`/`CallerBuffer` homes (the zero-copy cases; pre-split it returned `Vec::new()` when `zero_copy` was true) and skips the f32→u8 narrowing (`set_len`/`f32_to_u8`). For non-zero-copy paths (CPU engine, non-MNN backends), this still applies.
 
 ---
 
 ## 3. Per-frame session resize (~7 ms on Vulkan)
 
-`mnnengine.rs:1837-1872` — Every time geometry changes (`slot.resized_for != Some((w,h))`), the engine calls `slot.sess.resize()` which propagates shapes through the graph and re-allocates GPU buffers / rebuilds descriptor sets. On Vulkan this is ~7 ms per resize.
+`cam-rust/cam-mnn/src/engine/staged.rs:145-218` — Every time geometry changes (`slot.resized_for != Some((w,h))` at `:145`), the engine calls `slot.sess.resize()` (`:210`) which propagates shapes through the graph and re-allocates GPU buffers / rebuilds descriptor sets. On Vulkan this is ~7 ms per resize.
 
 **Fix:** Already mitigated — resize is per-slot (each session in the pool tracks its own geometry). For a fixed preview resolution, resize happens once per session then never again. Capture/still at a different size triggers one resize. No further Rust-side optimization needed without MNN-side changes.
 
@@ -62,7 +62,7 @@ This is an O(H×W) CPU pass with a mutex lock, just to rearrange lanes that MNN'
 
 ## 4. Per-frame extra-input uploads (CCM, tone, gains, etc.)
 
-`mnnengine.rs:set_extra_inputs()` — Before every inference, the engine uploads ~25 runtime tensors (CCM matrix, WB gains, tone params, AE gain, LDCI strength, EE strength, etc.) via `tensor.upload_f32()` / `tensor.upload_bytes()`, each of which calls `MNN::Tensor::copyFromHostTensor()` — a host→device copy per tensor per frame.
+`cam-rust/cam-mnn/src/engine/tensors/mod.rs::set_extra_inputs()` — Before every inference, the engine uploads ~25 runtime tensors (CCM matrix, WB gains, tone params, AE gain, LDCI strength, EE strength, etc.) via `tensor.upload_f32()` / `tensor.upload_bytes()`, each of which calls `MNN::Tensor::copyFromHostTensor()` — a host→device copy per tensor per frame.
 
 ```
 DisplayBlock/gamma, BayerWbBlock/gains, DemosaicBlock/w, CcmBlock_ccm/matrix,
@@ -79,7 +79,7 @@ NormalizeBlock/max_val, EeBlock/kernel_ee, ... (~25 tensors)
 
 ## 5. Output buffer over-allocation
 
-`mnnengine.rs:1790-1793` — Non-zero-copy path allocates `vec![0u8; alloc_max_out * 4]` where `alloc_max_out = tw * h * 4` f32 elements = `H×W×16` bytes. For 4K (3840×2160) that's ~132 MB zero-filled per frame (well, per engine instance, reused via `Vec` capacity but still touched via `set_len`).
+`cam-rust/cam-mnn/src/engine/staged.rs:109-112` — Non-zero-copy path acquires from the engine's `OutputBufferPool` (`needed_capacity = tw * h * 4`, lazy grow in `acquire()`); pre-split (`mnnengine.rs:1790-1793`) it allocated `vec![0u8; alloc_max_out * 4]` where `alloc_max_out = tw * h * 4` f32 elements = `H×W×16` bytes. For 4K (3840×2160) that's ~132 MB zero-filled per frame (well, per engine instance, reused via `Vec` capacity but still touched via `set_len`).
 
 **Fix:** Already addressed for zero-copy — no allocation at all. For non-zero-copy, the `OutputBufferPool` in `mnn_buffer/mod.rs:103` pre-allocates recycled buffers but is currently `#[allow(dead_code)]` and not wired into `MnnEngine`. Connecting `buf_pool` to the output path would eliminate the per-frame `Vec` allocation for the fallback path too.
 
@@ -87,7 +87,7 @@ NormalizeBlock/max_val, EeBlock/kernel_ee, ... (~25 tensors)
 
 ## 6. Stats readback stall
 
-`mnnengine.rs:2286-2560` — `measure_stats` reads `ChannelMeansBlock`, `ToneStatsBlock`, `CoarseHistogramBlock`, `CalibrationBlock`, `ZoneStatsBlock` via `copyToHostTensor` (GPU→CPU sync point). This is a full pipeline stall per measured frame.
+`cam-rust/cam-mnn/src/engine/staged.rs:1071-1238` — `measure_stats` reads `ChannelMeansBlock`, `ToneStatsBlock`, `CoarseHistogramBlock`, `CalibrationBlock`, `ZoneStatsBlock` via `copyToHostTensor` (GPU→CPU sync point). This is a full pipeline stall per measured frame.
 
 **Fix:** Already mitigated — `stats_interval` defaults to skipping most frames; `stats_enabled` can flip off at runtime. The readback only happens on measured frames. Further optimization would require on-device stats consumption (3A loop runs on GPU without host readback) — out of scope for this study.
 
@@ -143,10 +143,10 @@ The host pointer (`tensor->buffer().host = caller_buffer`) is still set as the f
 |---|-------------|-------|--------|--------|
 | 1 | `VK_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER` import in `mnn_wrapper.cpp` — **done** (FFI + fd export; device binding deferred to MNN Vulkan backend) | `cam-rust/cam-isp/mnn_sys/mnn_wrapper.cpp` | Eliminates host↔device copy on Vulkan once device binding is wired | Done (partial) |
 | 2 | Bind imported `VkDeviceMemory` to session input/output tensors in MNN Vulkan backend | `mnn_wrapper.cpp` `mnn_import_ahb_as_device_memory` | Eliminates host↔device copy on Vulkan (largest single win) | High (MNN C++) |
-| 3 | Batch extra-input uploads into single const buffer + `MNNVulkanHotSwapConstBuffer` | `mnnengine.rs:set_extra_inputs()` + `mnn_wrapper.cpp` | Removes ~25 per-frame host→device copies | Medium |
-| 4 | Remove CPU lane-split scratch (SplitInt32/SplitFloat) — do split in Vulkan shader | `mnnengine.rs:1934-2007` + shader | Removes O(H×W) CPU pass + mutex lock | Medium (shader + MNN) |
-| 5 | Wire `OutputBufferPool` into non-zero-copy output path — **done** (lazy grow in `acquire()`) | `mnn_buffer/mod.rs:OutputBufferPool` + `mnnengine.rs:1870` | Eliminates per-frame 132 MB zero-fill at 4K | Done |
-| 6 | Skip unchanged extra-input uploads (delta tracking) — **done** | `mnnengine.rs:set_extra_inputs()` + `extra_input_cache` | Reduces host→device traffic for static 3A params | Done |
+| 3 | Batch extra-input uploads into single const buffer + `MNNVulkanHotSwapConstBuffer` | `cam-rust/cam-mnn/src/engine/tensors/mod.rs::set_extra_inputs()` + `mnn_wrapper.cpp` | Removes ~25 per-frame host→device copies | Medium |
+| 4 | Remove CPU lane-split scratch (SplitInt32/SplitFloat) — do split in Vulkan shader | `cam-rust/cam-mnn/src/engine/staged.rs:587-674` + shader | Removes O(H×W) CPU pass + mutex lock | Medium (shader + MNN) |
+| 5 | Wire `OutputBufferPool` into non-zero-copy output path — **done** (lazy grow in `acquire()`) | `cam-rust/cam-mnn/src/buffer/pool.rs::OutputBufferPool` + `engine/staged.rs:110-112` | Eliminates per-frame 132 MB zero-fill at 4K | Done |
+| 6 | Skip unchanged extra-input uploads (delta tracking) — **done** | `cam-rust/cam-mnn/src/engine/tensors/mod.rs::set_extra_inputs()` + extra-input dedup (pre-split `extra_input_cache`; now `cam_isp::upload_cache::UploadCache`, `engine/tensors/binder.rs:37`) | Reduces host→device traffic for static 3A params | Done |
 | 7 | Session geometry cache across pool — pre-resize all sessions at common resolutions | `mnn_session_pool.rs:SessionSlot.resized_for` | Avoids first-frame resize stalls when switching preview↔capture | Low |
 
 ---

@@ -21,7 +21,8 @@ log line:
 ```
 
 `preserve_input_type: false, optimize_level: 1` is logged immediately before
-`convert_onnx_buffer(&onnx)` (`cam-rust/cam-isp/src/mnnengine.rs:1988-1996`),
+`convert_onnx_buffer(&onnx)` (`cam-rust/cam-mnn/src/engine/session_build.rs:167-182` — the
+`preserve_input_type`/`optimize_level` log at `:173`, the call at `:182`),
 so the fault is inside `mnn_convert_onnx_to_mnn_buffer` in
 `libMNNConvertDeps.so` (or in the `mnn_convert_api.cpp` wrapper around it).
 
