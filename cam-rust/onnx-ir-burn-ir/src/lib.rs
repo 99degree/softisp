@@ -35,6 +35,7 @@
 mod context;
 mod error;
 mod lower;
+mod optimize;
 
 use std::collections::{HashMap, HashSet};
 
@@ -43,6 +44,7 @@ use onnx_ir::Node;
 
 pub use context::{Initializer, LoweredGraph, ValueBinding};
 pub use error::LowerError;
+pub use optimize::{optimize_lowered, OptimizationStats};
 
 use context::LoweringContext;
 

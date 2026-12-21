@@ -15,7 +15,8 @@ use burn_ir::{
     ModuleOperationIr, NumericOperationIr, OperationIr, TensorId, TensorIr, TensorStatus,
 };
 use cam_isp::contracts::{IspError, IspResult};
-use onnx_ir_burn_ir::{lower, LoweredGraph};
+use cam_types::runtime_config::Flag;
+use onnx_ir_burn_ir::{lower, optimize_lowered, LoweredGraph};
 
 use super::kind::PipelineKind;
 use super::runtime::OutputTensors;
@@ -934,10 +935,32 @@ fn lowered_cache() -> &'static std::sync::Mutex<HashMap<u64, std::sync::Arc<Lowe
 /// How many lowered graphs stay cached.
 const LOWERED_CACHE_CAPACITY: usize = 4;
 
-fn cache_key(bytes: &[u8]) -> u64 {
+/// Runtime switch for the Burn IR optimization pass (default ON).
+///
+/// Set by `SOFTISP_BURN_IR_OPT`, the Android property
+/// `debug.softisp.burn_ir_opt`, or `/sdcard/download/softisp-burn-ir-opt`.
+/// Disabling it keeps the unoptimized lowering for an A/B device run, so the
+/// dispatch-count change can be attributed to the pass.
+const BURN_IR_OPT: Flag = Flag::new(
+    "SOFTISP_BURN_IR_OPT",
+    "debug.softisp.burn_ir_opt",
+    Some("/sdcard/download/softisp-burn-ir-opt"),
+);
+
+fn burn_ir_opt_enabled() -> bool {
+    match BURN_IR_OPT.value() {
+        Some(value) => Flag::is_enabled(Some(&value)),
+        None => true,
+    }
+}
+
+fn cache_key(bytes: &[u8], optimize: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
+    // The flag is read at build time: keep an optimized and an unoptimized
+    // lowering of the same graph apart in the process-wide cache.
+    optimize.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -972,7 +995,8 @@ impl RuntimeSession {
         let pruned = crate::onnx_compat::select_graph_outputs(&normalized, kind.outputs())
             .map_err(|error| IspError::Config(format!("runtime graph: prune ONNX: {error}")))?;
 
-        let key = cache_key(&pruned);
+        let optimize = burn_ir_opt_enabled();
+        let key = cache_key(&pruned, optimize);
         if let Ok(cache) = lowered_cache().lock() {
             if let Some(lowered) = cache.get(&key) {
                 log::info!(
@@ -993,9 +1017,13 @@ impl RuntimeSession {
             .simplify(false)
             .parse_bytes(&pruned)
             .map_err(|error| IspError::Config(format!("runtime graph: parse ONNX: {error}")))?;
-        let lowered = std::sync::Arc::new(
-            lower(&graph).map_err(|error| IspError::Config(format!("runtime graph: {error}")))?,
-        );
+        let mut lowered =
+            lower(&graph).map_err(|error| IspError::Config(format!("runtime graph: {error}")))?;
+        if optimize {
+            let stats = optimize_lowered(&mut lowered);
+            log::info!("Burn IR optimization: {stats}");
+        }
+        let lowered = std::sync::Arc::new(lowered);
         if let Ok(mut cache) = lowered_cache().lock() {
             if cache.len() >= LOWERED_CACHE_CAPACITY {
                 cache.clear();
