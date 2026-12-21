@@ -239,3 +239,64 @@ impl Default for IpaCallbacks {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_list_set_get_f32_round_trip() {
+        let mut controls = ControlList::new();
+        assert!(controls.is_empty());
+
+        controls.set_f32("exposure", 0.5);
+        controls.set_i32("iso", 800);
+
+        assert!(!controls.is_empty());
+        assert_eq!(controls.get_f32("exposure"), Some(0.5));
+        assert_eq!(controls.get_f32("iso"), Some(800.0));
+        assert_eq!(controls.get_f32("missing"), None);
+    }
+
+    #[test]
+    fn control_list_f32_array_round_trip() {
+        let mut controls = ControlList::new();
+        controls.set_f32_array("wb_gains", &[1.2, 1.0, 1.8]);
+
+        let values = controls.get_f32_array("wb_gains").unwrap();
+        assert_eq!(values.len(), 3);
+        assert!((values[0] - 1.2).abs() < 1e-6);
+        assert!((values[1] - 1.0).abs() < 1e-6);
+        assert!((values[2] - 1.8).abs() < 1e-6);
+        assert_eq!(controls.get_f32_array("missing"), None);
+    }
+
+    #[test]
+    fn control_list_from_info_map_copies_entries() {
+        let mut info = ControlInfoMap::default();
+        info.data.insert(
+            "sensor.black_level".to_string(),
+            serde_json::Value::Number(64.into()),
+        );
+
+        let controls = ControlList::from_info_map(&info);
+        assert_eq!(controls.get_f32("sensor.black_level"), Some(64.0));
+        // The copied list is independent of the source map contents.
+        assert_eq!(controls.data.len(), 1);
+    }
+
+    #[test]
+    fn ipa_config_default_matches_expected_pipeline_defaults() {
+        let config = IpaConfig::default();
+        assert_eq!(config.model_dir, None);
+        assert_eq!(config.image_width, 1920);
+        assert_eq!(config.image_height, 1080);
+        assert_eq!(config.format, IpaFormat::BGRA);
+        assert_eq!(config.num_output_buffers, 2);
+        assert_eq!(config.backend, EngineBackend::MnnVulkan);
+        assert!(!config.enable_dual_gpu);
+        assert_eq!(config.stats_interval, 1);
+        assert_eq!(config.profile, PipelineProfile::FUSED);
+        assert!(!config.neural_enabled);
+    }
+}

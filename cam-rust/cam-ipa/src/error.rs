@@ -53,3 +53,31 @@ impl From<&str> for IpaError {
         IpaError::Other(s.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::IpaError;
+
+    #[test]
+    fn from_string_and_str_produce_other_variant() {
+        let from_string = IpaError::from("boom".to_string());
+        let from_str = IpaError::from("boom");
+
+        assert!(matches!(from_string, IpaError::Other(ref msg) if msg == "boom"));
+        assert!(matches!(from_str, IpaError::Other(ref msg) if msg == "boom"));
+        assert_eq!(from_string.to_string(), "Other: boom");
+    }
+
+    #[test]
+    fn display_formats_domain_variants() {
+        assert_eq!(
+            IpaError::InvalidConfig("bad".to_string()).to_string(),
+            "Invalid configuration: bad"
+        );
+        assert_eq!(IpaError::NotInitialized.to_string(), "Not initialized");
+        assert_eq!(
+            IpaError::AlreadyInitialized.to_string(),
+            "Already initialized"
+        );
+    }
+}
