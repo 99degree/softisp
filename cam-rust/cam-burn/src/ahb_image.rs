@@ -84,28 +84,43 @@ struct AhbImage {
     view: wgpu::TextureView,
 }
 
+/// The AHB extent for a source frame under a rotation mode.
+///
+/// Modes 1 and 3 transpose (`cam_engine_common::display::rotate_steps`), so
+/// the allocation is the source extent with width and height swapped; every
+/// other mode (and an unknown one) keeps it. The pixel count is invariant,
+/// which is what lets the capacity check stay on the source size.
+fn pack_extent(frame_width: u32, frame_height: u32, rotate: i32) -> (u32, u32) {
+    if matches!(rotate, 1 | 3) {
+        (frame_height, frame_width)
+    } else {
+        (frame_width, frame_height)
+    }
+}
+
 /// The render target extent for one frame.
 ///
-/// The AHB allocation extent wins when the caller carries it; the frame
-/// extent is the fallback for callers that only fill `ptr`/`len`. A mismatch
-/// means the slot still follows the previous frame's extent: the frame falls
-/// back to the host path instead of rendering into the wrong region (the
-/// presenter samples the whole allocation, so a smaller render would leave
-/// the rest stale).
+/// The AHB allocation extent wins when the caller carries it; the expected
+/// rotated extent is the fallback for callers that only fill `ptr`/`len`. A
+/// mismatch means the slot still follows the previous frame's extent: the
+/// frame falls back to the host path instead of rendering into the wrong
+/// region (the presenter samples the whole allocation, so a smaller render
+/// would leave the rest stale).
 fn image_extent(
     binding_width: u32,
     binding_height: u32,
     frame_width: u32,
     frame_height: u32,
+    rotate: i32,
 ) -> Option<(u32, u32)> {
     if frame_width == 0 || frame_height == 0 {
         return None;
     }
+    let expected = pack_extent(frame_width, frame_height, rotate);
     if binding_width == 0 || binding_height == 0 {
-        return Some((frame_width, frame_height));
+        return Some(expected);
     }
-    ((binding_width, binding_height) == (frame_width, frame_height))
-        .then_some((binding_width, binding_height))
+    ((binding_width, binding_height) == expected).then_some(expected)
 }
 
 /// Validate the display tensor range before binding it.
@@ -146,6 +161,7 @@ fn check_source(
 
 const PACK_SHADER: &str = r#"
 @group(0) @binding(0) var<storage, read> rgb: array<f32>;
+// .x/.y: destination (AHB) extent, .z: rotation mode, .w: source width.
 @group(0) @binding(1) var<uniform> dims: vec4<u32>;
 
 @vertex
@@ -157,13 +173,41 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let x = u32(position.x);
-    let y = u32(position.y);
-    if (x >= dims.x || y >= dims.y) {
+    let x = i32(position.x);
+    let y = i32(position.y);
+    if (x >= i32(dims.x) || y >= i32(dims.y)) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let index = y * dims.x + x;
-    let count = dims.x * dims.y;
+    let rotate = dims.z;
+    // Modes 1 and 3 transpose, so the destination is H_s x W_s.
+    let swap = rotate == 1u || rotate == 3u;
+    let src_w = i32(dims.w);
+    let src_h = select(i32(dims.y), i32(dims.x), swap);
+    var sx = x;
+    var sy = y;
+    switch rotate {
+        case 1u: {
+            sy = src_h - 1 - x;
+            sx = y;
+        }
+        case 2u: {
+            sy = src_h - 1 - y;
+            sx = src_w - 1 - x;
+        }
+        case 3u: {
+            sy = x;
+            sx = src_w - 1 - y;
+        }
+        case 4u: {
+            sx = src_w - 1 - x;
+        }
+        case 5u: {
+            sy = src_h - 1 - y;
+        }
+        default: {}
+    }
+    let index = u32(sy) * dims.w + u32(sx);
+    let count = dims.w * u32(src_h);
     let r = clamp(rgb[index], 0.0, 1.0);
     let g = clamp(rgb[count + index], 0.0, 1.0);
     let b = clamp(rgb[2u * count + index], 0.0, 1.0);
@@ -254,6 +298,9 @@ impl DisplayPack {
     }
 
     /// Pack `src[offset..offset + size]` into `target` and wait for the GPU.
+    ///
+    /// `width`/`height` are the source tensor extent; `rotate` maps them onto
+    /// the destination AHB extent (see [`pack_extent`]) and orients the gather.
     #[allow(clippy::too_many_arguments)]
     fn pack(
         &self,
@@ -265,18 +312,20 @@ impl DisplayPack {
         target: &wgpu::TextureView,
         width: u32,
         height: u32,
+        rotate: i32,
     ) -> Result<(), String> {
         let alignment = device.limits().min_storage_buffer_offset_alignment as u64;
         check_source(offset, size, src.size(), width, height, alignment)?;
+        let (target_width, target_height) = pack_extent(width, height, rotate);
 
         queue.write_buffer(
             &self.dims,
             0,
             &[
+                target_width.to_le_bytes(),
+                target_height.to_le_bytes(),
+                (rotate as u32).to_le_bytes(),
                 width.to_le_bytes(),
-                height.to_le_bytes(),
-                [0u8; 4],
-                [0u8; 4],
             ]
             .concat(),
         );
@@ -353,16 +402,18 @@ impl GpuOutput {
         }
     }
 
-    /// Write the `[1,3,H,W]` display tensor into the AHB.
+    /// Write the `[1,3,H,W]` display tensor into the AHB, rotated by `rotate`.
     ///
-    /// Returns the written extent, or `None` when this frame cannot take the
-    /// image path (no AHB handle, stale allocation extent, undersized slot):
-    /// the caller then falls back to the host decode. An import or pack
-    /// failure is an `Err` with the same fallback available to the caller.
+    /// Returns the written (rotated, presented) extent, or `None` when this
+    /// frame cannot take the image path (no AHB handle, stale allocation
+    /// extent, undersized slot): the caller then falls back to the host
+    /// decode. An import or pack failure is an `Err` with the same fallback
+    /// available to the caller.
     pub(crate) fn write_display(
         &self,
         rgb: Tensor<4>,
         binding: AhbBinding,
+        rotate: i32,
     ) -> Result<Option<(u32, u32)>, String> {
         let dims = rgb.dims();
         if dims.len() != 4 || dims[0] != 1 || dims[1] != 3 {
@@ -380,16 +431,16 @@ impl GpuOutput {
             return Ok(None);
         }
         let Some((image_width, image_height)) =
-            image_extent(binding.width, binding.height, width, height)
+            image_extent(binding.width, binding.height, width, height, rotate)
         else {
             static STALE_EXTENT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            let (expected_width, expected_height) = pack_extent(width, height, rotate);
             warn_once(
                 &STALE_EXTENT,
                 format_args!(
-                    "burn: output AHB extent {}x{} follows the previous frame, not {width}x{height}; \
-                     using the host decode",
-                    binding.width,
-                    binding.height
+                    "burn: output AHB extent {}x{} follows the previous frame, not \
+                     {expected_width}x{expected_height}; using the host decode",
+                    binding.width, binding.height
                 ),
             );
             return Ok(None);
@@ -456,14 +507,15 @@ impl GpuOutput {
                 &view,
                 width,
                 height,
+                rotate,
             )
         };
         drop(src);
         drop(keep_alive);
         if result.is_ok() {
-            trace_write(width, height, buffer.offset, buffer.size);
+            trace_write(image_width, image_height, buffer.offset, buffer.size);
         }
-        result.map(|()| Some((width, height)))
+        result.map(|()| Some((image_width, image_height)))
     }
 
     /// The render-target view for `key`, importing the AHB on first use.
@@ -686,16 +738,94 @@ unsafe fn import_ahb_texture(
 mod tests {
     use super::*;
 
+    /// Mirror of the pack shader's gather: destination `(x, y)` in the rotated
+    /// extent maps to source `(sx, sy)` in the pre-rotate `src_width x
+    /// src_height` tensor.
+    fn rotate_source_pixel(
+        rotate: i32,
+        x: u32,
+        y: u32,
+        src_width: u32,
+        src_height: u32,
+    ) -> (u32, u32) {
+        let (x, y) = (x as i64, y as i64);
+        let (w, h) = (src_width as i64, src_height as i64);
+        let (sx, sy) = match rotate {
+            1 => (y, h - 1 - x),
+            2 => (w - 1 - x, h - 1 - y),
+            3 => (w - 1 - y, x),
+            4 => (w - 1 - x, y),
+            5 => (x, h - 1 - y),
+            _ => (x, y),
+        };
+        (sx as u32, sy as u32)
+    }
+
     #[test]
     fn extent_prefers_the_allocation_and_rejects_a_stale_one() {
         // A caller that carries the allocation extent: only an exact match
         // renders (the presenter samples the whole allocation).
-        assert_eq!(image_extent(1920, 1080, 1920, 1080), Some((1920, 1080)));
-        assert_eq!(image_extent(1920, 1080, 960, 540), None);
+        assert_eq!(image_extent(1920, 1080, 1920, 1080, 0), Some((1920, 1080)));
+        assert_eq!(image_extent(1920, 1080, 960, 540, 0), None);
         // A caller that does not fill it falls back to the frame extent.
-        assert_eq!(image_extent(0, 0, 960, 540), Some((960, 540)));
+        assert_eq!(image_extent(0, 0, 960, 540, 0), Some((960, 540)));
         // An empty frame never renders.
-        assert_eq!(image_extent(0, 0, 0, 10), None);
+        assert_eq!(image_extent(0, 0, 0, 10, 0), None);
+    }
+
+    #[test]
+    fn extent_swaps_only_for_transposing_modes() {
+        // Modes 1 and 3 transpose; 0/2/4/5 and an unknown mode keep the shape.
+        for rotate in [0, 2, 4, 5, -1] {
+            assert_eq!(pack_extent(1920, 1080, rotate), (1920, 1080));
+            assert_eq!(
+                image_extent(1920, 1080, 1920, 1080, rotate),
+                Some((1920, 1080))
+            );
+            assert_eq!(image_extent(1080, 1920, 1920, 1080, rotate), None);
+        }
+        for rotate in [1, 3] {
+            assert_eq!(pack_extent(1920, 1080, rotate), (1080, 1920));
+            assert_eq!(
+                image_extent(1080, 1920, 1920, 1080, rotate),
+                Some((1080, 1920))
+            );
+            // A slot still at the previous (pre-rotate) extent is rejected.
+            assert_eq!(image_extent(1920, 1080, 1920, 1080, rotate), None);
+        }
+        // No allocation extent: the expected rotated extent is assumed.
+        assert_eq!(image_extent(0, 0, 1920, 1080, 3), Some((1080, 1920)));
+    }
+
+    #[test]
+    fn rotated_gather_matches_the_host_rotation() {
+        use cam_engine_common::display::rotate_frame;
+        for (height, width) in [(2usize, 3usize), (3, 5), (7, 11), (11, 7)] {
+            let plane: Vec<u32> = (0..height * width).map(|value| value as u32).collect();
+            for mode in 0..=5 {
+                let (rotated, dst_h, dst_w) = rotate_frame(&plane, height, width, mode).unwrap();
+                let (expected_w, expected_h) = pack_extent(width as u32, height as u32, mode);
+                assert_eq!((dst_w as u32, dst_h as u32), (expected_w, expected_h));
+                assert_eq!(rotated.len(), plane.len());
+                for y in 0..dst_h {
+                    for x in 0..dst_w {
+                        let (sx, sy) = rotate_source_pixel(
+                            mode,
+                            x as u32,
+                            y as u32,
+                            width as u32,
+                            height as u32,
+                        );
+                        assert!(sx < width as u32 && sy < height as u32);
+                        assert_eq!(
+                            rotated[y * dst_w + x],
+                            plane[sy as usize * width + sx as usize],
+                            "mode {mode} destination ({x},{y}) of {width}x{height}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -935,23 +935,13 @@ impl BurnPipeline {
             && params.output_format == OutputFormat::PackedRgb
             && params.output_ahb.is_some()
         {
-            // Rotation is applied by the host decode; the image pass writes
-            // the tensor as-is (rotation ownership is a separate step). Say so
-            // once: the fallback is otherwise silent, and the worker's AHB
-            // window log makes it look like the image path ran.
+            // The image pass orients the gather itself: the graph output is
+            // pre-rotate and the AHB is allocated at the presented extent.
             let rotate = self.rotate_mode.unwrap_or(0);
-            if rotate != 0 {
-                static ROTATE_FALLBACK: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-                if ROTATE_FALLBACK.set(()).is_ok() {
-                    log::info!(
-                        "burn: output AHB image path skipped: rotate mode {rotate} (the graph \
-                         output is pre-rotate; the host decode replays the orientation)"
-                    );
-                }
-            } else if let Some(binding) = params.output_ahb {
+            if let Some(binding) = params.output_ahb {
                 let written = match self.gpu_output.lock() {
                     Ok(output) => match output.as_ref() {
-                        Some(output) => Some(output.write_display(rgb.clone(), binding)),
+                        Some(output) => Some(output.write_display(rgb.clone(), binding, rotate)),
                         None => {
                             static NO_SETUP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
                             if NO_SETUP.set(()).is_ok() {
