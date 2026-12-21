@@ -124,25 +124,44 @@ pub(crate) fn apply_gaussian_denoise(raw: &[f32], w: usize, h: usize, strength: 
 }
 
 /// Apply black level correction + white balance on raw CFA.
+///
+/// `blc` and `gains` are four-element arrays in RGGB plane order
+/// `[TL=R, TR=Gr, BL=Gb, BR=B]` (i.e. `[R, G, G, B]` channel-wise). For a
+/// sensor whose planes carry a different colour per `pattern`, each physical
+/// quad plane receives the blc/gain of the channel it actually holds, as given
+/// by [`crate::bayer_planes::plane_channels(pattern)`]. Pattern 0 (RGGB)
+/// reduces to the historical per-plane indexing byte-for-byte.
 pub(crate) fn apply_blc_wb_raw(
     float: &[f32],
     width: usize,
     height: usize,
     blc: &[f32; 4],
     gains: &[f32; 4],
+    pattern: i32,
 ) -> Vec<f32> {
     let mut out = float.to_vec();
+    // Channel (0=R, 1=G, 2=B) held by each physical quad plane TL,TR,BL,BR.
+    let planes = crate::bayer_planes::plane_channels(pattern);
     for y in 0..height {
         for x in 0..width {
             let idx = y * width + x;
-            let ch = match (y % 2, x % 2) {
-                (0, 0) => 0, // R
-                (0, 1) => 1, // Gr
-                (1, 0) => 2, // Gb
-                (1, 1) => 3, // B
-                _ => 0,
+            let quad = (y % 2) * 2 + (x % 2); // 0=TL, 1=TR, 2=BL, 3=BR
+            let ch = planes[quad];
+            // Map channel -> index into the [R, G, G, B] array while keeping
+            // pattern 0 (RGGB) identical to the historical per-plane indexing:
+            // plane_channels(0) = [0,1,1,2] and plane i used to index blc[i]/gains[i].
+            let gi = match ch {
+                0 => 0,
+                2 => 3,
+                _ => {
+                    if quad == 1 {
+                        1
+                    } else {
+                        2
+                    }
+                }
             };
-            let val = (float[idx] - blc[ch]) * gains[ch];
+            let val = (float[idx] - blc[gi]) * gains[gi];
             out[idx] = val.clamp(0.0, 1.0);
         }
     }
@@ -577,11 +596,56 @@ mod tests {
         let raw = vec![0.5, 0.3, 0.4, 0.6]; // 2x2 Bayer RGGB
         let blc = [0.05, 0.02, 0.02, 0.05];
         let wb = [1.0, 1.0, 1.0, 1.0];
-        let result = apply_blc_wb_raw(&raw, 2, 2, &blc, &wb);
+        let result = apply_blc_wb_raw(&raw, 2, 2, &blc, &wb, 0);
         // R at (0,0): (0.5 - 0.05) * 1.0 = 0.45
         assert!((result[0] - 0.45).abs() < 0.001);
         // Gr at (0,1): (0.3 - 0.02) * 1.0 = 0.28
         assert!((result[1] - 0.28).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_apply_blc_wb_raw_follows_pattern() {
+        // Each physical quad plane must receive the blc/gain of the channel it
+        // actually holds for the given pattern. Use distinct blc/gain per
+        // channel so a wrong plane mapping shows up as a wrong value.
+        let blc = [1.0, 2.0, 3.0, 4.0]; // [R, G, G, B] array
+        let gains = [1.0, 1.0, 1.0, 1.0];
+        let raw = vec![10.0f32; 16]; // 4x4 uniform
+        for pattern in 0..4 {
+            let planes = crate::bayer_planes::plane_channels(pattern);
+            let result = apply_blc_wb_raw(&raw, 4, 4, &blc, &gains, pattern);
+            for y in 0..4 {
+                for x in 0..4 {
+                    let idx = y * 4 + x;
+                    let quad = (y % 2) * 2 + (x % 2);
+                    let ch = planes[quad];
+                    let gi = match ch {
+                        0 => 0,
+                        2 => 3,
+                        _ => {
+                            if quad == 1 {
+                                1
+                            } else {
+                                2
+                            }
+                        }
+                    };
+                    let expected = (10.0 - blc[gi]) * gains[gi];
+                    assert!(
+                        (result[idx] - expected).abs() < 1e-6,
+                        "pattern {pattern} quad {quad:?} ch {ch} at ({x},{y}): got {}, expected {}",
+                        result[idx],
+                        expected
+                    );
+                }
+            }
+        }
+        // Pattern 0 (RGGB) keeps the historical per-plane indexing byte-for-byte.
+        let rggb = apply_blc_wb_raw(&raw, 4, 4, &blc, &gains, 0);
+        assert!((rggb[0] - 9.0).abs() < 1e-6); // TL=R -> blc[0]
+        assert!((rggb[1] - 8.0).abs() < 1e-6); // TR=G -> blc[1]
+        assert!((rggb[2] - 7.0).abs() < 1e-6); // BL=G -> blc[2]
+        assert!((rggb[3] - 6.0).abs() < 1e-6); // BR=B -> blc[3]
     }
 
     #[test]

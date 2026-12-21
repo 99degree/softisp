@@ -133,7 +133,7 @@ fn render(
 
 engine_probe! {
     engines: [
-        { engine: cpu, test: every_pattern_renders_the_same_scene__cpu, ignore: "CpuEngine ignores ProcessParams.bayer_pattern (cpu.rs never reads it) - pattern invariance fails: BGGR worst R/G 0.899 vs RGGB 0.994, B/G 1.188 vs 1.007" },
+        { engine: cpu, test: every_pattern_renders_the_same_scene__cpu },
         { engine: mnn_vulkan, test: every_pattern_renders_the_same_scene__mnn_vulkan, ignore: "requires MNN Vulkan device" },
     ],
     run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {

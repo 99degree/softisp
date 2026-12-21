@@ -139,6 +139,7 @@ impl IspEngine for CpuEngine {
         let bayer_gains = p.bayer_gains.as_ref();
         let awb_gains = p.awb_gains.as_ref();
         let blc_values = p.blc_values.as_ref();
+        let bayer_pattern = p.bayer_pattern;
 
         if !self.loaded {
             error!("CpuEngine::process called before build()");
@@ -331,7 +332,14 @@ impl IspEngine for CpuEngine {
 
         // ── 4. BLC + WB + LSC ──
         let blc = *blc_values.unwrap_or(&[0.0, 0.0, 0.0, 0.0]);
-        let blc_wb = apply_blc_wb_raw(&denoised, width as usize, height as usize, &blc, wb_gains);
+        let blc_wb = apply_blc_wb_raw(
+            &denoised,
+            width as usize,
+            height as usize,
+            &blc,
+            wb_gains,
+            bayer_pattern,
+        );
         let lsc_k = p.lsc_gains.and_then(|g| g.first()).copied().unwrap_or(0.15);
         let corrected = apply_lsc(&blc_wb, width as usize, height as usize, lsc_k);
 
@@ -340,6 +348,7 @@ impl IspEngine for CpuEngine {
             &corrected,
             width as usize,
             height as usize,
+            bayer_pattern,
             Some(&awb_gains),
         );
         stage_time!("5. Demosaic");
