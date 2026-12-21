@@ -23,10 +23,18 @@
 //! name through the registry, never by type.
 
 // Lint posture inherited from cam-isp so the moved engine/buffer/integration
-// code compiles warning-free exactly as it did there: raw-pointer FFI
-// wrappers, unsafe-fn bodies with bare pointer ops, and target-conditional
-// imports. Narrowing the allow set is a post-cut cleanup.
-#![allow(unsafe_op_in_unsafe_fn)]
+// code compiles warning-free exactly as it did there. Post-cut narrowing
+// (C1 follow-up 4): `unsafe_op_in_unsafe_fn` was dropped — edition 2021
+// keeps it allow-by-default and nothing in the workspace enables it (no
+// [lints] table, no RUSTFLAGS -W, no CI flag). The seven below stay because
+// their trigger sets are not enumerable by inspection: raw-pointer FFI
+// wrappers (not_unsafe_ptr_arg_deref), Arc of !Send+!Sync buffer types
+// (arc_with_non_send_sync — CMABuffer/MemfdBuffer wrap raw pointers), index
+// loops and explicit returns spread across engine/ and buffer/, cfg-gated
+// imports, and doc links only rustdoc can verify. Each needs a
+// compile-verified pass before it can be narrowed further: remove the
+// crate-level allow, then add per-item allows at the sites the compiler
+// reports, each with a one-line why.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::needless_range_loop)]
 #![allow(clippy::too_many_arguments)]
