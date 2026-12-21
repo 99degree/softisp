@@ -73,6 +73,9 @@ struct WorkerState<'a> {
     /// the presenter from a slot it is still reading. Cleared whenever the
     /// output slot is swapped, retired or the binding mode changes.
     prepared_output: Option<cam_types::AhbBinding>,
+    /// Last reason a frame had to fall back from the output AHB to the host
+    /// decode, so each reason is logged once per worker instead of every frame.
+    ahb_skip_reason: Option<&'static str>,
     mnn_input_ahb_ok: bool,
     frames_captured: u64,
     empty_polls: u64,
@@ -866,6 +869,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         input_ahb_slot: None,
         ahb_wanted_last: false,
         prepared_output: None,
+        ahb_skip_reason: None,
         mnn_input_ahb_ok: true,
         frames_captured: 0,
         empty_polls: 0,
@@ -1531,6 +1535,21 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 slot.wait_free();
                 true
             });
+            if !slot_ready && ahb_wanted {
+                // No GPU window for this frame. Name the reason once per
+                // episode: the first frame after a pipeline (re)start is
+                // expected (the slot extent is only known from a finished
+                // frame), a busy slot or a later repeat is not.
+                let reason = if state.ahb_slot.is_none() {
+                    "no output AHB yet (first frame after pipeline start or extent change)"
+                } else {
+                    "output AHB still leased by the presenter"
+                };
+                if state.ahb_skip_reason != Some(reason) {
+                    state.ahb_skip_reason = Some(reason);
+                    log::info!("worker {worker}: {reason}; this frame uses the host decode");
+                }
+            }
             if let Some(slot) = state.ahb_slot.as_ref().filter(|_| slot_ready) {
                 // Marking busy here prevents the GPU from overwriting pixels
                 // the presenter may still be reading. The lease is the only
@@ -1662,6 +1681,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         }
                     }
                 }
+            }
+            if gpu_image_used {
+                // The zero-copy path is back: a later fallback is a new
+                // episode and gets its own reason line.
+                state.ahb_skip_reason = None;
             }
             #[cfg(feature = "direct_vulkan")]
             if direct.is_some() && mnn.is_none() {
