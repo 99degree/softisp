@@ -113,7 +113,7 @@ impl IspEngine for CpuEngine {
         let mut current: Option<&dyn IspBlock> = Some(pipeline_head.as_ref());
         while let Some(block) = current {
             chain.push(block);
-            current = block.next();
+            current = block.next().map(|b| b.as_ref());
         }
         for aux in &aux_blocks {
             chain.push(aux.as_ref());
