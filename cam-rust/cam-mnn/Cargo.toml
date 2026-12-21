@@ -32,3 +32,10 @@ libc = "0.2"
 # Non-Linux fallback in `buffer::memfd` (anonymous temp file); mirrors
 # cam-isp's dependency so the moved code keeps its cross-platform posture.
 tempfile = "3.8"
+
+# C3: the moved integration probes initialise logging with `env_logger`
+# (non-optional — cargo rejects `optional = true` on dev-dependencies, the
+# §9.5 primary design; the fallback copies the tests here instead).
+[dev-dependencies]
+env_logger = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }

@@ -56,18 +56,72 @@ struct AhbDesc {
     rfu1: u64,
 }
 
-#[link(name = "android")]
-extern "C" {
-    fn AHardwareBuffer_allocate(desc: *const AhbDesc, out: *mut *mut c_void) -> c_int;
-    fn AHardwareBuffer_release(buffer: *mut c_void);
-    fn AHardwareBuffer_lock(
-        buffer: *mut c_void,
-        usage: u64,
-        fence: i32,
-        rect: *const c_void,
-        out: *mut *mut c_void,
-    ) -> c_int;
-    fn AHardwareBuffer_unlock(buffer: *mut c_void, fence: *mut i32) -> c_int;
+// Resolve the AHardwareBuffer entry points at RUNTIME from the device's real
+// libandroid.so: the NDK stub for the default API level (24) predates
+// AHardwareBuffer (API 26), so `#[link(name = "android")]` cannot resolve
+// `AHardwareBuffer_lock`/`_unlock` here, and on non-Android hosts the library
+// does not exist at all. These wrappers keep the call sites unchanged; on a
+// device (where these ignored probes run — they need MNN Vulkan anyway) every
+// symbol resolves.
+static ANDROID_LIB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+fn android_lib() -> *mut c_void {
+    /* usize storage: raw pointers are not Send+Sync, and a static needs it. */
+    let addr = *ANDROID_LIB.get_or_init(|| android_lib_raw());
+    addr as *mut c_void
+}
+
+fn android_lib_raw() -> usize {
+    let name = std::ffi::CString::new("libandroid.so").expect("static name");
+    (unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY) }) as usize
+}
+
+fn ahb_sym(name: &str) -> *mut c_void {
+    let lib = android_lib();
+    assert!(
+        !lib.is_null(),
+        "dlopen(libandroid.so) failed — these tests need an Android device"
+    );
+    let cname = std::ffi::CString::new(name).expect("static name");
+    let sym = unsafe { libc::dlsym(lib, cname.as_ptr()) };
+    assert!(!sym.is_null(), "libandroid.so does not export {name}");
+    sym
+}
+
+#[allow(non_snake_case)]
+unsafe fn AHardwareBuffer_allocate(desc: *const AhbDesc, out: *mut *mut c_void) -> c_int {
+    type F = unsafe extern "C" fn(*const AhbDesc, *mut *mut c_void) -> c_int;
+    unsafe { std::mem::transmute::<*mut c_void, F>(ahb_sym("AHardwareBuffer_allocate"))(desc, out) }
+}
+
+#[allow(non_snake_case)]
+unsafe fn AHardwareBuffer_release(buffer: *mut c_void) {
+    type F = unsafe extern "C" fn(*mut c_void);
+    unsafe { std::mem::transmute::<*mut c_void, F>(ahb_sym("AHardwareBuffer_release"))(buffer) }
+}
+
+#[allow(non_snake_case)]
+unsafe fn AHardwareBuffer_lock(
+    buffer: *mut c_void,
+    usage: u64,
+    fence: i32,
+    rect: *const c_void,
+    out: *mut *mut c_void,
+) -> c_int {
+    type F = unsafe extern "C" fn(*mut c_void, u64, i32, *const c_void, *mut *mut c_void) -> c_int;
+    unsafe {
+        std::mem::transmute::<*mut c_void, F>(ahb_sym("AHardwareBuffer_lock"))(
+            buffer, usage, fence, rect, out,
+        )
+    }
+}
+
+#[allow(non_snake_case)]
+unsafe fn AHardwareBuffer_unlock(buffer: *mut c_void, fence: *mut i32) -> c_int {
+    type F = unsafe extern "C" fn(*mut c_void, *mut i32) -> c_int;
+    unsafe {
+        std::mem::transmute::<*mut c_void, F>(ahb_sym("AHardwareBuffer_unlock"))(buffer, fence)
+    }
 }
 
 struct DummyAhb(*mut c_void);

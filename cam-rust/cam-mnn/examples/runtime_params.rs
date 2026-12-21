@@ -6,7 +6,7 @@
 //! Usage:
 //!   LD_LIBRARY_PATH=lib/aarch64-v8a cargo run --example runtime_params -p cam-mnn -- <model.mnn>
 
-use cam_mnn::sys::{self, MnnBackendType};
+use cam_mnn::sys::MnnBackendType;
 use std::ffi::CString;
 
 const BUFFER_LEN: usize = 26;
@@ -51,23 +51,23 @@ fn main() {
 
     unsafe {
         let c_model = CString::new(model_path.as_str()).unwrap();
-        let interp = mnn_sys::mnn_interpreter_create_from_file(c_model.as_ptr());
+        let interp = cam_mnn::sys::mnn_interpreter_create_from_file(c_model.as_ptr());
         if interp.is_null() {
             eprintln!("Failed to load: {}", model_path);
             return;
         }
         println!("Loaded: {}", model_path);
 
-        let session = mnn_sys::mnn_session_create(interp, MnnBackendType::Vulkan, 1, 1);
+        let session = cam_mnn::sys::mnn_session_create(interp, MnnBackendType::Vulkan, 1, 1);
         if session.is_null() {
             eprintln!("Failed to create session");
-            mnn_sys::mnn_interpreter_destroy(interp);
+            cam_mnn::sys::mnn_interpreter_destroy(interp);
             return;
         }
         println!("Session created\n");
 
         // Initialize
-        mnn_sys::mnn_session_run(interp, session);
+        cam_mnn::sys::mnn_session_run(interp, session);
 
         let mut params = make_default_params();
         let presets: Vec<(&str, PresetFn)> = vec![
@@ -90,7 +90,7 @@ fn main() {
                 params = apply_fn(params);
 
                 let t0 = std::time::Instant::now();
-                mnn_sys::MNNVulkanHotSwapConstBuffer(
+                cam_mnn::sys::MNNVulkanHotSwapConstBuffer(
                     session as *mut _,
                     1,
                     params.as_ptr() as *const _,
@@ -99,7 +99,7 @@ fn main() {
                 let swap_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
                 let t1 = std::time::Instant::now();
-                mnn_sys::mnn_session_run(interp, session);
+                cam_mnn::sys::mnn_session_run(interp, session);
                 let infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
                 println!(
@@ -110,8 +110,8 @@ fn main() {
             println!("--- iter {} done ---", iter + 1);
         }
 
-        mnn_sys::mnn_session_release(interp, session);
-        mnn_sys::mnn_interpreter_destroy(interp);
+        cam_mnn::sys::mnn_session_release(interp, session);
+        cam_mnn::sys::mnn_interpreter_destroy(interp);
         println!("\nDone! {} hot-swaps executed.", 3 * presets.len());
     }
 }

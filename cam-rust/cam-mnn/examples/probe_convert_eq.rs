@@ -8,8 +8,7 @@ use cam_isp::pipeline::{GraphComposer, IspBlock};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::converter::{convert_onnx_buffer, dump_mnn_to_json};
 use cam_mnn::sys::{
-    mnn_convert_onnx_buffer as cli_convert, mnn_convert_onnx_to_mnn_buffer, MnnConvertBufferResult,
-    MnnConvert_FreeBuffer,
+    mnn_convert_onnx_buffer as cli_convert, MnnConvertBufferResult, MnnConvert_FreeBuffer,
 };
 
 fn main() {

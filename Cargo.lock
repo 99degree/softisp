@@ -1470,6 +1470,8 @@ dependencies = [
  "cam-isp",
  "cam-types",
  "cc",
+ "env_logger 0.10.2",
+ "image",
  "libc",
  "log",
  "tempfile",
