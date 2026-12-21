@@ -1246,7 +1246,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             // (cam-burn's AHB image output). No CPU window and
                             // no output_buffer: the engine owns the write and
                             // reports it through the external buffer.
-                            if burn_active && !config.float_output() {
+                            if !state.gpu_ahb_disabled && burn_active && !config.float_output() {
                                 match slot.begin_gpu_window() {
                                     Ok(()) => {
                                         let (binding, _) = slot.buffers();
