@@ -238,7 +238,7 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: |
           ERRORS=0
-          for crate in cam-types cam-build-support cam-engine-common cam-hal cam-hal-android cam-hal-linux cam-isp cam-mnn cam-core cam-onnx cam-motion cam-binder cam-native-android cam-rectifier; do
+          for crate in cam-types cam-build-support cam-engine-common cam-hal cam-hal-android cam-hal-linux cam-isp cam-mnn cam-core cam-onnx cam-motion cam-binder cam-native-android cam-rectifier cam-vulkan; do
             echo "=== clippy lib: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               # C2 (2026-12-21): the `mnn` feature is gone from cam-isp — the
@@ -247,6 +247,9 @@ jobs:
               # fed cam-isp's span before the cut.
               cargo clippy -p "$crate" --jobs $CARGO_BUILD_JOBS --lib --features "rectifier" -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
             else
+              # cam-vulkan owns the direct_vulkan C++ span; its build.rs links
+              # -lvulkan on Linux, so this step belongs in rust-lint-full
+              # (installs libvulkan-dev), not in the plain rust-lint job.
               cargo clippy -p "$crate" --jobs $CARGO_BUILD_JOBS --lib -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
             fi
             echo ""
@@ -543,7 +546,7 @@ jobs:
         working-directory: ./cam-rust
         run: |
           ERRORS=0
-          for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android cam-rectifier cam-tract; do
+          for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android cam-rectifier cam-tract cam-vulkan; do
             echo "=== test: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --lib --no-fail-fast 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
@@ -590,6 +593,14 @@ jobs:
           MNN_LIB_DIR: /usr/local/lib
           MNN_CONVERT_DIR: /usr/local/lib
         run: cargo test -p cam-mnn --jobs $CARGO_TEST_JOBS --tests --no-run
+
+      - name: Compile-gate cam-vulkan test targets (Android-gated)
+        working-directory: ./cam-rust
+        # The two moved integration tests are #![cfg(target_os = "android")]
+        # and device-#[ignore]d, so this compiles nothing on x86_64 runners
+        # (items are cfg-gated out) and is a real compile gate on device.
+        # The 31 hermetic lib unit tests run in the loop above.
+        run: cargo test -p cam-vulkan --jobs $CARGO_TEST_JOBS --tests --no-run
 
       - name: Run doc tests
         working-directory: ./cam-rust
@@ -863,7 +874,7 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-mnn cam-core cam-onnx cam-motion cam-binder cam-native-android; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-mnn cam-core cam-onnx cam-motion cam-binder cam-native-android cam-vulkan; do
             echo "=== build lib debug: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               # C2 (2026-12-21): cam-isp lost the `mnn` feature — the engine
@@ -891,7 +902,7 @@ jobs:
           ERRORS=0
           # C3: cam-mnn replaces the old cam-isp `mnn`-feature test build (the
           # feature is gone; cam-mnn has no features).
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-mnn cam-core cam-onnx cam-motion cam-binder cam-native-android; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-mnn cam-core cam-onnx cam-motion cam-binder cam-native-android cam-vulkan; do
             echo "=== build tests: $crate ==="
             cargo test -p "$crate" --jobs $CARGO_TEST_JOBS --no-run --lib 2>&1 || ERRORS=$((ERRORS+1))
             echo ""
@@ -911,7 +922,7 @@ jobs:
           MNN_CONVERT_DIR: /usr/local/lib
         run: |
           ERRORS=0
-          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-mnn cam-core cam-onnx cam-motion cam-binder cam-native-android; do
+          for crate in cam-types cam-hal cam-hal-android cam-hal-linux cam-isp cam-mnn cam-core cam-onnx cam-motion cam-binder cam-native-android cam-vulkan; do
             echo "=== build lib release: $crate ==="
             if [ "$crate" = "cam-isp" ]; then
               # C3: cam-isp has no `mnn` feature anymore (C2) — rectifier only;
