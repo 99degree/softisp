@@ -1,14 +1,10 @@
 //! Camera → ISP Pipeline Integration Example
 //!
-//! Captures frames from a V4L2 camera (or generates test patterns),
-//! processes them through the ISP pipeline, and saves output.
+//! Generates test-pattern frames, processes them through the ISP pipeline,
+//! and saves output. `--v4l2` is accepted but always falls back to the test
+//! pattern — V4L2 capture lives in `cam-hal-linux`/`cam-binder`, not here.
 //!
 //! Usage:
-//!   # V4L2 camera with ISP
-//!   cargo run --example camera_isp -p cam-isp -- \
-//!     --v4l2 /dev/video0 --width 1920 --height 1080 --frames 5
-//!
-//!   # Test pattern with ISP (no camera needed)
 //!   cargo run --example camera_isp -p cam-isp -- \
 //!     --width 640 --height 480 --frames 3
 //!
@@ -79,16 +75,14 @@ fn generate_test_frame(width: u32, height: u32, frame_num: u32) -> Vec<u8> {
 }
 
 /// Capture a single V4L2 frame.
-#[cfg(feature = "v4l2")]
-fn capture_v4l2_frame(device_path: &str, width: u32, height: u32) -> Result<Vec<u8>, String> {
-    use cam_hal_linux::capture_single_v4l2_frame;
-    let (_w, _h, data) = capture_single_v4l2_frame(device_path, width, height)?;
-    Ok(data)
-}
-
-#[cfg(not(feature = "v4l2"))]
+///
+/// Always fails: V4L2 capture lives in `cam-hal-linux`, which depends on
+/// `cam-isp`, so `cam-isp` cannot depend on it back (cycle), and the `v4l2`
+/// feature the old `#[cfg]` arms checked was never declared here. Real
+/// V4L2 → ISP capture is wired in `cam-binder` (its `v4l2` feature) and the
+/// CLI; this example falls back to the test pattern.
 fn capture_v4l2_frame(_device_path: &str, _width: u32, _height: u32) -> Result<Vec<u8>, String> {
-    Err("V4L2 feature not enabled".into())
+    Err("V4L2 capture is unavailable from cam-isp (use cam-binder or the CLI)".into())
 }
 
 fn main() {
