@@ -260,6 +260,11 @@ pub struct BurnEngine {
     /// between consecutive rectifier outputs. Known before the stats readback,
     /// so it can gate the stats cadence on the same frame.
     rectifier_change: AtomicU32,
+    /// This engine's telemetry accumulator tag (construction order, assigned
+    /// by [`crate::telemetry::next_engine_tag`]): the two ping-pong
+    /// `BurnEngine`s write disjoint `telemetry` slots, so each
+    /// `burn_wgpu timing:` line carries one engine's work (`engine=<tag>`).
+    telemetry_tag: usize,
     /// The wgpu device and its setup, created once. The setup carries the
     /// `wgpu::Device`/`Queue`/`Instance` handles the AHB output import needs.
     #[cfg(feature = "wgpu")]
@@ -305,6 +310,7 @@ impl BurnEngine {
             rectifier_jobs: None,
             rectifier_results: Mutex::new(None),
             rectifier_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            telemetry_tag: telemetry::next_engine_tag(),
             #[cfg(feature = "wgpu")]
             wgpu: None,
             #[cfg(feature = "wgpu")]
@@ -332,12 +338,17 @@ impl BurnEngine {
     /// The caller imports the camera AHB as a `wgpu::Buffer` on this device,
     /// de-interleaves it into the returned buffer, and the next `process` call
     /// uses that tensor as its frame input.
+    ///
+    /// Scoped to this engine's telemetry slot: the staging readback and the
+    /// `cube.client.flush()` wall inside land in this engine's line (the
+    /// caller thread may be the presenter, not the frame worker).
     #[cfg(feature = "wgpu")]
     pub fn begin_gpu_input(
         &self,
         width: u32,
         height: u32,
     ) -> IspResult<crate::wgpu_output::WgpuTensorBuffer> {
+        let _scope = telemetry::scoped(self.telemetry_tag);
         self.pipeline
             .as_ref()
             .ok_or_else(|| IspError::Config("Burn pixel pipeline is not built".into()))?
@@ -410,10 +421,18 @@ impl BurnEngine {
 
     /// Compile the pipeline's kernels for `width`x`height` before the first
     /// frame (see `BurnPipeline::warm_up`).
+    ///
+    /// The warm-up frame is not a measurement: the engine's telemetry slot is
+    /// scoped AND suppressed for its duration, so the frame's contributions
+    /// (including its deferred stats readback, drained before
+    /// `pipeline.warm_up` returns) drop instead of polluting the first real
+    /// frame's timing line.
     pub fn warm_up(&self, width: u32, height: u32) {
         let Some(pipeline) = self.pipeline.as_ref() else {
             return;
         };
+        let _suppressed = telemetry::suppress(self.telemetry_tag);
+        let _scope = telemetry::scoped(self.telemetry_tag);
         match pipeline.warm_up(width, height) {
             Ok(()) => log::info!("burn warm-up done for {width}x{height}"),
             Err(error) => log::warn!("burn warm-up failed for {width}x{height}: {error}"),
@@ -840,6 +859,11 @@ impl BurnEngine {
     }
 
     fn process_frame(&self, params: &ProcessParams<'_>) -> IspResult<IspFrame> {
+        // Route this frame's telemetry hooks to this engine's slot: the
+        // pipeline run/decode, the inline rectifier inference and the drain
+        // probe all fire below, and the stats reader thread spawned by the
+        // decode inherits the tag from this thread's scope.
+        let _scope = telemetry::scoped(self.telemetry_tag);
         if !self.loaded {
             return Err(IspError::Config("Burn engine not initialized".into()));
         }
@@ -967,14 +991,18 @@ impl BurnEngine {
         // waits — a CPU line's `drain_ms=0` is the wgpu-only drain probe being
         // absent, not a free drain — so the tag keeps the CPU phase walls
         // visible without letting their lines be compared against tract's
-        // wgpu-only ones.
+        // wgpu-only ones. The trailing `engine=<tag>` field separates the two
+        // ping-pong engines' lines (per-engine accumulator slots, keyed by
+        // construction order): appended last so the existing column set and
+        // order stay stable for device-log parsing.
         if telemetry::enabled() {
-            let snapshot = telemetry::take_frame();
+            let snapshot = telemetry::take_frame(self.telemetry_tag);
             let ms = |ns: u64| ns as f64 / 1e6;
             log::info!(
                 "{} timing: fwd_ms={:.3} wait_ms={:.3} drain_ms={:.3} \
                  display_ms={:.3} stats_ms={:.3} rect_ms={:.3} dispatches≈{} \
-                 upload_bytes={} readback_bytes={} sync_points={} gpu_input={} gpu_display={}",
+                 upload_bytes={} readback_bytes={} sync_points={} gpu_input={} gpu_display={} \
+                 engine={}",
                 self.backend.id(),
                 ms(snapshot.fwd_ns),
                 ms(snapshot.wait_ns),
@@ -988,6 +1016,7 @@ impl BurnEngine {
                 snapshot.sync_points,
                 snapshot.gpu_input as u8,
                 snapshot.gpu_display as u8,
+                self.telemetry_tag,
             );
         }
 
@@ -1080,6 +1109,10 @@ impl IspEngine for BurnEngine {
         warp_block: Option<Box<dyn IspBlock>>,
         opset_version: i64,
     ) -> IspResult<()> {
+        // The session build records the telemetry dispatch bound into this
+        // engine's slot (`RuntimeSession::from_lowered` ← `BurnPipeline::new`
+        // below), so the build runs under the engine's scope.
+        let _scope = telemetry::scoped(self.telemetry_tag);
         if warp_block.is_some() {
             return Err(IspError::Unsupported(
                 "Burn pixel pipeline does not support a GDC warp block".into(),
@@ -1138,9 +1171,14 @@ impl IspEngine for BurnEngine {
         let (out_tx, out_rx) = std::sync::mpsc::channel::<RectifierOutput>();
         let worker_model = Arc::clone(&model);
         let worker_busy = Arc::clone(&self.rectifier_busy);
+        // The rectifier worker is engine-spawned: scope the thread to this
+        // engine's telemetry slot for its whole life, so the inference
+        // upload/readback hooks (`model.rs`) land in this engine's line.
+        let worker_tag = self.telemetry_tag;
         std::thread::Builder::new()
             .name("burn-rectifier".into())
             .spawn(move || {
+                let _scope = telemetry::scoped(worker_tag);
                 while let Ok(features) = job_rx.recv() {
                     match worker_model.infer(&features) {
                         Ok(output) => {

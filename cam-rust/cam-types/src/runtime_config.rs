@@ -9,6 +9,18 @@
 //!
 //! Values `0`, `off`, `false` and `no` (case-insensitive, trimmed) disable a
 //! flag; any other value enables it. An absent flag is disabled.
+//!
+//! # Value-semantics divergence: `SOFTISP_VK_TIMING`
+//!
+//! The telemetry switch is parsed two ways in this workspace: this `Flag`
+//! (cam-burn's consumer) treats `off`/`false`/`no` as disabling, while the
+//! tract engine's hand-rolled check (`cam-tract/src/engine.rs`,
+//! `value != "0"`) treats any value other than `0` as enabling — so
+//! `SOFTISP_VK_TIMING=off` ENABLES tract timing while DISABLING burn timing
+//! in the same session. Both behaviors are intentional and unchanged (a
+//! parsing change would invalidate past device captures); a device session
+//! comparing the engines must use `0` (both off) or `1` (both on). Design
+//! note: `docs/performance/20261220-burn-telemetry-design.md` §3.
 
 /// A named runtime switch.
 #[derive(Debug)]
@@ -59,6 +71,10 @@ impl Flag {
     }
 
     /// Interprets a raw value: absent, `0`, `off`, `false` and `no` are off.
+    ///
+    /// Not every consumer parses flags this way: the tract engine's
+    /// hand-rolled `SOFTISP_VK_TIMING` check enables on any value other than
+    /// `0` (module doc, "Value-semantics divergence").
     pub fn is_enabled(value: Option<&str>) -> bool {
         value.is_some_and(|value| {
             !matches!(

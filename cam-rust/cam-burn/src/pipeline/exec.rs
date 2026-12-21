@@ -952,7 +952,14 @@ impl BurnPipeline {
                     layout,
                     input: input_estimate(params),
                 };
+                // The reader thread runs off the frame worker: carry the
+                // worker's engine tag into the thread's TLS so its
+                // `note_stats` hook lands in the same engine's slot (`None`
+                // when the spawning thread is unscoped — the hook then drops
+                // as unattributed instead of misattributing).
+                let stats_tag = telemetry::current_tag();
                 std::thread::spawn(move || {
+                    let _scope = stats_tag.map(telemetry::scoped);
                     match parse_stats(pending) {
                         Ok(stats) => {
                             let _ = tx.send(stats);

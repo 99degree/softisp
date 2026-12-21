@@ -2,9 +2,9 @@
 //!
 //! Mirrors the tract-wgpu queue timing (`vendor/tract-wgpu/src/context.rs`:
 //! accumulator + per-frame `timing_log_frame` + one `AtomicBool` gate), but
-//! with **atomics instead of thread-locals**: the deferred-stats and
-//! rectifier readbacks run on worker threads, so a thread-local accumulator
-//! would split one frame's numbers across threads. Design:
+//! with **atomics instead of thread-local accumulators**: the deferred-stats
+//! and rectifier readbacks run on worker threads, so a thread-local
+//! accumulator would split one frame's numbers across threads. Design:
 //! `docs/performance/20261220-burn-telemetry-design.md` (§2.3 field mapping,
 //! §5.1 accumulator, §6 risks).
 //!
@@ -12,12 +12,28 @@
 //! → `/sdcard/download/softisp-vk-timing` marker) is read once at
 //! `BurnEngine::build` and latched into the `ENABLED` gate; every hook is one
 //! relaxed load, so execution is byte-identical when off. The same switch
-//! profiles tract and burn in one device session.
+//! profiles tract and burn in one device session. The gate stays
+//! process-global on purpose: one marker profiles both ping-pong engines.
+//!
+//! Per-engine accumulation: the two ping-pong `BurnEngine`s (anw worker 0/1)
+//! each own one slot of the process-wide [`SLOTS`] bank, keyed by a
+//! construction-order tag ([`next_engine_tag`]; cam-burn does not know anw's
+//! worker index — separating the engines is all the tag has to do). A thread
+//! enters an engine's slot through [`scoped`]: the engine entry points
+//! (`process_frame`/`build`/`warm_up`/`begin_gpu_input`) scope themselves,
+//! and the engine-spawned threads (the rectifier worker, the per-frame
+//! stats reader) capture the tag in their closure. The `note_*` hooks route
+//! through the thread-local tag to that engine's slot, and the emit line
+//! carries the tag (`engine=0`/`engine=1`). Two drop rules keep the lines
+//! attributable: a hook on an unscoped thread drops as unattributed (never
+//! folded into another engine's line), and a warm-up-suppressed tag drops
+//! too ([`suppress`]), so the warm-up frame cannot pollute frame 0's
+//! measurement.
 //!
 //! The accumulation logic lives in [`VkTiming`]'s methods; the free `note_*`
-//! hooks are gated one-line wrappers over the process-wide `TIMING`
-//! instance, so the hermetic test can drive a local instance without flipping
-//! the process-global gate (which the engine tests' frame emit observes).
+//! hooks are gated one-line wrappers over the thread's slot, so the hermetic
+//! test can drive a local instance without flipping the process-global gate
+//! (which the engine tests' frame emit observes).
 //!
 //! Phase-1 field semantics (per-source, NOT folded — fixes tract's
 //! readback-wait under-count):
@@ -32,7 +48,8 @@
 //!   session build (the runtime graph replays the same op list every frame);
 //!   exact counting needs the vendored cubecl-wgpu counter (Option A).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// Per-frame accumulators. Relaxed atomics: the ordering between the hooks
@@ -113,6 +130,13 @@ impl VkTiming {
     /// replays the same op list every frame, so the session build sets it once.
     fn dispatch(&self, ops: u64) {
         self.dispatches.store(ops, Ordering::Relaxed);
+    }
+
+    /// Clear the dispatch bound (the runtime-graph-build-failure fallback:
+    /// the failed session may have stored its op count before the upload
+    /// failed). See [`reset_dispatches`].
+    fn reset_dispatch(&self) {
+        self.dispatches.store(0, Ordering::Relaxed);
     }
 
     fn forward(&self, ns: u64) {
@@ -196,9 +220,119 @@ impl VkTiming {
     }
 }
 
-static TIMING: VkTiming = VkTiming::new();
+/// How many engines keep their accumulators apart. Tags wrap modulo this, so
+/// a process that builds more engines than this reuses slots: production runs
+/// the two anw ping-pong engines (tags 0 and 1, construction order), while a
+/// test process builds many short-lived engines with the gate off — the wrap
+/// only matters there, and the gate-off hooks never write a slot.
+const MAX_ENGINE_TAGS: usize = 8;
 
-/// The telemetry gate. Off by default; one relaxed load per hook.
+/// One accumulator per engine tag. The two ping-pong `BurnEngine`s write
+/// disjoint slots, so each `burn_wgpu timing:` line carries one engine's
+/// work (the emit line tags it `engine=<tag>`).
+static SLOTS: [VkTiming; MAX_ENGINE_TAGS] = [const { VkTiming::new() }; MAX_ENGINE_TAGS];
+
+/// Per-tag warm-up suppression: set while an engine runs its warm-up frame
+/// ([`suppress`]), so the frame's contributions — including its deferred
+/// stats readback, which lands on the engine's reader thread — drop instead
+/// of polluting the first real frame's timing line.
+static SUPPRESSED: [AtomicBool; MAX_ENGINE_TAGS] =
+    [const { AtomicBool::new(false) }; MAX_ENGINE_TAGS];
+
+/// Construction-order engine tag counter (cam-burn-internal: anw's worker
+/// index is not visible here, and separating the engines is all the tag has
+/// to do).
+static NEXT_TAG: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The engine slot this thread's hooks currently attribute to, if the
+    /// thread is inside an engine scope ([`scoped`]). `None` = unattributed:
+    /// the hooks drop instead of folding into another engine's line.
+    static ENGINE_TAG: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Assign the next engine tag at construction, wrapped into the slot bank.
+///
+/// Called by `BurnEngine::new`: the two anw ping-pong engines built in order
+/// get tags 0 and 1, so their timing lines are separable by construction
+/// order alone.
+pub(crate) fn next_engine_tag() -> usize {
+    NEXT_TAG.fetch_add(1, Ordering::Relaxed) % MAX_ENGINE_TAGS
+}
+
+/// The engine tag this thread's hooks attribute to, if any. Read at
+/// thread-spawn time to carry the tag into an engine-spawned thread (the
+/// deferred-stats reader): the spawning thread is inside the engine's scope,
+/// so the child inherits the same engine's slot.
+pub(crate) fn current_tag() -> Option<usize> {
+    ENGINE_TAG.with(|cell| cell.get())
+}
+
+/// Route this thread's telemetry hooks to engine `tag`'s slot for the
+/// duration of the returned guard (set/restore, panic-safe). The engine
+/// entry points (`process_frame`/`build`/`warm_up`/`begin_gpu_input`) and
+/// the engine-spawned threads scope themselves; the hooks deep inside the
+/// pipeline keep their plain signatures.
+pub(crate) fn scoped(tag: usize) -> TagScope {
+    let tag = tag % MAX_ENGINE_TAGS;
+    let previous = ENGINE_TAG.with(|cell| cell.replace(Some(tag)));
+    TagScope { previous }
+}
+
+/// Scope guard returned by [`scoped`]: restores the thread's previous tag on
+/// drop.
+pub(crate) struct TagScope {
+    previous: Option<usize>,
+}
+
+impl Drop for TagScope {
+    fn drop(&mut self) {
+        ENGINE_TAG.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// Suppress engine `tag`'s accumulation for the duration of the returned
+/// guard: every hook routed to the tag drops (the warm-up frame is not a
+/// measurement — its contributions must not pollute frame 0's timing line).
+///
+/// Set by `BurnEngine::warm_up` around `BurnPipeline::warm_up`, which drains
+/// the frame's deferred stats reader before returning, so the reader's
+/// `note_stats` lands inside the suppression window. A readback still running
+/// past the warm-up drain's 2 s deadline is the documented residual: its
+/// `note_stats` then arrives after the guard drops and lands in frame 0.
+pub(crate) fn suppress(tag: usize) -> Suppression {
+    let tag = tag % MAX_ENGINE_TAGS;
+    SUPPRESSED[tag].store(true, Ordering::Relaxed);
+    Suppression { tag }
+}
+
+/// Suppression guard returned by [`suppress`]: clears the tag's flag on drop.
+pub(crate) struct Suppression {
+    tag: usize,
+}
+
+impl Drop for Suppression {
+    fn drop(&mut self) {
+        SUPPRESSED[self.tag].store(false, Ordering::Relaxed);
+    }
+}
+
+/// The hook target for this thread: the scoped, unsuppressed engine's slot.
+///
+/// `None` when the thread carries no engine scope (unattributed work drops —
+/// never folded into another engine's line) or when the tag is warm-up
+/// suppressed. This is the one resolution point the `note_*` wrappers share,
+/// so the tag routing and the suppression are pinned by one test.
+fn slot() -> Option<&'static VkTiming> {
+    ENGINE_TAG.with(|cell| match cell.get() {
+        Some(tag) if !SUPPRESSED[tag].load(Ordering::Relaxed) => Some(&SLOTS[tag]),
+        _ => None,
+    })
+}
+
+/// The telemetry gate. Off by default; one relaxed load per hook. Process-
+/// global on purpose: one `SOFTISP_VK_TIMING` marker profiles both ping-pong
+/// engines in one device session.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Latch the `SOFTISP_VK_TIMING` gate. Called once from `BurnEngine::build`;
@@ -223,14 +357,18 @@ pub fn bracket() -> Option<Instant> {
 /// Count a host→device upload of `bytes`.
 pub fn note_upload(bytes: u64) {
     if enabled() {
-        TIMING.upload(bytes);
+        if let Some(slot) = slot() {
+            slot.upload(bytes);
+        }
     }
 }
 
 /// Count a device→host readback of `bytes`.
 pub fn note_readback(bytes: u64) {
     if enabled() {
-        TIMING.readback(bytes);
+        if let Some(slot) = slot() {
+            slot.readback(bytes);
+        }
     }
 }
 
@@ -238,7 +376,9 @@ pub fn note_readback(bytes: u64) {
 /// per-source column): feeds `wait_ms` and `sync_points`.
 pub fn note_wait(ns: u64) {
     if enabled() {
-        TIMING.wait(ns);
+        if let Some(slot) = slot() {
+            slot.wait(ns);
+        }
     }
 }
 
@@ -246,17 +386,22 @@ pub fn note_wait(ns: u64) {
 /// the expected caller; no phase-1 site needs it yet).
 pub fn note_sync() {
     if enabled() {
-        TIMING.sync();
+        if let Some(slot) = slot() {
+            slot.sync();
+        }
     }
 }
 
 /// Record the per-frame dispatch UPPER BOUND: the lowered-graph op count,
 /// captured once per session build (an upper bound — it includes non-dispatch
 /// metadata ops; design §6 risk 2). Stored, not accumulated; [`take_frame`]
-/// reads it without resetting.
+/// reads it without resetting. Per-engine state: each engine's build stores
+/// the bound in its own slot.
 pub fn note_dispatch(ops: u64) {
     if enabled() {
-        TIMING.dispatch(ops);
+        if let Some(slot) = slot() {
+            slot.dispatch(ops);
+        }
     }
 }
 
@@ -266,10 +411,13 @@ pub fn note_dispatch(ops: u64) {
 /// ([`note_dispatch`] fires up front in `RuntimeSession::from_lowered`), and
 /// the bound must not be reported for a graph that never runs. The generated
 /// model's op count is not tracked, so the bound reads as 0 ("unknown") until
-/// the next successful session build stores one.
+/// the next successful session build stores one. Clears the calling thread's
+/// engine slot (the build runs under the engine's scope).
 pub fn reset_dispatches() {
     if enabled() {
-        TIMING.dispatches.store(0, Ordering::Relaxed);
+        if let Some(slot) = slot() {
+            slot.reset_dispatch();
+        }
     }
 }
 
@@ -277,7 +425,9 @@ pub fn reset_dispatches() {
 /// `last_forward_ns` phase timing).
 pub fn note_forward(ns: u64) {
     if enabled() {
-        TIMING.forward(ns);
+        if let Some(slot) = slot() {
+            slot.forward(ns);
+        }
     }
 }
 
@@ -285,7 +435,9 @@ pub fn note_forward(ns: u64) {
 /// the phase-1 proxy for tract's `submit_ms` (design §2.3).
 pub fn note_flush(ns: u64) {
     if enabled() {
-        TIMING.flush(ns);
+        if let Some(slot) = slot() {
+            slot.flush(ns);
+        }
     }
 }
 
@@ -293,25 +445,34 @@ pub fn note_flush(ns: u64) {
 /// `display_ms`, `wait_ms` and `sync_points`, and counts the readback.
 pub fn note_display(ns: u64, bytes: u64) {
     if enabled() {
-        TIMING.display(ns, bytes);
+        if let Some(slot) = slot() {
+            slot.display(ns, bytes);
+        }
     }
 }
 
 /// Attribute the deferred stats readback: `ns` wall + `bytes` payload, run on
 /// the reader thread. Feeds `stats_ms` and `sync_points` — deliberately NOT
-/// `wait_ms` (frame skew visible, design §6 risk 5).
+/// `wait_ms` (frame skew visible, design §6 risk 5). The reader thread
+/// carries the spawning engine's tag, so the readback lands in that engine's
+/// slot.
 pub fn note_stats(ns: u64, bytes: u64) {
     if enabled() {
-        TIMING.stats(ns, bytes);
+        if let Some(slot) = slot() {
+            slot.stats(ns, bytes);
+        }
     }
 }
 
 /// Attribute one rectifier readback: `ns` wall + `bytes` payload, run on the
 /// rectifier worker thread (inline on the first frame). Feeds `rect_ms`,
-/// `wait_ms` and `sync_points`, and counts the readback.
+/// `wait_ms` and `sync_points`, and counts the readback. The rectifier worker
+/// is engine-spawned and carries that engine's tag.
 pub fn note_rect(ns: u64, bytes: u64) {
     if enabled() {
-        TIMING.rect(ns, bytes);
+        if let Some(slot) = slot() {
+            slot.rect(ns, bytes);
+        }
     }
 }
 
@@ -320,21 +481,27 @@ pub fn note_rect(ns: u64, bytes: u64) {
 /// not production latency (observer effect — design §6 risk 1).
 pub fn note_drain(ns: u64) {
     if enabled() {
-        TIMING.drain(ns);
+        if let Some(slot) = slot() {
+            slot.drain(ns);
+        }
     }
 }
 
 /// Flag the frame input as the GPU-input handoff (no host upload that frame).
 pub fn note_gpu_input() {
     if enabled() {
-        TIMING.gpu_input();
+        if let Some(slot) = slot() {
+            slot.gpu_input();
+        }
     }
 }
 
 /// Flag the display as the GPU-display handoff (zero readback bytes).
 pub fn note_gpu_display() {
     if enabled() {
-        TIMING.gpu_display();
+        if let Some(slot) = slot() {
+            slot.gpu_display();
+        }
     }
 }
 
@@ -359,9 +526,16 @@ pub struct FrameSnapshot {
     pub gpu_display: bool,
 }
 
-/// Read one frame's accumulators and reset them (the frame boundary).
-pub fn take_frame() -> FrameSnapshot {
-    TIMING.snapshot()
+/// Read one engine's frame accumulators and reset them (the frame boundary).
+///
+/// `tag` is the engine's tag ([`next_engine_tag`]); the emit site in
+/// `process_frame` passes the engine's own tag, so each
+/// `burn_wgpu timing: ... engine=<tag>` line carries one engine's work. The
+/// dispatch bound is read without resetting (per-graph constant). Suppression
+/// does not apply here: reading a warm-up-suppressed slot is a harmless
+/// read-and-reset, and no emit runs during warm-up.
+pub fn take_frame(tag: usize) -> FrameSnapshot {
+    SLOTS[tag % MAX_ENGINE_TAGS].snapshot()
 }
 
 /// Test-only serialization seam for the process-global `ENABLED` gate: the
@@ -443,10 +617,20 @@ mod tests {
         assert!(!empty.gpu_display);
     }
 
+    /// A tag reserved for this module's tests: engine tags come from
+    /// `next_engine_tag()` (construction order, wrapping through
+    /// `0..MAX_ENGINE_TAGS`), so a high literal keeps this test's slot clear
+    /// of the engine tags the other tests' engines consume while the gate is
+    /// off (the only state the hermetic runs share).
+    const TEST_TAG: usize = MAX_ENGINE_TAGS - 1;
+
     /// Pin the `enabled()` guards inside the free `note_*` wrappers: with the
-    /// gate latched OFF, every wrapper must be a no-op on the process-wide
-    /// accumulator. The test above drives a LOCAL `VkTiming` and never calls
-    /// the wrappers, so a dropped guard would go unnoticed there. The shared
+    /// gate latched OFF, every wrapper must be a no-op on the engine slot.
+    /// The test above drives a LOCAL `VkTiming` and never calls the wrappers,
+    /// so a dropped guard would go unnoticed there. The thread is scoped to
+    /// `TEST_TAG` first: without a scope the hooks drop as unattributed and
+    /// the assertions would pass vacuously — the scope is what makes "the
+    /// gate dropped them" the only possible reason for the zeros. The shared
     /// `test_lock` serializes this test's gate flip against the engine's
     /// env-var test, which drives the same global `ENABLED`.
     ///
@@ -463,12 +647,13 @@ mod tests {
         let _lock = test_lock();
         let prior = enabled();
         set_enabled(false);
-        // Prime the process-wide accumulator: discard anything a gate-ON run
-        // left behind before the guards are exercised (read-and-reset). The
-        // dispatch bound survives the reset (it is a per-graph constant that
+        let _scope = scoped(TEST_TAG);
+        // Prime the engine slot: discard anything a gate-ON run left behind
+        // before the guards are exercised (read-and-reset). The dispatch
+        // bound survives the reset (it is a per-graph constant that
         // `take_frame` reads without clearing), so capture it to compare
         // against below instead of assuming zero.
-        let primed = take_frame();
+        let primed = take_frame(TEST_TAG);
         note_upload(999);
         note_readback(999);
         note_wait(999);
@@ -482,7 +667,7 @@ mod tests {
         note_drain(999);
         note_gpu_input();
         note_gpu_display();
-        let snapshot = take_frame();
+        let snapshot = take_frame(TEST_TAG);
         // Every accumulating field zero: the priming take_frame above reset
         // them, and no wrapper wrote while the gate was off.
         assert_eq!(snapshot.fwd_ns, 0);
@@ -505,5 +690,43 @@ mod tests {
         assert!(!snapshot.gpu_input);
         assert!(!snapshot.gpu_display);
         set_enabled(prior);
+    }
+
+    /// Pin the hook-target resolver the `note_*` wrappers route through: a
+    /// scoped, unsuppressed tag resolves to its own slot; an untagged thread
+    /// or a warm-up-suppressed tag resolves to `None` — the work drops
+    /// instead of landing in another engine's line (the dual-engine
+    /// separation and the warm-up frame-0 attribution both live here).
+    ///
+    /// No gate flip and no `test_lock`: the resolver is the one piece of the
+    /// hook path that does not consult `ENABLED`, the thread-local tag is
+    /// per-thread, and `SUPPRESSED[TEST_TAG]` is written only by this test
+    /// (engines never suppress — only `BurnEngine::warm_up` does, and no
+    /// hermetic test calls it). The wrapper-level composition (gate ON +
+    /// scoped + unsuppressed writes; gate OFF drops) is pinned by the test
+    /// above plus the local-instance accumulation test; the device A/B is the
+    /// end-to-end validator.
+    #[test]
+    fn slot_resolution_separates_engines_and_drops_suppressed() {
+        // Untagged thread: every hook drops (no engine scope).
+        assert!(current_tag().is_none());
+        assert!(slot().is_none());
+        {
+            let _scope = scoped(TEST_TAG);
+            assert_eq!(current_tag(), Some(TEST_TAG));
+            // Scoped and unsuppressed: the engine's own slot resolves.
+            assert!(slot().is_some());
+            {
+                // Warm-up suppression: the tag's hooks drop even though the
+                // scope is active (the warm-up frame must not pollute frame 0).
+                let _suppressed = suppress(TEST_TAG);
+                assert!(slot().is_none());
+            }
+            // The suppression guard restored the slot.
+            assert!(slot().is_some());
+        }
+        // The scope guard restored the thread to untagged.
+        assert!(current_tag().is_none());
+        assert!(slot().is_none());
     }
 }
