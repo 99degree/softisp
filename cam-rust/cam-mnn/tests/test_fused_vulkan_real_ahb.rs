@@ -28,7 +28,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
 use std::ptr::null_mut;
 
-use cam_isp::engine::{OutputFormat, ProcessParams};
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::pipeline::IspBlock;
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};

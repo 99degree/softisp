@@ -10,9 +10,7 @@ use cam_isp::pipeline::IspFrame;
 // Re-exported so probes share one import path; not every test binary that
 // includes `common` uses every generator. Re-exports are part of the public
 // API, so `unused_imports` does not fire on them.
-pub use cam_isp::synth_bayer::{
-    bayer_color_diffuse, bayer_constant, bayer_maze, bayer_rainbow, bayer_stress,
-};
+pub use cam_isp::synth_bayer::{bayer_color_diffuse, bayer_rainbow, bayer_stress};
 
 /// 8-bit-ish horizontal ramp with a per-row offset (the 4K probes' frame):
 /// real gradients for the pipeline, sensor-max divide inside [0, 1].
