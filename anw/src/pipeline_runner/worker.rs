@@ -65,6 +65,14 @@ struct WorkerState<'a> {
     ahb_slot: Option<AhbOutputSlot>,
     input_ahb_slot: Option<AhbInputSlot>,
     ahb_wanted_last: bool,
+    /// Output buffer binding pre-prepared for the next frame during the
+    /// pre-capture window: the AHB pointer/length/generation captured once
+    /// per slot lifetime while the camera fills a frame's buffer. Reused on
+    /// the inference critical path instead of re-deriving `slot.buffers()`
+    /// per frame. Pure metadata — no lease, no window — so it can never keep
+    /// the presenter from a slot it is still reading. Cleared whenever the
+    /// output slot is swapped, retired or the binding mode changes.
+    prepared_output: Option<cam_types::AhbBinding>,
     mnn_input_ahb_ok: bool,
     frames_captured: u64,
     empty_polls: u64,
@@ -189,6 +197,15 @@ fn release_lease(lease: &mut Option<AhbLease>) {
     }
 }
 
+/// Whether the pre-prepared output binding needs (re)capturing on the
+/// pre-capture window: only when no binding has been cached for the current
+/// slot lifetime. The worker clears [`WorkerState::prepared_output`] whenever
+/// the output slot is swapped, retired or the binding mode changes, so a
+/// non-`None` cache is always bound to the live slot and never holds a lease.
+fn output_binding_precapture_needed(cached: &Option<cam_types::AhbBinding>) -> bool {
+    cached.is_none()
+}
+
 /// Keep the worker's output AHB slot in sync with the presented extent.
 ///
 /// One AHB per worker, reused while the extent is stable and recreated when it
@@ -205,6 +222,7 @@ fn refresh_output_slot(state: &mut WorkerState<'_>, ahb_wanted: bool) {
         if let Some(slot) = state.ahb_slot.take() {
             retire_slot(state, slot);
         }
+        state.prepared_output = None;
         return;
     }
     let Some((w, h)) = output_slot_extent(state.output_extent, state.geometry) else {
@@ -229,6 +247,7 @@ fn refresh_output_slot(state: &mut WorkerState<'_>, ahb_wanted: bool) {
                 retire_slot(state, old);
             }
             state.prepared = None;
+            state.prepared_output = None;
         }
         Err(e) => log::warn!("AHB output slot unavailable: {e}"),
     }
@@ -760,6 +779,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         ahb_slot: None,
         input_ahb_slot: None,
         ahb_wanted_last: false,
+        prepared_output: None,
         mnn_input_ahb_ok: true,
         frames_captured: 0,
         empty_polls: 0,
@@ -820,6 +840,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             // would pair an AHB-bound run with a host-bound prepare (or the
             // reverse) and could leave the slot busy forever.
             state.prepared = None;
+            state.prepared_output = None;
             state.ahb_wanted_last = ahb_wanted;
             log::info!(
                 "worker {worker}: output AHB {} (presenter {})",
@@ -832,6 +853,26 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             );
         }
         refresh_output_slot(&mut state, ahb_wanted);
+
+        // Pre-prepare the next frame's output buffer binding while the camera
+        // fills this frame's buffer. The output slot lives for the session
+        // (recreated only on an extent change), so its binding is reusable
+        // metadata: no allocation, no lease, no window. Capturing it here,
+        // once per slot lifetime, keeps the inference critical path free of
+        // the per-frame binding re-derivation. Because it holds no lease it
+        // can never keep the presenter from a slot it is still reading.
+        if output_binding_precapture_needed(&state.prepared_output) {
+            if let Some(slot) = state.ahb_slot.as_ref() {
+                #[cfg(feature = "mnn")]
+                let prep_t0 = Instant::now();
+                state.prepared_output = Some(slot.buffers().0);
+                #[cfg(feature = "mnn")]
+                {
+                    let prep_ns = prep_t0.elapsed().as_nanos() as u64;
+                    measure_point(worker, state.frames_captured, "prep_output_end", prep_ns);
+                }
+            }
+        }
 
         // MNN caches the imported AHB for a tensor/state.geometry, so the input slot
         // must stay stable until the state.geometry changes. A new slot invalidates
@@ -1484,6 +1525,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         Ok(()) => {
                             cpu_window.view = Some(slot.view());
                             let (binding, buf) = slot.buffers();
+                            // Reuse the binding pre-prepared for this slot
+                            // lifetime instead of re-deriving it per frame.
+                            let binding = state.prepared_output.unwrap_or(binding);
                             params.output_buffer = Some(buf);
                             params.output_ahb = Some(binding);
                         }
@@ -1496,7 +1540,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 } else if !gpu_ahb_used && !burn_active && mnn.is_none() {
                     match slot.begin_gpu_window() {
                         Ok(()) => {
-                            let (binding, _) = slot.buffers();
+                            // Reuse the binding pre-prepared for this slot
+                            // lifetime instead of re-deriving it per frame.
+                            let binding = state.prepared_output.unwrap_or_else(|| slot.buffers().0);
                             params.output_ahb = Some(binding);
                         }
                         Err(e) => {
@@ -1992,6 +2038,22 @@ mod tests {
         assert!(should_log_measure(MEASURE_EVERY, MEASURE_EVERY));
         assert!(!should_log_measure(MEASURE_EVERY + 1, MEASURE_EVERY));
         assert!(should_log_measure(2 * MEASURE_EVERY, MEASURE_EVERY));
+    }
+
+    #[test]
+    fn pre_prepared_output_binding_is_captured_once_per_slot() {
+        // Pure decision: (re)capture only when nothing is cached for the
+        // current slot lifetime. No AHB, no lease, no window involved.
+        assert!(output_binding_precapture_needed(&None));
+        let binding = cam_types::AhbBinding::new(
+            std::ptr::null_mut(),
+            0,
+            cam_types::AhbFenceTokens::new(-1, -1, 0),
+        );
+        assert!(!output_binding_precapture_needed(&Some(binding)));
+        // A fresh `None` (e.g. after a slot swap retires the cache) re-arms
+        // capture on the next pre-capture window.
+        assert!(output_binding_precapture_needed(&None));
     }
 
     #[test]
