@@ -20,8 +20,12 @@
 
 use crate::engine::{OutputFormat, ProcessParams};
 use crate::error::{IspError, IspResult};
-use cam_types::isp_io::{IoBacking, IspIo, IspIoBuffer};
+use cam_types::isp_io::{validate_io_handle, IoBacking, IoFdMapping, IspIo, IspIoBuffer};
 use cam_types::FrameFormat;
+
+// cam-mnn's executor imports `IoFdMapping` from this module; it is re-exported
+// from the unified home in cam-types so the mapping type is defined once.
+pub use cam_types::isp_io::IoFdMapping;
 
 /// What `process_with_io` does with the io INPUT handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +89,7 @@ pub fn plan_io_mapping(p: &ProcessParams<'_>, io: &IspIo) -> IspResult<IoMapping
 
     if let Some(buffer) = io.input.as_ref() {
         reject_device_side("input", buffer)?;
-        reject_dead_handle("input", buffer)?;
+        validate_io_handle("input", buffer)?;
         reject_fences("input", buffer)?;
         if p.input_ahb.is_some() {
             return Err(IspError::InvalidInput(
@@ -138,7 +142,7 @@ pub fn plan_io_mapping(p: &ProcessParams<'_>, io: &IspIo) -> IspResult<IoMapping
 
     if let Some(buffer) = io.output.as_ref() {
         reject_device_side("output", buffer)?;
-        reject_dead_handle("output", buffer)?;
+        validate_io_handle("output", buffer)?;
         reject_fences("output", buffer)?;
         if p.output_buffer.is_some() {
             return Err(IspError::InvalidInput(
@@ -187,46 +191,6 @@ fn reject_device_side(side: &str, buffer: &IspIoBuffer) -> IspResult<()> {
         )));
     }
     Ok(())
-}
-
-/// A handle that cannot be live (empty extent, a default/placeholder fd, or a
-/// claimed length past what the fd actually backs) is rejected before any fd
-/// is mapped — the same guards Burn's `map_io_fd` uses: a mapping past the
-/// object's end SIGBUSes on first touch.
-fn reject_dead_handle(side: &str, buffer: &IspIoBuffer) -> IspResult<()> {
-    if buffer.len == 0 {
-        return Err(IspError::InvalidInput(format!(
-            "mnn: io {side} buffer is empty"
-        )));
-    }
-    if buffer.fd <= 0 {
-        return Err(IspError::InvalidInput(format!(
-            "mnn: io {side} buffer has fd {}: a default handle (fd 0) is never a live buffer",
-            buffer.fd
-        )));
-    }
-    if let Some(size) = fd_size(buffer.fd) {
-        if size > 0 && buffer.len as u64 > size {
-            return Err(IspError::InvalidInput(format!(
-                "mnn: io {side} buffer is {} bytes but fd {} backs only {size}",
-                buffer.len, buffer.fd
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The size the fd backs per `fstat`; `None` when the fd cannot be stat'd
-/// (closed/invalid) — the extent guard then stays out of the way and the
-/// other dead-handle guards (empty extent, default fd) still apply.
-fn fd_size(fd: i32) -> Option<u64> {
-    // SAFETY: `fstat` only writes into `stat`; any fd value is valid input.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstat(fd, &mut stat) };
-    if rc != 0 {
-        return None;
-    }
-    u64::try_from(stat.st_size).ok()
 }
 
 /// MNN's host path has no fence-wait FFI (even the legacy AHB path only warns
@@ -345,59 +309,6 @@ pub fn repack_tight_rows(
         out.extend_from_slice(&src[start..start + row_bytes]);
     }
     out
-}
-
-/// A CPU mapping of one io fd, munmap'd on drop (the same pattern as Burn's
-/// `IoFdMapping`: the fd-only API hands the engine an fd; the legacy host path
-/// needs a pointer, so the fd is mapped for the frame and the mapping is owned
-/// by the `process_with_io` call that consumes it).
-#[derive(Debug)]
-pub struct IoFdMapping {
-    /// The mapping's base. Raw so callers can derive slices without borrowing
-    /// the guard — the guard moves into the executor's option slot.
-    pub ptr: *mut u8,
-    /// The mapping's length in bytes.
-    pub len: usize,
-}
-
-impl IoFdMapping {
-    /// Map `len` bytes of `fd` read/write + shared. The producer owns the fd
-    /// and keeps it open for the frame, so the mapping stays valid. Read/write
-    /// mirrors Burn: the input side only reads, but a WRITE mapping costs
-    /// nothing and keeps the guard compatible with any in-place use.
-    pub fn map(fd: i32, len: usize) -> IspResult<Self> {
-        // SAFETY: a fresh anonymous mapping request backed by `len` bytes of
-        // `fd`. The producer owns the fd and keeps it open for the frame.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(IspError::Memory(format!(
-                "mnn: io fd {fd} mmap failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(Self {
-            ptr: ptr as *mut u8,
-            len,
-        })
-    }
-}
-
-impl Drop for IoFdMapping {
-    fn drop(&mut self) {
-        // SAFETY: pointer and length come from a successful `mmap`.
-        unsafe {
-            libc::munmap(self.ptr as *mut libc::c_void, self.len);
-        }
-    }
 }
 
 /// Write `bytes` into the caller's memfd at successive offsets starting at 0

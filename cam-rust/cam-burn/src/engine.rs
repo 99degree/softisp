@@ -12,7 +12,9 @@ use cam_isp::contracts::{
 };
 use cam_types::frame::{FramePhaseTimings, IspAuxOutput, IspFrame};
 use cam_types::frame_bytes::FrameBytes;
-use cam_types::isp_io::{IoBacking, IspIo, IspIoBuffer};
+use cam_types::isp_io::{
+    fold_input_row_stride, validate_io_handle, IoBacking, IoFdMapping, IspIo, IspIoBuffer,
+};
 use cam_types::runtime_config::Flag;
 use cam_types::{AhbBinding, AhbFenceTokens, FrameFormat};
 
@@ -1377,9 +1379,7 @@ fn io_mapped_params<'a>(
         // left `input_row_stride` unset (an explicit value wins). Applies to
         // both backings - a `Device` CPU view reads rows exactly like a
         // `Host` memfd.
-        if input_row_stride == 0 && buffer.layout.stride > 0 {
-            input_row_stride = buffer.layout.stride;
-        }
+        input_row_stride = fold_input_row_stride(input_row_stride, buffer.layout.stride);
         match buffer.backing {
             IoBacking::Host => input_buffer = Some((mapping.ptr, buffer.len)),
             IoBacking::Device => {
@@ -1494,93 +1494,16 @@ fn output_format_of(format: FrameFormat) -> Option<OutputFormat> {
 /// back (a mapping past the object's end SIGBUSes on first touch instead of
 /// failing the mmap). A failed mmap itself surfaces as a `Memory` error.
 fn map_io_fd(buffer: &IspIoBuffer, side: &str) -> IspResult<IoFdMapping> {
-    if buffer.len == 0 {
-        return Err(IspError::InvalidInput(format!(
-            "IspIo {side} buffer is empty"
-        )));
-    }
-    if buffer.fd <= 0 {
-        return Err(IspError::InvalidInput(format!(
-            "IspIo {side} buffer has fd {}: a default handle (fd 0) is never a live buffer",
-            buffer.fd
-        )));
-    }
-    if let Some(size) = fd_size(buffer.fd) {
-        if size > 0 && buffer.len as u64 > size {
-            return Err(IspError::InvalidInput(format!(
-                "IspIo {side} buffer is {} bytes but fd {} backs only {size}",
-                buffer.len, buffer.fd
-            )));
-        }
-    }
-    let mapping = IoFdMapping::map(buffer.fd, buffer.len);
-    mapping.map_err(|error| {
+    // The shared dead-handle guard (empty extent, default fd, claimed length
+    // past what the fd backs) runs before any mmap; a failed mmap itself
+    // surfaces as a `Memory` error naming the fd.
+    validate_io_handle(side, buffer)?;
+    IoFdMapping::map(buffer.fd, buffer.len).map_err(|error| {
         IspError::Memory(format!(
             "Burn io {side} fd {} mmap failed: {error}",
             buffer.fd
         ))
     })
-}
-
-/// Size of the object behind `fd`, for [`map_io_fd`]'s length guard.
-///
-/// `None` when `fstat` fails (mmap then reports the fd error itself) and `0`
-/// for objects that report no size (dma-buf fds typically have `st_size` 0) -
-/// both skip the guard, since only a positive size can prove `len` too large.
-fn fd_size(fd: i32) -> Option<u64> {
-    // SAFETY: `fstat` only writes into `stat`; any fd value is valid input.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstat(fd, &mut stat) };
-    if rc != 0 {
-        return None;
-    }
-    u64::try_from(stat.st_size).ok()
-}
-
-/// A CPU mapping of one io fd, munmap'd on drop.
-///
-/// The fd-only API hands the engine an fd; Burn's legacy fields
-/// (`input_buffer`/`output_buffer`/`*_ahb`) are pointer+length, so the fd is
-/// mapped for the frame and the mapping is owned by the `process_with_io`
-/// call that consumes it (dropped — munmap — after `process` returns). The
-/// producer owns the fd itself (same contract as `SyncFenceToken`).
-struct IoFdMapping {
-    ptr: *mut u8,
-    len: usize,
-}
-
-impl IoFdMapping {
-    fn map(fd: i32, len: usize) -> std::io::Result<Self> {
-        // SAFETY: a fresh anonymous mapping request backed by `len` bytes of
-        // `fd`. The producer owns the fd and keeps it open for the frame, so
-        // the mapping stays valid.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Self {
-            ptr: ptr as *mut u8,
-            len,
-        })
-    }
-}
-
-impl Drop for IoFdMapping {
-    fn drop(&mut self) {
-        // SAFETY: pointer and length come from a successful `mmap`.
-        unsafe {
-            libc::munmap(self.ptr as *mut libc::c_void, self.len);
-        }
-    }
 }
 
 /// The fd mappings one `process_with_io` call owns (input + output sides).
