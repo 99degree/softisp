@@ -323,8 +323,9 @@ vec3 bilateral_stage(vec3 color, uint ox, uint oy) {
     }
     uint sel = (params.config.y >> Y_BILATERAL_KERNEL_SHIFT) & 0x3u;
     int radius = sel == 0u ? 1 : (sel == 1u ? 2 : 3);
-    // sigma_spatial = kernel/2: 3 -> 1.5, 5 -> 2.5, 7 -> 3.5.
-    float sigma_s = float(radius + 1) * 0.5;
+    // sigma_spatial = kernel/2: 3 -> 1.5, 5 -> 2.5, 7 -> 3.5
+    // (kernel = 2*radius+1, so kernel/2 = radius + 0.5).
+    float sigma_s = float(radius) + 0.5;
     int ow = int(params.size.z);
     int oh = int(params.size.w);
     int x = int(ox);
