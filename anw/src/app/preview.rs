@@ -636,7 +636,10 @@ impl Preview {
         // producers on it, so the re-show is gated on surface retirement, not
         // on the submit-based stall clock (audit defect #7).
         let surface_owns = window_owned_by_surface();
+        #[cfg(feature = "burn-wgpu")]
         let surface_failed = crate::wgpu_present::failed();
+        #[cfg(not(feature = "burn-wgpu"))]
+        let surface_failed = false;
         let mut release_handed_off = false;
         let presented = if done.presented || !ahb_sink_allowed(surface_owns, surface_failed) {
             // The worker already presented it through the swapchain, or the
@@ -695,7 +698,7 @@ impl Preview {
         // `Ok(0)` means the frame was not shown (AHB layer hidden, or the
         // surface dropped it): `Ok(false)`/`Ok(0)` is not "presented"
         // (audit defect #13).
-        let presented_ok = presented.as_ref().map_or(false, |&n| n > 0);
+        let presented_ok = presented.as_ref().is_ok_and(|&n| n > 0);
         match presented {
             Ok(_) => {
                 self.last_present_error = None;

@@ -801,6 +801,7 @@ impl AhbOutputSlot {
             allocation: Arc::new(AhbAllocation {
                 ahb,
                 map: AtomicPtr::new(map as *mut u8),
+                map_owner: AtomicU64::new(MAP_OWNER_FREE),
                 id: next_id(),
             }),
             capacity,
