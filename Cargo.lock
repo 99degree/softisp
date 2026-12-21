@@ -1474,6 +1474,7 @@ dependencies = [
 name = "cam-mnn"
 version = "0.1.0"
 dependencies = [
+ "cam-build-support",
  "cam-engine-common",
  "cam-isp",
  "cam-types",
