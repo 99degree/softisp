@@ -43,12 +43,10 @@
 //!   ANDROID_NDK_HOME  — Android NDK root (auto-detected from standard paths)
 
 use cam_build_support::{
-    abi::{abi_dir, abi_suffix, repo_root},
+    abi::{abi_dir, repo_root},
     cc_android::setup_cc_for_android,
-    fsx::{copy_if_newer, which},
-    ndk::{
-        find_ndk, ndk_api_level, ndk_host, setup_ndk_linker, target_ndk_arch, target_ndk_triple,
-    },
+    fsx::copy_if_newer,
+    ndk::setup_ndk_linker,
     stdlib::{apply_stdlib_flags, detect_stdlib},
 };
 use std::path::{Path, PathBuf};
@@ -93,64 +91,6 @@ fn main() {
     #[cfg(target_os = "android")]
     setup_ndk_linker();
 }
-
-// ═══════════════════════════════════════════════════════════════════
-//  Class-7: C++ stdlib auto-detection
-// ═══════════════════════════════════════════════════════════════════
-
-/// Detect which C++ standard library `libMNN.so` was built against, so the
-/// wrapper TUs compile with the same one (one C++ runtime per link).
-///
-/// Primary signal: the runtime soname in the library's dynamic string table
-/// (`libc++_shared.so`/`libc++.so` vs `libstdc++.so.6`). Fallback: mangled
-/// inline-namespace markers — `NSt3__1` (desktop libc++), `NSt6__ndk1` (NDK
-/// libc++), `NSt7__cxx11`/`St6vector` (libstdc++). Returns `None` when the
-/// library is absent (e.g. `MNN_PREBUILT_WRAPPER` hosts) or inconclusive;
-/// callers then keep the historical default.
-
-/// Steer a wrapper compilation unit at the detected stdlib: on Android the
-/// NDK/Termux clang++ (libc++) is already selected by [`setup_cc_for_android`];
-/// on Linux hosts a libc++-built MNN needs `-stdlib=libc++` and a compiler
-/// that supports it, while libstdc++ (or an unknown stdlib) keeps the host
-/// default.
-
-/// Minimal `which` for the compiler probe (the build script has no `which`
-/// dependency).
-
-// ═══════════════════════════════════════════════════════════════════
-//  Android NDK linker setup
-// ═══════════════════════════════════════════════════════════════════
-
-/// Emit `cargo:rustc-link-lib` and `cargo:rustc-link-search` for the NDK
-/// sysroot libraries when cross-compiling for Android. This ensures the
-/// linker can find libc++, liblog, libandroid, etc.
-
-/// Find the Android NDK root directory.
-
-/// Map CARGO_CFG_TARGET_ARCH to NDK arch name.
-
-/// Target triple prefix used by NDK clang (e.g., "aarch64-linux-android").
-
-/// NDK API level (minimum Android version). Default 24 (Android 7.0).
-
-/// Host platform directory name inside NDK prebuilt/.
-
-// ═══════════════════════════════════════════════════════════════════
-//  ABI directory mapping
-// ═══════════════════════════════════════════════════════════════════
-
-/// Map Rust target arch to Android/Linux ABI directory name.
-///
-/// Android NDK convention:
-///   aarch64     → aarch64-v8a
-///   arm         → armeabi-v7a
-///   x86_64      → x86_64
-///   x86 / i686  → x86
-///   riscv64     → riscv64
-///
-/// Linux (non-Android):
-///   aarch64     → aarch64
-///   x86_64      → x86_64
 
 // ═══════════════════════════════════════════════════════════════════
 //  MNN / converter linking
@@ -392,9 +332,6 @@ fn link_mnnconvert(mnn_stdlib: Option<&'static str>) {
 // ═══════════════════════════════════════════════════════════════════
 //  cc::Build Android cross-compilation setup
 // ═══════════════════════════════════════════════════════════════════
-
-/// Configure cc::Build for Android NDK cross-compilation.
-/// Sets the target, sysroot, and compiler flags.
 
 // ═══════════════════════════════════════════════════════════════════
 //  Path helpers
