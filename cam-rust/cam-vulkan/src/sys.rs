@@ -4,11 +4,13 @@
 //! handles as Vulkan external memory and binds them to `VkBuffer` objects, so
 //! the input and output remain opaque byte containers.
 
-use std::ffi::{c_char, c_float, c_int, c_void, CStr};
+use std::ffi::{c_char, c_float, c_int, c_void, CStr, CString, OsStr};
+use std::path::PathBuf;
 use std::ptr;
 
 extern "C" {
-    fn dv_context_create() -> *mut c_void;
+    fn dv_context_create(cache_path: *const c_char) -> *mut c_void;
+    fn dv_context_timings(ctx: *mut c_void) -> *const c_char;
     fn dv_context_destroy(ctx: *mut c_void);
     fn dv_run_ahb(
         ctx: *mut c_void,
@@ -695,6 +697,30 @@ pub fn probe_opaque_fd_ahb(ahb: *mut c_void) -> (bool, String) {
     probe_ahb_fd(dv_probe_opaque_fd_ahb_global, ahb)
 }
 
+/// Filename of the persistent DirectVulkan pipeline cache inside the host's
+/// cache directory.
+const DV_PIPELINE_CACHE_FILE: &str = "direct-vulkan.bin";
+
+/// Fallback when the host set no cache directory: the public path the app's
+/// logs and debug captures already use.
+const DV_PIPELINE_CACHE_FALLBACK: &str = "/sdcard/download/softisp-dv-pipeline-cache.bin";
+
+/// Resolve the pipeline-cache file from the host cache directory.
+///
+/// `SOFTISP_PIPELINE_CACHE_DIR` is set by the app to its private cache root
+/// (`anw/src/app/activity.rs`), the one place guaranteed writable; empty or
+/// unset falls back to the public download dir. Pure so the unit tests pin it.
+fn pipeline_cache_path_from(cache_dir: Option<&OsStr>) -> PathBuf {
+    match cache_dir {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join(DV_PIPELINE_CACHE_FILE),
+        _ => PathBuf::from(DV_PIPELINE_CACHE_FALLBACK),
+    }
+}
+
+fn pipeline_cache_path() -> PathBuf {
+    pipeline_cache_path_from(std::env::var_os("SOFTISP_PIPELINE_CACHE_DIR").as_deref())
+}
+
 /// One Vulkan device/pipeline owned by a single ISP worker.
 pub struct DirectVulkanContext {
     ctx: *mut c_void,
@@ -711,12 +737,26 @@ unsafe impl Sync for DirectVulkanContext {}
 
 impl DirectVulkanContext {
     pub fn new() -> Result<Self, String> {
-        let ctx = unsafe { dv_context_create() };
+        // A path with an interior NUL cannot cross the FFI boundary; send the
+        // empty string instead and the C++ side uses its default. The cache is
+        // an optimization, so it never fails context creation.
+        let cache_path =
+            CString::new(pipeline_cache_path().to_string_lossy().as_bytes()).unwrap_or_default();
+        let ctx = unsafe { dv_context_create(cache_path.as_ptr()) };
         if ctx.is_null() {
             return Err(format!(
                 "Vulkan compute context unavailable: {}",
                 last_error()
             ));
+        }
+        unsafe {
+            let ptr = dv_context_timings(ctx);
+            if !ptr.is_null() {
+                let timings = CStr::from_ptr(ptr).to_string_lossy();
+                if !timings.is_empty() {
+                    log::info!("direct Vulkan context {timings}");
+                }
+            }
         }
         let mut this = Self {
             ctx,
@@ -1357,5 +1397,21 @@ mod tests {
         assert!((gains[0] - 2.0).abs() < 1e-2);
         assert_eq!(gains[1], 1.0);
         assert!((gains[2] - 0.5).abs() < 1e-2);
+    }
+
+    #[test]
+    fn pipeline_cache_path_uses_the_host_cache_dir() {
+        let dir = OsStr::new("/data/user/0/com.softisp.camera/files/wgpu-pipeline-cache");
+        assert_eq!(
+            pipeline_cache_path_from(Some(dir)),
+            PathBuf::from(dir).join("direct-vulkan.bin")
+        );
+    }
+
+    #[test]
+    fn pipeline_cache_path_falls_back_when_unset_or_empty() {
+        let fallback = PathBuf::from("/sdcard/download/softisp-dv-pipeline-cache.bin");
+        assert_eq!(pipeline_cache_path_from(None), fallback);
+        assert_eq!(pipeline_cache_path_from(Some(OsStr::new(""))), fallback);
     }
 }

@@ -12,11 +12,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -159,6 +161,146 @@ bool fail(const char* fmt, ...) {
         }                                                                        \
     } while (0)
 
+// ── Pipeline cache and create timing ────────────────────────────────────────
+//
+// `VkPipelineCache` is a device object, but the data it serializes is portable
+// between devices that report the same pipeline-cache UUID (same driver and
+// GPU). Every direct-Vulkan context in this process targets the same physical
+// device, so one process-wide blob serves all of them: loaded from disk once,
+// used to seed each context's cache, and replaced by the merged data after
+// pipeline creation. The second, third and fourth context of one
+// `Preview::new` (and every later launch) then reuse the Adreno shader
+// compiler's output instead of recompiling the 55-60 KB SPIR-V modules.
+
+using Clock = std::chrono::steady_clock;
+
+long long ms_since(Clock::time_point start) {
+    return static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+}
+
+// A corrupt or foreign-driver file is capped before it is loaded; the driver
+// itself validates the header when the cache is created.
+constexpr size_t DV_PIPELINE_CACHE_MAX_BYTES = 32u * 1024u * 1024u;
+
+struct PipelineCacheStore {
+    std::mutex mutex;
+    std::vector<uint8_t> blob;
+    bool loaded = false;
+};
+
+PipelineCacheStore& pipeline_cache_store() {
+    static PipelineCacheStore store;
+    return store;
+}
+
+void ensure_pipeline_cache_loaded_locked(PipelineCacheStore& store, const char* path) {
+    if (store.loaded) {
+        return;
+    }
+    store.loaded = true;
+    FILE* file = fopen(path, "rb");
+    if (file == nullptr) {
+        return;
+    }
+    uint8_t chunk[4096];
+    size_t n = 0;
+    while ((n = fread(chunk, 1, sizeof(chunk), file)) > 0 &&
+           store.blob.size() < DV_PIPELINE_CACHE_MAX_BYTES) {
+        store.blob.insert(store.blob.end(), chunk, chunk + n);
+    }
+    fclose(file);
+}
+
+// Never fails context creation: a missing, corrupt or foreign cache starts
+// empty, and a driver that refuses even that leaves the handle null (a valid
+// argument to vkCreateComputePipelines).
+VkPipelineCache create_pipeline_cache(VkDevice device, const char* path, char* note,
+                                      size_t note_len) {
+    PipelineCacheStore& store = pipeline_cache_store();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    ensure_pipeline_cache_loaded_locked(store, path);
+    VkPipelineCacheCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    info.initialDataSize = store.blob.size();
+    info.pInitialData = store.blob.empty() ? nullptr : store.blob.data();
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    VkResult result = vkCreatePipelineCache(device, &info, nullptr, &cache);
+    if (result != VK_SUCCESS && !store.blob.empty()) {
+        info.initialDataSize = 0;
+        info.pInitialData = nullptr;
+        result = vkCreatePipelineCache(device, &info, nullptr, &cache);
+        if (result == VK_SUCCESS) {
+            snprintf(note, note_len, "rejected(%zuB)", store.blob.size());
+            store.blob.clear();
+            return cache;
+        }
+    }
+    if (result != VK_SUCCESS) {
+        snprintf(note, note_len, "unavailable");
+        return VK_NULL_HANDLE;
+    }
+    if (store.blob.empty()) {
+        snprintf(note, note_len, "empty");
+    } else {
+        snprintf(note, note_len, "loaded(%zuB)", store.blob.size());
+    }
+    return cache;
+}
+
+void save_pipeline_cache(VkDevice device, VkPipelineCache cache, const char* path, char* note,
+                         size_t note_len) {
+    if (cache == VK_NULL_HANDLE) {
+        return;
+    }
+    size_t size = 0;
+    VkResult result = vkGetPipelineCacheData(device, cache, &size, nullptr);
+    if (result != VK_SUCCESS || size == 0) {
+        return;
+    }
+    std::vector<uint8_t> data(size);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        result = vkGetPipelineCacheData(device, cache, &size, data.data());
+        if (result == VK_SUCCESS) {
+            break;
+        }
+        if (result != VK_INCOMPLETE || size <= data.size()) {
+            return;
+        }
+        data.resize(size); // the cache grew between the size query and the read
+    }
+    if (result != VK_SUCCESS) {
+        return;
+    }
+    data.resize(size);
+    {
+        PipelineCacheStore& store = pipeline_cache_store();
+        std::lock_guard<std::mutex> lock(store.mutex);
+        // Concurrent contexts save the same entries: never shrink the blob.
+        if (data.size() >= store.blob.size()) {
+            store.blob = data;
+            store.loaded = true;
+        }
+    }
+    // Atomic replace: a torn file would only be rejected on the next launch.
+    std::string tmp = std::string(path) + ".tmp";
+    FILE* file = fopen(tmp.c_str(), "wb");
+    bool written = false;
+    if (file != nullptr) {
+        size_t n = fwrite(data.data(), 1, data.size(), file);
+        written = fclose(file) == 0 && n == data.size();
+    }
+    size_t used = strlen(note);
+    if (!written || rename(tmp.c_str(), path.c_str()) != 0) {
+        remove(tmp.c_str());
+        if (used < note_len) {
+            snprintf(note + used, note_len - used, " save-failed");
+        }
+    } else if (used < note_len) {
+        snprintf(note + used, note_len - used, " saved(%zuB)", data.size());
+    }
+}
+
 int ahb_native_fd(void* ahb) {
     auto* handle = static_cast<AHardwareBuffer*>(ahb);
     const NativeHandleLite* native = handle ? AHardwareBuffer_getNativeHandle(handle) : nullptr;
@@ -255,6 +397,13 @@ struct Context {
     char driver[64] = {};
     char ahb_reason[32] = {};
     char profile[328] = {};
+    // Per-context timing of `dv_context_create` sub-steps (instance, device,
+    // each pipeline compile) for `dv_context_timings`. The pipeline cache is
+    // device-local, but its serialized data is shared process-wide (see the
+    // cache store below), so each context owns one seeded handle.
+    char timings[320] = {};
+    char cache_note[64] = {};
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
     VkExternalMemoryHandleTypeFlagBits fd_handle_type =
         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR;
 
@@ -1612,7 +1761,7 @@ bool create_pipeline(Context* ctx) {
     pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipeline_info.stage = stage;
     pipeline_info.layout = ctx->pipeline_layout;
-    if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+    if (vkCreateComputePipelines(ctx->device, ctx->pipeline_cache, 1, &pipeline_info, nullptr,
                                  &ctx->pipeline) != VK_SUCCESS) {
         vkDestroyShaderModule(ctx->device, shader, nullptr);
         return fail("vkCreateComputePipelines failed");
@@ -1720,7 +1869,7 @@ bool create_image_pipeline(Context* ctx) {
     pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipeline_info.stage = stage;
     pipeline_info.layout = ctx->image_pipeline_layout;
-    if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+    if (vkCreateComputePipelines(ctx->device, ctx->pipeline_cache, 1, &pipeline_info, nullptr,
                                  &ctx->image_pipeline) != VK_SUCCESS) {
         vkDestroyShaderModule(ctx->device, shader, nullptr);
         return fail("vkCreateComputePipelines(image) failed");
@@ -1764,7 +1913,7 @@ bool create_strided_image_pipeline(Context* ctx) {
     pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipeline_info.stage = stage;
     pipeline_info.layout = ctx->strided_pipeline_layout;
-    if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+    if (vkCreateComputePipelines(ctx->device, ctx->pipeline_cache, 1, &pipeline_info, nullptr,
                                  &ctx->strided_pipeline) != VK_SUCCESS) {
         vkDestroyShaderModule(ctx->device, shader, nullptr);
         return fail("vkCreateComputePipelines(strided image) failed");
@@ -1849,7 +1998,7 @@ bool create_stats_pipeline(Context* ctx) {
     pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipeline_info.stage = stage;
     pipeline_info.layout = ctx->stats_pipeline_layout;
-    if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+    if (vkCreateComputePipelines(ctx->device, ctx->pipeline_cache, 1, &pipeline_info, nullptr,
                                  &ctx->stats_pipeline) != VK_SUCCESS) {
         vkDestroyShaderModule(ctx->device, shader, nullptr);
         return fail("vkCreateComputePipelines(stats) failed");
@@ -1961,7 +2110,7 @@ bool create_isp_in_pipeline(Context* ctx) {
     pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipeline_info.stage = stage;
     pipeline_info.layout = ctx->isp_in_pipeline_layout;
-    if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+    if (vkCreateComputePipelines(ctx->device, ctx->pipeline_cache, 1, &pipeline_info, nullptr,
                                  &ctx->isp_in_pipeline) != VK_SUCCESS) {
         vkDestroyShaderModule(ctx->device, shader, nullptr);
         return fail("vkCreateComputePipelines(isp image in) failed");
@@ -2052,7 +2201,7 @@ bool create_stats_in_pipeline(Context* ctx) {
     pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipeline_info.stage = stage;
     pipeline_info.layout = ctx->stats_in_pipeline_layout;
-    if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+    if (vkCreateComputePipelines(ctx->device, ctx->pipeline_cache, 1, &pipeline_info, nullptr,
                                  &ctx->stats_in_pipeline) != VK_SUCCESS) {
         vkDestroyShaderModule(ctx->device, shader, nullptr);
         return fail("vkCreateComputePipelines(stats image in) failed");
@@ -2426,6 +2575,9 @@ void dv_context_destroy(void* handle) {
         if (ctx->command_pool != VK_NULL_HANDLE) {
             vkDestroyCommandPool(ctx->device, ctx->command_pool, nullptr);
         }
+        if (ctx->pipeline_cache != VK_NULL_HANDLE) {
+            vkDestroyPipelineCache(ctx->device, ctx->pipeline_cache, nullptr);
+        }
         vkDestroyDevice(ctx->device, nullptr);
     }
     if (ctx->instance != VK_NULL_HANDLE) {
@@ -2434,9 +2586,17 @@ void dv_context_destroy(void* handle) {
     delete ctx;
 }
 
-void* dv_context_create(void) {
+void* dv_context_create(const char* cache_path) {
     g_last_error.clear();
     auto* ctx = new Context();
+    // The Rust side resolves the path (env override, then the app's private
+    // pipeline-cache dir); the literal is only for a caller that passes none.
+    const char* resolved_cache_path =
+        (cache_path != nullptr && cache_path[0] != '\0')
+            ? cache_path
+            : "/sdcard/download/softisp-dv-pipeline-cache.bin";
+    Clock::time_point total_start = Clock::now();
+    Clock::time_point step_start = Clock::now();
 
     uint32_t api_version = VK_API_VERSION_1_0;
     auto enumerate_version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
@@ -2514,6 +2674,8 @@ void* dv_context_create(void) {
     vkGetPhysicalDeviceProperties(ctx->physical, &physical_props);
     snprintf(ctx->driver, sizeof(ctx->driver), "%s", physical_props.deviceName);
     ctx->ahb_supported = true;
+    long long instance_ms = ms_since(step_start);
+    step_start = Clock::now();
 
     std::vector<const char*> enabled;
     for (const char* name : required_device_extensions) {
@@ -2562,6 +2724,7 @@ void* dv_context_create(void) {
         return nullptr;
     }
     vkGetDeviceQueue(ctx->device, ctx->queue_family, 0, &ctx->queue);
+    long long device_ms = ms_since(step_start);
 
     ctx->get_ahb_properties = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
         vkGetDeviceProcAddr(ctx->device, "vkGetAndroidHardwareBufferPropertiesANDROID"));
@@ -2607,13 +2770,56 @@ void* dv_context_create(void) {
     }
     ctx->destroy_ycbcr_conversion = destroy_conversion;
 
-    if (!create_grid_buffer(ctx) || !create_pipeline(ctx) || !create_image_pipeline(ctx) ||
-        !create_strided_image_pipeline(ctx) || !create_stats_pipeline(ctx) ||
-        !create_isp_in_pipeline(ctx) || !create_stats_in_pipeline(ctx) ||
-        !create_stats_buffer(ctx)) {
+    step_start = Clock::now();
+    ctx->pipeline_cache = create_pipeline_cache(ctx->device, resolved_cache_path,
+                                                ctx->cache_note, sizeof(ctx->cache_note));
+    long long cache_ms = ms_since(step_start);
+
+    // One timer per vkCreateComputePipelines so the next device run splits the
+    // cost between instance/device setup and the shader compiler.
+    long long pipe_ms[6] = {};
+    bool ok = create_grid_buffer(ctx);
+    if (ok) {
+        step_start = Clock::now();
+        ok = create_pipeline(ctx);
+        pipe_ms[0] = ms_since(step_start);
+    }
+    if (ok) {
+        step_start = Clock::now();
+        ok = create_image_pipeline(ctx);
+        pipe_ms[1] = ms_since(step_start);
+    }
+    if (ok) {
+        step_start = Clock::now();
+        ok = create_strided_image_pipeline(ctx);
+        pipe_ms[2] = ms_since(step_start);
+    }
+    if (ok) {
+        step_start = Clock::now();
+        ok = create_stats_pipeline(ctx);
+        pipe_ms[3] = ms_since(step_start);
+    }
+    if (ok) {
+        step_start = Clock::now();
+        ok = create_isp_in_pipeline(ctx);
+        pipe_ms[4] = ms_since(step_start);
+    }
+    if (ok) {
+        step_start = Clock::now();
+        ok = create_stats_in_pipeline(ctx);
+        pipe_ms[5] = ms_since(step_start);
+    }
+    if (ok) {
+        ok = create_stats_buffer(ctx);
+    }
+    if (!ok) {
         dv_context_destroy(ctx);
         return nullptr;
     }
+    step_start = Clock::now();
+    save_pipeline_cache(ctx->device, ctx->pipeline_cache, resolved_cache_path, ctx->cache_note,
+                        sizeof(ctx->cache_note));
+    long long save_ms = ms_since(step_start);
 
     VkCommandPoolCreateInfo command_pool_info{};
     command_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -2645,6 +2851,12 @@ void* dv_context_create(void) {
         return nullptr;
     }
 
+    snprintf(ctx->timings, sizeof(ctx->timings),
+             "create: instance=%lldms device=%lldms cache=%s(%lldms) raw16=%lldms "
+             "image=%lldms strided=%lldms stats=%lldms isp_in=%lldms stats_in=%lldms "
+             "save=%lldms total=%lldms",
+             instance_ms, device_ms, ctx->cache_note, cache_ms, pipe_ms[0], pipe_ms[1],
+             pipe_ms[2], pipe_ms[3], pipe_ms[4], pipe_ms[5], save_ms, ms_since(total_start));
     return ctx;
 }
 
@@ -3009,6 +3221,12 @@ const char* dv_profile_summary(void* handle) {
              ctx->dma_ext ? 1 : 0, ctx->dma_fd_props ? 1 : 0, ctx->dma_req2 ? 1 : 0,
              ctx->ahb_supported ? 1 : 0, ctx->ahb_reason[0] ? ctx->ahb_reason : "unset");
     return ctx->profile;
+}
+
+// Per-context breakdown of `dv_context_create` for the host's info log.
+const char* dv_context_timings(void* handle) {
+    auto* ctx = static_cast<Context*>(handle);
+    return ctx ? ctx->timings : "";
 }
 
 int dv_run_ahb_fd_image(void* handle, void* input_ahb, size_t input_len, void* output_ahb,
