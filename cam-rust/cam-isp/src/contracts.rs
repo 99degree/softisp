@@ -34,6 +34,13 @@ pub use crate::isp_params::{CcmParams, IspParams, ToneParams, WbParams};
 
 pub use crate::pipeline::GraphComposer;
 pub use crate::pipeline::{BlockOpsetMode, IspBlock};
+// Fused-engine introspection contract (`IspBlock::kinds()` / `stage_tuning()`):
+// the cam-vulkan engine's plan classifier needs these after the direct_vulkan
+// move; the seam keeps the dependency direction clean — cam-vulkan →
+// cam_isp::contracts only. See
+// docs/architecture/20261221-cam-vulkan-engine-extraction.md (PR-1).
+pub use crate::blocks::ColorSpace;
+pub use crate::pipeline::{BlockKind, StageTuning};
 pub use cam_types::frame::{ExternalBuffer, FramePhaseTimings, IspAuxOutput, IspFrame};
 
 // --- Runtime configuration ------------------------------------------------
@@ -56,3 +63,28 @@ pub use crate::control::isp::IspController;
 // --- ONNX protobuf --------------------------------------------------------
 
 pub use crate::onnx::proto::Proto;
+
+#[cfg(test)]
+mod tests {
+    use super::{BlockKind, ColorSpace, StageTuning};
+
+    // Identity check: each helper takes the contracts-path type, so passing a
+    // canonical-path value only compiles if the re-export IS that type. The
+    // calls in the test below are the assertion.
+    fn takes_block_kind(_: BlockKind) {}
+    fn takes_stage_tuning(_: StageTuning) {}
+    fn takes_color_space(_: ColorSpace) {}
+
+    #[test]
+    fn contract_reexports_are_the_canonical_types() {
+        takes_block_kind(crate::pipeline::BlockKind::Identity);
+        takes_stage_tuning(StageTuning {
+            bilateral: None,
+            auto_contrast: None,
+            // The contracts-path ColorSpace must satisfy StageTuning's field
+            // type (Option<crate::blocks::ColorSpace>) — cross-checks both.
+            colorspace: Some(ColorSpace::RgbToHsv),
+        });
+        takes_color_space(crate::blocks::ColorSpace::YCbCrToRgb);
+    }
+}
