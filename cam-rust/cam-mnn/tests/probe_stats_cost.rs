@@ -8,6 +8,7 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_stats_cost -- --nocapture --ignored
 
+use cam_isp::engine::IspEngine;
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};
@@ -105,8 +106,8 @@ fn stats_downscale_cost() {
     cam_isp::init();
 
     eprintln!(
-        "\n{:<22} {:>7} {:>9} {:>8}  {}",
-        "stats source", "blocks", "ms", "mean", "channel means"
+        "\n{:<22} {:>7} {:>9} {:>8}  channel means",
+        "stats source", "blocks", "ms", "mean"
     );
     for max in [0u32, 648, 540, 384, 324] {
         let tag = if max == 0 {

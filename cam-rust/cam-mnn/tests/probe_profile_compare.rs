@@ -10,9 +10,12 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_profile_compare -- --nocapture --ignored
 
+use cam_isp::engine::IspEngine;
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::isp_params::{BlcParams, CcmParams, IspParams, ToneParams, WbParams};
 use cam_isp::profile::PipelineProfile;
+/// One (label, raw-frame generator) case for the sweep below.
+type PatternCase = (&'static str, fn(u32, u32) -> Vec<u8>);
 use cam_mnn::engine::{MnnBackend, MnnEngine};
 
 const W: u32 = 1296;
@@ -114,37 +117,38 @@ impl Frame {
 }
 
 fn fixed_params() -> IspParams {
-    let mut p = IspParams::default();
     // A mild daylight balance and a real (non-identity) matrix, so the colour path
-    // is exercised rather than bypassed.
-    p.blc = BlcParams {
-        r: 64.0,
-        gr: 64.0,
-        gb: 64.0,
-        b: 64.0,
-    };
-    p.wb = WbParams {
-        r: 1.9,
-        g: 1.0,
-        b: 1.6,
-    };
-    p.ccm = CcmParams {
-        matrix: [
-            1.32, -0.26, -0.06, //
-            -0.14, 1.24, -0.10, //
-            0.02, -0.30, 1.28,
-        ],
-    };
-    // `isp_params::ToneParams` carries the display gamma, not the shader's
-    // reciprocal, and has no saturation field: saturation travels with the
-    // controller's own ToneParams, which this probe deliberately holds still.
-    p.tone = ToneParams {
-        contrast: 1.2,
-        brightness: 0.05,
-        gamma: 2.2,
+    // is exercised rather than bypassed. `isp_params::ToneParams` carries the
+    // display gamma, not the shader's reciprocal, and has no saturation field:
+    // saturation travels with the controller's own ToneParams, which this probe
+    // deliberately holds still.
+    IspParams {
+        blc: BlcParams {
+            r: 64.0,
+            gr: 64.0,
+            gb: 64.0,
+            b: 64.0,
+        },
+        wb: WbParams {
+            r: 1.9,
+            g: 1.0,
+            b: 1.6,
+        },
+        ccm: CcmParams {
+            matrix: [
+                1.32, -0.26, -0.06, //
+                -0.14, 1.24, -0.10, //
+                0.02, -0.30, 1.28,
+            ],
+        },
+        tone: ToneParams {
+            contrast: 1.2,
+            brightness: 0.05,
+            gamma: 2.2,
+            ..Default::default()
+        },
         ..Default::default()
-    };
-    p
+    }
 }
 
 fn render(profile: PipelineProfile, raw: &[u8], pattern: i32) -> Option<Frame> {
@@ -233,7 +237,7 @@ fn compare_profiles() {
     let out_dir = std::path::PathBuf::from("../frames/compare");
     let _ = std::fs::create_dir_all(&out_dir);
 
-    let patterns: [(&str, fn(u32, u32) -> Vec<u8>); 4] = [
+    let patterns: [PatternCase; 4] = [
         ("grey", |w, h| {
             // A flat mid field: the weakest test, and the one every earlier
             // measurement used.

@@ -219,8 +219,8 @@ fn speed_levers() {
     ];
 
     eprintln!(
-        "\n{:<26} {:>9} {:>9} {:>8} {:>8} {:>9}  {}",
-        "configuration", "infer ms", "wall ms", "mean", "peak", "distinct", "verdict"
+        "\n{:<26} {:>9} {:>9} {:>8} {:>8} {:>9}  verdict",
+        "configuration", "infer ms", "wall ms", "mean", "peak", "distinct"
     );
 
     let mut base = 0.0;

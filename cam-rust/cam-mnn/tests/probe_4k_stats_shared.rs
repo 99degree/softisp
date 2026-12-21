@@ -7,6 +7,7 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_4k_stats_shared -- --nocapture --ignored
 
+use cam_isp::engine::IspEngine;
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};

@@ -15,7 +15,7 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_isp_contract -- --nocapture --ignored
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn mnn_isp_dir() -> Option<PathBuf> {
     let mut c = Vec::new();
@@ -29,7 +29,7 @@ fn mnn_isp_dir() -> Option<PathBuf> {
 }
 
 /// Attribute keys `VulkanFuse` reads, extracted from its source.
-fn fuse_attributes(root: &PathBuf) -> Vec<String> {
+fn fuse_attributes(root: &Path) -> Vec<String> {
     // `root` is .../execution/isp_spv, so VulkanFuse.cpp is one level up.
     let src = std::fs::read_to_string(root.join("../VulkanFuse.cpp")).unwrap_or_default();
     let mut out: Vec<String> = Vec::new();
@@ -46,7 +46,7 @@ fn fuse_attributes(root: &PathBuf) -> Vec<String> {
 }
 
 /// Binding declarations in a shader source: (name, binding).
-fn shader_bindings(root: &PathBuf, op: &str) -> Vec<(String, u32)> {
+fn shader_bindings(root: &Path, op: &str) -> Vec<(String, u32)> {
     let path = root.join(format!("isp_{}.comp", op.trim_start_matches("isp.")));
     let Ok(src) = std::fs::read_to_string(&path) else {
         return Vec::new();

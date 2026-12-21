@@ -21,6 +21,7 @@
 //!   PERF_W / PERF_H   frame size (default 3840x2160)
 //!   PERF_FRAMES       frames per profile after warmup (default 40)
 
+use cam_isp::engine::IspEngine;
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::pipeline::IspFrame;
 use cam_isp::profile::PipelineProfile;
@@ -218,7 +219,7 @@ fn run_single(
 
     let mut engine = MnnEngine::with_pool_size(MnnBackend::Vulkan, 2);
     engine.set_stats_enabled(stats_on);
-    if let Err(e) = engine.build(head, blocks.drain(..).collect(), None, 21) {
+    if let Err(e) = engine.build(head, std::mem::take(&mut blocks), None, 21) {
         eprintln!("{label:<28} build failed: {e}");
         return None;
     }
@@ -496,16 +497,13 @@ fn print_timing(t: &Timing, fmt_name: &str) {
     }
 }
 
-fn build_profile(
-    profile: PipelineProfile,
-    fmt: OutputFormat,
-) -> impl Fn(
-    u32,
-    u32,
-) -> (
+/// The (head, rest) block pair a profile builds at one working size.
+type BuiltChain = (
     Box<dyn cam_isp::pipeline::IspBlock>,
     Vec<Box<dyn cam_isp::pipeline::IspBlock>>,
-) {
+);
+
+fn build_profile(profile: PipelineProfile, fmt: OutputFormat) -> impl Fn(u32, u32) -> BuiltChain {
     move |w: u32, h: u32| {
         let mut p = profile;
         p.output_format = fmt;

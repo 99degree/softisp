@@ -133,6 +133,7 @@ pub fn register_test_engines() {
 /// 2. case-insensitive exact name (`cpu` -> `CPU`);
 /// 3. case-insensitive prefix, first hit in priority order (`mnn_vulkan` ->
 ///    `mnn_vulkan_a`, the dual-GPU factories' shared family name).
+///
 /// Never a mid-string match: a future engine whose name merely *contains* a
 /// declared name cannot hijack it.
 fn resolve_registered(name: &str, registered: &[&'static str]) -> Option<&'static str> {
@@ -208,7 +209,7 @@ pub fn selected_engines(declared: &[&str]) -> Vec<String> {
             let lower = name.to_lowercase();
             let selected = match &filter {
                 None => true,
-                Some(entries) => entries.iter().any(|entry| *entry == lower),
+                Some(entries) => entries.contains(&lower),
             };
             selected && resolve_registered(name, &registered).is_some()
         })

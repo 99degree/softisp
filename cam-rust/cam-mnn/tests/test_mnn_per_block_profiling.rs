@@ -8,7 +8,6 @@ fn test_mnn_per_block_profiling() {
     use cam_isp::profile::PipelineProfile;
     use cam_mnn::converter::convert_onnx_to_mnn;
     use cam_mnn::sys::{MnnBackendType, MnnInterpreterSafe};
-    use std::ffi::CStr;
     use std::os::raw::c_void;
 
     let w = 48u32;

@@ -12,6 +12,7 @@
 use std::sync::{Arc, Mutex};
 
 use cam_isp::controller::IspController;
+use cam_isp::engine::IspEngine;
 use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};
