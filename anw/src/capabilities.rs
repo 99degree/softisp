@@ -25,7 +25,7 @@
 //! without a device.
 
 use std::env;
-use std::ffi::CStr;
+use std::ffi::{c_int, CStr};
 use std::os::raw::c_char;
 use std::sync::OnceLock;
 
@@ -158,7 +158,7 @@ fn probe_media_ndk_ahb_query() -> ProbeResult {
 ///
 /// Extend here when a new runtime capability is probed; do not scatter new
 /// dlopen/dlsym or env checks across the crate.
-static CAPABILITIES: &[Capability] = &[
+static CAPABILITIES: [Capability; 2] = [
     Capability {
         domain: "media_ndk",
         name: "acquire",
@@ -239,7 +239,7 @@ fn select_rung(
     override_rung: Option<usize>,
 ) -> Selection {
     let fallback = rung_count.saturating_sub(1);
-    let selected = if let Some(rung) = override_rung.filter(|&r| r < rung_count) {
+    if let Some(rung) = override_rung.filter(|&r| r < rung_count) {
         Selection {
             rung,
             source: Source::Override,
@@ -254,8 +254,7 @@ fn select_rung(
             rung: fallback,
             source: Source::Fallback,
         }
-    };
-    selected
+    }
 }
 
 fn env_var(domain: &str, name: &str) -> String {
