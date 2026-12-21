@@ -15,7 +15,7 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_fused_fp32 -- --nocapture --ignored
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};
 
@@ -75,7 +75,7 @@ fn run(pool: usize, opset_mode: i32, fp16: bool, w: u32, h: u32) -> Result<Stats
     // exactly the differences this probe is for.
     let sample: u16 = 200;
     let mut buf = vec![0u8; (w as usize) * (h as usize) * 2];
-    for c in buf.chunks_exact_mut(2) {
+    for c in buf.as_chunks_mut::<2>().0 {
         c[0] = (sample & 0xFF) as u8;
         c[1] = (sample >> 8) as u8;
     }

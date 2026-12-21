@@ -3,7 +3,7 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_stats_switch -- --nocapture --ignored
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};
 
@@ -66,7 +66,7 @@ fn stats_switch() {
     cam_isp::init();
 
     let raw = cam_isp::synth_bayer::bayer_color_diffuse(W, H);
-    let mut engine = build().expect("build");
+    let engine = build().expect("build");
 
     // On: the first frame measures.
     assert!(engine.stats_enabled(), "statistics default to measured");

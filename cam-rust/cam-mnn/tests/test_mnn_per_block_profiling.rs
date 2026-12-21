@@ -74,7 +74,7 @@ fn test_mnn_per_block_profiling() {
             32,
             shape.as_ptr(),
             shape.len() as i32,
-            CStr::from_bytes_with_nul_unchecked(b"DisplayBlock/frame\0").as_ptr(),
+            c"DisplayBlock/frame".as_ptr(),
             out_ptr,
             max_out as i32,
         );

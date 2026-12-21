@@ -64,7 +64,6 @@ fn expected_frame_bytes(frame: &cam_isp::pipeline::IspFrame) -> usize {
 #[test]
 #[ignore] // requires libMNN.so + MNNConvert
 fn test_mnn_engine_streaming() {
-    use cam_isp::engine::IspEngine;
     use cam_mnn::engine::{MnnBackend, MnnEngine};
 
     let mnn = build_test_mnn(".mnn_test_stream").expect("model build + convert");
@@ -149,7 +148,7 @@ fn test_mnn_engine_streaming() {
 #[test]
 #[ignore] // requires libMNN.so + MNNConvert
 fn test_mnn_engine_staged_streaming() {
-    use cam_isp::engine::{IspEngine, PrepareParams, ProcessParams};
+    use cam_isp::engine::{PrepareParams, ProcessParams};
     use cam_mnn::engine::{MnnBackend, MnnEngine};
 
     let mnn = build_test_mnn(".mnn_test_staged").expect("model build + convert");
@@ -175,7 +174,7 @@ fn test_mnn_engine_staged_streaming() {
         assert_eq!(prepared.prepare_params(), PrepareParams::from(&prep_params));
 
         let mut buf = vec![0u8; (w * h * 2) as usize];
-        for (i, chunk) in buf.chunks_exact_mut(2).enumerate() {
+        for (i, chunk) in buf.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let v = ((i ^ frame_idx as usize) & 0xFF) as u16;
             chunk[0] = v as u8;
             chunk[1] = (v >> 8) as u8;
@@ -202,7 +201,6 @@ fn test_mnn_engine_staged_streaming() {
 #[test]
 #[ignore] // requires libMNN.so + MNNConvert
 fn test_mnn_engine_frame_difference() {
-    use cam_isp::engine::IspEngine;
     use cam_mnn::engine::{MnnBackend, MnnEngine};
     use std::collections::HashSet;
 
@@ -280,7 +278,7 @@ fn test_mnn_engine_frame_difference() {
 
     // Frame 2: ramp pattern
     let mut buf2 = vec![0u8; 48 * 64 * 2];
-    for (i, chunk) in buf2.chunks_exact_mut(2).enumerate() {
+    for (i, chunk) in buf2.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let v = (i % 256) as u16;
         chunk[0] = v as u8;
         chunk[1] = (v >> 8) as u8;
@@ -330,7 +328,6 @@ fn test_mnn_engine_frame_difference() {
 #[test]
 #[ignore] // requires libMNN.so + MNNConvert
 fn test_mnn_engine_lite_profile() {
-    use cam_isp::engine::IspEngine;
     use cam_isp::pipeline::GraphComposer;
     use cam_isp::profile::PipelineProfile;
     use cam_mnn::converter::convert_onnx_to_mnn;
@@ -456,7 +453,6 @@ fn test_profile_via_mnn(
 }
 
 fn run_mnn_profile_test(tag: &str, profile: cam_isp::profile::PipelineProfile) {
-    use cam_isp::engine::IspEngine;
     use cam_mnn::engine::{MnnBackend, MnnEngine};
 
     let mnn = test_profile_via_mnn(profile, tag).expect(&format!("{} model build + convert", tag));
@@ -539,7 +535,6 @@ fn test_mnn_heavy_profile() {
 
 /// Stream at target resolution through MNN and report FPS.
 fn stream_mnn_profile(w: u32, h: u32, n_frames: u32, profile_tag: &str) -> f64 {
-    use cam_isp::engine::IspEngine;
     use cam_mnn::engine::{MnnBackend, MnnEngine};
     use std::time::Instant;
 
@@ -558,7 +553,7 @@ fn stream_mnn_profile(w: u32, h: u32, n_frames: u32, profile_tag: &str) -> f64 {
     for frame_idx in 0..n_frames {
         let mut buf = vec![0u8; frame_size];
         let base = (frame_idx * 7) as u8;
-        for chunk in buf.chunks_exact_mut(2) {
+        for chunk in buf.as_chunks_mut::<2>().0 {
             let v = base.wrapping_mul(13).wrapping_add(chunk.len() as u8);
             chunk[0] = v;
             chunk[1] = v.wrapping_mul(3);
@@ -655,7 +650,6 @@ fn test_mnn_resolution_bench() {
 
 /// Stream at target resolution through MNN with a specific backend.
 fn stream_mnn_backend(w: u32, h: u32, n_frames: u32, backend: &str) -> Result<f64, String> {
-    use cam_isp::engine::IspEngine;
     use cam_mnn::engine::{MnnBackend, MnnEngine};
     use std::time::Instant;
 
@@ -691,7 +685,7 @@ fn stream_mnn_backend(w: u32, h: u32, n_frames: u32, backend: &str) -> Result<f6
     for frame_idx in 0..n_frames {
         let mut buf = vec![0u8; frame_size];
         let base = (frame_idx * 7) as u8;
-        for chunk in buf.chunks_exact_mut(2) {
+        for chunk in buf.as_chunks_mut::<2>().0 {
             let v = base.wrapping_mul(13).wrapping_add(chunk.len() as u8);
             chunk[0] = v;
             chunk[1] = v.wrapping_mul(3);
@@ -772,7 +766,6 @@ fn test_mnn_backend_compare() {
 #[ignore] // Requires Vulkan backend — CPU backend SIGSEGV on Extra ops
 fn test_mnn_packed_pipeline() {
     use cam_isp::blocks::{DisplayBlock, RawInputPackedBlock, UnpackBlock};
-    use cam_isp::engine::IspEngine;
     use cam_isp::pipeline::GraphComposer;
     use cam_mnn::engine::{MnnBackend, MnnEngine};
 
@@ -899,7 +892,7 @@ fn test_mnn_packed_pipeline() {
 #[cfg(target_os = "android")]
 #[test]
 fn test_mnn_input_ahb_zero_copy_dummy() {
-    use cam_isp::engine::{IspEngine, ProcessParams};
+    use cam_isp::engine::ProcessParams;
     use cam_isp::pipeline::{GraphComposer, IspBlock};
     use cam_isp::profile::PipelineProfile;
     use cam_mnn::converter::convert_onnx_buffer;
@@ -938,7 +931,7 @@ fn test_mnn_input_ahb_zero_copy_dummy() {
     );
 
     let mut buf = vec![0u8; frame_size];
-    for (i, chunk) in buf.chunks_exact_mut(2).enumerate() {
+    for (i, chunk) in buf.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let v = (i as u16) as u8;
         chunk[0] = v;
         chunk[1] = 0;
@@ -998,7 +991,6 @@ fn test_mnn_input_ahb_zero_copy_dummy() {
 #[test]
 fn test_mnn_engine_uninitialized() {
     {
-        use cam_isp::engine::IspEngine;
         use cam_mnn::engine::{MnnBackend, MnnEngine};
         let engine = MnnEngine::new(MnnBackend::Vulkan);
         let result = engine.process(&cam_isp::engine::ProcessParams {

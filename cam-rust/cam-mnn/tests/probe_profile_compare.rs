@@ -10,7 +10,7 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_profile_compare -- --nocapture --ignored
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::isp_params::{BlcParams, CcmParams, IspParams, ToneParams, WbParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};
@@ -42,10 +42,10 @@ impl Frame {
         let plane = self.plane();
         let n = plane.max(1) as f64;
         let mut m = [0.0f64; 3];
-        for c in 0..3 {
+        for (c, slot) in m.iter_mut().enumerate() {
             let lo = c * plane;
             let hi = (lo + plane).min(self.values.len());
-            m[c] = self.values[lo..hi].iter().map(|v| *v as f64).sum::<f64>() / n;
+            *slot = self.values[lo..hi].iter().map(|v| *v as f64).sum::<f64>() / n;
         }
         m
     }
@@ -78,7 +78,6 @@ impl Frame {
         }
         let a = &self.values;
         let b = &other.values;
-        let n = a.len() as f64;
         let ma = self.mean();
         let mb = other.mean();
         let mut num = 0.0;
@@ -239,7 +238,7 @@ fn compare_profiles() {
             // A flat mid field: the weakest test, and the one every earlier
             // measurement used.
             let mut v = vec![0u8; (w * h * 2) as usize];
-            for c in v.chunks_exact_mut(2) {
+            for c in v.as_chunks_mut::<2>().0 {
                 let s: u16 = 512;
                 c[0] = (s & 0xFF) as u8;
                 c[1] = (s >> 8) as u8;

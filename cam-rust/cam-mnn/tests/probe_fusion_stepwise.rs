@@ -25,7 +25,7 @@
 use std::time::Instant;
 
 use cam_isp::blocks::*;
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::pipeline::{BlockOpsetMode, GraphComposer, IspBlock};
 
 fn mode(on: bool) -> BlockOpsetMode {
@@ -94,7 +94,7 @@ fn render_with(mut blocks: Vec<Box<dyn IspBlock>>) -> Option<Frame> {
     }
 
     let mut buf = vec![0u8; (W as usize) * (H as usize) * 2];
-    for c in buf.chunks_exact_mut(2) {
+    for c in buf.as_chunks_mut::<2>().0 {
         c[0] = (sample & 0xFF) as u8;
         c[1] = (sample >> 8) as u8;
     }

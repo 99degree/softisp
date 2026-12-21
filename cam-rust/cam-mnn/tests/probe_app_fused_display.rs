@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex};
 
 use cam_isp::controller::IspController;
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};
 
@@ -69,7 +69,7 @@ fn fused_display_is_not_black_with_app_defaults() {
                 let words = data.len() / 4;
                 let mut nz = 0usize;
                 let mut max = 0u32;
-                for w in data.chunks_exact(4) {
+                for w in data.as_chunks::<4>().0 {
                     let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
                     if v & 0x00FF_FFFF != 0 {
                         nz += 1;

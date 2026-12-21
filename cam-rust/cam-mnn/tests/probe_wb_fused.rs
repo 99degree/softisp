@@ -7,7 +7,7 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_wb_fused -- --nocapture --ignored
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::{FuseStages, PipelineProfile};
 use cam_mnn::engine::{MnnBackend, MnnEngine};
 

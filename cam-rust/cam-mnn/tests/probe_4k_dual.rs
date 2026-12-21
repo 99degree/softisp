@@ -14,7 +14,7 @@
 //!   PERF_W / PERF_H   frame size (default 3840x2160)
 //!   PERF_FRAMES       frames per probe after warmup (default 40)
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::dual::DualGpuEngine;
 use cam_mnn::engine::{MnnBackend, MnnEngine};
@@ -33,8 +33,10 @@ struct Timing {
     p95: f64,
     max: f64,
     fps: f64,
-    mean: f64,
 }
+
+type ProbeRunner =
+    Box<dyn FnMut(&ProcessParams) -> cam_isp::error::IspResult<cam_isp::pipeline::IspFrame>>;
 
 fn run_probe(
     label: &str,
@@ -61,9 +63,7 @@ fn run_probe(
         return None;
     }
 
-    let mut runner: Box<
-        dyn FnMut(&ProcessParams) -> cam_isp::error::IspResult<cam_isp::pipeline::IspFrame>,
-    > = if dual {
+    let mut runner: ProbeRunner = if dual {
         let (head_b, blocks_b) = make(w, h);
         let mut engine_b = MnnEngine::with_pool_size(MnnBackend::Vulkan, 1);
         engine_b.set_stats_enabled(false); // engine B skips stats entirely
@@ -71,7 +71,7 @@ fn run_probe(
             eprintln!("{label:<28} engine B build failed: {e}");
             return None;
         }
-        let mut dual_engine = DualGpuEngine::new(Box::new(engine_a), Box::new(engine_b));
+        let dual_engine = DualGpuEngine::new(Box::new(engine_a), Box::new(engine_b));
         Box::new(move |p| dual_engine.next().process(p))
     } else {
         Box::new(move |p| engine_a.process(p))
@@ -82,7 +82,7 @@ fn run_probe(
     let raw: Vec<u8> = {
         let mut v = vec![0u8; (w as usize) * (h as usize) * 2];
         for (i, row) in v.chunks_exact_mut(w as usize * 2).enumerate() {
-            for (x, px) in row.chunks_exact_mut(2).enumerate() {
+            for (x, px) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let s: u16 = ((x * 1023) / (w as usize).max(1)) as u16;
                 let s = s.saturating_add((i % 256) as u16 * 2).min(1023);
                 px[0] = (s & 0xFF) as u8;
@@ -92,7 +92,7 @@ fn run_probe(
         v
     };
 
-    let mut params = ProcessParams {
+    let params = ProcessParams {
         width: w,
         height: h,
         stride_width: w,
@@ -133,7 +133,6 @@ fn run_probe(
     }
 
     let mut t: Vec<f64> = Vec::with_capacity(frames);
-    let mut sum = 0.0f64;
     let mut picture_seen = false;
     let mut blank_count = 0usize;
     for _ in 0..frames {
@@ -141,7 +140,6 @@ fn run_probe(
             Ok(f) => {
                 let ms = f.inference_duration_ns as f64 / 1e6;
                 t.push(ms);
-                sum += ms;
                 if !picture_seen {
                     // data is u8 (BGRA) for non-Float* formats — check mean byte value.
                     let m =
@@ -165,7 +163,6 @@ fn run_probe(
     let p50 = t[t.len() / 2];
     let p95 = t[(t.len() * 95) / 100];
     let max = *t.last().unwrap();
-    let mean = sum / t.len() as f64;
     if !picture_seen {
         eprintln!("{label:<28} produced a blank frame (blanks={blank_count})");
         return None;
@@ -177,7 +174,6 @@ fn run_probe(
         p95,
         max,
         fps: 1000.0 / p50,
-        mean,
     })
 }
 

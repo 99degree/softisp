@@ -17,7 +17,7 @@
 //! Run:
 //!   cargo test -p cam-mnn --test probe_fp16_storage -- --nocapture --ignored
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_mnn::engine::{MnnBackend, MnnEngine};
 
@@ -42,7 +42,7 @@ fn run(profile: PipelineProfile, fp16: bool, w: u32, h: u32) -> Option<Stats> {
 
     let sample: u16 = 200; // mid-dark: at 600/1023 everything clips to 1.0
     let mut buf = vec![0u8; (w as usize) * (h as usize) * 2];
-    for c in buf.chunks_exact_mut(2) {
+    for c in buf.as_chunks_mut::<2>().0 {
         c[0] = (sample & 0xFF) as u8;
         c[1] = (sample >> 8) as u8;
     }
