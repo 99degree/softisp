@@ -518,4 +518,110 @@ mod tests {
         assert_eq!(tone.contrast, 1.0);
         assert_eq!(tone.gamma, 1.0);
     }
+
+    #[test]
+    fn tone_lerp_interpolates_curve_lut_by_branch() {
+        let mut a = ToneParams::identity();
+        let mut b = ToneParams::identity();
+        a.curve_lut = vec![0.0, 0.2, 0.4];
+        b.curve_lut = vec![1.0, 0.8, 0.6];
+
+        let mid = a.lerp(&b, 0.5);
+        assert_eq!(mid.curve_lut, vec![0.5, 0.5, 0.5]);
+
+        // One side empty: keep the non-empty side.
+        let mut empty = ToneParams::identity();
+        empty.curve_lut.clear();
+        assert_eq!(a.lerp(&empty, 0.25).curve_lut, a.curve_lut);
+        assert_eq!(empty.lerp(&b, 0.25).curve_lut, b.curve_lut);
+
+        // Both empty: stays empty.
+        let both_empty = empty.lerp(&ToneParams::identity(), 0.5);
+        assert!(both_empty.curve_lut.is_empty());
+    }
+
+    #[test]
+    fn isp_params_lerp_interpolates_scalars_and_preserves_selected_fields() {
+        let mut p1 = IspParams::identity();
+        let mut p2 = IspParams::identity();
+        p2.zoom = 3.0;
+        p2.vcm_position = 1.0;
+        p2.lens.vignetting_strength = 0.7;
+        p2.display.width = 1280;
+        p2.display.height = 720;
+        p2.display.format = OutputFormat::Yuv420;
+        p1.custom.insert("scene".to_string(), 1.0);
+        p2.custom.insert("scene".to_string(), 9.0);
+
+        let out = p1.lerp(&p2, 0.25);
+        assert!((out.zoom - 1.5).abs() < 1e-6);
+        assert!((out.vcm_position - 0.25).abs() < 1e-6);
+        // Lens/display/custom are cloned from `self` by contract.
+        assert_eq!(out.lens.vignetting_strength, p1.lens.vignetting_strength);
+        assert_eq!(out.display.width, p1.display.width);
+        assert_eq!(out.display.format, p1.display.format);
+        assert_eq!(out.custom.get("scene"), Some(&1.0));
+    }
+
+    #[test]
+    fn param_struct_lerps_cover_core_fields() {
+        let blc = BlcParams::new(0.0, 10.0, 20.0, 30.0)
+            .lerp(&BlcParams::new(10.0, 20.0, 30.0, 40.0), 0.5);
+        assert_eq!((blc.r, blc.gr, blc.gb, blc.b), (5.0, 15.0, 25.0, 35.0));
+
+        let wb = WbParams::new(1.0, 1.0, 1.0).lerp(&WbParams::new(2.0, 3.0, 4.0), 0.5);
+        assert_eq!((wb.r, wb.g, wb.b), (1.5, 2.0, 2.5));
+
+        let ccm = CcmParams::identity().lerp(
+            &CcmParams::new([2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0]),
+            0.5,
+        );
+        assert_eq!(ccm.matrix, [1.5, 0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.5]);
+
+        let sat = SaturationParams {
+            factor: 1.0,
+            vibrance: 0.0,
+        }
+        .lerp(
+            &SaturationParams {
+                factor: 2.0,
+                vibrance: 1.0,
+            },
+            0.25,
+        );
+        assert!((sat.factor - 1.25).abs() < 1e-6);
+        assert!((sat.vibrance - 0.25).abs() < 1e-6);
+
+        let sharp = SharpenParams {
+            amount: 0.0,
+            radius: 1.0,
+            threshold: 0.0,
+        }
+        .lerp(
+            &SharpenParams {
+                amount: 1.0,
+                radius: 3.0,
+                threshold: 0.2,
+            },
+            0.5,
+        );
+        assert_eq!(
+            (sharp.amount, sharp.radius, sharp.threshold),
+            (0.5, 2.0, 0.1)
+        );
+
+        let denoise = DenoiseParams::off().lerp(
+            &DenoiseParams {
+                spatial_strength: 1.0,
+                temporal_strength: 0.5,
+                edge_preserve: 1.0,
+                bilateral_sigma: 5.0,
+            },
+            0.5,
+        );
+        assert!((denoise.spatial_strength - 0.5).abs() < 1e-6);
+        assert!((denoise.temporal_strength - 0.25).abs() < 1e-6);
+        assert!((denoise.edge_preserve - 0.75).abs() < 1e-6);
+        assert!((denoise.bilateral_sigma - 4.0).abs() < 1e-6);
+    }
 }

@@ -466,4 +466,64 @@ mod tests {
             Some(crate::frame_metadata::DEFAULT_BRIGHTNESS)
         );
     }
+
+    #[test]
+    fn frame_phase_timings_accumulate_and_saturate() {
+        let timings = FramePhaseTimings {
+            setup_ns: 10,
+            tensor_upload_ns: 20,
+            inference_ns: 30,
+            output_meta_ns: 40,
+            output_copy_ns: 50,
+            readback_ns: 60,
+        };
+
+        assert_eq!(timings.prefill_ns(), 30);
+        assert_eq!(timings.output_ns(), 90);
+        assert_eq!(timings.visible_ns(), 150);
+        assert_eq!(timings.total_ns(), 210);
+
+        let saturated = FramePhaseTimings {
+            setup_ns: u64::MAX,
+            tensor_upload_ns: 1,
+            ..FramePhaseTimings::default()
+        };
+        assert_eq!(saturated.prefill_ns(), u64::MAX);
+    }
+
+    #[test]
+    fn new_external_has_no_owned_pixel_buffer() {
+        let frame = IspFrame::new_external(1920, 1080, crate::FrameFormat::Rgba8888);
+        assert!(frame.data.is_empty());
+        assert_eq!(frame.width, 1920);
+        assert_eq!(frame.height, 1080);
+        assert_eq!(frame.format, crate::FrameFormat::Rgba8888);
+        assert!(frame.external_data.is_none());
+        assert!(frame.float_data.is_none());
+        assert!(frame.aux.is_none());
+        assert_eq!(frame.total_duration_ns, 0);
+    }
+
+    #[test]
+    fn aux_default_marks_stats_as_measured() {
+        let aux = IspAuxOutput::default();
+        assert!(aux.stats_measured);
+        assert!(aux.histogram.is_none());
+        assert!(aux.wb_gains.is_none());
+        assert!(aux.timing.is_none());
+    }
+
+    #[test]
+    fn metadata_from_pixels_uses_raw16_high_byte() {
+        // 4 RAW16 pixels, high bytes 0x00, 0x40, 0x80, 0xFF.
+        let data = vec![0x00, 0x00, 0x34, 0x40, 0x56, 0x80, 0x78, 0xFF];
+        let metadata = IspFrame::metadata_from_pixels(&data, crate::FrameFormat::RawSensor, 99);
+
+        assert_eq!(metadata.timestamp_ns, 99);
+        assert!(metadata.is_measured());
+        // Mean of 0, 64, 128, 255 = 111.75.
+        let expected = (111.75f32 / 255.0).clamp(0.0, 1.0);
+        assert!((metadata.brightness.unwrap() - expected).abs() < 1e-5);
+        assert_eq!(metadata.wb_gains, None);
+    }
 }

@@ -331,4 +331,23 @@ mod tests {
         assert!(meta.noise_level.unwrap().is_finite());
         assert!(meta.cct.unwrap().is_finite());
     }
+
+    #[test]
+    fn derive_cct_uses_warm_cool_histogram_balance() {
+        let mut warm = FrameMetadata::from_histogram(vec![0.0; HISTOGRAM_BINS]);
+        warm.histogram[10] = 1.0;
+        warm.derive_missing();
+        assert_eq!(warm.cct.unwrap(), 2_000.0);
+
+        let mut cool = FrameMetadata::from_histogram(vec![0.0; HISTOGRAM_BINS]);
+        cool.histogram[220] = 1.0;
+        cool.derive_missing();
+        assert_eq!(cool.cct.unwrap(), 10_000.0);
+
+        let mut mixed = FrameMetadata::from_histogram(vec![0.0; HISTOGRAM_BINS]);
+        mixed.histogram[10] = 1.0;
+        mixed.histogram[220] = 1.0;
+        mixed.derive_missing();
+        assert_eq!(mixed.cct.unwrap(), 6_000.0);
+    }
 }
