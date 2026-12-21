@@ -1158,6 +1158,15 @@ pub(crate) fn owns_window() -> bool {
     WINDOW_OWNED.load(Ordering::Acquire)
 }
 
+/// Whether the surface path has failed for the current window and is retired.
+///
+/// A failed presenter never presents again, so the AHB layer may be re-shown
+/// once the swapchain is retired instead of being hidden forever
+/// (audit defects #6/#7).
+pub(crate) fn failed() -> bool {
+    FAILED.load(Ordering::Acquire)
+}
+
 /// Set once the presenter failed for a non-transient reason (AHB import,
 /// device loss, validation). Window-scoped: [`on_window_terminated`] resets
 /// it so the next window gets a fresh surface path instead of inheriting a
