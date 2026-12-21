@@ -136,7 +136,7 @@ pub const DV_FLAG_GRAYSCALE: u32 = 1 << 14;
 /// maps 1:1 onto the input's top-left corner instead of stretching the whole
 /// frame. The caller declares the crop rectangle as the output geometry
 /// (`ProcessParams::target_width/height`), the same contract
-/// [`RotateBlock::out_dims`](crate::blocks::RotateBlock) declares for rotate.
+/// [`RotateBlock::out_dims`](cam_isp::blocks::RotateBlock) declares for rotate.
 pub const DV_FLAG_CROP: u32 = 1 << 15;
 /// `flags` bit: chromatic-aberration stage (`ChromaticAberrationBlock`).
 pub const DV_FLAG_CA: u32 = 1 << 16;
@@ -549,7 +549,7 @@ impl DvStats {
 
     /// Fold the plane means into `[R, G, B]` for the sensor's Bayer pattern.
     pub fn channel_means(&self, bayer_pattern: u32, width: u32, height: u32) -> [f32; 3] {
-        crate::bayer_planes::planes_to_rgb(&self.plane_means(width, height), bayer_pattern as i32)
+        cam_isp::bayer_planes::planes_to_rgb(&self.plane_means(width, height), bayer_pattern as i32)
     }
 
     /// Grey-world white-balance gains `[R, G, B]` that equalise the channels.
@@ -572,7 +572,7 @@ impl DvStats {
                         / (samples as f32 * Self::SUM_SCALE);
                 }
             }
-            out.extend_from_slice(&crate::bayer_planes::planes_to_rgb(
+            out.extend_from_slice(&cam_isp::bayer_planes::planes_to_rgb(
                 &planes,
                 bayer_pattern as i32,
             ));
@@ -1159,7 +1159,7 @@ mod tests {
         let (w, h) = (16u32, 12u32);
         let flat = 0.5f32;
         let rgb = vec![flat; (w * h * 3) as usize];
-        let reference = crate::stats::compute_zone_stats(&rgb, w as usize, h as usize, 6, 8);
+        let reference = cam_isp::stats::compute_zone_stats(&rgb, w as usize, h as usize, 6, 8);
         let mut stats = DvStats::default();
         for zone in 0..DvStats::ZONES {
             stats.zone_samples[zone] = [1; 4];
@@ -1182,8 +1182,8 @@ mod tests {
             .map(|i| (i as f32 + 1.0) / 64.0)
             .collect();
         // The block's view: the CFA quad at H/2 x W/2.
-        let quads = crate::demosaic::bayer_to_quads(&cfa, w as usize, h as usize);
-        let reference = crate::calibration::compute_calibration_stats(
+        let quads = cam_isp::demosaic::bayer_to_quads(&cfa, w as usize, h as usize);
+        let reference = cam_isp::calibration::compute_calibration_stats(
             &quads,
             4,
             (h as usize).div_ceil(2),

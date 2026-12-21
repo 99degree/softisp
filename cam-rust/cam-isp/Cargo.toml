@@ -9,16 +9,12 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 cam-types = { path = "../cam-types" }
 cam-engine-common = { path = "../cam-engine-common" }
-cam-native-android = { path = "../cam-native-android", optional = true }
 serde = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }
 rand = "0.8"
 libc = "0.2"
 tempfile = "3.8"
-
-[build-dependencies]
-cc = "1"
 
 [dev-dependencies]
 cam-disp = { path = "../cam-disp" }
@@ -37,9 +33,6 @@ name = "bind_all_v4l2_pipeline_drm"
 required-features = ["rectifier"]
 
 [features]
-# Direct Vulkan engine (`DirectVulkanEngine`): pulls in the Android AHB
-# bindings from `cam-native-android`.
-direct_vulkan = ["dep:cam-native-android"]
 ort = ["dep:ort"]
 # C2 (backend extraction): the `mnn` feature is gone — the engine stack, FFI
 # and build span moved to `cam-mnn` (which has no feature gate: every target

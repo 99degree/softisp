@@ -77,12 +77,6 @@ pub mod pipeline_config;
 pub mod calibration;
 pub mod demosaic;
 pub mod deshake;
-#[cfg(feature = "direct_vulkan")]
-pub mod direct_vulkan;
-#[cfg(feature = "direct_vulkan")]
-pub mod direct_vulkan_plan;
-#[cfg(feature = "direct_vulkan")]
-pub mod direct_vulkan_sys;
 pub mod eis;
 pub mod genetic;
 pub mod gpu_watchdog;
@@ -148,11 +142,13 @@ unsafe fn window_release(_window: *mut c_void) {}
 /// Initialize the ISP library — registers all built-in engines.
 /// Safe to call multiple times.
 ///
-/// Registers the CPU, direct-Vulkan (if `direct_vulkan`) and ONNX (if `ort`)
-/// engines. The MNN engine left `cam-isp` in backend extraction C2: link
-/// `cam-mnn` and call `cam_mnn::register()` (static path), or load
-/// `libcam_mnn.so` (dynamic path), to make `mnn_vulkan_a`/`mnn_vulkan_b`
-/// selectable. After calling `init()`, use `engine::select_engine()` or
+/// Registers the CPU and ONNX (if `ort`) engines. The MNN engine left
+/// `cam-isp` in backend extraction C2: link `cam-mnn` and call
+/// `cam_mnn::register()` (static path), or load `libcam_mnn.so` (dynamic
+/// path), to make `mnn_vulkan_a`/`mnn_vulkan_b` selectable. The direct-Vulkan
+/// engine lives in `cam-vulkan`: link it and call `cam_vulkan::register()` (static
+/// path), or load `libcam_vulkan.so` (dynamic path), to make
+/// `direct_vulkan_a`/`direct_vulkan_b` selectable. After calling `init()`, use `engine::select_engine()` or
 /// `engine::select_engine_by_name()` to get an engine instance.
 pub fn init() {
     static INIT: Once = Once::new();
@@ -162,10 +158,6 @@ pub fn init() {
             simd::selector::active_backend_name()
         );
         cpu::register_cpu_engine();
-        #[cfg(feature = "direct_vulkan")]
-        {
-            direct_vulkan::DirectVulkanEngine::register_factories();
-        }
         #[cfg(feature = "ort")]
         {
             // OnnxEngine is available via engine selection

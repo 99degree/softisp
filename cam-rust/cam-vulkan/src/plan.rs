@@ -23,16 +23,17 @@
 //! not — on real frames the output can differ from a literal chain replay by
 //! the size of those stages' neighbourhoods.
 
-use crate::blocks::{BayerMode, ColorSpace};
-use crate::controller::IspController;
-use crate::direct_vulkan_sys::{
+use crate::sys::{
     DvIspParams, DV_CS_HSV_TO_RGB, DV_CS_LAB_TO_RGB, DV_CS_RGB_TO_HSV, DV_CS_RGB_TO_LAB,
     DV_CS_RGB_TO_YCBCR, DV_CS_YCBCR_TO_RGB, DV_FLAG_AUTO_CONTRAST, DV_FLAG_BILATERAL, DV_FLAG_CA,
     DV_FLAG_CROP, DV_FLAG_EE, DV_FLAG_GRAYSCALE, DV_FLAG_ISP, DV_FLAG_LDCI, DV_FLAG_ROTATE_MASK,
     DV_FLAG_ROTATE_SHIFT, DV_FLAG_WAVELET,
 };
-use crate::engine::ProcessParams;
-use crate::pipeline::{BlockKind, IspBlock, StageTuning};
+use cam_isp::blocks::BayerMode;
+use cam_isp::contracts::{BlockKind, ColorSpace, StageTuning};
+use cam_isp::controller::IspController;
+use cam_isp::engine::ProcessParams;
+use cam_isp::pipeline::IspBlock;
 
 /// Map a block conversion mode onto its `DV_CS_*` selector.
 fn colorspace_selector(mode: ColorSpace) -> u32 {
@@ -666,8 +667,8 @@ impl DirectVulkanPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::direct_vulkan_sys::DV_CS_NONE;
-    use crate::profile::PipelineProfile;
+    use crate::sys::DV_CS_NONE;
+    use cam_isp::profile::PipelineProfile;
 
     fn walk(profile: PipelineProfile) -> DirectVulkanPlan {
         let mut blocks = profile.build_blocks(320, 180, 0);
@@ -767,7 +768,7 @@ mod tests {
         let mut p = ProcessParams::new(16, 8, &raw);
         p.tone_params.gamma = 1.0;
         p.tone_params.saturation = 1.0;
-        let mut isp = crate::isp_params::IspParams::identity();
+        let mut isp = cam_isp::isp_params::IspParams::identity();
         isp.tone.gamma = 1.8;
         isp.saturation.factor = 1.4;
         isp.lens.vignetting_strength = 0.3;
@@ -797,7 +798,7 @@ mod tests {
     fn sharpen_maps_to_the_ee_stage() {
         // A standalone SharpenBlock is the same unsharp family as isp.ee; the
         // fused shader's laplacian is its direct form.
-        let head = crate::blocks::SharpenBlock::new(0.5);
+        let head = cam_isp::blocks::SharpenBlock::new(0.5);
         let plan = DirectVulkanPlan::from_blocks(&head, &[]);
         assert!(plan.stages.ee);
         assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
@@ -869,9 +870,9 @@ mod tests {
         // LDCI + wavelet + rotate in one chain: each stage sets its flag, the
         // rotate mode rides in the flags sub-field, and the LDCI strength
         // comes from the frame metadata the way the MNN binder feeds it.
-        let ldci = crate::blocks::LdciBlock::new();
-        let wavelet = crate::blocks::WaveletDenoiseBlock::new();
-        let rotate = crate::blocks::RotateBlock::new(3, 8, 8);
+        let ldci = cam_isp::blocks::LdciBlock::new();
+        let wavelet = cam_isp::blocks::WaveletDenoiseBlock::new();
+        let rotate = cam_isp::blocks::RotateBlock::new(3, 8, 8);
         let plan = DirectVulkanPlan::from_blocks(&ldci, &[Box::new(wavelet), Box::new(rotate)]);
         assert!(plan.stages.ldci);
         assert!(plan.stages.wavelet);
@@ -880,7 +881,7 @@ mod tests {
 
         let raw = vec![0u8; 16 * 8 * 2];
         let mut p = ProcessParams::new(16, 8, &raw);
-        let mut isp = crate::isp_params::IspParams::identity();
+        let mut isp = cam_isp::isp_params::IspParams::identity();
         isp.sharpen.radius = 2.0;
         p.isp_params = Some(isp);
         let params = plan.params(&p, None);
@@ -897,7 +898,7 @@ mod tests {
         let raw = vec![0u8; 16 * 8 * 2];
         // The profile's AutoContrastBlock::new(1.0) is all-neutral: no phase
         // emits a node, so the shader flag stays off.
-        let neutral = crate::blocks::AutoContrastBlock::new(1.0);
+        let neutral = cam_isp::blocks::AutoContrastBlock::new(1.0);
         let plan = DirectVulkanPlan::from_blocks(&neutral, &[]);
         assert!(plan.stages.auto_contrast);
         assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
@@ -907,10 +908,10 @@ mod tests {
         // A contrasted block opens the S-curve gate; the lift value rides the
         // black-crush field and the lift/compress gates stay closed while the
         // block configures neither.
-        let active = crate::blocks::AutoContrastBlock::new(1.5);
+        let active = cam_isp::blocks::AutoContrastBlock::new(1.5);
         let plan = DirectVulkanPlan::from_blocks(&active, &[]);
         let mut p = ProcessParams::new(16, 8, &raw);
-        let mut isp = crate::isp_params::IspParams::identity();
+        let mut isp = cam_isp::isp_params::IspParams::identity();
         isp.tone.black_crush = 0.5;
         p.isp_params = Some(isp);
         let params = plan.params(&p, None);
@@ -927,8 +928,8 @@ mod tests {
         // RGB->HSV colorspace: the stage bits ride in flags, the sigma and
         // kernel selector in config_y, the conversion mode in the flags
         // selector sub-field.
-        let bilateral = crate::blocks::BilateralBlock::new_default();
-        let colorspace = crate::blocks::ColorSpaceBlock::rgb_to_hsv();
+        let bilateral = cam_isp::blocks::BilateralBlock::new_default();
+        let colorspace = cam_isp::blocks::ColorSpaceBlock::rgb_to_hsv();
         let plan = DirectVulkanPlan::from_blocks(&bilateral, &[Box::new(colorspace)]);
         assert!(plan.stages.bilateral);
         assert!(plan.stages.colorspace);
@@ -949,8 +950,8 @@ mod tests {
         // The grayscale luma stage and the crop geometry stage are pure flag
         // stages: no constructor tuning rides, the crop rectangle is the
         // caller-declared output geometry.
-        let grayscale = crate::blocks::GrayscaleBlock::new();
-        let crop = crate::blocks::AspectCropBlock::ratio_16_9();
+        let grayscale = cam_isp::blocks::GrayscaleBlock::new();
+        let crop = cam_isp::blocks::AspectCropBlock::ratio_16_9();
         let plan = DirectVulkanPlan::from_blocks(&grayscale, &[Box::new(crop)]);
         assert!(plan.stages.grayscale);
         assert!(plan.stages.crop);
@@ -973,7 +974,8 @@ mod tests {
         // The radial grids are analytically derivable, so a block built
         // with with_radial_correction reports its strength and the stage
         // applies: the flag rides bit 16, the strength the q/64 sub-field.
-        let ca = crate::blocks::ChromaticAberrationBlock::new().with_radial_correction(8, 16, 1.5);
+        let ca =
+            cam_isp::blocks::ChromaticAberrationBlock::new().with_radial_correction(8, 16, 1.5);
         let plan = DirectVulkanPlan::from_blocks(&ca, &[]);
         assert!(plan.stages.chromatic_aberration);
         assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
@@ -990,7 +992,7 @@ mod tests {
     fn chromatic_aberration_without_grids_is_unsupported() {
         // A bare ChromaticAberrationBlock emits GridSample nodes referencing
         // grid inputs it never declares: no strength, no direct form.
-        let ca = crate::blocks::ChromaticAberrationBlock::new();
+        let ca = cam_isp::blocks::ChromaticAberrationBlock::new();
         let plan = DirectVulkanPlan::from_blocks(&ca, &[]);
         assert!(!plan.stages.chromatic_aberration);
         assert!(plan
@@ -1003,14 +1005,14 @@ mod tests {
     fn bayer_proc_modes_classify() {
         // BuiltinDemosaic (the default): the Cast -> SpaceToDepth -> Conv
         // 1x1 box weights -> Clip graph is the fused head+demosaic.
-        let plan = DirectVulkanPlan::from_blocks(&crate::blocks::BayerProcBlock::new(), &[]);
+        let plan = DirectVulkanPlan::from_blocks(&cam_isp::blocks::BayerProcBlock::new(), &[]);
         assert!(plan.stages.demosaic);
         assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);
 
         // FullProc folds the WB/CCM the fused stages apply from the same
         // push-constant values, so it satisfies those slots too.
         let plan = DirectVulkanPlan::from_blocks(
-            &crate::blocks::BayerProcBlock::new().with_mode(BayerMode::FullProc),
+            &cam_isp::blocks::BayerProcBlock::new().with_mode(BayerMode::FullProc),
             &[],
         );
         assert!(plan.stages.demosaic);
@@ -1020,7 +1022,7 @@ mod tests {
 
         // Int16Direct forwards the raw CFA quad as INT16: no display form.
         let plan = DirectVulkanPlan::from_blocks(
-            &crate::blocks::BayerProcBlock::new().with_mode(BayerMode::Int16Direct),
+            &cam_isp::blocks::BayerProcBlock::new().with_mode(BayerMode::Int16Direct),
             &[],
         );
         assert!(!plan.stages.demosaic);
@@ -1040,30 +1042,36 @@ mod tests {
         let cases: Vec<(&str, Box<dyn IspBlock>)> = vec![
             (
                 "NoiseEstimate",
-                Box::new(crate::blocks::NoiseEstimateBlock::new()),
+                Box::new(cam_isp::blocks::NoiseEstimateBlock::new()),
             ),
-            ("SuperRes", Box::new(crate::blocks::SuperResBlock::new())),
+            ("SuperRes", Box::new(cam_isp::blocks::SuperResBlock::new())),
             (
                 "TemporalDenoise",
-                Box::new(crate::blocks::TemporalDenoiseBlock::new()),
+                Box::new(cam_isp::blocks::TemporalDenoiseBlock::new()),
             ),
-            ("Watermark", Box::new(crate::blocks::WatermarkBlock::new())),
-            ("Depth", Box::new(crate::blocks::StereoDepthBlock::new())),
-            ("Pyramid", Box::new(crate::blocks::PyramidBlock::new())),
+            (
+                "Watermark",
+                Box::new(cam_isp::blocks::WatermarkBlock::new()),
+            ),
+            ("Depth", Box::new(cam_isp::blocks::StereoDepthBlock::new())),
+            ("Pyramid", Box::new(cam_isp::blocks::PyramidBlock::new())),
             (
                 "Pyramid",
-                Box::new(crate::blocks::LaplacianPyramidBlock::new()),
+                Box::new(cam_isp::blocks::LaplacianPyramidBlock::new()),
             ),
             (
                 "Plugin",
-                Box::new(crate::blocks::PluginBlock::new("x.onnx", "plugin")),
+                Box::new(cam_isp::blocks::PluginBlock::new("x.onnx", "plugin")),
             ),
-            ("YuvInput", Box::new(crate::blocks::Yuv420InputBlock::new())),
-            ("Warp", Box::new(crate::blocks::WarpGridBlock::new(16, 8))),
-            ("HdrMerge", Box::new(crate::blocks::HdrMergeBlock::new())),
+            (
+                "YuvInput",
+                Box::new(cam_isp::blocks::Yuv420InputBlock::new()),
+            ),
+            ("Warp", Box::new(cam_isp::blocks::WarpGridBlock::new(16, 8))),
+            ("HdrMerge", Box::new(cam_isp::blocks::HdrMergeBlock::new())),
             (
                 "Pipeline",
-                Box::new(crate::blocks::PipelineAllBlock::new(64, 48, 32, 24)),
+                Box::new(cam_isp::blocks::PipelineAllBlock::new(64, 48, 32, 24)),
             ),
         ];
         for (label, block) in &cases {
@@ -1083,7 +1091,7 @@ mod tests {
         // the CCM diagonal and the tone brightness; the fused shader applies
         // both once inside its CCM + tone stages, so the slot is satisfied
         // without a second pass (which would double-apply them).
-        let head = crate::blocks::FcsBlock::new();
+        let head = cam_isp::blocks::FcsBlock::new();
         let plan = DirectVulkanPlan::from_blocks(&head, &[]);
         assert!(plan.stages.fcs);
         assert!(plan.is_shader_complete(), "{:?}", plan.unsupported);

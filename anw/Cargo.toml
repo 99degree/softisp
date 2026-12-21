@@ -13,6 +13,9 @@ cam-isp = { path = "../cam-rust/cam-isp", features = ["rectifier"] }
 # the on-device benchmark path; the production APK instead ships the same
 # stack as `libcam_mnn.so`, dlopened by the shim (no feature needed).
 cam-mnn = { path = "../cam-rust/cam-mnn", optional = true }
+# Direct Vulkan engine (moved out of cam-isp in the cam-vulkan extraction):
+# optional so the default burn-dynamic build does not compile its C++ span.
+cam-vulkan = { path = "../cam-rust/cam-vulkan", optional = true }
 cam-types = { path = "../cam-rust/cam-types" }
 libc = { workspace = true }
 ndk-sys = { workspace = true, features = ["nativewindow"] }
@@ -50,7 +53,7 @@ mnn = ["dep:cam-mnn"]
 
 # Standalone Vulkan compute path. This bypasses MNN and runs a direct
 # RAW16-word -> packed BGRA compute shader over VkBuffer-backed AHBs.
-direct_vulkan = ["cam-isp/direct_vulkan"]
+direct_vulkan = ["dep:cam-vulkan"]
 
 # Burn inference engine. The generated models and BurnPack weights are
 # committed in cam-burn, so this adds no ONNX importer or network dependency.

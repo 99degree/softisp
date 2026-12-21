@@ -1093,21 +1093,6 @@ mod tests {
         assert!(engine.is_some());
     }
 
-    #[cfg(feature = "direct_vulkan")]
-    #[test]
-    fn test_direct_vulkan_is_explicit_opt_in_only() {
-        crate::init();
-        let auto = select_engine().expect("auto selection should find an engine");
-        assert_ne!(
-            auto.backend_name(),
-            "direct_vulkan",
-            "direct Vulkan must not win auto selection"
-        );
-        let named = select_engine_by_name("direct_vulkan")
-            .expect("named selection should find direct Vulkan");
-        assert_eq!(named.backend_name(), "direct_vulkan");
-    }
-
     #[test]
     fn test_engine_capabilities_default_is_image() {
         let caps = EngineCapabilities::default();

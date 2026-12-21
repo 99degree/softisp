@@ -8,16 +8,16 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use cam_isp::controller::IspController;
+use cam_isp::engine::{EngineFactory, IspEngine, ProcessParams};
+use cam_isp::error::{IspError, IspResult};
+use cam_isp::pipeline::types::{IspAuxOutput, IspFrame};
+use cam_isp::pipeline::IspBlock;
 use cam_types::FrameFormat;
 use log::info;
 
-use crate::controller::IspController;
-use crate::direct_vulkan_plan::DirectVulkanPlan;
-use crate::direct_vulkan_sys::{DirectVulkanContext, DvStats};
-use crate::engine::{EngineFactory, IspEngine, ProcessParams};
-use crate::error::{IspError, IspResult};
-use crate::pipeline::types::{IspAuxOutput, IspFrame};
-use crate::pipeline::IspBlock;
+use crate::plan::DirectVulkanPlan;
+use crate::sys::{DirectVulkanContext, DvStats};
 
 /// Runtime capability profile of the direct Vulkan context.
 ///
@@ -39,7 +39,7 @@ pub struct DirectVulkanProfile {
 
 /// `SOFTISP_DIRECT_VULKAN_MODE` tuning value: selects shader variants, not
 /// capabilities.
-const DIRECT_VULKAN_MODE: crate::runtime_config::Flag = crate::runtime_config::Flag::new(
+const DIRECT_VULKAN_MODE: cam_isp::runtime_config::Flag = cam_isp::runtime_config::Flag::new(
     "SOFTISP_DIRECT_VULKAN_MODE",
     "debug.softisp.direct_vulkan_mode",
     None,
@@ -96,12 +96,12 @@ impl DirectVulkanEngine {
     }
 
     pub fn register_factories() {
-        crate::engine::register_engine(EngineFactory {
+        cam_isp::engine::register_engine(EngineFactory {
             name: "direct_vulkan_a",
             priority: 98,
             create_fn: Box::new(|| Box::new(DirectVulkanEngine::new())),
         });
-        crate::engine::register_engine(EngineFactory {
+        cam_isp::engine::register_engine(EngineFactory {
             name: "direct_vulkan_b",
             priority: 97,
             create_fn: Box::new(|| Box::new(DirectVulkanEngine::new())),
@@ -239,7 +239,7 @@ impl IspEngine for DirectVulkanEngine {
             // A chain with no ISP stage (a bare engine, the legacy preview)
             // keeps the env-selected shader variant.
             if params.flags == 0 && self.profile.mode & 1 != 0 {
-                params.flags |= crate::direct_vulkan_sys::DV_FLAG_AVERAGE;
+                params.flags |= crate::sys::DV_FLAG_AVERAGE;
             }
             params
         };

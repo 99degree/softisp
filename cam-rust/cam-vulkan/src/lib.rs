@@ -1,7 +1,23 @@
 //! Direct Vulkan inference engine for the SoftISP pipeline.
 //!
-//! `DirectVulkanEngine` lives in `cam-isp` behind the `direct_vulkan` feature;
-//! this crate packages it as a standalone shared object (`libcam_vulkan.so`)
-//! that registers it through the dynamic engine ABI in [`ffi`].
+//! `DirectVulkanEngine` and its FFI live here. The crate is built both as an
+//! rlib (for static linking, e.g. the anw test build) and as a cdylib
+//! (`libcam_vulkan.so`) that a host dlopens and registers through the dynamic
+//! engine ABI in [`ffi`]. The engine implements `cam_isp::engine::IspEngine`
+//! and consumes cam-isp's contract surface exclusively through
+//! `cam_isp::contracts`.
 
+pub mod engine;
 pub mod ffi;
+pub mod plan;
+pub mod sys;
+
+/// Register this crate's engines with a static registry.
+///
+/// Mirrors `cam_mnn::register()`: calls `DirectVulkanEngine::register_factories()`
+/// so a static-link build can register `direct_vulkan_a`/`direct_vulkan_b`
+/// without dlopen. The dynamic (`dlopen`) path uses [`ffi::softisp_vulkan_register`]
+/// instead; both register the same names and priorities.
+pub fn register() {
+    engine::DirectVulkanEngine::register_factories();
+}
