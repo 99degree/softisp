@@ -1,14 +1,11 @@
-//! Continuous V4L2 → ISP Streaming Example
+//! Continuous test-pattern → ISP Streaming Example
 //!
-//! Streams frames from a V4L2 camera, processes through ISP in real-time,
-//! and displays performance stats. Runs until interrupted.
+//! Generates test-pattern frames, processes them through ISP in real-time,
+//! and displays performance stats. Runs until interrupted. `--v4l2` is
+//! accepted but never yields frames — V4L2 capture lives in
+//! `cam-hal-linux`/`cam-binder`, not here.
 //!
 //! Usage:
-//!   # Stream from camera with ISP
-//!   cargo run --example stream_isp -p cam-isp -- \
-//!     --v4l2 /dev/video0 --width 1920 --height 1080 --fps 30
-//!
-//!   # Test pattern streaming (no camera)
 //!   cargo run --example stream_isp -p cam-isp -- \
 //!     --width 640 --height 480 --fps 30
 //!
@@ -75,20 +72,12 @@ fn generate_test_frame(width: u32, height: u32, frame_num: u32) -> Vec<u8> {
 }
 
 /// Capture V4L2 frame.
-#[cfg(feature = "v4l2")]
-fn capture_v4l2(device: &str, width: u32, height: u32) -> Option<Vec<u8>> {
-    // For continuous streaming, we'd use the V4L2 adapter's streaming thread.
-    // For this example, we do single-shot captures in a loop.
-    match cam_hal_linux::capture_single_v4l2_frame(device, width, height) {
-        Ok((_w, _h, data)) => Some(data),
-        Err(e) => {
-            log::error!("V4L2 capture error: {}", e);
-            None
-        }
-    }
-}
-
-#[cfg(not(feature = "v4l2"))]
+///
+/// Always `None`: V4L2 capture lives in `cam-hal-linux`, which depends on
+/// `cam-isp`, so `cam-isp` cannot depend on it back (cycle), and the `v4l2`
+/// feature the old `#[cfg]` arms checked was never declared here. Real
+/// V4L2 → ISP capture is wired in `cam-binder` (its `v4l2` feature) and the
+/// CLI; `--v4l2` on this example never yields frames.
 fn capture_v4l2(_device: &str, _width: u32, _height: u32) -> Option<Vec<u8>> {
     None
 }
