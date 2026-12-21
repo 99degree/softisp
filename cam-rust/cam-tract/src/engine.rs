@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cam_isp::contracts::{
-    derive_pipeline_mode, BlockOpsetMode, GraphComposer, IspBlock, IspController, IspEngine,
-    IspError, IspFrame, IspResult, PipelineMode, ProcessParams,
+    BlockOpsetMode, IspBlock, IspController, IspEngine, IspError, IspFrame, IspResult,
+    PipelineMode, ProcessParams,
 };
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::isp_io::{IoBacking, IspIo, IspIoBuffer};
@@ -811,11 +811,6 @@ impl IspEngine for TractEngine {
         all.push(pipeline_head);
         all.extend(aux_blocks);
 
-        // Derive the decode contract from the assembled chain shape (head then
-        // aux, mirroring this engine's composition order) before consuming it.
-        let chain: Vec<&dyn IspBlock> = all.iter().map(|b| b.as_ref()).collect();
-        self.mode = derive_pipeline_mode(&chain);
-
         // Profiles may request MNN's fused `isp.*` ops, but tract executes
         // standard ONNX only - an unknown op parses as an `UnimplementedOp`
         // that cannot be made typed. Retarget the chain to the primitive form
@@ -829,27 +824,31 @@ impl IspEngine for TractEngine {
         let frame_datum = datum_from_onnx(head.input_elem_type() as i64)?;
         let layout = FrameLayout::of(head);
 
+        // Shared startup: assemble chain, derive mode, compose ONNX.
+        let head = all.remove(0);
+        let aux = all;
+        let cam_isp::onnx_startup::OnnxStartup {
+            blocks,
+            mode,
+            onnx: model_bytes,
+        } = cam_isp::onnx_startup::build_onnx_startup(head, aux, opset_version)?;
+        self.mode = mode;
+
         // Parameter tensors: the chain declares them, and each block queues the
         // default it used to bake as a Const initializer.
         let mut defaults: HashMap<String, Vec<u8>> = HashMap::new();
         let mut declared: Vec<(String, i64, Vec<i64>)> = Vec::new();
-        for block in &all {
+        for block in &blocks {
             declared.extend(block.extra_inputs());
             for (name, bytes) in block.extra_input_defaults() {
                 defaults.insert(name, bytes);
             }
         }
 
-        let display_name = all
+        let display_name = blocks
             .iter()
             .find(|block| block.id() == "display")
             .and_then(|block| block.frame_tensor().map(str::to_string));
-        let model_bytes = {
-            let refs: Vec<&dyn IspBlock> = all.iter().map(|b| b.as_ref()).collect();
-            GraphComposer::compose_from_vec(&refs, &[], opset_version)
-                .map_err(IspError::Pipeline)?
-        };
-        drop(all);
 
         let mut specs: Vec<ParamSpec> = Vec::new();
         for (name, elem, dims) in &declared {
