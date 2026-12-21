@@ -26,6 +26,10 @@ fn main() {
     //   /usr/lib*    generic Linux libs
     // Order matters: the APK's own bundled libs must win over system copies.
     let abi_dir = abi_dir();
+    // The shim preloads this cdylib from a memfd and the core then resolves it
+    // with `dlopen("libcam_vulkan.so")`: without a SONAME the preloaded copy is
+    // registered under its staging path only and the by-name dlopen fails.
+    println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,libcam_vulkan.so");
     println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
     // Relative to the private nativeLibraryDir: cover both ABI directory names
     // in case a future APK keeps libs in an ABI subdir instead of flat.
