@@ -213,24 +213,6 @@ int softisp_compose_onnx_with_profile(int width, int height,
                                       const SoftispProfile* profile,
                                       uint8_t** out_bytes, size_t* out_len);
 
-/**
- * Compose an ONNX→MNN model using a custom pipeline profile.
- *
- * Requires the cam-isp library to be built with MNN support.
- *
- * @param width     Pipeline width in pixels.
- * @param height    Pipeline height in pixels.
- * @param profile   Custom profile handle (must not be NULL).
- * @param out_bytes Receives pointer to malloc'd MNN model bytes.
- * @param out_len   Receives size of out_bytes in bytes.
- * @return SOFTISP_OK on success, error code on failure.
- *
- * The caller must free the returned buffer with softisp_free().
- */
-int softisp_compose_mnn_with_profile(int width, int height,
-                                     const SoftispProfile* profile,
-                                     uint8_t** out_bytes, size_t* out_len);
-
 // ── Pipeline composition (existing) ──────────────────────────────────────
 
 /**
@@ -245,19 +227,6 @@ int softisp_compose_mnn_with_profile(int width, int height,
  */
 int softisp_compose_onnx(int width, int height, const char* profile,
                          uint8_t** out_bytes, size_t* out_len);
-
-/**
- * Compose an ONNX→MNN model for a built-in profile.
- *
- * @param width     Pipeline width in pixels.
- * @param height    Pipeline height in pixels.
- * @param profile   Built-in profile name.
- * @param out_bytes Receives pointer to malloc'd MNN model bytes.
- * @param out_len   Receives size of out_bytes in bytes.
- * @return SOFTISP_OK on success, error code on failure.
- */
-int softisp_compose_mnn(int width, int height, const char* profile,
-                        uint8_t** out_bytes, size_t* out_len);
 
 // ── Custom opset mode ────────────────────────────────────────────────────
 

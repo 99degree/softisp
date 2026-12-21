@@ -35,6 +35,10 @@ pub struct UnifiedConfig {
     /// Sensor max value (default 1023 for 10-bit).
     pub sensor_max: f32,
     /// Enable GPU-accelerated warp for EIS/GDC.
+    ///
+    /// No-op since backend extraction C2 (the MNN-session warp engine moved
+    /// to `cam-mnn`): nothing warps on this flag anymore. Kept as an API
+    /// slot; `with_gpu_warp()` still enables post-processing GDC.
     pub gpu_warp_enabled: bool,
     /// Lens GDC calibration k1 (barrel distortion). 0.0 = no correction.
     pub lens_gdc_k1: f32,
@@ -125,6 +129,9 @@ impl UnifiedConfig {
     }
 
     /// Enable GPU-accelerated warp (EIS/GDC).
+    ///
+    /// The `gpu_warp_enabled` half is a no-op since C2 (warp engine moved to
+    /// `cam-mnn`); the live effect is enabling post-processing GDC.
     pub fn with_gpu_warp(mut self) -> Self {
         self.gpu_warp_enabled = true;
         self.post_config.gdc_enabled = true;
@@ -719,6 +726,9 @@ pub struct PipelineInfo {
     pub post_deshake: bool,
     pub post_gdc: bool,
     pub post_temporal_denoise: bool,
+    /// Mirrors `UnifiedConfig::gpu_warp_enabled` — a no-op flag since C2
+    /// (warp engine moved to `cam-mnn`). Kept for API stability; Display
+    /// intentionally does not advertise it.
     pub gpu_warp: bool,
 }
 
@@ -730,9 +740,9 @@ impl std::fmt::Display for PipelineInfo {
             self.profile, self.engine, self.input_width, self.input_height, self.output_format
         )?;
         let mut features = Vec::new();
-        if self.gpu_warp {
-            features.push("GPU_Warp");
-        }
+        // `gpu_warp` is intentionally not advertised: the flag is a no-op
+        // since C2 (warp engine moved to `cam-mnn`), so claiming "GPU_Warp"
+        // would overclaim — nothing warps on it.
         if self.post_eis {
             features.push("EIS");
         }
@@ -991,7 +1001,7 @@ mod tests {
 
     /// FPS benchmark: 4K bayer → FHD ARGB8888, 10 warmup + 20 measured frames.
     #[test]
-    #[ignore = "heavy benchmark: 30 full-pipeline frames; the MNN engine it targeted moved to cam-mnn (C2)"]
+    #[ignore = "heavy benchmark: 30 full-pipeline frames; the MNN engine it targeted moved to cam-mnn (C2). C2 also dropped its !cfg!(feature=\"mnn\") early-return: under --ignored on a non-MNN host it attempts a HEAVY build (CPU fallback) that may panic — run it only where the MNN stack is linked"]
     fn bench_4k_fhd_argb8888_fps() {
         crate::init();
         let config = UnifiedConfig {

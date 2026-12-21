@@ -85,6 +85,10 @@ impl GpuWarpParams {
 
     /// Create warp params from ISP controller params.
     /// Extracts zoom and VCM position for GDC correction.
+    ///
+    /// Zero callers since C2 — kept as the API slot for the future cam-mnn
+    /// orchestration (plan §9.2-C2 keeps `GpuWarpParams` + its stub impl in
+    /// cam-isp; the MNN-session warp runner lives in `cam_mnn::warp`).
     pub fn from_isp_params(
         gdc_k1: f32,
         gdc_k2: f32,
