@@ -8,8 +8,8 @@
 
 use burn_backend::{DType, Shape};
 use burn_ir::{
-    BinaryOpIr, GraphIr, InitOperationIr, NumericOperationIr, OperationIr, ScalarIr, ScalarOpIr,
-    ShapeOpIr, TensorId, TensorIr, TensorStatus,
+    BinaryOpIr, GraphIr, InitOperationIr, NumericOperationIr, OperationIr, ReduceDimOpIr, ScalarIr,
+    ScalarOpIr, ShapeOpIr, TensorId, TensorIr, TensorStatus,
 };
 use onnx_ir::ir::TensorData;
 use onnx_ir_burn_ir::{optimize_lowered, Initializer, LoweredGraph, ValueBinding};
@@ -143,7 +143,7 @@ fn unused_initializer_and_init_are_removed() {
 }
 
 #[test]
-fn identity_reshape_is_aliased_read_only() {
+fn identity_reshape_is_aliased_with_final_read() {
     let out = tensor(3, &[2, 3], TensorStatus::NotInit);
     let operations = vec![
         reshape(
@@ -168,7 +168,40 @@ fn identity_reshape_is_aliased_read_only() {
         panic!("expected add");
     };
     assert_eq!(op.lhs.id, TensorId::new(0));
-    assert_eq!(op.lhs.status, TensorStatus::ReadOnly);
+    assert_eq!(op.lhs.status, TensorStatus::ReadWrite);
+}
+
+#[test]
+fn reduction_consumer_of_aliased_tensor_gets_the_final_read() {
+    let out = tensor(2, &[1, 1, 1, 32], TensorStatus::NotInit);
+    let operations = vec![
+        reshape(
+            tensor(0, &[1, 1, 32, 32], TensorStatus::ReadWrite),
+            &[1, 1, 32, 32],
+            tensor(1, &[1, 1, 32, 32], TensorStatus::NotInit),
+        ),
+        OperationIr::NumericFloat(
+            DType::F32,
+            NumericOperationIr::SumDim(ReduceDimOpIr {
+                input: tensor(1, &[1, 1, 32, 32], TensorStatus::ReadWrite),
+                out: out.clone(),
+                axis: 2,
+                accumulator_len: 1,
+            }),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.redundant_operations, 1);
+    assert_eq!(graph.graph.operations.len(), 1);
+    let OperationIr::NumericFloat(_, NumericOperationIr::SumDim(op)) = &graph.graph.operations[0]
+    else {
+        panic!("expected sum_dim");
+    };
+    assert_eq!(op.input.id, TensorId::new(0));
+    assert_eq!(op.input.status, TensorStatus::ReadWrite);
 }
 
 #[test]
@@ -202,7 +235,11 @@ fn reshape_chain_collapses_through_shape_only_consumers() {
 }
 
 #[test]
-fn same_dtype_cast_is_removed() {
+fn same_dtype_cast_is_kept() {
+    // Burn IR can tag a comparison output with its operand dtype while the
+    // runtime value is boolean; `cast_bool_comparisons` relies on an
+    // IR-same-dtype Cast to turn that mask into a float. Removing it would
+    // feed a bool tensor to a numeric consumer.
     let out = tensor(3, &[2], TensorStatus::NotInit);
     let operations = vec![
         OperationIr::BaseFloat(burn_ir::BaseOperationIr::Cast(burn_ir::CastOpIr {
@@ -219,12 +256,12 @@ fn same_dtype_cast_is_removed() {
 
     let stats = optimize_lowered(&mut graph);
 
-    assert_eq!(stats.redundant_operations, 1);
-    let OperationIr::NumericFloat(_, NumericOperationIr::Add(op)) = &graph.graph.operations[0]
-    else {
-        panic!("expected add");
-    };
-    assert_eq!(op.lhs.id, TensorId::new(0));
+    assert_eq!(stats.redundant_operations, 0);
+    assert_eq!(graph.graph.operations.len(), 2);
+    assert!(matches!(
+        graph.graph.operations[0],
+        OperationIr::BaseFloat(burn_ir::BaseOperationIr::Cast(_))
+    ));
 }
 
 #[test]
@@ -249,7 +286,7 @@ fn clamp_min_chains_keep_the_tighter_bound() {
         panic!("expected clamp min");
     };
     assert_eq!(op.lhs.id, TensorId::new(0));
-    assert_eq!(op.lhs.status, TensorStatus::ReadOnly);
+    assert_eq!(op.lhs.status, TensorStatus::ReadWrite);
     assert_eq!(op.rhs, ScalarIr::Float(3.0));
     assert_eq!(op.out.id, TensorId::new(2));
 }
@@ -353,7 +390,7 @@ fn identical_views_are_shared() {
     assert_eq!(op.lhs.id, TensorId::new(1));
     assert_eq!(op.rhs.id, TensorId::new(1));
     assert_eq!(op.lhs.status, TensorStatus::ReadOnly);
-    assert_eq!(op.rhs.status, TensorStatus::ReadOnly);
+    assert_eq!(op.rhs.status, TensorStatus::ReadWrite);
 }
 
 #[test]

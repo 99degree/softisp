@@ -41,9 +41,12 @@ none changes a dtype, a rounding point, or broadcast semantics.
    - identity `Reshape` (`out.shape == input.shape`, same dtype);
    - `reshape(reshape(x, s1), s2)` chains whose intermediate is consumed only by
      other reshapes (shape metadata is unobservable to a reshape consumer);
-   - `Cast` whose output dtype equals its input dtype;
    - a later `Reshape`/`Cast` identical to an earlier one (same input tensor,
      output shape and dtype) is aliased onto the earlier result.
+   A same-dtype `Cast` is deliberately **not** removed on its own: Burn IR tags a
+   comparison output with its operand dtype while the runtime value is boolean,
+   and `cast_bool_comparisons` relies on that Cast to turn the mask into a
+   float.
 3. **Clamp consolidation.**
    `ClampMin(ClampMin(x, a), b) = ClampMin(x, max(a, b))` and the `ClampMax`
    dual, when the intermediate has exactly one consumer and is not a graph
@@ -55,10 +58,12 @@ none changes a dtype, a rounding point, or broadcast semantics.
    the declared shape onto the initializer (payload bytes unchanged) instead of
    dispatching a reshape. No arithmetic is folded, so no rounding can change.
 
-After any alias, every read of the alias target is demoted to `ReadOnly`.
-Aliasing can add reads after a tensor's former last use, so the old graph's
-`ReadWrite` (in-place) statuses are no longer an ownership proof; demoting is
-always safe and only costs in-place reuse for the affected tensors.
+After the rewrites, every read's status is recomputed from the actual read
+counts: the final read of each non-output tensor is `ReadWrite`, every other
+read (and every graph-output read) is `ReadOnly`. Aliasing changes how often a
+tensor is read, so the pre-pass statuses are no longer an ownership proof;
+recomputing restores exactly Burn IR's contract instead of leaving every
+aliased tensor shared.
 
 Ordering is preserved: operations are only removed or rewritten in place, and
 the pass is deterministic and idempotent.
@@ -87,8 +92,9 @@ attributes the change directly.
 asserts the resulting operation list:
 
 - dead operation removal, unused initializer/`Init` removal;
-- identity reshape aliasing (and the `ReadOnly` demotion);
-- reshape-chain collapse, identical-view CSE, same-dtype cast removal;
+- identity reshape aliasing (and status normalization);
+- reshape-chain collapse, identical-view CSE, same-dtype cast kept;
+- reduction (`SumDim`) consumer of an aliased tensor keeps the final `ReadWrite`;
 - clamp min/max consolidation;
 - constant reshape folding (initializer shape moves, bytes unchanged);
 - pinned (graph-output) reshape is kept;

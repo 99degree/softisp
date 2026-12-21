@@ -7,8 +7,8 @@
 //! - dead-code elimination (operations whose outputs feed no surviving
 //!   consumer, plus the initializers of removed `Init` operations);
 //! - redundant-view removal: identity `Reshape`, `Reshape` chains whose
-//!   intermediate is consumed only by other `Reshape`s, and `Cast` to the
-//!   input dtype;
+//!   intermediate is consumed only by other `Reshape`s, and duplicate
+//!   `Reshape`/`Cast` operations (common view elimination);
 //! - `ClampMin`/`ClampMax` consolidation
 //!   (`ClampMin(ClampMin(x, a), b) == ClampMin(x, max(a, b))`, same for max);
 //! - constant folding of a `Reshape` applied to a single-use initializer
@@ -18,8 +18,15 @@
 //! never crosses the ONNX -> MNN three-stage isolation (this is the Burn-only
 //! runtime path). Operations keep their relative order; only removed entries
 //! disappear, so the result is deterministic.
+//!
+//! A `Cast` is deliberately never removed just because its declared input and
+//! output dtypes match. Burn IR tags a comparison output with its *operand*
+//! dtype while the runtime value is boolean (see `onnx_compat::
+//! cast_bool_comparisons`, which inserts a Cast to float after every
+//! comparison); that Cast is what turns the boolean mask into a float, so the
+//! IR dtype alone is not a proof that the cast is a no-op.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use burn_ir::{
     BaseOperationIr, CastOpIr, IrVisitorMut, NumericOperationIr, OperationIr, ScalarIr, ScalarOpIr,
@@ -98,6 +105,7 @@ pub fn optimize_lowered(lowered: &mut LoweredGraph) -> OptimizationStats {
         }
         budget -= 1;
     }
+    normalize_statuses(&mut lowered.graph.operations, &pinned);
     stats.after = lowered.graph.operations.len();
     stats
 }
@@ -197,9 +205,9 @@ fn can_alias(lowered: &LoweredGraph, from: TensorId, pinned: &HashSet<TensorId>)
 
 /// Remap every use of `from` onto `to` and drop `from`'s producer.
 ///
-/// Every read of `to` is demoted to `ReadOnly` first: aliasing can add reads
-/// after a tensor's former last use, so the in-place (`ReadWrite`) statuses of
-/// the old graph are no longer a valid ownership proof.
+/// Tensor statuses are normalized once at the end of the pass
+/// ([`normalize_statuses`]): aliasing changes how often each tensor is read,
+/// so the old graph's `ReadWrite` markers are no longer the ownership proof.
 fn alias(lowered: &mut LoweredGraph, from: TensorId, to: &TensorIr, producer: usize) {
     debug_assert_ne!(from, to.id);
     struct Remap<'a> {
@@ -220,10 +228,61 @@ fn alias(lowered: &mut LoweredGraph, from: TensorId, to: &TensorIr, producer: us
     for op in &mut lowered.graph.operations {
         op.visit_mut(&mut remap);
     }
-    for op in &mut lowered.graph.operations {
-        op.mark_read_only(&[to.id]);
-    }
     lowered.graph.operations.remove(producer);
+}
+
+/// Recompute every read's status from the actual read counts.
+///
+/// Burn IR's ownership contract is: for each tensor, at most one read is
+/// `ReadWrite`, and it is the final read in execution order; every other read
+/// is `ReadOnly`. Reads are visited in the same order the interpreter evaluates
+/// them (`OperationIr::inputs` order within each operation), so the last
+/// occurrence gets `ReadWrite` and the handle can be reused in place exactly
+/// where it is safe. Graph outputs stay `ReadOnly` (they must survive).
+fn normalize_statuses(operations: &mut [OperationIr], pinned: &HashSet<TensorId>) {
+    let mut remaining: HashMap<TensorId, usize> = HashMap::new();
+    for op in operations.iter() {
+        for tensor in op.inputs() {
+            *remaining.entry(tensor.id).or_insert(0) += 1;
+        }
+    }
+
+    struct StatusAssign<'a> {
+        remaining: &'a mut HashMap<TensorId, usize>,
+        pinned: &'a HashSet<TensorId>,
+        input_count: usize,
+        seen: usize,
+    }
+    impl IrVisitorMut for StatusAssign<'_> {
+        fn visit_tensor_mut(&mut self, tensor: &mut TensorIr) {
+            // `visit_mut` visits inputs first, then outputs: only reads get a
+            // status (outputs keep theirs).
+            if self.seen >= self.input_count {
+                self.seen += 1;
+                return;
+            }
+            if let Some(left) = self.remaining.get_mut(&tensor.id) {
+                *left = left.saturating_sub(1);
+                tensor.status = if *left == 0 && !self.pinned.contains(&tensor.id) {
+                    TensorStatus::ReadWrite
+                } else {
+                    TensorStatus::ReadOnly
+                };
+            }
+            self.seen += 1;
+        }
+    }
+
+    for op in operations.iter_mut() {
+        let input_count = op.inputs().count();
+        let mut assign = StatusAssign {
+            remaining: &mut remaining,
+            pinned,
+            input_count,
+            seen: 0,
+        };
+        op.visit_mut(&mut assign);
+    }
 }
 
 #[allow(clippy::needless_range_loop)] // the body mutates the graph in place
@@ -303,20 +362,6 @@ fn eliminate_one_redundant(
             alias(lowered, from, &to, producer);
             stats.redundant_operations += 1;
             return true;
-        } else if let Some(cast) = as_cast(op) {
-            if cast.input.dtype == cast.out.dtype
-                && cast.input.shape == cast.out.shape
-                && can_alias(lowered, cast.out.id, pinned)
-            {
-                let to = TensorIr {
-                    status: TensorStatus::ReadOnly,
-                    ..cast.input.clone()
-                };
-                let from = cast.out.id;
-                alias(lowered, from, &to, index);
-                stats.redundant_operations += 1;
-                return true;
-            }
         }
     }
     false
