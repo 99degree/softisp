@@ -10,10 +10,6 @@
 //!   renamed from `buffer` at the C1 move — a module may not carry the same
 //!   name as its containing module, `clippy::module_inception`)
 //!
-//! Note: `memfd_buffer.rs` sits next to this file but is deliberately NOT
-//! declared — it was an orphaned, never-compiled file in `cam-isp` before the
-//! move (backend extraction C1); wire-or-delete is a pending decision.
-//!
 //! `OutputBufferPool` moved here in backend extraction C2 (it used to wait in
 //! `cam-isp`'s `mnn_buffer` module until the engine stack could move with it;
 //! a `cam-isp → cam-mnn` import mid-cut was the forbidden cycle edge).
