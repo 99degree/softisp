@@ -1059,6 +1059,10 @@ mod tests {
             ("YuvInput", Box::new(crate::blocks::Yuv420InputBlock::new())),
             ("Warp", Box::new(crate::blocks::WarpBlock::new(16, 8))),
             ("HdrMerge", Box::new(crate::blocks::HdrMergeBlock::new())),
+            (
+                "Pipeline",
+                Box::new(crate::blocks::PipelineAllBlock::new(64, 48, 32, 24)),
+            ),
         ];
         for (label, block) in &cases {
             let plan = DirectVulkanPlan::from_blocks(block.as_ref(), &[]);
