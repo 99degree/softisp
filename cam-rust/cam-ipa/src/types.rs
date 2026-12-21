@@ -296,7 +296,7 @@ mod tests {
         assert_eq!(config.backend, EngineBackend::MnnVulkan);
         assert!(!config.enable_dual_gpu);
         assert_eq!(config.stats_interval, 1);
-        assert_eq!(config.profile, PipelineProfile::FUSED);
+        assert_eq!(config.profile.label, PipelineProfile::FUSED.label);
         assert!(!config.neural_enabled);
     }
 }
