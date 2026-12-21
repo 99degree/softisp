@@ -6,13 +6,18 @@
 //! tensors that no longer exist, which crashes the backend rather than
 //! measuring anything.
 //!
+//! Engine-agnostic via `engine_probe!`: report-only (eprintln tables, no
+//! assertions beyond the baseline), so every arm prints its own numbers.
+//! CPU runs the fixed 16-stage pipeline; mnn_vulkan needs a device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_block_cost -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_block_cost --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_block_cost --features mnn -- --ignored --nocapture
 
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 
-fn measure(label: &str, mut profile: PipelineProfile) -> Option<f64> {
+fn measure(engine: &mut dyn IspEngine, label: &str, mut profile: PipelineProfile) -> Option<f64> {
     let (w, h) = (2592u32, 1940u32);
     let sample: u16 = 512;
 
@@ -22,7 +27,6 @@ fn measure(label: &str, mut profile: PipelineProfile) -> Option<f64> {
     let head = blocks.remove(0);
     let n_blocks = blocks.len() + 1;
 
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan")?;
     if let Err(e) = engine.build(head, blocks, None, 21) {
         eprintln!("  {label:<22} build failed: {e}");
         return None;
@@ -104,54 +108,59 @@ fn measure(label: &str, mut profile: PipelineProfile) -> Option<f64> {
     Some(median)
 }
 
-#[test]
-#[ignore]
-fn per_stage_cost() {
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: per_stage_cost__cpu, ignore: "full MED at 2592x1940 on CPU is slow; run locally" },
+        { engine: mnn_vulkan, test: per_stage_cost__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let Some(base) = measure(&mut *engine, "full MED", PipelineProfile::MED) else {
+            panic!("baseline failed");
+        };
+        eprintln!();
 
-    let Some(base) = measure("full MED", PipelineProfile::MED) else {
-        panic!("baseline failed");
-    };
-    eprintln!();
+        let mut results: Vec<(&str, f64)> = Vec::new();
+        let cases: [(&str, fn(&mut PipelineProfile)); 8] = [
+            ("use_ldci = false", |p| p.use_ldci = false),
+            ("use_ee = false", |p| p.use_ee = false),
+            ("use_bilateral = false", |p| p.use_bilateral = false),
+            ("use_sharpen = false", |p| p.use_sharpen = false),
+            ("use_saturation = false", |p| p.use_saturation = false),
+            ("use_gamma = false", |p| p.use_gamma = false),
+            ("use_colorspace = false", |p| p.use_colorspace = false),
+            ("use_lsc = false", |p| p.use_lsc = false),
+        ];
 
-    let mut results: Vec<(&str, f64)> = Vec::new();
-    let cases: [(&str, fn(&mut PipelineProfile)); 8] = [
-        ("use_ldci = false", |p| p.use_ldci = false),
-        ("use_ee = false", |p| p.use_ee = false),
-        ("use_bilateral = false", |p| p.use_bilateral = false),
-        ("use_sharpen = false", |p| p.use_sharpen = false),
-        ("use_saturation = false", |p| p.use_saturation = false),
-        ("use_gamma = false", |p| p.use_gamma = false),
-        ("use_colorspace = false", |p| p.use_colorspace = false),
-        ("use_lsc = false", |p| p.use_lsc = false),
-    ];
-
-    for (label, f) in cases {
-        let mut p = PipelineProfile::MED;
-        f(&mut p);
-        if let Some(t) = measure(label, p) {
-            results.push((label, base - t));
+        for (label, f) in cases {
+            let mut p = PipelineProfile::MED;
+            f(&mut p);
+            if let Some(t) = measure(&mut *engine, label, p) {
+                results.push((label, base - t));
+            }
         }
-    }
 
-    // Re-measure the baseline. If the clocks drifted, every "saving" above is
-    // an artefact of measurement order rather than a property of the stage.
-    let end = measure("full MED (again)", PipelineProfile::MED).unwrap_or(base);
-    let drift = (end - base).abs();
-    eprintln!(
-        "\ndrift over the sweep: {drift:.1} ms ({:.0}% of {base:.1} ms)",
-        100.0 * drift / base.max(1.0)
-    );
-    if drift > 15.0 {
+        // Re-measure the baseline. If the clocks drifted, every "saving" above
+        // is an artefact of measurement order rather than a property of the
+        // stage.
+        let end =
+            measure(&mut *engine, "full MED (again)", PipelineProfile::MED).unwrap_or(base);
+        let drift = (end - base).abs();
         eprintln!(
-            "  the sweep is noisy — treat the per-stage numbers below as upper \
-             bounds, not measurements"
+            "\ndrift over the sweep: {drift:.1} ms ({:.0}% of {base:.1} ms)",
+            100.0 * drift / base.max(1.0)
         );
-    }
+        if drift > 15.0 {
+            eprintln!(
+                "  the sweep is noisy — treat the per-stage numbers below as upper \
+                 bounds, not measurements"
+            );
+        }
 
-    eprintln!("\ncost of each stage (measured by turning it off):");
-    results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    for (label, saved) in &results {
-        eprintln!("  {label:<22} {saved:7.1} ms");
-    }
+        eprintln!("\ncost of each stage (measured by turning it off):");
+        results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (label, saved) in &results {
+            eprintln!("  {label:<22} {saved:7.1} ms");
+        }
+        Ok(())
+    });
 }

@@ -9,12 +9,24 @@
 //! This renders a mid-grey field through the MED profile at that sensor's white
 //! level and asserts the result is actually visible.
 //!
+//! Engine-agnostic via `engine_probe!`: the CPU arm runs the fixed 16-stage
+//! pipeline; the mnn_vulkan arm needs a Vulkan device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_black_frame -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_black_frame --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_black_frame --features mnn -- --ignored --nocapture
+//!
+//! (The `mnn_vulkan` arm skips here: MNN is not registered in cam-isp test
+//! binaries after the backend extraction. The MNN-arm device session runs
+//! from the copy of this probe in `cam-mnn/tests/probe_black_frame.rs`.)
 
-use cam_isp::engine::{OutputFormat, ProcessParams};
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 
-fn render(sensor_max: f32, sample: u16) -> Result<Vec<u8>, String> {
+fn render(
+    engine: &mut dyn IspEngine,
+    sensor_max: f32,
+    sample: u16,
+) -> cam_isp::error::IspResult<Vec<u8>> {
     let (w, h) = (640u32, 480u32);
 
     let mut profile = cam_isp::profile::PipelineProfile::MED;
@@ -25,10 +37,7 @@ fn render(sensor_max: f32, sample: u16) -> Result<Vec<u8>, String> {
     let aux = profile.build_aux_blocks(h as i64, w as i64);
     blocks.extend(aux);
 
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan").expect("mnn_vulkan");
-    engine
-        .build(head, blocks, None, 21)
-        .map_err(|e| e.to_string())?;
+    engine.build(head, blocks, None, 21)?;
 
     let mut buf = vec![0u8; (w * h * 2) as usize];
     for chunk in buf.chunks_exact_mut(2) {
@@ -65,10 +74,7 @@ fn render(sensor_max: f32, sample: u16) -> Result<Vec<u8>, String> {
         output_ahb: None,
     };
 
-    engine
-        .process(&params)
-        .map(|f| f.data.into_vec())
-        .map_err(|e| e.to_string())
+    engine.process(&params).map(|f| f.data.into_vec())
 }
 
 fn mean_bgr(bgra: &[u8]) -> (f64, f64, f64) {
@@ -84,42 +90,39 @@ fn mean_bgr(bgra: &[u8]) -> (f64, f64, f64) {
     (r as f64 / n, g as f64 / n, b as f64 / n)
 }
 
-#[test]
-#[ignore]
-fn ten_bit_sensor_is_visible() {
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: ten_bit_sensor_is_visible__cpu },
+        { engine: mnn_vulkan, test: ten_bit_sensor_is_visible__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        // Half-scale on a 10-bit sensor, the level a normal exposure sits near.
+        let frame = render(&mut *engine, 1023.0, 512)?;
+        let (r, g, b) = mean_bgr(&frame);
+        let peak = frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0].max(p[1]).max(p[2]))
+            .max()
+            .unwrap_or(0);
+        eprintln!("sensor_max=1023 sample=512 -> mean rgb [{r:.1},{g:.1},{b:.1}] peak {peak}");
 
-    // Half-scale on a 10-bit sensor, the level a normal exposure sits near.
-    let frame = match render(1023.0, 512) {
-        Ok(f) => f,
-        Err(e) => panic!("MED render failed: {e}"),
-    };
-    let (r, g, b) = mean_bgr(&frame);
-    let peak = frame
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| p[0].max(p[1]).max(p[2]))
-        .max()
-        .unwrap_or(0);
-    eprintln!("sensor_max=1023 sample=512 -> mean rgb [{r:.1},{g:.1},{b:.1}] peak {peak}");
+        assert!(
+            peak > 40,
+            "half-scale input produced a peak of {peak}/255 — the frame is black"
+        );
+        assert!(r > 10.0 || g > 10.0 || b > 10.0, "means are all near zero");
 
-    assert!(
-        peak > 40,
-        "half-scale input produced a peak of {peak}/255 — the frame is black"
-    );
-    assert!(r > 10.0 || g > 10.0 || b > 10.0, "means are all near zero");
-
-    // A 12-bit sensor must behave the same way: the divisor follows the
-    // reported white level, not a constant.
-    let frame12 = match render(4095.0, 2048) {
-        Ok(f) => f,
-        Err(e) => panic!("MED render failed at 12-bit: {e}"),
-    };
-    let (r12, g12, b12) = mean_bgr(&frame12);
-    eprintln!("sensor_max=4095 sample=2048 -> mean rgb [{r12:.1},{g12:.1},{b12:.1}]");
-    assert!(
-        r12 > 10.0 || g12 > 10.0 || b12 > 10.0,
-        "12-bit sensor rendered black: [{r12:.1},{g12:.1},{b12:.1}]"
-    );
+        // A 12-bit sensor must behave the same way: the divisor follows the
+        // reported white level, not a constant.
+        let frame12 = render(&mut *engine, 4095.0, 2048)?;
+        let (r12, g12, b12) = mean_bgr(&frame12);
+        eprintln!("sensor_max=4095 sample=2048 -> mean rgb [{r12:.1},{g12:.1},{b12:.1}]");
+        assert!(
+            r12 > 10.0 || g12 > 10.0 || b12 > 10.0,
+            "12-bit sensor rendered black: [{r12:.1},{g12:.1},{b12:.1}]"
+        );
+        Ok(())
+    });
 }
