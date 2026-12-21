@@ -892,9 +892,33 @@ pub fn select_engine_with(caps: EngineCapabilities) -> Option<Box<dyn IspEngine>
 // LITE chain (use_gpu_split_head) before switching, since a failed build falls through to the next
 // priority. See docs/isp/20261219-engine-profile-matrix.md
 
-/// Select a specific engine by name or ``"auto"`` for best available.
+/// Select a specific engine by name, or ``"auto"`` for best available.
 ///
-/// Name matching is case-insensitive and supports partial matches.
+/// ``"auto"`` is matched exactly (case-sensitively) and delegates to
+/// [`select_engine`]: the highest-priority registered engine whose runtime
+/// priority is positive and whose capabilities satisfy
+/// [`EngineCapabilities::image`].
+///
+/// Any other name is matched case-insensitively as a *substring* of the
+/// registered factory name — the query must be contained in the name, never
+/// the reverse: ``"mnn_vul"`` resolves ``"mnn_vulkan"``, while a query longer
+/// than a name (or one the name does not contain) resolves to ``None``.
+/// Factories are scanned in registry order — highest factory priority first,
+/// insertion order breaking ties — and the *first* match wins, so when
+/// several names contain the query the highest-priority engine is selected.
+/// An empty query is a substring of every name and resolves to the
+/// highest-priority registered engine; callers must not pass an empty name.
+///
+/// Name selection deliberately bypasses the automatic-selection gates
+/// ([`select_engine_with`]'s positive-priority and capability filters):
+/// asking for an engine by name is an explicit opt-in (this is how the
+/// opt-in-only direct Vulkan engines are selected).
+///
+/// Test helpers that must pin one exact engine should resolve the registered
+/// name first (exact → case-insensitive exact → prefix) instead of passing
+/// the caller's raw string through — the engine-agnostic test helper in
+/// `tests/common/engines.rs` does exactly that, so a future engine whose
+/// name merely *contains* a declared name cannot hijack it.
 pub fn select_engine_by_name(name: &str) -> Option<Box<dyn IspEngine>> {
     if name == "auto" {
         return select_engine();
@@ -1191,6 +1215,153 @@ mod tests {
 
         unregister_engine("test_capability_image");
         unregister_engine("test_capability_stats");
+    }
+
+    /// Minimal engine whose identity is its registered name, so the
+    /// selection tests can tell apart which factory won.
+    struct NamedProbe {
+        name: &'static str,
+        priority: i32,
+        controller: Mutex<IspController>,
+    }
+
+    impl IspEngine for NamedProbe {
+        fn backend_name(&self) -> &'static str {
+            self.name
+        }
+        fn priority(&self) -> i32 {
+            self.priority
+        }
+        fn is_loaded(&self) -> bool {
+            true
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn controller(&self) -> &Mutex<IspController> {
+            &self.controller
+        }
+        fn build(
+            &mut self,
+            _pipeline_head: Box<dyn IspBlock>,
+            _aux_blocks: Vec<Box<dyn IspBlock>>,
+            _warp_block: Option<Box<dyn IspBlock>>,
+            _opset_version: i64,
+        ) -> crate::error::IspResult<()> {
+            Ok(())
+        }
+        fn process(&self, _params: &ProcessParams) -> crate::error::IspResult<IspFrame> {
+            Err(crate::error::IspError::Unsupported(
+                "named selection probe".into(),
+            ))
+        }
+    }
+
+    /// Register a [`NamedProbe`] factory; the probe reports `name` as its
+    /// backend name and `priority` as its runtime priority.
+    fn register_named_probe(name: &'static str, priority: i32) {
+        register_engine(EngineFactory {
+            name,
+            priority,
+            create_fn: Box::new(move || {
+                Box::new(NamedProbe {
+                    name,
+                    priority,
+                    controller: Mutex::new(IspController::new()),
+                }) as Box<dyn IspEngine>
+            }),
+        });
+    }
+
+    /// Pins the documented matching semantics of [`select_engine_by_name`]:
+    /// case-insensitive substring (the query must be contained in the
+    /// registered name, never the reverse), unknown name → ``None``, and the
+    /// case-sensitive ``"auto"`` special case.
+    #[test]
+    fn test_select_engine_by_name_partial_and_case() {
+        register_named_probe("test_sel_probe_Partial_Target", 1);
+
+        // Substring query, any case, resolves the full registered name.
+        let engine = select_engine_by_name("partial_target").expect("substring query must match");
+        assert_eq!(engine.backend_name(), "test_sel_probe_Partial_Target");
+        let engine = select_engine_by_name("PARTIAL_TARGET").expect("upper-case query must match");
+        assert_eq!(engine.backend_name(), "test_sel_probe_Partial_Target");
+        let engine = select_engine_by_name("Test_Sel_Probe_Partial_Target")
+            .expect("case-insensitive query against a mixed-case name must match");
+        assert_eq!(engine.backend_name(), "test_sel_probe_Partial_Target");
+
+        // The reverse containment does NOT match: a query longer than the
+        // registered name (or one the name does not contain) resolves to None.
+        assert!(
+            select_engine_by_name("test_sel_probe_Partial_Target_and_more").is_none(),
+            "a query must be a substring of the name, not merely share its prefix"
+        );
+
+        // Unknown name → None.
+        assert!(select_engine_by_name("zz_no_such_engine_registered_zz").is_none());
+
+        // "auto" is matched exactly (case-sensitively): "AUTO" falls through
+        // to the substring scan, and no registered name contains "auto".
+        assert!(
+            select_engine_by_name("AUTO").is_none(),
+            "\"auto\" is case-sensitive; \"AUTO\" is a plain (non-matching) query"
+        );
+
+        unregister_engine("test_sel_probe_Partial_Target");
+    }
+
+    /// Pins the registry-order tiebreak of [`select_engine_by_name`]: the
+    /// first match in registry order wins — highest factory priority first,
+    /// insertion order breaking ties.
+    #[test]
+    fn test_select_engine_by_name_registry_order() {
+        register_named_probe("test_sel_order_low", 10);
+        register_named_probe("test_sel_order_high", 20);
+
+        // Both names contain the query; the higher priority wins even though
+        // it was registered second.
+        let engine = select_engine_by_name("test_sel_order").expect("query matches two names");
+        assert_eq!(engine.backend_name(), "test_sel_order_high");
+
+        unregister_engine("test_sel_order_low");
+        unregister_engine("test_sel_order_high");
+
+        // Equal priority: insertion order breaks the tie (first registered
+        // wins).
+        register_named_probe("test_sel_tie_first", 5);
+        register_named_probe("test_sel_tie_second", 5);
+        let engine = select_engine_by_name("test_sel_tie").expect("query matches two names");
+        assert_eq!(engine.backend_name(), "test_sel_tie_first");
+
+        unregister_engine("test_sel_tie_first");
+        unregister_engine("test_sel_tie_second");
+    }
+
+    /// Pins the priority-gate bypass of [`select_engine_by_name`]: named
+    /// selection is an explicit opt-in and returns engines the automatic
+    /// selection ([`select_engine`] / [`select_engine_with`]) would skip.
+    #[test]
+    fn test_select_engine_by_name_bypasses_priority_gate() {
+        // Runtime priority 0 fails select_engine_with's `priority() > 0`
+        // gate, so auto selection can never return this probe...
+        register_named_probe("test_sel_gate_probe", 0);
+        let named = select_engine_by_name("test_sel_gate_probe")
+            .expect("named selection is an explicit opt-in");
+        assert_eq!(named.backend_name(), "test_sel_gate_probe");
+
+        // ...while named selection returns it regardless.
+        if let Some(auto) = select_engine_with(EngineCapabilities::image()) {
+            assert_ne!(
+                auto.backend_name(),
+                "test_sel_gate_probe",
+                "a runtime-priority-0 engine must not win auto selection"
+            );
+        }
+
+        unregister_engine("test_sel_gate_probe");
     }
 
     /// Minimal engine that counts how often `process` runs, so the default
