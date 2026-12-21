@@ -312,6 +312,10 @@ softisp/
                                #   C++ wrapper, CMA/memfd buffers, converter/session
                                #   pool, MnnEngine, zero-copy io. No features — every
                                #   target is MNN-side (needs the MNN libs to build).
+    cam-vulkan/                 # DirectVulkan engine (extraction 2026-12-21): the DV
+                               #   engine + FFI, plan classifier, C++ entry + fused
+                               #   shaders, and the direct_vulkan build span. No
+                               #   features; needs libvulkan-dev on CI hosts.
     cam-hal/                    # HAL trait(s) + native frame plumbing.
     cam-hal-android/            # Android Camera HAL3 adapter (NDK target; feature-gated).
     cam-hal-linux/              # V4L2 adapter (feature-gated).
@@ -366,8 +370,9 @@ cargo test -p cam-isp --lib --features "rectifier" --no-fail-fast
 # Doc tests: the no-MNN run excludes cam-mnn — its build.rs always compiles
 # the C++ wrapper and links libMNN*.so (cam-isp has no `mnn` feature since
 # the backend extraction; the engine stack lives in cam-mnn). The
-# --all-features run enables anw's `mnn` feature (-> cam-mnn) and therefore
-# needs the MNN libs too — CI runs it in the with-MNN `rust-test-mnn` job.
+# --all-features run enables anw's `mnn` (-> cam-mnn) and `direct_vulkan`
+# (-> cam-vulkan) features and therefore needs the MNN libs (and libvulkan)
+# too — CI runs it in the with-MNN `rust-test-mnn` job.
 cargo test --workspace --doc --no-default-features --exclude cam-mnn --no-fail-fast
 cargo test --workspace --doc --all-features --no-fail-fast   # with MNN libs
 
@@ -376,11 +381,13 @@ cargo test --workspace --doc --all-features --no-fail-fast   # with MNN libs
 cargo test -p cam-mnn --lib --no-fail-fast
 cargo test -p cam-mnn --tests --no-run          # compile gate for the moved test targets
 
-# ort / direct_vulkan coverage — NO default gate combo enables them (the C2
-# blocker-2 lesson: the build.rs span move broke every ort/direct_vulkan
-# build with every gate green). ort-sys's prebuilt-cache download cannot run
-# on this Android host; ORT_SKIP_DOWNLOAD=1 is the local workaround (CI's
-# x86_64 runners download normally).
+# ort coverage (cam-isp) had NO default gate combo (the C2 blocker-2 lesson:
+# the build.rs span move broke every ort/direct_vulkan build with every gate
+# green). direct_vulkan now lives in cam-vulkan and is gated there:
+#   cargo clippy -p cam-vulkan --lib -- -D warnings   # needs libvulkan-dev
+#   cargo test   -p cam-vulkan --lib --no-fail-fast   # 37 hermetic tests
+# ort-sys's prebuilt-cache download cannot run on this Android host;
+# ORT_SKIP_DOWNLOAD=1 is the local workaround (CI's x86_64 runners download).
 ORT_SKIP_DOWNLOAD=1 cargo check -p cam-isp --lib --all-features
 ```
 
@@ -460,7 +467,7 @@ These are the patterns the existing code uses. Follow them; do not introduce par
 * **ISP block trait**: Stages implement the `IspBlock` trait and compose into a pipeline. The `IspEngine` trait is the engine boundary — its `as_any` / `as_any_mut` downcast methods are **required** (a missing impl is a compile error, not a runtime panic). Add new blocks as `IspBlock`s; do not bypass the pipeline abstraction with free functions.
 * **ONNX/MNN three-stage isolation**: Build, convert, and inference are three separate stages with no state overlap (see §8). Do not link the `MNNConvertDeps` lib into the inference path; do not leak conversion concerns into `cam-isp`'s runtime engine.
 * **ISP params as MNN tensors**: All per-frame ISP parameters flow through MNN tensors, never Rust function arguments (see §8.2). Tensors are the runtime contract between controller and warp block.
-* **Configuration / features**: layered `user → project → env → CLI flags`. Feature flags are `rectifier`, `direct_vulkan`, `ort`, `cabi` (cam-isp) and the HAL targets (`cam-hal-android`, `cam-hal-linux`); the MNN engine stack is the `cam-mnn` crate (no features — backend extraction C1-C4, 2026-12-21), consumed via anw's/cam-binder's `mnn = ["dep:cam-mnn"]`. Do not invert precedence. New config keys go with a doc comment.
+* **Configuration / features**: layered `user → project → env → CLI flags`. Feature flags are `rectifier`, `ort`, `cabi` (cam-isp) and the HAL targets (`cam-hal-android`, `cam-hal-linux`); the MNN engine stack is the `cam-mnn` crate (no features — backend extraction C1-C4, 2026-12-21), consumed via anw's/cam-binder's `mnn = ["dep:cam-mnn"]`; the DirectVulkan engine is the `cam-vulkan` crate (no features), consumed via anw's `direct_vulkan = ["dep:cam-vulkan"]`. Do not invert precedence. New config keys go with a doc comment.
 * **No new crates in the workspace** without discussion — the crate split (see the workspace members in `Cargo.toml`) is intentional.
 * **Licensing**: the project is **GPL-3.0-or-later** (see `README.md` / `LICENSE`). Dependencies must be GPL-compatible (MIT / Apache-2.0 / MPL-2.0 / BSD / Unlicense / CC0 are fine). Do **not** add proprietary, GPL-incompatible, or AGPL dependencies.
 * **Comments**: default to none. Write one only when the *why* is non-obvious (e.g., a SIMD alignment requirement, a MNN op quirk, a zero-copy buffer lifetime). Do not narrate what the code does.
