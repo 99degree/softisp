@@ -39,6 +39,11 @@ pub(super) fn android_main(app: AndroidApp) {
     // still replace these factories when the shim staged libcam_mnn.so.
     #[cfg(feature = "mnn")]
     cam_mnn::register();
+    // The statically linked DirectVulkan engine registers here when the
+    // `direct_vulkan` feature is on (backend extraction: `cam_isp::init()`
+    // no longer registers it). Idempotent like the MNN call above.
+    #[cfg(feature = "direct_vulkan")]
+    cam_vulkan::register();
     // Every engine library the shim staged registers here (Burn, tract, MNN
     // when present); the runtime then picks one by name.
     crate::engine_loader::register();
