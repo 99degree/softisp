@@ -20,6 +20,33 @@ const HAL3A_LOG_EVERY: u64 = 100;
 /// from its own stats (feeding it from both would double-apply).
 const HAL_FALLBACK_WORKER: usize = 1;
 
+/// Measure-point logging: how often a per-frame phase timestamp is emitted.
+/// The first frame always logs so a cold run shows the full ordering.
+#[cfg(feature = "mnn")]
+const MEASURE_EVERY: u64 = 100;
+
+/// Whether a measure point should be emitted for `frame`: the first frame
+/// always logs, then every `every` frame. Pure so it can be covered by a
+/// hermetic test.
+#[cfg(feature = "mnn")]
+fn should_log_measure(frame: u64, every: u64) -> bool {
+    frame == 0 || frame.is_multiple_of(every)
+}
+
+/// Log one measure point, throttled to the first frame and every
+/// `MEASURE_EVERY` frame thereafter, so the per-frame log cannot flood the
+/// app log. Gated by the `debug` log level: builds whose max level is above
+/// Debug pay only a cheap counter check.
+///
+/// The device run can A/B the capture → prepare → infer → handoff → finish
+/// ordering by comparing these timestamps across builds.
+#[cfg(feature = "mnn")]
+fn measure_point(worker: usize, frame: u64, event: &str, elapsed_ns: u64) {
+    if should_log_measure(frame, MEASURE_EVERY) {
+        log::debug!("worker {worker}: measure frame={frame} event={event} elapsed_ns={elapsed_ns}");
+    }
+}
+
 /// Loop-carried state of one pipeline worker.
 struct WorkerState<'a> {
     /// Capture geometry of the camera frame: the input tensor extent.
@@ -827,7 +854,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 }
                 let prep_t0 = Instant::now();
                 state.prepared = mnn.prepare(&prepare_params).ok();
-                let _ = prep_t0.elapsed().as_nanos() as u64; // engine-internal timing in PreparedMeta
+                // Prefill (metadata tensor upload) runs here, before capture,
+                // overlapping the camera filling this frame's buffer.
+                let prep_ns = prep_t0.elapsed().as_nanos() as u64;
+                measure_point(worker, state.frames_captured, "prep_end", prep_ns);
+                // engine-internal timing also lives in PreparedMeta.
             }
         }
         if stop.load(Ordering::Acquire) {
@@ -1067,6 +1098,16 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // The output slot lease this frame holds. Dropping it releases the
         // slot (only while it is still the owner), so every early exit path is
         // covered; a presentable AHB travels with it in `Done.ahb`.
+        //
+        // Lease / display-release invariant (P2h output-side overlap): the
+        // slot stays leased until the presenter consumes it — the lease
+        // travels in `Done.ahb` and is cleared only by the compositor's
+        // buffer-release callback, which the worker drains in
+        // `AhbOutputSlot::wait_free` before reusing the slot. `finish()`
+        // (the deferred 3A/histogram/zone readback) runs after the handoff,
+        // never between inference and display, and completes synchronously
+        // before the next iteration. The slot is therefore never recycled
+        // until both the display release and the readback have finished.
         let mut ahb_lease: Option<AhbLease> = None;
         // The AHB CPU window (CPU-written frame), closed explicitly before the
         // handoff and unlocked by `Drop` on every early exit path.
@@ -1531,6 +1572,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     };
                     // Extract engine-internal phase timings from the returned frame.
                     let pixels_in_ahb = out.external_data.is_some();
+                    let inference_ns = out.inference_duration_ns;
                     latch_output(
                         &mut state,
                         worker,
@@ -1566,10 +1608,22 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         kind,
                     };
                     queued.fetch_add(1, Ordering::AcqRel);
+                    // Hand the finished output AHB to the presenter FIRST.
+                    // The deferred metadata readback (`finish()`) runs after
+                    // the handoff, never between inference and display: the
+                    // presenter already owns the slot lease and can display
+                    // while the GPU->CPU stat readback proceeds.
+                    let handoff_t0 = Instant::now();
                     let ok = tx.send(done).is_ok();
+                    let handoff_ns = handoff_t0.elapsed().as_nanos() as u64;
                     if let Some(mnn) = mnn {
+                        let finish_t0 = Instant::now();
                         let _ = mnn.finish(pending);
+                        let finish_ns = finish_t0.elapsed().as_nanos() as u64;
+                        measure_point(worker, s, "finish_end", finish_ns);
                     }
+                    measure_point(worker, s, "inference_end", inference_ns);
+                    measure_point(worker, s, "handoff_end", handoff_ns);
                     if !ok {
                         queued.fetch_sub(1, Ordering::AcqRel);
                         // The failed send dropped `done`, which dropped the
@@ -1878,5 +1932,20 @@ mod tests {
             Some((1600, 1200))
         );
         assert_eq!(output_slot_extent(None, None), None);
+    }
+
+    #[cfg(feature = "mnn")]
+    #[test]
+    fn measure_point_throttles_after_the_first_frame() {
+        // The first frame always logs so a cold run shows the full ordering.
+        assert!(should_log_measure(0, MEASURE_EVERY));
+        assert!(should_log_measure(0, 1));
+        // Interior frames are suppressed.
+        assert!(!should_log_measure(1, MEASURE_EVERY));
+        assert!(!should_log_measure(MEASURE_EVERY - 1, MEASURE_EVERY));
+        // Every `MEASURE_EVERY` frame logs again.
+        assert!(should_log_measure(MEASURE_EVERY, MEASURE_EVERY));
+        assert!(!should_log_measure(MEASURE_EVERY + 1, MEASURE_EVERY));
+        assert!(should_log_measure(2 * MEASURE_EVERY, MEASURE_EVERY));
     }
 }
