@@ -955,7 +955,14 @@ impl BurnPipeline {
                     }
                     Some(Ok(None)) => {}
                     Some(Err(error)) => {
-                        log::warn!("burn: GPU AHB output failed: {error}; using the host decode")
+                        // First failure only: a persistently failing import
+                        // would otherwise rotate the log every frame.
+                        static FAILED_LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                        if FAILED_LOGGED.set(()).is_ok() {
+                            log::warn!(
+                                "burn: GPU AHB output failed: {error}; using the host decode"
+                            )
+                        }
                     }
                     None => {}
                 }

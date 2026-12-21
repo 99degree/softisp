@@ -1050,7 +1050,6 @@ pub(crate) fn in_flight() -> bool {
     !IN_FLIGHT.is_free()
 }
 
-/// A packed AHB handed to the presenter thread.
 /// Per-frame geometry + format policy for one synchronous
 /// [`SurfacePresenter::present`] call.
 ///
@@ -1068,6 +1067,7 @@ struct PresentFrame {
     rgba: bool,
 }
 
+/// A packed AHB handed to the presenter thread.
 struct PresentJob {
     /// Unique id: only the job that owns `IN_FLIGHT` may clear it.
     id: u64,

@@ -405,9 +405,12 @@ impl GpuOutput {
             width: image_width,
             height: image_height,
         };
-        let view = self.image_view(key)?;
-        // SAFETY: cam-burn handed over one boxed buffer clone; reclaim it once.
+        // SAFETY: cam-burn handed over one boxed buffer clone; reclaim it once —
+        // before the fallible import, so a failed import drops `src` instead of
+        // leaking the boxed buffer (a persistently failing import would leak
+        // one Box<wgpu::Buffer> per frame otherwise).
         let src = unsafe { *Box::from_raw(buffer.raw as *mut wgpu::Buffer) };
+        let view = self.image_view(key)?;
         let device = &self.setup.device;
         let queue = &self.setup.queue;
         let result = {
