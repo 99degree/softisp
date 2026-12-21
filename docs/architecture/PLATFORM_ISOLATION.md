@@ -77,6 +77,8 @@ Each step is a standalone changeset that must pass the CI gate:
    or a small platform shim.
 5. **`cam-mnn`** – move `mnnengine`, `mnn_sys`, the session pool, the
    converter and the C++ `build.rs`. Largest step, do it last.
+   **(done — backend extraction C1-C3, 2026-12-21; see
+   [`BACKEND_EXTRACTION_PLAN.md`](BACKEND_EXTRACTION_PLAN.md) §9.9)**
 6. **`cam-ipa`** – stop hard-enabling `cam-isp` features; depend on the engine
    crates it actually needs.
 

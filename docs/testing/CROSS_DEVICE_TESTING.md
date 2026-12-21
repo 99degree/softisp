@@ -95,11 +95,14 @@ RUSTFLAGS="-C link-arg=-Wl,--warn-unresolved-symbols -C link-arg=-Wl,--noinhibit
 
 All benchmarks run at **release** level with **20 iterations** after **3 warmup frames**.
 
+> Post backend-extraction (C1-C3), cam-isp's examples do not link the MNN
+> stack — engine selection falls back to the registered CPU/Vulkan engines.
+> The MNN path is exercised from `cam-mnn` (CI `rust-test-mnn`).
+
 #### C1 — 4K Bayer → FHD ISP (flagship pipeline)
 
 ```bash
-RUST_LOG=cam_isp::mnnengine=info \
-  cargo run --release --example bench_4k_to_fhd -p cam-isp --features mnn 2>&1
+cargo run --release --example bench_4k_to_fhd -p cam-isp 2>&1
 ```
 
 | Metric | Phone 1 | Phone 2 |
@@ -177,8 +180,7 @@ Measures how many consecutive frames can be processed within a **33ms budget (30
 
 ```bash
 # Custom burst test (override bench for 5-frame burst)
-RUST_LOG=cam_isp::mnnengine=info \
-  cargo run --release --example bench_4k_to_fhd -p cam-isp --features mnn 2>&1 | \
+cargo run --release --example bench_4k_to_fhd -p cam-isp 2>&1 | \
   grep "infer_done.*prep=" | awk '{print $NF}' | while read t; do
     total=$(echo "$t * 1000" | bc | cut -d. -f1)
     echo "Frame: ${total}µs"
@@ -197,8 +199,7 @@ RUST_LOG=cam_isp::mnnengine=info \
 Confirm the cached-shape optimization is active:
 
 ```bash
-RUST_LOG=cam_isp::mnnengine=info \
-  cargo run --release --example bench_4k_to_fhd -p cam-isp --features mnn 2>&1 | \
+cargo run --release --example bench_4k_to_fhd -p cam-isp 2>&1 | \
   grep "tensor_assign"
 ```
 

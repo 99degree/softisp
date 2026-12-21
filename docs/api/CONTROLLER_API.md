@@ -67,7 +67,7 @@ stored in TWO places:
         ▼
 engines adapt the same metadata → set tensor input the same way:
      mnn_vulkan — ProcessParams (ccm_matrix / awb / bayer / tone) or the
-                  ControllerState snapshot (mnnengine.rs)
+                  ControllerState snapshot (cam-mnn/src/engine/)
      burn_cpu   — features.rs reads the same ready slot + controller
                   state; its predictions pass the SAME guards again
                   before becoming params

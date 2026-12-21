@@ -213,7 +213,7 @@ this table (they use `~/.android/debug.keystore`), so a wrong path only shows up
 under `--release`.
 
 ### Black Screen / No Camera Frames
-- Check logcat for `cam_isp::mnnengine: MNN inference failed` — indicates graph output dimension mismatch
+- Check logcat for `cam_mnn::engine: MNN inference failed` — indicates graph output dimension mismatch
 - Verify `PipelineProfile::MED.output_format == OutputFormat::PackedRgb`
 - Ensure `ProcessParams::OUTPUT_FORMAT == OutputFormat::PackedRgb` in the app
 

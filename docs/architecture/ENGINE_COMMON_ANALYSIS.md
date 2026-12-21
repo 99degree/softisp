@@ -11,10 +11,11 @@ Five engine crates, three of which are FFI shims:
 
 | Crate | Real engine? | Contents |
 |---|---|---|
-| `cam-isp` | yes — 3 engines | `MnnEngine` (`src/mnnengine/`, feature `mnn`), `CpuEngine` (`src/cpu.rs`), `DirectVulkanEngine` (`src/direct_vulkan.rs`) |
+| `cam-isp` | yes — 2 engines | `CpuEngine` (`src/cpu.rs`), `DirectVulkanEngine` (`src/direct_vulkan.rs`) (`OnnxEngine` dormant, `ort` feature) |
 | `cam-burn` | yes | `BurnEngine` (burn_cpu / burn_vulkan / burn_wgpu), `src/engine.rs` + `src/pipeline/*` |
 | `cam-tract` | yes | `TractEngine`, `src/engine.rs` |
-| `cam-mnn` / `cam-cpu` / `cam-vulkan` | no — shims | ~60-line `src/ffi.rs` packaging an engine as `libcam_<name>.so`; the `engine_box` transmute is copy-pasted in all five `ffi.rs` files |
+| `cam-mnn` | yes (backend extraction C1-C3) | `MnnEngine` (`src/engine/`, was `cam-isp/src/mnnengine/`), FFI (`src/sys.rs` + `mnn_sys/` C++ wrapper), buffer stack, converter/session pool, `DualGpuEngine` (`src/dual.rs`); no feature gates |
+| `cam-cpu` / `cam-vulkan` | no — shims | ~60-line `src/ffi.rs` packaging an engine as `libcam_<name>.so`; the `engine_box` transmute is copy-pasted across the shim `ffi.rs` files |
 | `onnx-ir-burn-ir` | no — support lib | ONNX→Burn IR lowerer, consumed only by cam-burn's runtime graph |
 
 `IspEngine`/`GpuEngine` traits, the registry and `ProcessParams` live in
@@ -28,7 +29,7 @@ Per-engine shape (abridged):
   → session pool; staged prepare/run/finish; AHB input/output zero-copy;
   `InputMode` Raw/Split variants — split modes ignore `input_row_stride` /
   `input_buffer` (read packed `p.buf`); param folding in
-  `mnnengine/tensors/*` (DEMO tables, fused CCM×WB×tone, BLC domain rules);
+  `cam-mnn/src/engine/tensors/*` (DEMO tables, fused CCM×WB×tone, BLC domain rules);
   stats per-name reads in `finish` — channel means 3-or-4 +
   `planes_to_rgb`, histogram copied RAW (not normalized — live drift, §2 #8),
   zone decoded interleaved-RGB (same misdecode Burn guards against),

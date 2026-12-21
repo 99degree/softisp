@@ -141,9 +141,9 @@ Neural Controller (rectifier, MNN CPU):
 └── isp-rectifier/models/fusedispcontroller_light*.onnx  # Pre-trained models
 
 ISP Pipeline (MNN/Vulkan GPU):
-├── cam-rust/cam-isp/src/mnnengine.rs     # MnnEngine (Vulkan session, process())
-├── cam-rust/cam-isp/src/mnn_converter.rs # convert_onnx_buffer() ONNX→.mnn
-├── cam-rust/cam-isp/src/mnn_sys.rs       # FFI to libmnn_wrapper.so / libMNN.so
+├── cam-rust/cam-mnn/src/engine/mod.rs    # MnnEngine (Vulkan session, process())
+├── cam-rust/cam-mnn/src/converter.rs     # convert_onnx_buffer() ONNX→.mnn
+├── cam-rust/cam-mnn/src/sys.rs           # FFI to libmnn_wrapper.so / libMNN.so (+ mnn_sys/ C++)
 ├── cam-rust/cam-isp/src/pipeline/types.rs # GraphComposer (IspBlock → ONNX)
 ├── cam-rust/cam-isp/src/engine.rs        # IspEngine trait, ProcessParams
 ├── cam-rust/cam-isp/src/blocks/          # IspBlock implementations

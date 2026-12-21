@@ -195,8 +195,9 @@ EXTRA_FEATURES=()
 if [ "${DIRECT_VULKAN:-0}" = "1" ]; then
     EXTRA_FEATURES+=(--features direct_vulkan)
     if [ "${DIRECT_ONLY:-0}" = "1" ]; then
-        # No `mnn` on softisp-anw: `ENGINE_NAME` = direct_vulkan. (cam-ipa
-        # still builds cam-isp's `mnn`, so libMNN is linked.)
+        # No `mnn` on softisp-anw: `ENGINE_NAME` = direct_vulkan. (anw's `mnn`
+        # feature links the `cam-mnn` engine stack — backend extraction C2;
+        # this mode builds it off. cam-isp has no `mnn` feature anymore.)
         EXTRA_FEATURES+=(--no-default-features)
     fi
 fi

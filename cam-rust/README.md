@@ -1,7 +1,8 @@
 # Rust Camera ISP Pipeline
 
 A complete Rust ISP pipeline: ONNX generation → MNN conversion → Vulkan GPU inference.
-Compiles with **0 warnings** and **740+ lib tests pass** (`--features mnn`).
+Compiles with **0 warnings**; the hermetic lib tests run without the MNN libs, and
+the MNN engine stack lives in the `cam-mnn` crate (no features — CI `rust-test-mnn`).
 
 > **Note on ONNX usage:** The generated ONNX graph is an *optimization/dispatch
 > pattern*, not a verified algorithm spec. It exists so MNN's fusion rules rewrite
@@ -36,12 +37,13 @@ RawInput(INT16 [1,1,H,W])
   → [Extra(isp.display)] sRGB gamma + format (RGBA/ARGB/AGBR)
 ```
 
-## Architecture (10 crates)
+## Architecture (selected crates)
 
 | Crate | Purpose |
 |-------|---------|
 | `cam-types` | Core types: Frame, FrameFormat, ToneParams, BlockDef |
-| `cam-isp` | ISP engine: CpuEngine, MnnEngine, OnnxEngine, blocks, ONNX proto, profiles, ML engines |
+| `cam-isp` | ISP engine: CpuEngine, OnnxEngine, blocks, ONNX proto, profiles, ML engines (the MNN engine moved to `cam-mnn`) |
+| `cam-mnn` | MNN engine stack (backend extraction C1-C3): FFI + C++ wrapper, CMA/memfd buffer stack, converter/session pool, `MnnEngine`, zero-copy io; no feature gates — every target is MNN-side |
 | `cam-hal` | Hardware abstraction: ICameraAdapter trait, buffer management |
 | `cam-hal-linux` | V4L2 adapter via `rscam` |
 | `cam-hal-android` | Android Camera2 HAL3 implementation (camera3.h FFI) |
@@ -53,9 +55,9 @@ RawInput(INT16 [1,1,H,W])
 
 ## Key Features
 
-- **740+ lib tests**, 0 warnings, **52 ISP blocks**, **36 examples**
+- **1029 lib tests** (rectifier gate), 0 warnings, **52 ISP blocks**, **36 examples** (+6 MNN-stack examples in `cam-mnn`)
 - **Runtime-feedable parameters**: 11 blocks expose 29 per-frame inputs via `extra_inputs()` — saturation, sharpen, contrast, gamma, WB gains, CCM weights, tone curve, display gamma, and more. Conditional tensors only present when active. See [`docs/api/RUNTIME_PARAMS.md`](../docs/api/RUNTIME_PARAMS.md).
-- **MnnEngine** — Vulkan GPU acceleration (4K→FHD 57.7 FPS)
+- **MnnEngine** (`cam-mnn`) — Vulkan GPU acceleration (4K→FHD 57.7 FPS)
 - **IspChainFusion** — 12 fusion rules (R1–R12b), 32+ ops → 12 dispatches
 - **PipelineBuilder** — Fluent API: `.unpack().demosaic().gamma().sharpen().display().compose()`
 - **5 named presets**: photo, video, night, minimal, from_profile
@@ -82,34 +84,34 @@ RawInput(INT16 [1,1,H,W])
 ```bash
 cd cam-rust
 
-# Run all lib tests (621)
-cargo test --lib -p cam-isp --features mnn
+# Run cam-isp lib tests (hermetic — no MNN libs needed)
+cargo test --lib -p cam-isp --features rectifier
 
-# Integration tests (16)
-cargo test --tests -p cam-isp --features mnn
+# MNN engine tests (needs the MNN libs; CI runs these in `rust-test-mnn`)
+cargo test -p cam-mnn
 
 # Generate ONNX model
-cargo run --example gen_onnx -p cam-isp --features mnn
+cargo run --example gen_fused_isp_onnx -p cam-isp
 
 # Camera → ISP integration
-cargo run --example camera_isp --features mnn -p cam-isp -- --width 640 --height 480
+cargo run --example camera_isp -p cam-isp -- --width 640 --height 480
 
 # Generate runtime parameter API docs (no MNN required)
 cargo run --release --example gen_api_docs -p cam-isp
 
 # Streaming benchmark
-cargo run --example bench_4k_to_fhd -p cam-isp --features mnn
+cargo run --example bench_4k_to_fhd -p cam-isp
 
 # GPU benchmark (Vulkan)
-ENGINE=vulkan cargo run --release --example bench_e2e_pipeline -p cam-isp --features mnn
+ENGINE=vulkan cargo run --release --example bench_e2e_pipeline -p cam-isp
 ```
 
-## Test Coverage (637 tests)
+## Test Coverage
 
-| Suite | Count | Command |
-|-------|------:|--------|
-| Lib unit tests | 740+ | `cargo test --lib -p cam-isp --features mnn` |
-| Integration tests | 6 | `cargo test --tests -p cam-isp --features mnn` (in `src/integration.rs`) |
+| Suite | Command |
+|-------|--------|
+| cam-isp lib tests (hermetic; 1029 pass / 5 ignored at the C3 gate) | `cargo test --lib -p cam-isp --features rectifier` |
+| cam-mnn tests (42 test executables; need the MNN libs) | `cargo test -p cam-mnn` — CI `rust-test-mnn` |
 
 ## Vulkan GPU Performance
 
@@ -120,7 +122,11 @@ The ISP pipeline runs entirely on GPU via MNN Vulkan backend:
 - **Dynamic workgroup tuning** per GPU (Mali 32×8, Adreno 64×4, Apple 16×16)
 - **Zero-copy** input via memfd/CMA buffers on Android
 
-## Module Map (cam-isp, 21 modules)
+## Module Map (cam-isp, excerpt)
+
+The MNN engine stack (engine, FFI, buffers, converter, session pool) moved to
+`cam-rust/cam-mnn` in the backend extraction (C1-C3, 2026-12-21); cam-isp keeps
+only the MNN-independent zero-copy routing plan (`mnn_io_plan.rs`).
 
 ```
 src/
@@ -130,17 +136,10 @@ src/
 ├── blocks.rs       # 9 ONNX ISP block implementations
 ├── cpu.rs          # CpuEngine — full software ISP (11 stages, 1 test)
 ├── controller.rs   # IspController — AWB/AE/CCM/Tone/Zone/Scene (12 tests)
-├── mnnengine.rs    # MnnEngine — Vulkan GPU acceleration
+├── mnn_io_plan.rs  # zero-copy io routing plan (executor: cam-mnn)
 ├── onnx/           # OnnxEngine + OnnxModelComposer
 │   ├── mod.rs      # ONNX Runtime integration
 │   └── proto.rs    # Pure-Rust ONNX protobuf encoder (8 tests)
-├── mnn.rs          # MnnEngine + MnnBackend
-├── mnn_buffer/     # MNN buffer management (memfd, CMA, heap)
-├── mnn_host.rs     # MNN host tensor operations
-├── mnn_flat.rs     # MNN flat buffer operations
-├── mnn_converter.rs # MNN model conversion
-├── mnn_express.rs  # MNN Express API
-├── mnn_sys.rs      # MNN C FFI bindings
 ├── simd/           # SIMD backends
 │   ├── selector.rs # Runtime backend detection
 │   ├── scalar.rs   # Scalar fallback
@@ -185,10 +184,11 @@ src/
 ├── manager.rs      # PipelineManager — build/process (2 tests)
 └── isp_ops.rs      # ISP math operations
 tests/
-├── pipeline_test.rs  # 6 integration tests
-├── test_e2e_isp_pipeline.rs  # E2E: ONNX→MNN→Vulkan
+├── pipeline_test.rs  # engine-agnostic integration tests (MNN arms skip as
+│                     #   unregistered — the MNN engine is not linked here)
 ├── test_profile_onnx.rs  # Profile ONNX generation
-└── test_mnn_*.rs  # MNN integration tests
+└── ...             # registry probes; the truly-MNN tests live in
+                    #   cam-rust/cam-mnn/tests/
 ```
 
 ## Ported Java → Rust
@@ -210,15 +210,15 @@ tests/
 | `PipelineManager.kt` | `manager.rs` | 2 |
 | `FusedPipeline.kt` | `fused.rs` | 1 |
 | `OnnxProto.kt` | `onnx/proto.rs` | 8 |
-| `MnnEngine.kt` | `mnn.rs` | — |
+| `MnnEngine.kt` | `cam-mnn/src/engine/` | — |
 
 ## Status
 
 ### ✅ Completed (All Items)
-- 52 ISP blocks, 740+ lib tests (`--features mnn`), 0 warnings
+- 52 ISP blocks, 0 warnings; hermetic lib tests + the MNN tests in `cam-mnn`
 - Deshake (CPU `DeshakeEngine` + GPU `DeshakeGpuPipeline`) and EIS stabilization
 - HAL/ISP integration module: `ZeroCopyBufferManager`, `CameraIspService`,
-  `AndroidHalIspBridge`, `V4l2IspBridge` (`src/integration.rs`)
+  `AndroidHalIspBridge`, `V4l2IspBridge` (`cam-mnn/src/integration.rs`)
 - Full GPU ISP pipeline (MNN Vulkan): 4K→FHD 57.7 FPS
 - 12 fusion rules (IspChainFusion.cpp): R1–R12b
 - PipelineBuilder fluent API + 5 presets + config roundtrip
@@ -252,7 +252,9 @@ tests/
 - Rust 2021 edition
 - `cargo` with `aarch64-linux-android` target (for Android HAL)
 - Optional: `libonnxruntime.so` for ORT backend (enable with `--features ort`)
-- Optional: `libMNN.so` for MNN backend (enable with `--features mnn`)
+- Optional: the MNN libs (`libMNN.so`, `libMNN_Vulkan.so`, `libMNN_Express.so`)
+  for the `cam-mnn` crate — its `build.rs` always compiles the C++ wrapper and
+  links them (CI `rust-test-mnn`; locally point `MNN_DIR` at an MNN tree)
 - Optional: V4L2 device for Linux camera capture (enable with `--features v4l2`)
 - Optional: Android NDK for cross-compilation (set `ANDROID_NDK_HOME`)
 

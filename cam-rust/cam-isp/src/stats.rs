@@ -77,13 +77,14 @@ pub(crate) fn compute_histogram(rgb: &[f32]) -> [f32; 256] {
 /// `cam_engine_common::stats::normalize_histogram_counts`, the single
 /// source of truth for the conversion (P2h step 3): the contract, the
 /// zero-sum semantics and the semantics tests all live in the crate now.
-/// The wrapper keeps the `mnn`-gated readback call site in
-/// `mnnengine/staged.rs` untouched.
+/// The wrapper keeps the MNN engine's readback call site (now in `cam-mnn`,
+/// `engine/staged.rs`) untouched.
 ///
-/// Public rather than `pub(crate)` like its neighbours: its only in-crate
-/// caller is the `mnn`-gated MNN engine readback, and a crate-private
-/// helper with no caller in a no-default-features build would trip the
-/// workspace's `-D warnings` dead_code gate.
+/// Public rather than `pub(crate)` like its neighbours: its only caller is
+/// the MNN engine's readback — now cross-crate (`cam-mnn` calls
+/// `cam_isp::stats::normalize_histogram_counts`) — and a crate-private
+/// helper with no in-crate caller would trip the workspace's `-D warnings`
+/// dead_code gate.
 pub fn normalize_histogram_counts(bins: &mut [f32]) {
     cam_engine_common::stats::normalize_histogram_counts(bins);
 }

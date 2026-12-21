@@ -443,7 +443,8 @@ impl IspBlock for NormalizeBlcUnpack32Cfa {
     }
 
     /// Declares this block as fusion-capable, which is what makes
-    /// `MnnEngine::chain_has_fused_op` force fp32 tensor storage for the session.
+    /// `cam_mnn::engine::chain_has_fused_op` force fp32 tensor storage for the
+    /// session.
     ///
     /// The shader declares `float[]` storage buffers; MNN's Vulkan backend
     /// allocates two bytes per element when fp16 is on, so without fp32 the

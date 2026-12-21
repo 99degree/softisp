@@ -347,7 +347,7 @@ swap the Vulkan `.so` files without repacking the APK.
 
 ### 9.1 What to check in the log
 
-Look for these `INFO`/`WARN` lines from `cam_isp::mnnengine`:
+Look for these `INFO`/`WARN` lines from `cam_mnn::engine`:
 
 ```
 libs visible in $ORIGIN: libMNN.so, libMNNConvertDeps.so, libMNN_Express.so, libMNN_Vulkan.so, libsoftisp.so, libsoftisp_vulkan.so
@@ -373,7 +373,7 @@ with the platform name would shadow it for the whole process. MNN's
 
 If `MNN engine loaded` never appears but `MNN build backend=mnn_vulkan` does,
 the probe session creation failed. Check logcat for `softisp-shim` or
-`cam_isp::mnnengine` lines showing `dlopen` results.
+`cam_mnn::engine` lines showing `dlopen` results.
 
 ### 9.2 Pushing a fresh core + libs after a Vulkan fix
 

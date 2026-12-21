@@ -293,9 +293,10 @@ impl<'a> ProcessParams<'a> {
 
 /// Geometry and format needed to prepare a frame before its pixels arrive.
 ///
-/// `MnnEngine::prepare()` writes the controller's current 3A tensors and
-/// resizes/reserves a session. None of those values depend on the sensor
-/// buffer, so a camera loop can call it while waiting for the next capture.
+/// `cam_mnn::engine::MnnEngine::prepare()` writes the controller's current 3A
+/// tensors and resizes/reserves a session. None of those values depend on the
+/// sensor buffer, so a camera loop can call it while waiting for the next
+/// capture.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrepareParams {
     pub width: u32,

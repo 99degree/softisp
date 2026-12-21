@@ -3,7 +3,7 @@
 //! Pure f32-array math with no tensor names, dtypes, or sink detection: the
 //! engines keep their alias-presence detection and write plumbing and pass
 //! resolved booleans/scalars in. The source of truth is the MNN writer set
-//! (`cam-isp/src/mnnengine/tensors/*`), which Burn's `apply_runtime_inputs`
+//! (`cam-mnn/src/engine/tensors/*`), which Burn's `apply_runtime_inputs`
 //! mirrors; the expressions moved here verbatim (not re-derived) so the Burn
 //! 1e-3 parity gate and the MNN fused-CCM probe stay bit-identical.
 //!
@@ -178,7 +178,7 @@ pub fn ccm_wb_fold(ccm: &[f32; 9], demo: &[f32; 12], wb: &[f32; 4], apply: bool)
 /// **Kept divergence — engine-kept, do not silently unify:** this is Burn's
 /// semantics (the API pins the fixed side). MNN does NOT adopt it: its fused
 /// RAW heads work in raw counts, so MNN keeps writing BLC raw
-/// (`cam-isp/src/mnnengine/tensors/pipeline.rs`). Tract adopts this form
+/// (`cam-mnn/src/engine/tensors/pipeline.rs`). Tract adopts this form
 /// when it opts into folding — that is the drift fix (today tract writes raw
 /// BLC against a normalized head and blacks out whenever a caller supplies
 /// `blc_values`).

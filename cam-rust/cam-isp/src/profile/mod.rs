@@ -437,7 +437,7 @@ impl PipelineProfile {
     ///     full-resolution frame;
     ///   * a chain containing an `isp.*` op cannot use fp16 tensor storage —
     ///     those shaders declare `float[]` buffers, and MNN allocates two bytes
-    ///     per element when fp16 is on. `MnnEngine::chain_has_fused_op` detects
+    ///     per element when fp16 is on. `cam_mnn::engine::chain_has_fused_op` detects
     ///     that and drops to fp32 with a warning.
     pub const FUSED: Self = Self {
         label: "FUSED",

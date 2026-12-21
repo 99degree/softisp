@@ -213,7 +213,7 @@ impl IspBlock for CcmBlock {
     /// fusion-capable blocks declare.
     ///
     /// This is static metadata — it says the block *can* fuse, not that it is
-    /// fusing. `MnnEngine::chain_has_fused_op` pairs it with
+    /// fusing. `cam_mnn::engine::chain_has_fused_op` pairs it with
     /// `opset_mode() == MnnIspMin` to decide whether the graph will actually
     /// contain an `isp.*` op, and therefore whether fp16 tensor storage is safe.
     /// Without this declaration a chain that fused only its CCM was misjudged as

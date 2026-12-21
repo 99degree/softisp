@@ -234,9 +234,7 @@ extra-inputs so the pixel blocks use the neural model's predictions.
 cam-isp/src/
 ├── blocks/           # ISP processing blocks
 ├── pipeline/         # Pipeline composition
-├── mnnengine.rs      # MnnEngine (Vulkan session, process())
-├── mnn_converter.rs  # convert_onnx_buffer() ONNX→.mnn
-├── mnn_sys.rs        # FFI to libmnn_wrapper.so / libMNN.so
+├── mnn_io_plan.rs    # zero-copy io routing (MNN executor: cam-mnn/src/engine/)
 ├── engine.rs         # IspEngine trait, ProcessParams
 ├── isp_params.rs     # Controller parameters
 ├── isp_controller.rs # Rule-based controller (IspController)

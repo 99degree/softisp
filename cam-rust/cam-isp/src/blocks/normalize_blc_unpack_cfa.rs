@@ -348,10 +348,10 @@ impl IspBlock for NormalizeBlcUnpackCfa {
     /// The graph boundary is `[1,2,H,W/2]` INT32 — the engine's even/odd
     /// parity planes, not a single packed word row.
     ///
-    /// Channel count is load-bearing: `MnnEngine::build` reads the model's
-    /// declared input shape back out of the converted session and picks
-    /// `InputMode::SplitInt32` when `dims[1] == 2`. Declaring `[1,1,H,W/2]` here
-    /// makes the engine choose a single-plane feed, while
+    /// Channel count is load-bearing: `cam_mnn::engine::MnnEngine::build` reads
+    /// the model's declared input shape back out of the converted session and
+    /// picks `InputMode::SplitInt32` when `dims[1] == 2`. Declaring
+    /// `[1,1,H,W/2]` here makes the engine choose a single-plane feed, while
     /// `isp_unpack_blc_normal_cfa` still reads two parity planes out of the
     /// buffer — which faults inside MNN during session creation.
     fn input_value_info(&self) -> Option<Vec<u8>> {

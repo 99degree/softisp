@@ -781,7 +781,7 @@ pub extern "C" fn memfd_buffer_manager_setup_mnn(
 // # Integration with Existing Rust Code
 //
 // ```rust,ignore
-// use cam_isp::mnn::memfd::{MemfdBuffer, MemfdBufferManager, Alignment};
+// use cam_mnn::buffer::memfd::{MemfdBuffer, MemfdBufferManager, Alignment};
 //
 // fn run_inference() -> Result<(), Box<dyn std::error::Error>> {
 //     // Create buffer manager

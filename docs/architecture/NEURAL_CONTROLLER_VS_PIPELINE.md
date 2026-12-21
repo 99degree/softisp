@@ -11,7 +11,7 @@ SoftISP has **two distinct inference subsystems** that are easy to confuse:
 | **ONNX runtime** | `tract-onnx` (CPU, direct ONNX) | ONNX → `.mnn` via `libMNNConvertDeps`, then MNN/Vulkan |
 | **Graph source** | Pre-trained `fusedispcontroller_*.onnx` | Built from `IspBlock` chain via `GraphComposer` |
 | **Conversion** | None — loads ONNX directly | `convert_onnx_buffer()` ONNX→MNN |
-| **Engine** | `cam-rectifier` engine plugin (`IspEngine`, `libcam_rectifier.so`) | `cam_isp::mnnengine::MnnEngine` |
+| **Engine** | `cam-rectifier` engine plugin (`IspEngine`, `libcam_rectifier.so`) | `cam_mnn::engine::MnnEngine` |
 | **Device** | CPU | Vulkan GPU |
 | **Per-frame cost** | ~1–2 ms (tiny tensors) | ~50–140 ms at 4K (full-frame) |
 
@@ -151,9 +151,9 @@ Neural Controller (rectifier):
 └── isp-rectifier/models/fusedispcontroller_light*.onnx  # Pre-trained models
 
 ISP Pipeline (MNN/Vulkan):
-├── cam-rust/cam-isp/src/mnnengine.rs     # MnnEngine (Vulkan session, process())
-├── cam-rust/cam-isp/src/mnn_converter.rs # convert_onnx_buffer() ONNX→.mnn
-├── cam-rust/cam-isp/src/mnn_sys.rs       # FFI to libmnn_wrapper.so / libMNN.so
+├── cam-rust/cam-mnn/src/engine/mod.rs    # MnnEngine (Vulkan session, process())
+├── cam-rust/cam-mnn/src/converter.rs     # convert_onnx_buffer() ONNX→.mnn
+├── cam-rust/cam-mnn/src/sys.rs           # FFI to libmnn_wrapper.so / libMNN.so (+ mnn_sys/ C++)
 ├── cam-rust/cam-isp/src/pipeline/types.rs # GraphComposer (IspBlock → ONNX)
 ├── cam-rust/cam-isp/src/engine.rs        # IspEngine trait, ProcessParams
 ├── cam-rust/cam-isp/src/blocks/          # IspBlock implementations

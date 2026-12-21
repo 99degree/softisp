@@ -292,7 +292,11 @@ softisp/
   cam-rust/                     # The Rust ISP engine crates (the meat of the repo)
     cam-types/                  # Shared types: tensor/param enums, pixel formats, profiles.
     cam-isp/                    # 52 ISP blocks, engines (CPU/GPU), 3A controllers,
-                               #   ONNX/MNN build+convert+inference, integration bridges.
+                               #   ONNX build+convert+inference, integration bridges.
+    cam-mnn/                    # MNN engine stack (backend extraction C1-C3): FFI +
+                               #   C++ wrapper, CMA/memfd buffers, converter/session
+                               #   pool, MnnEngine, zero-copy io. No features — every
+                               #   target is MNN-side (needs the MNN libs to build).
     cam-hal/                    # HAL trait(s) + native frame plumbing.
     cam-hal-android/            # Android Camera HAL3 adapter (NDK target; feature-gated).
     cam-hal-linux/              # V4L2 adapter (feature-gated).
@@ -344,25 +348,40 @@ for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion ca
   cargo test -p "$crate" --lib --no-fail-fast 2>&1
 done
 cargo test -p cam-isp --lib --features "rectifier" --no-fail-fast
-# Doc tests: --all-features enables mnn, which compiles mnn_wrapper.cpp
-# against a full MNN tree — only usable where MNN is built (the with-MNN CI
-# job). Without MNN use --no-default-features (softisp-anw defaults to mnn).
-cargo test --workspace --doc --no-default-features --no-fail-fast
-cargo test --workspace --doc --all-features --no-fail-fast
+# Doc tests: the no-MNN run excludes cam-mnn — its build.rs always compiles
+# the C++ wrapper and links libMNN*.so (cam-isp has no `mnn` feature since
+# the backend extraction; the engine stack lives in cam-mnn). The
+# --all-features run enables anw's `mnn` feature (-> cam-mnn) and therefore
+# needs the MNN libs too — CI runs it in the with-MNN `rust-test-mnn` job.
+cargo test --workspace --doc --no-default-features --exclude cam-mnn --no-fail-fast
+cargo test --workspace --doc --all-features --no-fail-fast   # with MNN libs
 
 # Full integration tests with the real MNN backend (needs external MNN libs)
 # In CI this is the `rust-test-mnn` job, which builds MNN from source first.
-cargo test -p cam-isp --lib --features "rectifier mnn" --no-fail-fast
+cargo test -p cam-mnn --lib --no-fail-fast
+cargo test -p cam-mnn --tests --no-run          # compile gate for the moved test targets
+
+# ort / direct_vulkan coverage — NO default gate combo enables them (the C2
+# blocker-2 lesson: the build.rs span move broke every ort/direct_vulkan
+# build with every gate green). ort-sys's prebuilt-cache download cannot run
+# on this Android host; ORT_SKIP_DOWNLOAD=1 is the local workaround (CI's
+# x86_64 runners download normally).
+ORT_SKIP_DOWNLOAD=1 cargo check -p cam-isp --lib --all-features
 ```
 
 > **Coverage caveat:** the per-crate loops above (and `ci.yml`, which mirrors
 > them) do not enumerate every active crate. As of this batch the gaps are
 > `cam-tract`'s live unit tests (the checksum golden, the LSC-binding tests),
 > `cam-disp`'s and `onnx-ir-burn-ir`'s test files, and `cam-burn`'s membership
-> in the CI summary's `needs`. When you land a crate whose tests the gate
-> omits, run `cargo test -p <crate> --lib` explicitly in the branch
-> verification; closing a gate gap is a deliberate `ci:` change, never a side
-> effect of a feature branch.
+> in the CI summary's `needs`. `cam-mnn` is no longer a lib-test gap (backend
+> extraction C1-C3): CI `rust-test-mnn` runs `cargo test -p cam-mnn --lib`
+> (since `14df2586`) plus a blocking `cargo test -p cam-mnn --tests --no-run`
+> compile gate over its moved test targets — but those targets + its examples
+> are a clippy gap (the CI clippy loops are `--lib`-only for it; C3 follow-up
+> 3), so lint-clean them locally before touching them. When you land a crate
+> whose tests the gate omits, run `cargo test -p <crate> --lib` explicitly in
+> the branch verification; closing a gate gap is a deliberate `ci:` change,
+> never a side effect of a feature branch.
 
 ### Release / cross-compile builds
 
@@ -375,13 +394,13 @@ cargo build --release                                  # host (Termux)
 
 ```bash
 cargo test -p cam-isp <module>::<test_name> --features "rectifier"
-cargo test -p cam-isp --test test_mnn_engine --features "mnn" -- --ignored --nocapture
+cargo test -p cam-mnn --test test_mnn_engine -- --ignored --nocapture
 ```
 
-### MNN feature and external libs
+### MNN engine stack and external libs (post backend-extraction)
 
-* The `mnn` feature requires external shared libs (`libmnncore.so`, `libMNN_Vulkan.so`, `libMNNConvertDeps.so`). CI builds them from source; locally they must be on `LD_LIBRARY_PATH`.
-* For fast iteration, depend on the `rectifier` feature (pure-Rust mock ONNX model, no external libs) for most unit tests. Only enable `mnn` when you actually touch the GPU/inference path.
+* The MNN engine stack lives in the `cam-mnn` crate (backend extraction C1-C3, 2026-12-21) — `cam-isp` has no `mnn` feature anymore; every `cam-mnn` target is MNN-side by definition, so there is no feature gate there. Its `build.rs` always compiles the C++ wrapper and links `libMNN*.so`: building/testing `cam-mnn` needs the external shared libs (`libMNN.so`, `libMNN_Vulkan.so`, `libMNN_Express.so`; converter: `libMNNConvertDeps.so`). CI builds them from source (`rust-test-mnn`); locally point `MNN_DIR` at an MNN tree (e.g. `~/MNN`).
+* For fast iteration on the hermetic side, depend on the `rectifier` feature (pure-Rust mock ONNX model, no external libs) for most cam-isp unit tests. Only build `cam-mnn` when you actually touch the GPU/inference path.
 * The `softisp-anw` crate (in `anw/`) is the NativeActivity app owner and produces `libsoftisp.so`. `build-apk.sh` packages it via cargo-apk2, which pins JDK 11 + NDK r29; it is not part of the default CI cargo loops.
 
 ### Format and lint config
@@ -391,7 +410,7 @@ There is **no `rustfmt.toml` and no `clippy.toml`** — defaults only. Do not ad
 ### What tests need
 
 * Unit and integration tests in `cam-isp/tests/`, `cam-core/tests/`, etc. are **hermetic** — no network, no API keys, no GPU required (CPU `CpuEngine` path). Keep them that way.
-* MNN-dependent or GPU-only tests are gated behind `#[cfg(feature = "mnn")]` or `#[ignore]`. Do not add GPU/network requirements to the default `cargo test` path.
+* MNN-dependent tests live in `cam-mnn` (ungated there — its build needs the MNN libs); GPU-only tests anywhere are gated behind `#[ignore]`. Do not add GPU/network requirements to the default `cargo test` path.
 * If you add a test that needs the real MNN libs or a device, gate it with `#[ignore]` and document how to run it. When you re-`#[ignore]` a test that was expected to pass, the ignore reason **must quote the actual blocker with the run's error text** (e.g. `frame input I32 Planar` unsupported, or the constant-value assertion that fails and why) — not a guess — so the next agent knows the real gap and whether a fix is in scope. Do not delete or weaken a failing test to force a green run (§1.2); capture the blocker instead.
 
 ### Install (Android APK)

@@ -399,8 +399,8 @@ members = [
 
 | Component | Source | Usage |
 |-----------|--------|-------|
-| MnnEngine | `cam-isp/src/mnnengine.rs` | EngineManager backend (Vulkan) |
-| DualGpuEngine | `cam-isp/src/dual_engine.rs` | Optional dual-GPU ping-pong |
+| MnnEngine | `cam-mnn/src/engine/mod.rs` | EngineManager backend (Vulkan) |
+| DualGpuEngine | `cam-mnn/src/dual.rs` | Optional dual-GPU ping-pong |
 | IspController | `cam-isp/src/controller.rs` | 3A (AWB/AE/CCM/tone/scene) |
 | NeuralController | `cam-isp/src/neural_controller.rs` | isp-rectifier neural + fallback |
 | Pipeline blocks | `cam-isp/src/pipeline/` | Unpack→BLC→WB→Demosaic→CCM→Tone→Denoise→Display |

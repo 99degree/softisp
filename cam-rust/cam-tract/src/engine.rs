@@ -315,7 +315,7 @@ impl TractEngine {
     /// §4 step 5); sink detection and the write plumbing stay here.
     /// `available` is the set of input names the plan actually declares, and
     /// the WB/CCM fold resolves per plan exactly as MNN's
-    /// `mnnengine/tensors/mod.rs` and Burn's `apply_runtime_inputs` resolve
+    /// `cam-mnn/src/engine/tensors/mod.rs` and Burn's `apply_runtime_inputs` resolve
     /// it:
     ///
     /// - the plan has a WB-gains input → the gains bind there, fold nothing;

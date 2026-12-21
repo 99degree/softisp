@@ -98,18 +98,21 @@ All examples that call `CpuEngine::process()` suffer from the same performance i
 
 ```
 cam-rust/
-├── Cargo.toml                 # Workspace (10 crates)
+├── Cargo.toml                 # Workspace (25 members)
 ├── cam-isp/                   # Main ISP crate
 │   ├── src/
 │   │   ├── cpu.rs            # CpuEngine (slow but works)
-│   │   ├── onnx/mod.rs       # ONNX engine (ort feature)
-│   │   ├── mnnengine.rs      # MNN engine (mnn feature)
-│   │   ├── mnn_sys.rs        # MNN FFI bindings
-│   │   └── examples/
-│   │       ├── pipeline.rs   # Demo (hangs)
-│   │       └── bench.rs      # Benchmark (hangs)
+│   │   └── onnx/mod.rs       # ONNX engine (ort feature)
+│   ├── examples/
+│   │   ├── pipeline.rs       # Demo (hangs)
+│   │   └── bench.rs          # Benchmark (hangs)
 │   └── tests/
 │       └── pipeline_test.rs  # Integration tests (ignored)
+├── cam-mnn/                   # MNN engine stack (backend extraction C1-C3)
+│   ├── src/
+│   │   ├── engine/           # MnnEngine (no feature flag)
+│   │   └── sys.rs            # MNN FFI bindings (+ mnn_sys/ C++ wrapper)
+│   └── examples/
 ├── lib/                       # Native libraries
 │   ├── aarch64/libMNN.so
 │   ├── arm64-v8a/libMNN.so

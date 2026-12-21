@@ -1,7 +1,7 @@
 # Dual GPU Engine Plan — Frame N to Engine 1, Frame N+1 to Engine 2
 
 ## Status
-**Implemented** — `DualGpuEngine` in `cam-rust/cam-isp/src/dual_engine.rs`, factories `mnn_vulkan_a` / `mnn_vulkan_b` registered in `mnnengine.rs::register_with_defaults()`.
+**Implemented** — `DualGpuEngine` in `cam-rust/cam-mnn/src/dual.rs` (moved from `cam-isp` in backend extraction C2), factories `mnn_vulkan_a` / `mnn_vulkan_b` registered by `cam-mnn`'s `register()` (`src/lib.rs`).
 
 ## Motivation
 The ISP chain (ISP engine) currently runs a **single MNN/Vulkan session per frame**. At 4K, the MNN/Vulkan session is the bottleneck (≈110–140 ms p50 for `FUSED`/`WHOLE` at 3840×2160 in `probe_4k_perf`). While `probe_fused_profile` showed `FUSED` ≈ 55–72 ms at 1296×970, the 4K path is far more session-bound.

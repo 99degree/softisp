@@ -1,18 +1,18 @@
 //! Phase-A io plumbing for the MNN engine's unified zero-copy consumer
-//! (`mnnengine::io`).
+//! (`cam_mnn::engine::io`).
 //!
-//! Deliberately free of any MNN dependency — and of the `mnn` feature — so the
-//! routing decision, the host-copy fallback machinery and the fd helpers are
-//! unit-testable on the rectifier gate (the `mnn` feature needs the MNN tree,
-//! which the host lacks; CI's `rust-test-mnn` job is the compile gate for the
-//! executor that consumes this module).
+//! Deliberately free of any MNN dependency so the routing decision, the
+//! host-copy fallback machinery and the fd helpers are unit-testable on the
+//! rectifier gate; the executor that consumes this module lives in `cam-mnn`
+//! (backend extraction C2 — no feature gate there), and CI's `rust-test-mnn`
+//! job is its compile gate.
 //!
 //! The policy ladder (ROADMAP "fd-universal backend selection policy for
 //! zero-copy I/O"): a `Device` (dma-buf) fd is the zero-copy rung and a `Host`
 //! (memfd) fd is the logged host-copy fallback. MNN's FFI surface, however,
 //! only imports an `AHardwareBuffer*` (`mnn_import_ahb_as_device_memory`,
-//! `mnn_sys/mnn_wrapper.cpp:1217` — the dma-buf fd it reads from the AHB is
-//! diagnostic only and is closed immediately), and the fd-only
+//! `cam-mnn/mnn_sys/mnn_wrapper.cpp:1274` — the dma-buf fd it reads from the
+//! AHB is diagnostic only and is closed immediately), and the fd-only
 //! [`IspIoBuffer`](cam_types::isp_io::IspIoBuffer) carries no AHB pointer. So
 //! phase A routes `Host` handles to the fallback and rejects `Device` handles
 //! with `Unsupported` — never a silent host copy that would let the caller
@@ -70,8 +70,8 @@ pub struct IoMappingPlan {
 /// MNN cannot consume with a clear error (never a silent no-op).
 ///
 /// The pure half of the consumer: no fd is mapped, no byte is copied. The
-/// `mnn`-gated executor (`mnnengine::io`) turns the plan into the legacy
-/// `ProcessParams` fields via [`fold_params`].
+/// executor in `cam-mnn` (`cam_mnn::engine::io`) turns the plan into the
+/// legacy `ProcessParams` fields via [`fold_params`].
 ///
 /// The input side assumes RAW16 rows (`width * 2` bytes, from the params'
 /// dims): the handle's `layout.format`/`width`/`height` are not consulted —

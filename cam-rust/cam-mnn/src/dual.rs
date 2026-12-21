@@ -121,7 +121,7 @@ impl IspEngine for DualGpuEngine {
 
     // NOTE(zero-copy-api): wrapper only — `process` delegates verbatim to the
     // round-robin engine, whose own seams carry the `TODO(zero-copy-api):`
-    // markers (e.g. MnnEngine: cam-isp/src/mnnengine/mod.rs). No own frame I/O
+    // markers (e.g. MnnEngine: cam-mnn/src/engine/mod.rs). No own frame I/O
     // to adopt `IspIoBuffer` (cam-types/src/isp_io.rs; design
     // docs/isp/20261220-unified-zero-copy-api-design.md); an
     // `Option<IspIoBuffer>` input_io/output_io alongside `ProcessParams` would

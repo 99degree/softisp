@@ -31,8 +31,10 @@ boundaries affect build reuse).
 ```
 cam-types
 cam-isp        ~50 top-level modules: blocks, pipeline, profile, controller*,
-               engine, cpu, mnnengine, mnn_sys, direct_vulkan*, onnx, warp,
-               integration, manager, optimizer, genetic, ...
+               engine, cpu, direct_vulkan*, onnx, warp, manager, optimizer,
+               genetic, ... (the MNN engine stack moved to cam-mnn)
+cam-mnn        MNN engine stack (backend extraction C1-C3): engine, sys,
+               buffer, converter, session pool, dual, warp, integration
 cam-core       debug, hal_bridge, logger, pipeline
 cam-ipa        buffer, context, controller, engine_manager, error
 cam-hal        traits
@@ -48,8 +50,8 @@ anw            app shell: app, camera, pipeline, pipeline_runner,
 Coupling hotspots found while reading the path:
 
 - `cam-isp` mixes graph composition, 3A control, engine traits, CPU engine,
-  MNN engine, direct Vulkan, ONNX/ORT, neural controller, profiles and app
-  integration in one crate.
+  direct Vulkan, ONNX/ORT, neural controller, profiles and app integration
+  in one crate.
 - `cam-ipa` hard-enables `cam-isp/mnn` and `cam-isp/rectifier`, so the core is
   compiled differently for every consumer.
 - `anw` owns capture, presentation, AHB slots and the app lifecycle; the AHB
@@ -203,7 +205,7 @@ Status: `todo` · `doing` · `done` · `dropped`. Update on every boundary chang
 | M5 | Move the ORT path into `cam-onnx` | todo | `cam-isp` has no `ort` feature/dependency |
 | M6 | Move the rectifier controller into `cam-burn` | todo | `cam-isp` has no `rectifier` feature |
 | M7 | Platform sweep: remaining `cfg(target_os)` into `cam-hal-*`/`cam-native-android` | todo | `grep cfg(target_os cam-isp` is empty |
-| M8 | Extract `cam-mnn` (engine, sys, pool, converter, cc build) | todo | `cam-isp` has no `mnn` feature |
+| M8 | Extract `cam-mnn` (engine, sys, pool, converter, cc build) | done | `cam-isp` has no `mnn` feature — backend extraction C1-C3 landed 2026-12-21 |
 | M9 | Stop `cam-ipa` forcing `cam-isp` features | todo | `cargo tree -p cam-isp -e features` shows no optional features |
 | M10 | Add `FrameSource`/`Presenter` traits and remove engine downcasts from `anw` | todo | `app.rs`/`pipeline_runner.rs` have no `downcast_mut` |
 | M11 | Extract `cam-present` from `anw` (presentation + AHB display) | todo | `anw` keeps only lifecycle/UI |

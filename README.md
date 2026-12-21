@@ -53,7 +53,7 @@ Build & test (from the workspace root):
 ```bash
 cargo fmt --all -- --check
 cargo test -p cam-isp --features rectifier    # lib tests
-cargo run --example camera_isp -p cam-isp --features mnn -- --width 640 --height 480
+cargo run --example camera_isp -p cam-isp -- --width 640 --height 480
 ```
 
 ## Key Features
@@ -275,7 +275,7 @@ emits no per-dispatch lines; with it on, one three-profile run writes 26 KB. An 
 that falls back off the GPU is still reported unconditionally, because that costs
 two full-frame copies and is worth more than any tuning.
 
-**3840×2160** (`PERF_FRAMES=40 cargo test -p cam-isp --test probe_4k_perf perf_4k_all --features mnn -- --ignored --nocapture`)
+**3840×2160** (`PERF_FRAMES=40 cargo test -p cam-mnn --test probe_4k_perf perf_4k_all -- --ignored --nocapture`)
 
 Measured on this device (Termux/Android, Vulkan GPU, MNN backend). Output format changes the cost materially — PackedRgb is a single fused dispatch; BGRA needs an extra format-conversion pass. MED/HEAVY/UNIFIED PackedRgb produce blank output on this build (known graph/packing gap) and are shown only for BGRA/ARGB where they render.
 
@@ -446,9 +446,9 @@ the full workflow, including §9 on debugging the MNN Vulkan backend
 ## Testing
 
 ```bash
-cargo test -p cam-isp --features rectifier           # 801 lib tests
-cargo test -p cam-isp --features mnn                 # GPU/ONNX backends
-cargo test --workspace --features mnn                # full workspace
+cargo test -p cam-isp --features rectifier           # 1029 lib tests (hermetic)
+cargo test -p cam-mnn                                # MNN engine tests (needs the
+                                                     # MNN libs; CI `rust-test-mnn`)
 ```
 
 ## License

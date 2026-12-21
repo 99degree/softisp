@@ -1,7 +1,8 @@
 # Backend extraction plan: `cam-mnn` and `cam-onnx`
 
-Status: draft · 2026-12-11 · **refreshed 2026-12-20** (§8-§9 supersede parts of
-§1, §2 and §4 — see the banner below)
+Status: **executed 2026-12-21 — the C1-C4 cut landed (§9.9)** · draft
+2026-12-11 · refreshed 2026-12-20 (§8-§9 supersede parts of §1, §2 and §4 —
+see the banner below)
 
 Should the MNN and ONNX engines leave `cam-isp` for dedicated crates? **Yes, but
 the engines cannot move first.** The current dependency graph makes the naive
@@ -651,16 +652,16 @@ Move (git mv + path rewrites; bodies unchanged except import paths):
 | `src/mnn_buffer/mod.rs` (residual: `OutputBufferPool`) | `src/buffer/pool.rs` |
 | `src/mnn_converter.rs` | `src/converter.rs` |
 | `src/mnn_session_pool.rs` | `src/session_pool.rs` |
-| `src/upload_cache.rs` | `src/upload_cache.rs` |
+| `src/upload_cache.rs` | **STAYED in `cam-isp`** — C2 deviation protecting the 1029-test rectifier set (14 items widened `pub(crate)`→`pub`, fields stay private; `cam-mnn` imports it via the legal `cam-mnn → cam-isp` edge) |
 | `src/mnnengine/` (8 files incl. branch's `io.rs`) | `src/engine/` (same file names) |
 | `src/dual_engine.rs` | `src/dual.rs` |
-| `src/mnn_io_plan.rs` (branch) | `src/io_plan.rs` |
+| `src/mnn_io_plan.rs` (branch) | **STAYED in `cam-isp`** — C2 deviation, same rationale (the plan + its 29 tests stay on the rectifier gate; `cam-mnn/src/engine/io.rs` imports it) |
 | `src/warp_engine.rs` (`GpuWarpEngine` part) | `src/warp.rs` |
 | `src/format_convert.rs` | `src/format_convert.rs` |
 | `src/deshake/gpu_pipeline.rs` (`build_mnn_model`) | decision D2 |
 | `src/pipeline/snapshot.rs` (MNN methods) | decision D4 |
 | `src/cabi.rs:546-587` (`softisp_compose_mnn_with_profile`) | decision D3 |
-| `src/unified_pipeline.rs` (whole module) | decision D1 |
+| `src/unified_pipeline.rs` (whole module) | decision D1 — **resolved (b): strip-in-place** (C2: the move-wholesale premise was stale — a rectifier-gated example drives the non-MNN path; the `mnn` cfg sites left with the feature) |
 | build.rs MNN span (`link_mnn` `:401-565`, `link_mnnconvert` `:567+`, wrapper compile `:425-481`, env vars `:38-48`, ABI copies) | `cam-mnn/build.rs` |
 
 Dependency edits:
@@ -765,6 +766,10 @@ cam-rust/cam-mnn/
   tests/              per §9.5
 ```
 
+(C2 outcome: `upload_cache.rs` + `mnn_io_plan.rs` stayed in `cam-isp` — see
+the §9.2 move-table notes; `unified_pipeline` was stripped in place, not
+moved.)
+
 Registration — two entry points, one factory set:
 
 - **Static path** (new `register()` in `src/lib.rs`): calls the moved
@@ -837,6 +842,18 @@ The pilot's classification (`docs/isp/
   `mnn_vulkan` arms then simply always skip (unregistered), which is honest
   but loses the cross-crate registry-resolution coverage — prefer the
   dev-dep if Cargo allows it.
+  **RESOLVED (C3, 2026-12-21) — the primary design is REJECTED:** Cargo does
+  not allow optional dev-dependencies (``dev-dependencies are not allowed to be
+  optional: `cam-mnn` ``, proven via `cargo metadata`; the UNVERIFIED flag
+  above is resolved). The pre-authorized fallback LANDED: `tests/common/` +
+  the `pipeline_test` + `probe_stats_reduce` arms were copied to
+  `cam-mnn/tests/` (ungated; the 6 MNN-driver downcast probes call
+  `cam_mnn::register();` next to `cam_isp::init();`), and cam-isp's own
+  `mnn_vulkan` arms skip as unregistered. **Cost:** the two synced
+  `common/`+test-file pairs (cam-isp / cam-mnn) must now be kept in sync by
+  hand — a divergence risk with no compile signal; the durable fix is a
+  shared test-support crate (C2 follow-up 4 now has a second concrete
+  consumer).
 - **`tests/common/engines.rs` citation updates**: the `mnn_vulkan` `EngineSpec`
   entries cite `mnnengine/mod.rs:1021-1029`, `staged.rs:1111-1122` etc.
   (`engines.rs:73-83`) — comment-only path updates to `cam-mnn` after the move.
@@ -978,3 +995,16 @@ Device validation (user-owned, §1.7): build the APK (`build-apk.sh` —
 unchanged: it already builds `cam-mnn`), install, launch via the shim, confirm
 `libcam_mnn.so` loads and `mnn_vulkan_a` registers (the dynamic path is
 untouched by the cut — this is a regression check, not a new behavior).
+
+### 9.9 Cut status (landed 2026-12-21)
+
+| Step | Status | Record |
+|---|---|---|
+| C1 — buffer stack + `integration.rs` → `cam-mnn`; `cam-binder` re-points | **LANDED** `3bc677b7` | ROADMAP MNN-extraction entry (the authoritative record + follow-ups) |
+| C2 — engine stack + FFI + C++ wrapper + build.rs MNN span → `cam-mnn`; `cam-isp`'s `mnn` feature deleted | **LANDED** `b922fcd1` + `955054c8` + `826de009` + `a9a573b1` (+ the ort/direct_vulkan blocker fix `f9dc38dc`) | ROADMAP; the two deliberate deviations are recorded in the §9.2 move-table notes |
+| C3 — tests/examples → `cam-mnn`; ci.yml reconciled (blocking `cargo test -p cam-mnn --tests --no-run` compile gate) | **LANDED** `7503476f` + `5108e18f` + `d88ecbe1` | ROADMAP; §9.5 resolved (the optional-dev-dep design rejected by Cargo, the fallback landed) |
+| C4 — feature hygiene + doc/AGENTS/plan sync | **this commit** (branch `agent-mnn-extract-c4`) | stale-citation sweep (code doc comments), `cam-rust/README.md` + root `README.md`, this plan (§9.2/§9.4/§9.5 + this section), AGENTS.md §2/§3, `build-test-libs.sh` comment |
+
+The authoritative record lives in `docs/overview/ROADMAP.md`'s MNN-extraction
+entry (branch names, gate records, follow-ups); this section is the plan-side
+summary.

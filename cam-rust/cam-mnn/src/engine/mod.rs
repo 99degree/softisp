@@ -995,11 +995,11 @@ impl IspEngine for MnnEngine {
     // Phase A of the unified zero-copy API landed (design
     // docs/isp/20261220-unified-zero-copy-api-design.md): `process_with_io`
     // below consumes the fd-based `IspIo` handles. `Host` (memfd) takes the
-    // logged host-copy fallback (`cam_isp::mnn_io_plan` routes, `mnnengine::io`
+    // logged host-copy fallback (`cam_isp::mnn_io_plan` routes, `engine::io`
     // executes: the input fd is mapped for the frame and folded into
     // `p.buf`/`p.input_buffer`; the finished frame is pwritten into the output
     // fd). `Device` (dma-buf) is explicitly rejected — MNN's device-memory
-    // import (`mnn_import_ahb_as_device_memory`, mnn_sys/mnn_wrapper.cpp:1217)
+    // import (`mnn_import_ahb_as_device_memory`, mnn_sys/mnn_wrapper.cpp:1274)
     // takes an `AHardwareBuffer*` and the fd-only handle carries no AHB pointer,
     // and MNN's FFI surface has no dma-buf fd import. The legacy
     // `input_ahb`/`output_ahb` fields stay the production zero-copy path until
@@ -1022,7 +1022,7 @@ impl IspEngine for MnnEngine {
     }
 
     // TODO(zero-copy-api): OUTPUT frame production — `run_prepared`
-    // (mnnengine/staged.rs:1097-1109) builds the `IspFrame` from the staged
+    // (engine/staged.rs:1097-1109) builds the `IspFrame` from the staged
     // output (caller `output_buffer` external or host copy). The phase-A
     // `process_with_io` writes a `Host` output handle back with a pwrite of the
     // finished frame (the logged host-copy fallback); the remaining gap is the
