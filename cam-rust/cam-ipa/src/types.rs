@@ -14,7 +14,11 @@ pub type ControlMap = std::collections::HashMap<String, serde_json::Value>;
 
 /// Alias for the shared, mutex-guarded ISP controller used by the IPA context
 /// and the engine manager.
-type IspControllerRef = Arc<Mutex<IspController>>;
+pub(crate) type IspControllerRef = Arc<Mutex<IspController>>;
+/// HAL callback: metadata is ready for a request id.
+pub type MetadataReadyFn = Box<dyn Fn(u32, &ControlList) + Send + Sync>;
+/// HAL callback: push sensor controls.
+pub type SetSensorControlsFn = Box<dyn Fn(&ControlList) + Send + Sync>;
 
 /// Configuration for IPA context
 #[derive(Debug, Clone)]
@@ -250,9 +254,9 @@ pub trait Buffer: Send + Sync {
 /// Callbacks for async events
 #[derive(Default)]
 pub struct IpaCallbacks {
-    pub metadata_ready: Option<Box<dyn Fn(u32, &ControlList) + Send + Sync>>,
+    pub metadata_ready: Option<MetadataReadyFn>,
     pub frame_done: Option<Box<dyn Fn(u32, u32) + Send + Sync>>,
-    pub set_sensor_controls: Option<Box<dyn Fn(&ControlList) + Send + Sync>>,
+    pub set_sensor_controls: Option<SetSensorControlsFn>,
     pub set_isp_params: Option<Box<dyn Fn() + Send + Sync>>,
 }
 

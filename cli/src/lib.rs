@@ -26,8 +26,8 @@
 //!   ./target/debug/ipa_sk generate --count 1 --profile fused --width 3840 --height 2160
 
 use cam_ipa::{
-    Buffer, ControlList, EngineBackend, IpaCallbacks, IpaConfig, IpaContext, IpaFormat,
-    IpaSensorInfo, IpaSettings, MemBuffer, Rectangle, Size,
+    Buffer, ControlList, EngineBackend, IpaConfig, IpaContext, IpaFormat, IpaSensorInfo,
+    IpaSettings, MemBuffer, Rectangle, Size,
 };
 use cam_isp::profile::PipelineProfile;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -437,7 +437,6 @@ impl From<&PipelineProfile> for PProfileJson {
                 cam_isp::engine::OutputFormat::FloatBgra => "FloatBgra".to_string(),
                 cam_isp::engine::OutputFormat::Float16Rgb => "Float16Rgb".to_string(),
                 cam_isp::engine::OutputFormat::Float16Bgra => "Float16Bgra".to_string(),
-                _ => "Unknown".to_string(),
             },
             opset_mode: p.opset_mode,
             fuse_stages: FuseStagesJson {
@@ -765,30 +764,6 @@ fn build_ipa_config(
     }
 }
 
-/// Build an IpaConfig from a PProfileJson (for --profile-json)
-fn build_ipa_config_from_json(
-    pj: &PProfileJson,
-    width: u32,
-    height: u32,
-    format: FormatArg,
-    backend: BackendArg,
-    neural: bool,
-    model_dir: Option<String>,
-) -> IpaConfig {
-    let pipeline_profile = pj.to_pipeline_profile();
-    IpaConfig {
-        image_width: width,
-        image_height: height,
-        format: format.into(),
-        num_output_buffers: 2,
-        backend: backend.into(),
-        profile: pipeline_profile,
-        neural_enabled: neural,
-        model_dir: model_dir.map(PathBuf::from),
-        ..IpaConfig::default()
-    }
-}
-
 // ============================================================================
 // cmd_generate — synthetic frame generation + ISP processing
 // ============================================================================
@@ -926,6 +901,8 @@ fn cmd_generate(config: &IpaConfig, count: u32, output: Option<PathBuf>) -> i32 
 // ============================================================================
 
 fn cmd_capture(config: &IpaConfig, device: String, count: u32, output: Option<PathBuf>) -> i32 {
+    #[cfg(not(feature = "v4l2"))]
+    let _ = (config, &output);
     println!("\n--- Capture mode: {} frames from {} ---", count, device);
 
     #[cfg(feature = "v4l2")]
@@ -1166,7 +1143,11 @@ fn cmd_bench(config: &IpaConfig, count: u32, warmup: u32) -> i32 {
     let timed_count = latencies.len() as u64;
 
     if timed_count > 0 {
-        let avg_us: u64 = latencies.iter().sum::<u64>() / timed_count;
+        let avg_us: u64 = latencies
+            .iter()
+            .sum::<u64>()
+            .checked_div(timed_count)
+            .unwrap_or(0);
         let max_us = latencies.iter().max().copied().unwrap_or(0);
         let min_us = latencies.iter().min().copied().unwrap_or(0);
         let fps = (timed_count as f64)
@@ -1255,8 +1236,6 @@ fn cmd_stats(config: &IpaConfig, count: u32, output: Option<PathBuf>) -> i32 {
 
         let mut input_buf = MemBuffer::new(input_data.len());
         input_buf.data.copy_from_slice(&input_data);
-
-        let mut output_buf = MemBuffer::new((w * h * 4) as usize);
 
         let mut controls = ControlList::new();
         controls.set_f32("AnalogueGain", 2.0);
@@ -1636,17 +1615,6 @@ fn cmd_cmos_dump(device: Option<&str>, output: Option<&PathBuf>) -> i32 {
         }
         0
     }
-}
-
-/// Return a comma-separated list of active features for the banner.
-fn feature_list() -> String {
-    let mut feats = Vec::new();
-    feats.push("synthetic-4k".to_string());
-    #[cfg(feature = "v4l2")]
-    feats.push("v4l2".to_string());
-    feats.push("profile-json".to_string());
-    feats.push("cmos-dump".to_string());
-    feats.join(", ")
 }
 
 #[cfg(test)]
