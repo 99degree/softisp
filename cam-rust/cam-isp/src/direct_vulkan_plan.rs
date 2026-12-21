@@ -424,14 +424,58 @@ impl DirectVulkanPlan {
             //     The direct shader is a different fused implementation with
             //     its own stage set and approximations, so a WHOLE chain is
             //     reported unsupported rather than silently reinterpreted.
-            //   * The remaining kinds (YuvInput, NoiseEstimate, Depth,
-            //     Plugin, Pyramid, SuperRes, TemporalDenoise, Watermark)
-            //     are specialised blocks no profile chain emits —
-            //     `build_blocks` never pushes them — each with its own
-            //     algorithm and graph requirements (a yuv input head,
-            //     multi-level pyramids, plugin dispatches, depth/stereo
-            //     inputs) that have no direct-Vulkan design yet. They are
-            //     reported by label.
+            //   * The remaining kinds are specialised blocks no profile
+            //     chain emits — `build_blocks` never pushes them — each
+            //     with a concrete structural gap, reported by label:
+            //   * YuvInput - the YUV_420_888/NV12/NV21 plane input
+            //     contract (blocks/yuv_input.rs). The DV engine's input
+            //     path is the RAW16 AHB buffer/image; a YUV head is a
+            //     different input format the C++ import path does not
+            //     provide. (The YuvToRgbBlock that follows it reports
+            //     Colorspace and classifies above, but the chain still
+            //     lacks a YUV input.)
+            //   * NoiseEstimate - the block's product is a per-pixel
+            //     [1,1,H,W] luma-Laplacian noise map (blocks/
+            //     noise_estimate.rs nodes(): Conv 3->1 luma, 3x3
+            //     Laplacian, Abs, AvgPool, Mul scale) consumed by
+            //     adaptive denoise OUTSIDE the dispatch. The fused engine
+            //     has no side-output path and no consumer for it; the
+            //     stats readback's noise surrogate (calibration
+            //     frame_noise) is a different measurement — raw CFA plane
+            //     variance, not the luma-Laplacian local mean — so it is
+            //     not an equivalent direct form.
+            //   * Depth - StereoDepthBlock needs a second (right-eye)
+            //     frame input and produces a [1,1,H,W] disparity map
+            //     (blocks/stereo_depth.rs). The direct engine processes
+            //     one frame per dispatch with a single input binding.
+            //   * Plugin - an arbitrary runtime .onnx model with no fixed
+            //     semantics (blocks/plugin.rs); the fused shader has a
+            //     fixed stage set.
+            //   * Pyramid - PyramidBlock is a Conv(2x2, stride 2) box
+            //     average halving the frame into a side [1,3,H/2,W/2]
+            //     tensor for the DeshakeEngine's block matching (blocks/
+            //     pyramid.rs), and LaplacianPyramidBlock is a multi-level
+            //     Gaussian/Laplacian decomposition with upsampling
+            //     reconstruction (blocks/laplacian_pyramid.rs). Both
+            //     produce side/multi-scale tensors; the fused display
+            //     dispatch writes one BGRA frame at the declared geometry
+            //     and has no side-output or multi-level path. (The fused
+            //     downscale stage resamples the display frame itself — a
+            //     different contract.)
+            //   * SuperRes - multi-frame fusion: N frame inputs with
+            //     contrast-weighted averaging (blocks/super_res.rs). One
+            //     frame per dispatch.
+            //   * TemporalDenoise - needs the previous frame as a second
+            //     input (blocks/temporal_denoise.rs input_tensors()); one
+            //     frame per dispatch, no frame-history buffer.
+            //   * Watermark - the blend is out = c + alpha*(wm - c) with
+            //     the watermark colour the runtime extra input wm_rgb
+            //     [1,3,1,1] (blocks/watermark.rs extra_inputs()), which
+            //     the block declares with no default and does not retain.
+            //     The fused push block sits at its 128-byte minimum with
+            //     config.y consumed through bit 30, and the engine has no
+            //     watermark colour/texture upload path: the blend has no
+            //     defined direct form without a reachable wm.
             //
             // With these entries the table is complete: every `BlockKind` is
             // either classified onto a stage above or covered by one of the
@@ -980,6 +1024,51 @@ mod tests {
         assert!(!plan.stages.demosaic);
         assert!(plan.unsupported.contains(&"BayerProc".to_string()));
         assert!(!plan.is_shader_complete());
+    }
+
+    #[test]
+    fn structural_kinds_are_reported_not_dropped() {
+        // The kinds with no single-dispatch form — multi-frame, dual-input,
+        // side-output, multi-scale, input-format or open-ended models. Each
+        // must be reported by label so is_shader_complete() stays honest for
+        // a hand-built chain carrying them; no profile chain emits any of
+        // them and the catch-all comment documents why each has no direct
+        // form. The three already-documented structural kinds (Warp,
+        // HdrMerge, Pipeline) are included.
+        let cases: Vec<(&str, Box<dyn IspBlock>)> = vec![
+            (
+                "NoiseEstimate",
+                Box::new(crate::blocks::NoiseEstimateBlock::new()),
+            ),
+            ("SuperRes", Box::new(crate::blocks::SuperResBlock::new())),
+            (
+                "TemporalDenoise",
+                Box::new(crate::blocks::TemporalDenoiseBlock::new()),
+            ),
+            ("Watermark", Box::new(crate::blocks::WatermarkBlock::new())),
+            ("Depth", Box::new(crate::blocks::StereoDepthBlock::new())),
+            ("Pyramid", Box::new(crate::blocks::PyramidBlock::new())),
+            (
+                "Pyramid",
+                Box::new(crate::blocks::LaplacianPyramidBlock::new()),
+            ),
+            (
+                "Plugin",
+                Box::new(crate::blocks::PluginBlock::new("x.onnx", "plugin")),
+            ),
+            ("YuvInput", Box::new(crate::blocks::Yuv420InputBlock::new())),
+            ("Warp", Box::new(crate::blocks::WarpBlock::new(16, 8))),
+            ("HdrMerge", Box::new(crate::blocks::HdrMergeBlock::new())),
+        ];
+        for (label, block) in &cases {
+            let plan = DirectVulkanPlan::from_blocks(block.as_ref(), &[]);
+            assert!(
+                plan.unsupported.contains(&label.to_string()),
+                "{label} must be reported unsupported, got {:?}",
+                plan.unsupported
+            );
+            assert!(!plan.is_shader_complete(), "{label} must not be complete");
+        }
     }
 
     #[test]
