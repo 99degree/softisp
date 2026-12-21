@@ -20,7 +20,10 @@
 //!   ORT_LIB_DIR       — path to prebuilt libonnxruntime.so directory
 //!   ANDROID_NDK_HOME  — Android NDK root (auto-detected from standard paths)
 
-use cam_build_support::{abi::abi_dir, ndk::setup_ndk_linker};
+use cam_build_support::abi::abi_dir;
+#[cfg(feature = "ort")]
+use cam_build_support::ndk::setup_ndk_linker;
+#[cfg(feature = "ort")]
 use std::path::PathBuf;
 
 fn main() {
