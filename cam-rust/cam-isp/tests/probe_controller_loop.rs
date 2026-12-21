@@ -149,8 +149,7 @@ engine_probe! {
                 }
             }
             let (awb, ccm_bg, cct) = {
-                let ctrl = engine.controller().expect("controller");
-                let ctrl = ctrl.lock().expect("controller lock");
+                let ctrl = engine.controller().lock().expect("controller lock");
                 (ctrl.get_awb_gains(), ctrl.get_ccm()[1], ctrl.estimated_cct)
             };
             eprintln!(
@@ -174,7 +173,7 @@ engine_probe! {
         let bg = b / g.max(1e-9);
         eprintln!("\nfinal scene ratios: R/G {rg:.3}  B/G {bg:.3}");
 
-        let ctrl = engine.controller().expect("controller");
+        let ctrl = engine.controller();
         let ctrl = ctrl.lock().expect("controller lock");
         let awb = ctrl.get_awb_gains();
         let ccm = ctrl.get_ccm();

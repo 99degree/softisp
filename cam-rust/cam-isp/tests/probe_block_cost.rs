@@ -116,7 +116,7 @@ engine_probe! {
         { engine: cpu, test: per_stage_cost__cpu, ignore: "full MED at 2592x1940 on CPU is slow; run locally" },
         { engine: mnn_vulkan, test: per_stage_cost__mnn_vulkan, ignore: "requires MNN Vulkan device" },
     ],
-    run(|engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
         let Some(base) = measure(&mut *engine, "full MED", PipelineProfile::MED) else {
             panic!("baseline failed");
         };

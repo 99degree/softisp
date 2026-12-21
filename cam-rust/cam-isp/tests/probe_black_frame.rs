@@ -98,7 +98,7 @@ engine_probe! {
         { engine: cpu, test: ten_bit_sensor_is_visible__cpu },
         { engine: mnn_vulkan, test: ten_bit_sensor_is_visible__mnn_vulkan, ignore: "requires MNN Vulkan device" },
     ],
-    run(|engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
         // Half-scale on a 10-bit sensor, the level a normal exposure sits near.
         let frame = render(&mut *engine, 1023.0, 512)?;
         let (r, g, b) = mean_bgr(&frame);

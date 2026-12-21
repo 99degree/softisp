@@ -88,8 +88,7 @@ fn run(
         last = l;
     }
 
-    let ctrl = engine.controller().expect("controller");
-    let ctrl = ctrl.lock().expect("controller lock");
+    let ctrl = engine.controller().lock().expect("controller lock");
     Ok((
         first,
         last,
