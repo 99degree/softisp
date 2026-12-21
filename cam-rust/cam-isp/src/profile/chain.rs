@@ -271,6 +271,101 @@ impl PipelineProfile {
         aux
     }
 
+    /// Build the stats-only chain: the sensor head, the statistics tap, and
+    /// every aux block the stats flags enable.
+    ///
+    /// This is [`PipelineProfile::STATS`]'s chain builder. Unlike
+    /// [`Self::build_blocks`] it has no display tail: the composed graph's
+    /// outputs are the statistics tensors, so an engine derives
+    /// [`PipelineMode::StatsOnly`](crate::engine::PipelineMode) from it and
+    /// skips the display decode (the frame carries the stats, not pixels).
+    ///
+    /// The head is whatever [`Self::push_input_head`] selects for the
+    /// profile's flags — for STATS the packed32 gpu_split head
+    /// (`isp_unpack32_blc`, `use_gpu_split_head`). `aux_hook_src` taps the
+    /// head's post-BLC CFA quad and the aux blocks read it (or the shared
+    /// stats downscale in front of them). `pipeline_downscale_target` is
+    /// ignored here: this chain has no main-chain downscale stage, so the aux
+    /// tap is always `aux_hook_src/out`.
+    ///
+    /// Usage mirrors the engine call shape: split the head off and hand the
+    /// rest to `IspEngine::build` as its `aux_blocks`.
+    ///
+    /// ```ignore
+    /// let mut blocks = profile.build_stats_only_blocks(w, h, bayer);
+    /// let head = blocks.remove(0);
+    /// engine.build(head, blocks, None, 21)?;
+    /// ```
+    pub fn build_stats_only_blocks(
+        &self,
+        width: u32,
+        height: u32,
+        bayer_pattern: i32,
+    ) -> Vec<Box<dyn IspBlock>> {
+        // Same defensive normalisation as `build_blocks`: the head halves both
+        // edges, so an edge below 2 would produce a zero-sized tensor, and an
+        // out-of-range Bayer pattern falls back to RGGB.
+        let width = width.max(2);
+        let height = height.max(2);
+        let bayer_pattern = if (0..=3).contains(&bayer_pattern) {
+            bayer_pattern
+        } else {
+            log::warn!(
+                "{} profile: unsupported bayer pattern {}; using RGGB (0)",
+                self.label,
+                bayer_pattern
+            );
+            0
+        };
+        let full_w = width as i64;
+        let concrete_h = height as i64;
+
+        let mut head_blocks: Vec<Box<dyn IspBlock>> = Vec::new();
+        if let Some(finished) = self.push_input_head(
+            &mut head_blocks,
+            full_w,
+            concrete_h,
+            bayer_pattern,
+            width,
+            height,
+        ) {
+            // A whole-pipeline head *is* the chain and carries a display
+            // output; it is not stats-only, so hand it back unchanged.
+            return finished;
+        }
+        // Elide pass-through head blocks and wire the head's graph input. No
+        // aux block is present yet, so this cannot rewire the stats branches.
+        let mut blocks = crate::pipeline::GraphComposer::elide_noops(head_blocks);
+
+        // The stats tap: an identity that must survive elision because the aux
+        // branches read `aux_hook_src/out` (see `push_core_stages`).
+        let tap_src = blocks
+            .last()
+            .and_then(|b| b.frame_tensor())
+            .unwrap_or_default()
+            .to_string();
+        let mut tap =
+            crate::blocks::IdentityBlock::new("aux_hook_src").with_tap("aux_hook_src/out");
+        tap.set_input_source(&tap_src);
+        blocks.push(Box::new(tap));
+
+        // The tap reads the head's CFA quad: the head halves both edges.
+        let tap_h = (concrete_h / 2).max(1);
+        let tap_w = (full_w / 2).max(1);
+        // The stats-only chain has no main-chain downscale, so force the aux
+        // tap to `aux_hook_src/out` regardless of the profile's
+        // `pipeline_downscale_target` (which the STATS const keeps at 0).
+        let mut stats = *self;
+        stats.pipeline_downscale_target = 0;
+        blocks.extend(stats.build_aux_blocks(tap_h, tap_w));
+
+        info!("  stats-only blocks: {} total", blocks.len());
+        for (i, b) in blocks.iter().enumerate() {
+            info!("    [{:2}] {}", i, b.id());
+        }
+        blocks
+    }
+
     /// Count total blocks (main + aux) for estimate purposes.
     pub fn block_count(&self) -> usize {
         self.build_blocks(128, 72, 0).len() + self.build_aux_blocks(72, 128).len()

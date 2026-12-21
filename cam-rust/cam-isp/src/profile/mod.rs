@@ -898,6 +898,106 @@ impl PipelineProfile {
         fuse_stages: FuseStages::NONE,
     };
 
+    /// Stats-only profile: raw frame in, statistics out, no display chain.
+    ///
+    /// Not a display-quality preset — the other profiles trade image quality
+    /// against processing cost, this one removes the picture entirely. It
+    /// exists to isolate the statistics path's cost (the 4K→FHD bench's
+    /// head+stats portion, without demosaic/CCM/tone/display) and to feed the
+    /// 3A/rectifier controller without paying the full display pipeline per
+    /// frame. Build its chain with
+    /// [`PipelineProfile::build_stats_only_blocks`](Self::build_stats_only_blocks),
+    /// NOT `build_blocks` — that method returns the display chain this profile
+    /// deliberately does not carry.
+    ///
+    /// The chain is the gpu_split packed32 head (`isp_unpack32_blc`, the
+    /// `use_gpu_split_head` declaration below) → the `aux_hook_src` stats tap
+    /// → the aux blocks every stats flag below turns on (shared
+    /// `StatsDownscaleBlock` + zone stats + channel means + tone stats +
+    /// coarse histogram + calibration). The stats tap sits where the display
+    /// chain's tap sits — after the head's BLC, *before* demosaic — and the
+    /// stats blocks read the 4-plane CFA quad there, so no demosaic is needed
+    /// for statistics (see `profile/chain/core.rs`).
+    ///
+    /// Deliberately NOT in [`Self::ALL`]: that list is the display-profile
+    /// enumeration (FUSED, WHOLE and YUV are also outside it), and a chain
+    /// with no display output does not belong in a list the CLI/UI walk as
+    /// "available pipelines".
+    ///
+    /// Output contract: the composed graph's outputs are the stats tensors
+    /// (`ZoneStatsBlock/frame`, `ChannelMeansBlock/frame`,
+    /// `ToneStatsBlock/frame`, `CoarseHistogramBlock/frame`,
+    /// `CalibrationBlock/frame`) — there is no display output. A consumer
+    /// must NOT treat a resulting `IspFrame`'s `data` as pixels; the
+    /// statistics travel through the engine's stats path (the controller
+    /// feed — e.g. tract's `decode_stats_snapshot` → `StatsFeed`).
+    /// `pipeline_downscale_target` must stay 0: there is no main chain to
+    /// shrink, and a non-zero value would point the aux blocks at an
+    /// `aux_hook_ds/out` tap this chain does not build.
+    pub const STATS: Self = Self {
+        label: "STATS",
+        // A 3A-only workload is the lightest class of work the level gates.
+        level: PipelineLevel::Lite,
+        input_type: "raw",
+        use_unpack: true,
+        force_input16: false,
+        // The packed32 gpu_split head: graph input is the packed INT32
+        // [1,1,H,W/2] RAW16 view verbatim (id `isp_unpack32_blc`), the
+        // required head for the stats-only chain.
+        use_gpu_split_head: true,
+        // No display stages: everything below the tap is statistics only.
+        use_fcs: false,
+        use_ldci: false,
+        use_ee: false,
+        use_bad_pixel: false,
+        demosaic_quality: DemosaicQuality::Standard,
+        use_local_contrast: false,
+        use_unsharp: false,
+        use_lsc: false,
+        lsc_strength: 0.5,
+        use_warp: false,
+        use_hdr: false,
+        rotate_mode: 0,
+        // Every statistics block on: this profile's whole purpose is the
+        // aux outputs.
+        use_zone_stats: true,    // zone RGB means for multi-illuminant AWB
+        use_channel_means: true, // channel means for grey-world AWB
+        use_tone_stats: true,    // luma stats for AE metering
+        use_histogram: true,     // 16-bin histogram for AE clipping detection
+        // The same pooled-stats choice the production FUSED/HEAVY chains
+        // made (measured: ~38% of the frame's stats cost, the means do not
+        // move); set 0 to measure the stats path at full resolution.
+        stats_downscale_max: 540,
+        // No main chain: the display downscale lever does not apply (see the
+        // doc comment above).
+        pipeline_downscale_target: 0,
+        post_ccm_downscale: (0, 0),
+        eis_margin: 0.0,
+        use_bilateral: false,
+        use_saturation: false,
+        use_vignetting: false,
+        use_colorspace: false,
+        use_gamma: false,
+        use_sharpen: false,
+        use_wavelet_denoise: false,
+        use_auto_contrast: false,
+        use_normalize: false,
+        normalize_at_display: false,
+        use_tiled_rendering: false,
+        tile_count_x: 1,
+        tile_count_y: 1,
+        tile_overlap: 0,
+        // No display stage emits, so no format is produced; PackedRgb is the
+        // inert default the other no-display paths fall back to.
+        output_format: OutputFormat::PackedRgb,
+        // Primitive: the stats-only chain must run on every engine that
+        // accepts arbitrary chains (tract, direct_vulkan, MNN), and fused
+        // `isp.*` ops are a display-chain optimisation this profile does not
+        // carry.
+        opset_mode: 0,
+        fuse_stages: FuseStages::NONE,
+    };
+
     /// All built-in profiles.
     pub const ALL: [Self; 7] = [
         Self::LITE,
@@ -1078,6 +1178,18 @@ impl PipelineProfile {
             self.stats_downscale_max = 0;
         }
         self
+    }
+
+    /// Whether the profile declares any statistics block.
+    ///
+    /// True when one of the four stats flags ([`Self::use_zone_stats`],
+    /// [`Self::use_channel_means`], [`Self::use_tone_stats`],
+    /// [`Self::use_histogram`]) is on, i.e. when [`Self::build_aux_blocks`]
+    /// produces the statistics chain. [`Self::FUSED`].with_stats(false) is the
+    /// no-stats perf profile and answers `false`; [`Self::STATS`] answers
+    /// `true`.
+    pub fn has_stats(&self) -> bool {
+        self.use_zone_stats || self.use_channel_means || self.use_tone_stats || self.use_histogram
     }
 }
 
@@ -1521,6 +1633,87 @@ mod tests {
             onnx.err()
         );
         assert!(!onnx.unwrap().is_empty());
+    }
+
+    /// The stats-only chain is the packed32 head, the stats tap and the aux
+    /// blocks the stats flags enable — and no display chain.
+    #[test]
+    fn test_stats_only_chain_is_head_tap_and_stats_without_display() {
+        assert_eq!(
+            PipelineProfile::STATS.pipeline_downscale_target,
+            0,
+            "a stats-only chain has no main-chain downscale stage"
+        );
+        let blocks = PipelineProfile::STATS.build_stats_only_blocks(3840, 2160, 0);
+        assert!(!blocks.is_empty(), "STATS built no blocks");
+        let ids: Vec<&str> = blocks.iter().map(|b| b.id()).collect();
+        assert_eq!(
+            ids.first(),
+            Some(&"isp_unpack32_blc"),
+            "STATS's head is the gpu_split packed32 head: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"aux_hook_src"),
+            "missing the stats tap: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"display"),
+            "stats-only must have no display stage: {ids:?}"
+        );
+        for want in [
+            "stats_downscale",
+            "zone_stats",
+            "channel_means",
+            "tone_stats",
+            "histogram",
+            "calibration",
+        ] {
+            assert!(ids.contains(&want), "missing stats block {want}: {ids:?}");
+        }
+        for unwanted in ["demosaic", "ccm", "tone", "bayer_wb"] {
+            assert!(
+                !ids.contains(&unwanted),
+                "{unwanted} leaked into the stats-only chain: {ids:?}"
+            );
+        }
+        assert!(
+            blocks.iter().all(|b| !b.is_noop()),
+            "no pass-through block should survive into the graph"
+        );
+    }
+
+    /// The stats-only chain validates and composes, and its shape derives the
+    /// StatsOnly decode contract (no display tensor; the frame carries stats).
+    #[test]
+    fn test_stats_only_chain_validates_composes_and_derives_stats_mode() {
+        let blocks = PipelineProfile::STATS.build_stats_only_blocks(640, 480, 0);
+        let refs: Vec<&dyn IspBlock> = blocks.iter().map(|b| b.as_ref()).collect();
+        let issues = crate::pipeline::validate_chain(&refs, &[]);
+        assert!(
+            issues.is_empty(),
+            "stats-only chain has unresolvable tensors: {issues:?}"
+        );
+        assert_eq!(
+            crate::engine::derive_pipeline_mode(&refs),
+            crate::engine::PipelineMode::StatsOnly,
+            "the chain must derive the StatsOnly decode contract"
+        );
+        let onnx = crate::pipeline::GraphComposer::compose_from_vec(&refs, &[], 16);
+        assert!(
+            onnx.is_ok(),
+            "stats-only chain failed to compose: {:?}",
+            onnx.err()
+        );
+        assert!(!onnx.unwrap().is_empty());
+    }
+
+    /// `has_stats` reflects the four stats flags: STATS and FUSED carry stats,
+    /// the no-stats perf profile does not.
+    #[test]
+    fn test_has_stats_reflects_the_flags() {
+        assert!(PipelineProfile::STATS.has_stats());
+        assert!(PipelineProfile::FUSED.has_stats());
+        assert!(!PipelineProfile::FUSED.with_stats(false).has_stats());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use super::*;
 use crate::black_screen_trap::{should_trap, BlackScreenConfig};
 use crate::startup::{self as startup, Phase};
+use cam_isp::pipeline::IspBlock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Whether the AHB sink should present this frame.
@@ -77,6 +78,33 @@ struct BuildContext {
 /// The two ping-pong ISP engines (A / B) built for one pipeline attempt.
 type EnginePair = (Box<dyn IspEngine>, Box<dyn IspEngine>);
 
+/// Assemble one engine's chain: the head, then the blocks passed to
+/// `IspEngine::build` as its `aux_blocks`.
+///
+/// The stats-only profile builds its dedicated head → stats-tap → aux chain
+/// (no display tail, see [`PipelineProfile::build_stats_only_blocks`]); every
+/// other profile builds the display chain and appends its aux/stats blocks.
+/// Both shapes feed the engine identically: head split off, the rest as aux.
+fn build_chain(
+    profile: PipelineProfile,
+    width: u32,
+    height: u32,
+    bayer_pattern: i32,
+) -> Result<(Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>), String> {
+    let mut blocks = if profile.label == "STATS" {
+        profile.build_stats_only_blocks(width, height, bayer_pattern)
+    } else {
+        let mut blocks = profile.build_blocks(width, height, bayer_pattern);
+        blocks.extend(profile.build_aux_blocks(height as i64, width as i64));
+        blocks
+    };
+    if blocks.is_empty() {
+        return Err(format!("profile {} produced no blocks", profile.label));
+    }
+    let head = blocks.remove(0);
+    Ok((head, blocks))
+}
+
 impl Preview {
     /// Build the two ping-pong engines for `engine_name`.
     ///
@@ -125,7 +153,7 @@ impl Preview {
             if rejected.is_some() {
                 log::warn!(
                     "ignoring {} profile from {}: the {} engine cannot run it; keeping {}",
-                    requested.profile.label,
+                    requested.name,
                     requested.source,
                     engine.backend_name(),
                     resolved.label
@@ -219,27 +247,20 @@ impl Preview {
 
         // Build the pipeline blocks once, then build two engines with identical chains
         // for dual-GPU ping-pong (engine A / engine B).
-        let mut blocks =
-            profile.build_blocks(ctx.pipeline_width, ctx.pipeline_height, ctx.bayer_pattern);
-        if blocks.is_empty() {
-            return Err(format!("profile {} produced no blocks", profile.label));
-        }
-        let head_a = blocks.remove(0);
-        let aux_a = profile.build_aux_blocks(ctx.pipeline_height as i64, ctx.pipeline_width as i64);
-        blocks.extend(aux_a);
+        let (head_a, blocks) = build_chain(
+            profile,
+            ctx.pipeline_width,
+            ctx.pipeline_height,
+            ctx.bayer_pattern,
+        )?;
 
         // Build a second identical set of blocks for the second engine.
-        let mut blocks_b =
-            profile.build_blocks(ctx.pipeline_width, ctx.pipeline_height, ctx.bayer_pattern);
-        if blocks_b.is_empty() {
-            return Err(format!(
-                "profile {} produced no blocks (second set)",
-                profile.label
-            ));
-        }
-        let head_b = blocks_b.remove(0);
-        let aux_b = profile.build_aux_blocks(ctx.pipeline_height as i64, ctx.pipeline_width as i64);
-        blocks_b.extend(aux_b);
+        let (head_b, blocks_b) = build_chain(
+            profile,
+            ctx.pipeline_width,
+            ctx.pipeline_height,
+            ctx.bayer_pattern,
+        )?;
 
         // One 3A controller for both workers. Engine A measures stats and
         // advances it; engine B skips the GPU->host readback and consumes the

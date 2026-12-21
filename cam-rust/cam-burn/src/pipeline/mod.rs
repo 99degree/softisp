@@ -523,6 +523,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_the_stats_only_chain_until_burn_grows_a_stats_only_kind() {
+        let mut blocks = PipelineProfile::STATS.build_stats_only_blocks(64, 64, 0);
+        for block in &mut blocks {
+            block.set_opset_mode(BlockOpsetMode::Primitive);
+        }
+        let head = blocks.remove(0);
+        let error = detect_kind(head.as_ref(), &blocks)
+            .expect_err("the stats-only chain must be rejected until Burn grows a stats-only kind");
+        assert!(error.to_string().contains("only supports"));
+    }
+
+    #[test]
     fn rejects_custom_and_mnn_opsets_explicitly() {
         for mode in [BlockOpsetMode::Custom, BlockOpsetMode::MnnIspMin] {
             let mut blocks = canonical_blocks(PipelineKind::Lite);

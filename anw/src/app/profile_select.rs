@@ -16,6 +16,10 @@ const PROFILE_FLAG: &str = "SOFTISP_PROFILE/debug.softisp.profile";
 /// The requested profile and where its name came from, for the log line.
 pub(super) struct RequestedProfile {
     pub(super) profile: PipelineProfile,
+    /// Canonical requested name (`STATS`, `FUSED_NO_STATS`, ...). The profile
+    /// label alone cannot tell `FUSED` from `FUSED_NO_STATS` (both carry the
+    /// FUSED label), so the dump logs the name that was asked for.
+    pub(super) name: String,
     pub(super) source: &'static str,
 }
 
@@ -27,8 +31,13 @@ pub(super) fn configured_profile() -> Option<RequestedProfile> {
     let marker = std::fs::read_to_string(PROFILE_FILE).ok();
     let flag = crate::runtime_config::PROFILE.value();
     let (name, source) = resolve_profile_name(marker.as_deref(), flag.as_deref())?;
+    let canonical = name.trim().to_ascii_uppercase();
     match parse_profile_name(&name) {
-        Some(profile) => Some(RequestedProfile { profile, source }),
+        Some(profile) => Some(RequestedProfile {
+            profile,
+            name: canonical,
+            source,
+        }),
         None => {
             log::warn!("ignoring unknown profile '{name}' from {source}; keeping the default");
             None
@@ -44,8 +53,25 @@ pub(super) fn configured_profile() -> Option<RequestedProfile> {
 /// type inference is validated on, and YUV is the primitive profile the auto
 /// default itself hands tract on a camera without RAW. MED, HEAVY and PRO are
 /// primitive too, but no tract run has validated their longer chains, so they
-/// stay out until one does. Every other engine accepts every profile.
+/// stay out until one does. STATS is primitive and its StatsOnly decode path
+/// exists on tract, but no tract run has validated it either, so it stays out
+/// with the same conservative policy.
+///
+/// Burn validates the assembled chain against the canonical LITE/MED/HEAVY/
+/// FUSED chains (head + aux, `cam-burn/src/pipeline/kind.rs`), so it cannot run
+/// the two non-canonical shapes: STATS has no display output (no canonical
+/// kind), and `FUSED_NO_STATS` has no aux blocks (the canonical FUSED chain
+/// includes them, and the committed model expects their inputs/outputs). They
+/// are refused here and burn keeps its default; extending the Burn validation
+/// is a recorded follow-up (`docs/overview/ROADMAP.md`).
+///
+/// Every other engine accepts every profile.
 pub(super) fn profile_runs_on_engine(profile: PipelineProfile, engine_name: &str) -> bool {
+    if engine_name.starts_with("burn") {
+        // STATS: no display output. FUSED_NO_STATS: no aux blocks. Neither is a
+        // canonical Burn chain kind today.
+        return profile.label != "STATS" && profile.has_stats();
+    }
     if !engine_name.starts_with("tract") {
         return true;
     }
@@ -114,15 +140,22 @@ fn resolve_profile_name(
 }
 
 /// Parse a profile name case-insensitively.
+///
+/// `STATS` is the stats-only profile (see
+/// [`PipelineProfile::STATS`]/`build_stats_only_blocks`). `FUSED_NO_STATS`
+/// is the no-stats FUSED perf profile; `NO_STATS` is accepted as an alias for
+/// it (same chain, shorter name).
 fn parse_profile_name(name: &str) -> Option<PipelineProfile> {
     match name.trim().to_ascii_uppercase().as_str() {
         "FUSED" => Some(PipelineProfile::FUSED),
+        "FUSED_NO_STATS" | "NO_STATS" => Some(PipelineProfile::FUSED.with_stats(false)),
         "LITE" => Some(PipelineProfile::LITE),
         "HEAVY" => Some(PipelineProfile::HEAVY),
         "MED" => Some(PipelineProfile::MED),
         "PRO" => Some(PipelineProfile::PRO),
         "UNIFIED" => Some(PipelineProfile::UNIFIED),
         "YUV" => Some(PipelineProfile::YUV),
+        "STATS" => Some(PipelineProfile::STATS),
         _ => None,
     }
 }
@@ -164,10 +197,30 @@ mod tests {
             ("Pro", "PRO"),
             ("unified", "UNIFIED"),
             ("yuv", "YUV"),
+            ("stats", "STATS"),
+            ("fused_no_stats", "FUSED"),
+            ("no_stats", "FUSED"),
         ] {
             let profile = parse_profile_name(name).unwrap_or_else(|| panic!("{name}"));
             assert_eq!(profile.label, label, "{name}");
         }
+    }
+
+    /// `FUSED_NO_STATS` and its `NO_STATS` alias map to the no-stats perf chain
+    /// (the FUSED profile with every stats flag cleared), `STATS` to the
+    /// stats-only profile.
+    #[test]
+    fn stats_names_map_to_their_profiles() {
+        for name in ["FUSED_NO_STATS", "no_stats"] {
+            let profile = parse_profile_name(name).expect(name);
+            assert!(!profile.has_stats(), "{name} must carry no stats");
+            assert_eq!(
+                profile.build_aux_blocks(480, 640).len(),
+                0,
+                "{name} builds no aux blocks"
+            );
+        }
+        assert!(parse_profile_name("STATS").expect("STATS").has_stats());
     }
 
     #[test]
@@ -187,6 +240,8 @@ mod tests {
             (PipelineProfile::MED, false),
             (PipelineProfile::HEAVY, false),
             (PipelineProfile::PRO, false),
+            (PipelineProfile::STATS, false),
+            (PipelineProfile::FUSED.with_stats(false), false),
         ] {
             assert_eq!(
                 profile_runs_on_engine(profile, "tract"),
@@ -197,9 +252,36 @@ mod tests {
         }
     }
 
+    /// Burn validates against the canonical chain kinds, so the two
+    /// non-canonical shapes are refused: STATS (no display) and the no-stats
+    /// FUSED chain (no aux blocks). Every canonical profile stays accepted.
+    #[test]
+    fn burn_refuses_the_non_canonical_shapes() {
+        assert!(!profile_runs_on_engine(PipelineProfile::STATS, "burn"));
+        assert!(!profile_runs_on_engine(
+            PipelineProfile::FUSED.with_stats(false),
+            "burn"
+        ));
+        for profile in [
+            PipelineProfile::LITE,
+            PipelineProfile::MED,
+            PipelineProfile::HEAVY,
+            PipelineProfile::FUSED,
+            PipelineProfile::UNIFIED,
+            PipelineProfile::PRO,
+            PipelineProfile::YUV,
+        ] {
+            assert!(
+                profile_runs_on_engine(profile, "burn"),
+                "burn/{}",
+                profile.label
+            );
+        }
+    }
+
     #[test]
     fn other_engines_accept_every_profile() {
-        for engine in ["burn", "mnn", "cpu", "vulkan"] {
+        for engine in ["mnn", "cpu", "vulkan"] {
             for profile in [
                 PipelineProfile::LITE,
                 PipelineProfile::YUV,
@@ -208,6 +290,8 @@ mod tests {
                 PipelineProfile::MED,
                 PipelineProfile::HEAVY,
                 PipelineProfile::PRO,
+                PipelineProfile::STATS,
+                PipelineProfile::FUSED.with_stats(false),
             ] {
                 assert!(
                     profile_runs_on_engine(profile, engine),
