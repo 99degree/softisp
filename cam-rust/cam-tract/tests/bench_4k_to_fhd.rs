@@ -5,6 +5,22 @@
 //! the aux stats blocks, through `TractEngine`. 3840×2160 INT16 in, the
 //! post-CCM downscale halves the edge → 1920×1080 (FHD) out.
 //!
+//! Zero-copy (AHB) status — real critical path, best effort for tract:
+//! - INPUT: the raw Bayer source lives in an AHardwareBuffer (BLOB), mapped
+//!   once and passed as the `ProcessParams` buffer slice. The engine reads the
+//!   frame from that AHB-mapped memory (no separate host Vec copy as the source).
+//!   Tract's frame_tensor currently copies bytes into its owned input tensor
+//!   (see `frame_tensor_from_bytes`), and tract has no GPU-staged input path
+//!   (`begin_gpu_input`) / no true AHB GPU import on this path — so input is
+//!   AHB-backed (source) but NOT GPU-zero-copy inside tract.
+//! - OUTPUT: tract produces host `FrameBytes` and has no GPU display handoff /
+//!   output-AHB zero-copy path (`take_gpu_display`). Output is therefore host
+//!   (not zero-copy). This is reported per run.
+//!
+//! The bench still uses AHB as the input source on this Android device (real
+//! libandroid, runtime dlopen) so the critical-path buffer is an AHB, not a
+//! plain heap Vec.
+//!
 //! Variants (user directive 2026-12-21):
 //! - `bench_4k_to_fhd_long` — ~30 s wall, `#[ignore]`d so normal
 //!   `cargo test` never runs it. Run explicitly:
@@ -15,14 +31,152 @@
 //! Per-frame PRE/INFER/POST comes from `IspFrame::{prep,inference,post}_duration_ns`
 //! recorded by `TractEngine::process_frame()` (see cam-tract/src/engine.rs).
 //!
-//! Hermetic: no network, no device-only APIs. Tract selects its backend at
-//! runtime (wgpu when available with the `wgpu` feature, CPU otherwise); the
-//! bench reports whatever backend the engine actually used.
+//! Hermetic: no network. Requires Android libandroid (AHB dlopen) — same
+//! environment as the burn bench. Tract selects its backend at runtime (wgpu
+//! when available with the `wgpu` feature, CPU otherwise); the bench reports
+//! whatever backend the engine actually used.
 
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_tract::TractEngine;
+use std::os::raw::{c_int, c_void};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+/// The AHardwareBuffer entry points, resolved at RUNTIME from the device's
+/// real libandroid.so (same dlopen pattern as the burn bench; the NDK stub for
+/// the default API level may predate the symbols).
+mod ahb {
+    use super::*;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct AhbDesc {
+        pub width: u32,
+        pub height: u32,
+        pub layers: u32,
+        pub format: u32,
+        pub usage: u64,
+        pub stride: u32,
+        pub rfu0: u32,
+        pub rfu1: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct AhbProps {
+        pub format: u32,
+        pub layers: u32,
+        pub width: u32,
+        pub height: u32,
+        pub usage: u64,
+        pub stride: u32,
+        pub size: u32,
+        pub rfu0: u32,
+        pub rfu1: u64,
+        pub rfu2: u64,
+        pub rfu3: u64,
+        pub rfu4: u64,
+        pub rfu5: u64,
+        pub rfu6: u64,
+        pub rfu7: u64,
+    }
+
+    static LIB: OnceLock<usize> = OnceLock::new();
+
+    fn lib() -> *mut c_void {
+        *LIB.get_or_init(|| {
+            let name = std::ffi::CString::new("libandroid.so").expect("static name");
+            (unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY) }) as usize
+        }) as *mut c_void
+    }
+
+    fn sym(name: &str) -> *mut c_void {
+        let l = lib();
+        assert!(
+            !l.is_null(),
+            "dlopen(libandroid.so) failed — needs an Android device"
+        );
+        let cname = std::ffi::CString::new(name).expect("static name");
+        let s = unsafe { libc::dlsym(l, cname.as_ptr()) };
+        assert!(!s.is_null(), "libandroid.so does not export {name}");
+        s
+    }
+
+    /// Allocate a BLOB AHB (CPU-readable/writable) big enough for `len` bytes.
+    pub fn allocate_blob(len: usize) -> (*mut c_void, usize) {
+        type AllocFn = unsafe extern "C" fn(*const AhbDesc, *mut *mut c_void) -> c_int;
+        type DescribeFn = unsafe extern "C" fn(*mut c_void, *mut AhbProps);
+        let desc = AhbDesc {
+            width: len as u32,
+            height: 1,
+            layers: 1,
+            // AHARDWAREBUFFER_FORMAT_BLOB
+            format: 0x21,
+            // CPU_READ_OFTEN | CPU_WRITE_OFTEN
+            usage: 0x3,
+            ..Default::default()
+        };
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            std::mem::transmute::<*mut c_void, AllocFn>(sym("AHardwareBuffer_allocate"))(
+                &desc, &mut ptr,
+            )
+        };
+        assert_eq!(
+            rc, 0,
+            "AHardwareBuffer_allocate(BLOB,{len}) failed (rc {rc})"
+        );
+        let mut props = AhbProps::default();
+        unsafe {
+            std::mem::transmute::<*mut c_void, DescribeFn>(sym("AHardwareBuffer_describe"))(
+                ptr, &mut props,
+            )
+        };
+        (ptr, props.size as usize)
+    }
+
+    /// Lock an AHB for CPU read+write and return the mapped pointer.
+    pub fn lock_read_write(ptr: *mut c_void) -> *mut u8 {
+        type LockFn =
+            unsafe extern "C" fn(*mut c_void, u64, i32, *const c_void, *mut *mut c_void) -> c_int;
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            std::mem::transmute::<*mut c_void, LockFn>(sym("AHardwareBuffer_lock"))(
+                ptr,
+                0x3,
+                -1,
+                std::ptr::null(),
+                &mut out,
+            )
+        };
+        assert_eq!(rc, 0, "AHardwareBuffer_lock failed (rc {rc})");
+        out as *mut u8
+    }
+
+    pub fn unlock(ptr: *mut c_void) {
+        type UnlockFn = unsafe extern "C" fn(*mut c_void, *mut i32) -> c_int;
+        let mut fence: i32 = -1;
+        let rc = unsafe {
+            std::mem::transmute::<*mut c_void, UnlockFn>(sym("AHardwareBuffer_unlock"))(
+                ptr, &mut fence,
+            )
+        };
+        assert_eq!(rc, 0, "AHardwareBuffer_unlock failed (rc {rc})");
+        if fence >= 0 {
+            unsafe {
+                libc::close(fence);
+            }
+        }
+    }
+
+    pub fn release(ptr: *mut c_void) {
+        type ReleaseFn = unsafe extern "C" fn(*mut c_void);
+        unsafe {
+            std::mem::transmute::<*mut c_void, ReleaseFn>(sym("AHardwareBuffer_release"))(ptr)
+        };
+    }
+}
 
 /// The ~30 s variant — ignored by normal `cargo test` (user directive).
 #[test]
@@ -53,7 +207,9 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
     let post_h = 1080u32;
 
     // Deterministic 4K Bayer test data (same LCG as burn/cam-isp benches).
-    let mut raw_buf = Vec::with_capacity((sensor_w * sensor_h * 2) as usize);
+    let gen_started = Instant::now();
+    let raw_byte_len = (sensor_w * sensor_h * 2) as usize;
+    let mut raw_buf = Vec::with_capacity(raw_byte_len);
     let mut rng_state = 42u64;
     for _ in 0..sensor_w * sensor_h {
         rng_state = rng_state
@@ -62,7 +218,23 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
         let val = (rng_state >> 22) as u16 & 0x3FF; // 10-bit
         raw_buf.extend_from_slice(&val.to_le_bytes());
     }
-    let raw = raw_buf;
+    let gen_ms = gen_started.elapsed().as_secs_f64() * 1000.0;
+
+    // INPUT zero-copy source: an AHardwareBuffer (BLOB) holding the raw Bayer
+    // bytes. The bench writes the deterministic frame into it once and passes
+    // the AHB-mapped memory as the engine input slice (no separate live heap
+    // Vec used as the frame source after this point).
+    let (in_ahb_ptr, in_ahb_len) = ahb::allocate_blob(raw_byte_len);
+    assert!(
+        in_ahb_len >= raw_byte_len,
+        "input AHB too small: {in_ahb_len} < {raw_byte_len}"
+    );
+    let in_map = ahb::lock_read_write(in_ahb_ptr);
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw_buf.as_ptr(), in_map, raw_byte_len);
+    }
+    // Keep mapped for the bench lifetime; engine reads from this AHB memory.
+    let ahb_slice: &[u8] = unsafe { std::slice::from_raw_parts(in_map as *const u8, raw_byte_len) };
 
     // The LITE profile chain (head `isp_unpack32_blc` — the required
     // unpack32* head), at sensor dims; mirrors the burn bench shape.
@@ -90,16 +262,36 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
         sensor_w, sensor_h, post_w, post_h
     );
     println!(
+        "Input source:  ZERO-COPY AHB BLOB ptr={:?} len={} (mapped; engine reads AHB-backed slice)",
+        in_ahb_ptr, in_ahb_len
+    );
+    println!(
+        "Input path:    AHB-backed host slice -> tract frame_tensor copies into tensor (no GPU-staged AHB input path in tract)"
+    );
+    println!("Output path:   host FrameBytes (tract has no AHB/GPU display zero-copy output)");
+    println!(
+        "Input generation: {:.1}ms (deterministic 4K RAW16 LCG, one-time)",
+        gen_ms
+    );
+    println!(
         "Budget: {:.1}s, min_frames={}, max_frames={}",
         budget.as_secs_f64(),
         min_frames,
         max_frames
     );
 
-    let mut params = ProcessParams::new(sensor_w, sensor_h, &raw);
+    let mut params = ProcessParams::new(sensor_w, sensor_h, ahb_slice);
     params.output_format = OutputFormat::PackedRgb;
     params.sensor_max = 1023.0;
     params.bayer_pattern = 2;
+    // Mark the AHB as the source in params too (tract frame_tensor uses
+    // p.buf, but the binding documents the real source is this AHB).
+    params.input_ahb = Some(cam_types::AhbBinding::new(
+        in_ahb_ptr,
+        in_ahb_len,
+        cam_types::AhbFenceTokens::default(),
+    ));
+    params.input_buffer = Some((in_map as *mut u8, raw_byte_len));
 
     // Warm-up (first frame may include one-time plan/runtime costs).
     let warm = engine.process(&params).expect("warm-up frame failed");
@@ -150,5 +342,12 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
         post_ms
     );
     println!("phases sum:  {:.2} ms/frame", prep_ms + infer_ms + post_ms);
+    println!(
+        "zero-copy:   input=AHB-BLOB source (mapped)  output=host FrameBytes (no AHB output path)"
+    );
+    println!("limitation:  tract copies AHB bytes into owned tensor; no begin_gpu_input/take_gpu_display");
     println!("--- end ---");
+
+    ahb::unlock(in_ahb_ptr);
+    ahb::release(in_ahb_ptr);
 }

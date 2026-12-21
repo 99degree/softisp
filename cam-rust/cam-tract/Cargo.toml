@@ -27,6 +27,9 @@ tract-wgpu = { version = "0.23.11", optional = true }
 
 [dev-dependencies]
 env_logger = { workspace = true }
+libc = { workspace = true }
+cam-isp = { path = "../cam-isp" }
+cam-types = { path = "../cam-types" }
 
 [features]
 default = ["wgpu"]

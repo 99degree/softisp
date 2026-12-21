@@ -55,6 +55,10 @@ wgpu = ["burn/wgpu", "burn/vulkan", "burn/extension", "dep:burn-wgpu", "dep:burn
 
 [dev-dependencies]
 env_logger = { workspace = true }
+libc = { workspace = true }
+cam-isp = { path = "../cam-isp" }
+cam-types = { path = "../cam-types" }
+burn-wgpu = { version = "0.22.1", default-features = false, features = ["vulkan"] }
 
 # The offscreen burn 4K->FHD zero-copy perf test needs the Vulkan-pinned
 # wgpu path; the default (no-wgpu) gate skips it entirely. Its short variant

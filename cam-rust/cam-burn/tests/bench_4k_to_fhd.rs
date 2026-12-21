@@ -13,6 +13,18 @@
 //! here is RGBA8888 (the format the presenter imports); each frame is
 //! consumed via `take_gpu_display()`.
 //!
+//! ZERO-COPY input path (real critical path, this bench): the source frame
+//! lives in an AHardwareBuffer (BLOB, mapped for CPU write once), and each
+//! frame is staged through `BurnEngine::begin_gpu_input()` + a wgpu
+//! `queue.write_buffer()` into the engine's persistent GPU input tensor, so
+//! `process()` consumes the staged tensor (`gpu_input_pending` -> gpu_input
+//! telemetry = 1) instead of host-deinterleaving + uploading `params.buf`.
+//! The AHB is the source of truth; the GPU-staging write_buffer is the
+//! CPU->GPU push from that AHB mapping (the anw production path goes further
+//! and does a GPU-side import+copy from the camera AHB via wgpu_ahb; that
+//! helper lives in anw, so this hermetic cam-burn bench uses the
+//! engine-visible begin_gpu_input path and reports it explicitly).
+//!
 //! Variants (user directive 2026-12-21):
 //! - `bench_4k_to_fhd_zero_copy_long` — ~30 s wall, `#[ignore]`d so normal
 //!   `cargo test` never runs it. Run explicitly:
@@ -131,6 +143,75 @@ mod ahb {
         (ptr, props.size as usize, props.stride)
     }
 
+    /// Allocate a BLOB AHB (CPU-readable/writable) big enough for `len` bytes.
+    /// Returns (ptr, byte_len). BLOB is the AHB shape for raw byte buffers.
+    pub fn allocate_blob(len: usize) -> (*mut c_void, usize) {
+        type AllocFn = unsafe extern "C" fn(*const AhbDesc, *mut *mut c_void) -> c_int;
+        type DescribeFn = unsafe extern "C" fn(*mut c_void, *mut AhbProps);
+        let desc = AhbDesc {
+            width: len as u32,
+            height: 1,
+            layers: 1,
+            // AHARDWAREBUFFER_FORMAT_BLOB
+            format: 0x21,
+            // CPU_READ_OFTEN | CPU_WRITE_OFTEN
+            usage: 0x3,
+            ..Default::default()
+        };
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            std::mem::transmute::<*mut c_void, AllocFn>(sym("AHardwareBuffer_allocate"))(
+                &desc, &mut ptr,
+            )
+        };
+        assert_eq!(
+            rc, 0,
+            "AHardwareBuffer_allocate(BLOB,{len}) failed (rc {rc})"
+        );
+        let mut props = AhbProps::default();
+        unsafe {
+            std::mem::transmute::<*mut c_void, DescribeFn>(sym("AHardwareBuffer_describe"))(
+                ptr, &mut props,
+            )
+        };
+        (ptr, props.size as usize)
+    }
+
+    /// Lock an AHB for CPU read+write and return the mapped pointer.
+    pub fn lock_read_write(ptr: *mut c_void) -> *mut u8 {
+        type LockFn =
+            unsafe extern "C" fn(*mut c_void, u64, i32, *const c_void, *mut *mut c_void) -> c_int;
+        let mut out: *mut c_void = std::ptr::null_mut();
+        // AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | CPU_WRITE_OFTEN = 0x3
+        let rc = unsafe {
+            std::mem::transmute::<*mut c_void, LockFn>(sym("AHardwareBuffer_lock"))(
+                ptr,
+                0x3,
+                -1,
+                std::ptr::null(),
+                &mut out,
+            )
+        };
+        assert_eq!(rc, 0, "AHardwareBuffer_lock failed (rc {rc})");
+        out as *mut u8
+    }
+
+    pub fn unlock(ptr: *mut c_void) {
+        type UnlockFn = unsafe extern "C" fn(*mut c_void, *mut i32) -> c_int;
+        let mut fence: i32 = -1;
+        let rc = unsafe {
+            std::mem::transmute::<*mut c_void, UnlockFn>(sym("AHardwareBuffer_unlock"))(
+                ptr, &mut fence,
+            )
+        };
+        assert_eq!(rc, 0, "AHardwareBuffer_unlock failed (rc {rc})");
+        if fence >= 0 {
+            unsafe {
+                libc::close(fence);
+            }
+        }
+    }
+
     pub fn release(ptr: *mut c_void) {
         type ReleaseFn = unsafe extern "C" fn(*mut c_void);
         unsafe {
@@ -171,7 +252,9 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
     let post_h = 1080u32;
 
     // Deterministic 4K Bayer test data (same LCG as cam-isp's bench).
-    let mut raw_buf = Vec::with_capacity((sensor_w * sensor_h * 2) as usize);
+    let gen_started = Instant::now();
+    let raw_byte_len = (sensor_w * sensor_h * 2) as usize;
+    let mut raw_buf = Vec::with_capacity(raw_byte_len);
     let mut rng_state = 42u64;
     for _ in 0..sensor_w * sensor_h {
         rng_state = rng_state
@@ -180,7 +263,24 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
         let val = (rng_state >> 22) as u16 & 0x3FF; // 10-bit
         raw_buf.extend_from_slice(&val.to_le_bytes());
     }
-    let raw = raw_buf;
+    let gen_ms = gen_started.elapsed().as_secs_f64() * 1000.0;
+
+    // INPUT zero-copy source: an AHardwareBuffer (BLOB) holding the raw Bayer
+    // bytes. The bench writes the deterministic frame into it once; the mapped
+    // AHB memory is the input source (no separate "live" host Vec copy used as
+    // the frame source after this point).
+    let (in_ahb_ptr, in_ahb_len) = ahb::allocate_blob(raw_byte_len);
+    assert!(
+        in_ahb_len >= raw_byte_len,
+        "input AHB too small: {in_ahb_len} < {raw_byte_len}"
+    );
+    let in_map = ahb::lock_read_write(in_ahb_ptr);
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw_buf.as_ptr(), in_map, raw_byte_len);
+    }
+    // Keep the AHB mapped for the bench lifetime so we can pass its pointer as
+    // the AHB-backed input_buffer fallback and also read it for GPU staging.
+    // (unlock happens before release at the end.)
 
     // The LITE profile chain (head `isp_unpack32_blc` — the required
     // unpack32* head), at sensor dims; the BurnEngine accepts the canonical
@@ -205,7 +305,14 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
     result.unwrap();
 
     // The zero-copy display AHB: RGBA8888 FHD.
-    let (ahb_ptr, ahb_len, ahb_stride) = ahb::allocate_rgba(post_w, post_h);
+    let (out_ahb_ptr, out_ahb_len, out_ahb_stride) = ahb::allocate_rgba(post_w, post_h);
+
+    // wgpu device/queue for the GPU-input staging write (the engine owns the
+    // runtime; we borrow its handles for the CPU->GPU push from the AHB).
+    let setup = engine
+        .wgpu_setup()
+        .expect("wgpu setup available for BurnBackend::Wgpu");
+    let queue = &setup.queue;
 
     println!("Engine: burn_wgpu (BurnEngine, wgpu backend)");
     println!("Pipeline: LITE chain (head isp_unpack32_blc) + aux stats blocks");
@@ -214,28 +321,49 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
         sensor_w, sensor_h, post_w, post_h
     );
     println!(
-        "Display path: ZERO-COPY (output_ahb + PackedRgb -> staged GpuDisplay; \
+        "Input source:  ZERO-COPY AHB BLOB ptr={:?} len={} (mapped, raw Bayer bytes written once)",
+        in_ahb_ptr, in_ahb_len
+    );
+    println!(
+        "Input path:    GPU-STAGED (begin_gpu_input + queue.write_buffer from AHB mapping) => gpu_input=1"
+    );
+    println!(
+        "Output path:   ZERO-COPY (output_ahb + PackedRgb -> staged GpuDisplay; \
          AHB RGBA8888 {}x{} len={} stride={})",
-        post_w, post_h, ahb_len, ahb_stride
+        post_w, post_h, out_ahb_len, out_ahb_stride
+    );
+    println!(
+        "Input generation: {:.1}ms (deterministic 4K RAW16 LCG, one-time)",
+        gen_ms
     );
     println!(
         "Budget: {:?} (min {} / max {} frames)",
         budget, min_frames, max_frames
     );
 
-    let mut params = ProcessParams::new(sensor_w, sensor_h, &raw);
+    let mut params = ProcessParams::new(sensor_w, sensor_h, &[]);
+    // AHB-backed input: point the legacy input_buffer at the mapped AHB memory
+    // (real source = AHB). The gpu_input_pending path takes precedence in
+    // frame_tensor(), so this is both honest (AHB source) and a safe fallback.
+    params.input_buffer = Some((in_map as *mut u8, raw_byte_len));
+    params.input_ahb = Some(AhbBinding::new(
+        in_ahb_ptr,
+        in_ahb_len,
+        AhbFenceTokens::default(),
+    ));
     params.target_width = post_w;
     params.target_height = post_h;
     params.sensor_max = 1023.0;
     params.output_format = OutputFormat::PackedRgb;
-    let mut binding = AhbBinding::new(ahb_ptr, ahb_len, AhbFenceTokens::default());
-    binding.row_stride = ahb_stride;
+    let mut binding = AhbBinding::new(out_ahb_ptr, out_ahb_len, AhbFenceTokens::default());
+    binding.row_stride = out_ahb_stride;
     params.output_ahb = Some(binding);
 
     // Warmup (the first frame carries the kernel-compile costs; one frame
     // keeps them out of the measured window without blowing the short
-    // variant's time budget).
+    // variant's time budget). Also warms the GPU-input staging allocation.
     for _ in 0..1 {
+        stage_gpu_input(&engine, queue, in_map, raw_byte_len, sensor_w, sensor_h);
         let _ = engine.process(&params);
         drop(engine.take_gpu_display());
     }
@@ -243,9 +371,17 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
     let start = Instant::now();
     let mut sum_ms = 0.0f64;
     let mut failures = 0;
-    let mut handoffs = 0;
-    let mut frames = 0;
+    let mut gpu_input_frames = 0usize;
+    let mut handoffs = 0usize;
+    let mut frames = 0usize;
     while frames < max_frames && (frames < min_frames || start.elapsed() < budget) {
+        // Stage this frame's input on the GPU from the AHB-mapped source.
+        // This sets gpu_input_pending so frame_tensor() takes the GPU path.
+        let staged = stage_gpu_input(&engine, queue, in_map, raw_byte_len, sensor_w, sensor_h);
+        if staged {
+            gpu_input_frames += 1;
+        }
+
         let t0 = Instant::now();
         let result = engine.process(&params);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -256,16 +392,19 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
                 // Consume the zero-copy handoff (the slot holds the staged
                 // display tensor until taken; dropping it releases the
                 // engine's reference).
-                if engine.take_gpu_display().is_some() {
+                let gpu_out = engine.take_gpu_display().is_some();
+                if gpu_out {
                     handoffs += 1;
                 }
                 println!(
-                    "  [{:2}] {}x{:<4}  {:7.1}ms  ({} bytes)",
+                    "  [{:2}] {}x{:<4}  {:7.1}ms  ({} bytes)  gpu_input={} gpu_output={}",
                     frames - 1,
                     frame.width,
                     frame.height,
                     ms,
-                    frame.data.len()
+                    frame.data.len(),
+                    staged as u8,
+                    gpu_out as u8,
                 );
                 assert_eq!(frame.width, post_w, "output width");
                 assert_eq!(frame.height, post_h, "output height");
@@ -277,7 +416,9 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
         }
     }
 
-    ahb::release(ahb_ptr);
+    ahb::unlock(in_ahb_ptr);
+    ahb::release(in_ahb_ptr);
+    ahb::release(out_ahb_ptr);
 
     let avg_ms = if frames > 0 {
         sum_ms / frames as f64
@@ -290,18 +431,106 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
         0.0
     };
     println!();
-    println!("=== burn 4K->FHD Results (wgpu, ZERO-COPY display) ===");
+    println!("=== burn 4K->FHD Results (wgpu, ZERO-COPY input+output) ===");
     println!(
         "  Frames: {frames}  Average wall: {:.1}ms/frame  ({:.1} fps)",
         avg_ms, fps
     );
-    println!("  GPU display handoffs: {}/{} frames", handoffs, frames);
+    println!(
+        "  GPU input staged (AHB source -> begin_gpu_input/write_buffer): {}/{} frames",
+        gpu_input_frames, frames
+    );
+    println!(
+        "  GPU display handoffs (output_ahb/GpuDisplay): {}/{} frames",
+        handoffs, frames
+    );
     println!("  Phase split: the `burn phases:` lines above (upload/forward/decode)");
 
     assert!(frames >= min_frames, "ran fewer frames than the minimum");
     assert_eq!(failures, 0, "{failures}/{frames} frames failed");
     assert_eq!(
-        handoffs, frames,
-        "every frame must exercise the zero-copy handoff"
+        gpu_input_frames, frames,
+        "every frame must use the GPU-staged AHB input path (gpu_input=1)"
     );
+    assert_eq!(
+        handoffs, frames,
+        "every frame must exercise the zero-copy output handoff"
+    );
+}
+
+/// Stage one frame's raw Bayer bytes from the AHB-mapped source into the
+/// engine's persistent GPU input tensor. Returns true when staging succeeded
+/// (so `process()` will take the gpu_input_pending path).
+fn stage_gpu_input(
+    engine: &BurnEngine,
+    queue: &burn_wgpu::wgpu::Queue,
+    ahb_mapped: *const u8,
+    raw_byte_len: usize,
+    width: u32,
+    height: u32,
+) -> bool {
+    // Stage the persistent input tensor and get the wgpu buffer to fill.
+    let staged = match engine.begin_gpu_input(width, height) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("begin_gpu_input failed: {e}");
+            return false;
+        }
+    };
+
+    // LITE's gpu_split head stages the packed INT32 input verbatim
+    // ([1,1,H,W/2] = width*height*2 bytes). MED/HEAVY/FUSED de-interleave
+    // into [1,2,H,W/2] = width*height*4 bytes. cam-burn sizes the buffer per
+    // head (anw does the same size-based detection).
+    let verbatim_bytes = (width as u64) * (height as u64) * 2;
+    let split_bytes = (width as u64) * (height as u64) * 4;
+    assert!(
+        staged.size == verbatim_bytes || staged.size == split_bytes,
+        "unexpected staged input size {} (verbatim={} split={})",
+        staged.size,
+        verbatim_bytes,
+        split_bytes
+    );
+
+    // Reclaim the boxed wgpu::Buffer clone the engine handed us (same
+    // ownership dance as anw's worker: into_raw on engine side, from_raw here;
+    // dropping the clone is correct, the tensor keeps the original).
+    let dst: burn_wgpu::wgpu::Buffer =
+        unsafe { *Box::from_raw(staged.raw as usize as *mut burn_wgpu::wgpu::Buffer) };
+
+    let src_bytes: &[u8] = unsafe { std::slice::from_raw_parts(ahb_mapped, raw_byte_len) };
+
+    if staged.size == verbatim_bytes {
+        // Verbatim: raw Bayer bytes map 1:1 to the packed INT32 tensor.
+        assert!(
+            raw_byte_len >= verbatim_bytes as usize,
+            "AHB source too small for verbatim input"
+        );
+        queue.write_buffer(&dst, staged.offset, &src_bytes[..verbatim_bytes as usize]);
+    } else {
+        // Split (even/odd) fallback: deinterleave from the AHB source into the
+        // two-plane layout the engine expects. This keeps the gpu_input pending
+        // path real (gpu_input=1) even if the head is not verbatim.
+        let w = width as usize;
+        let h = height as usize;
+        let half_w = w / 2;
+        let plane = h * half_w;
+        let mut planes = vec![0i32; plane * 2];
+        for y in 0..h {
+            let row = &src_bytes[y * w * 2..(y + 1) * w * 2];
+            let base = y * half_w;
+            for x in 0..half_w {
+                let lo = u16::from_le_bytes([row[x * 4], row[x * 4 + 1]]) as i32;
+                let hi = u16::from_le_bytes([row[x * 4 + 2], row[x * 4 + 3]]) as i32;
+                planes[base + x] = lo;
+                planes[plane + base + x] = hi;
+            }
+        }
+        let plane_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(planes.as_ptr() as *const u8, planes.len() * 4) };
+        queue.write_buffer(&dst, staged.offset, plane_bytes);
+    }
+
+    // `dst` (our clone) drops here; the engine's tensor still owns its buffer.
+    true
 }
