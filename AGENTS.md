@@ -188,7 +188,14 @@ branches under a running build:
   user names one.** When a task names a model, resolve it against the models
   available in the current harness (own provider first) and only fall back to
   another provider when it is unavailable or unauthenticated. Do not hardcode
-  a model here: availability changes between sessions.
+  a model here: availability changes between sessions. **On a provider 429 or
+  repeated transport failure: wait at least a minute, retry once, and if it
+  fails again SWITCH the subagent to an available alternate model instead of
+  retrying the same one indefinitely (own provider first — e.g.
+  `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` when the nvidia provider
+  rate-limits). Resume the same session where the harness allows it, or start
+  a fresh session pointed at the same worktree: the worktree state is the
+  progress, never redo completed work.**
 * **Behavior-change commits get a parallel logic review; pure refactors
   don't.** A commit that changes semantics (the param-folding opt-in, the
   mmap/decode rewrites) is reviewed by a read-only subagent **in parallel with
