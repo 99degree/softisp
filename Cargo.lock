@@ -1449,6 +1449,7 @@ dependencies = [
 name = "cam-isp"
 version = "0.1.0"
 dependencies = [
+ "cam-build-support",
  "cam-disp",
  "cam-engine-common",
  "cam-rectifier",
