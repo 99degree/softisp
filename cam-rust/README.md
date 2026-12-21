@@ -41,36 +41,44 @@ RawInput(INT16 [1,1,H,W])
 
 | Crate | Purpose |
 |-------|---------|
-| `cam-types` | Core types: Frame, FrameFormat, ToneParams, BlockDef |
-| `cam-isp` | ISP engine: CpuEngine, OnnxEngine, blocks, ONNX proto, profiles, ML engines (the MNN engine moved to `cam-mnn`) |
-| `cam-mnn` | MNN engine stack (backend extraction C1-C3): FFI + C++ wrapper, CMA/memfd buffer stack, converter/session pool, `MnnEngine`, zero-copy io; no feature gates — every target is MNN-side |
-| `cam-hal` | Hardware abstraction: ICameraAdapter trait, buffer management |
-| `cam-hal-linux` | V4L2 adapter via `rscam` |
-| `cam-hal-android` | Android Camera2 HAL3 implementation (camera3.h FFI) |
-| `cam-core` | PipelineManager, ApplicationHolder, HAL bridge |
-| `cam-onnx` | ONNX Runtime bindings (ort v2.0.0-rc.12) |
-| `cam-motion` | MotionCompensator (placeholder) |
-| `cam-binder` | Android AIDL-style binder HAL + ISP integration |
-| `cam-disp` | DRM display output (V4L2 → pipeline → DRM) |
+| `cam-types` | Core types: `IspFrame`, `FrameFormat`, `ToneParams`/`IspParams`, pixel formats, block/plugin definitions |
+| `cam-isp` | ISP engine: `CpuEngine`, `OnnxEngine` (behind the `ort` feature), 65 `IspBlock` implementations, ONNX protobuf encoder (`onnx/proto.rs`), profiles, pipeline builder, 3A controller (`control/`), contracts seam (`contracts.rs`); the MNN engine moved to `cam-mnn` and DirectVulkan moved to `cam-vulkan` |
+| `cam-mnn` | MNN engine stack (backend extraction C1-C3): FFI + C++ wrapper (`sys/`), ONNX→MNN converter, session pool, `MnnEngine` (implements cam-isp's `IspEngine`), warp/format-convert engines, CMA/memfd buffer stack, HAL + integration bridge; no feature gates — every target is MNN-side; `build.rs` compiles and links the MNN libs |
+| `cam-hal` | `ICameraAdapter` trait + buffer management |
+| `cam-hal-linux` | V4L2 adapter via `rscam` (`v4l2` feature) |
+| `cam-hal-android` | Android Camera2/HAL3 `camera3.h` FFI |
+| `cam-core` | `PipelineManager`, `ApplicationHolder`, HAL bridge |
+| `cam-onnx` | ONNX Runtime bindings (ort v2.0.0-rc.12, optional `ort` feature) |
+| `cam-motion` | Motion processing: EIS stabilizer + IMU data types |
+| `cam-binder` | Android AIDL-style binder HAL (provider/device/session) + ISP integration; bins `cam-demo`, `cam-hal-service`; optional `v4l2`/`android`/`mnn` features |
+| `cam-disp` | DRM display module for ARGB8888 frames (raw `/dev/dri/card0` ioctls) |
+| `cam-build-support` | Build-time NDK/ABI/stdlib support (leaf crate; `cc` only) |
+| `cam-engine-common` | Engine logic shared across ISP engine crates (bayer, display, folding, frame_stats, geometry, stats) |
+| `cam-burn` | Burn-based neural ISP engine (default `burn-runtime-graph` IR-IR path; `onnx-import`; `vulkan`/`wgpu` features) |
+| `cam-cpu` | Pure-Rust CPU ISP engine packaged as `libcam_cpu.so` (`CpuEngine` lives in `cam-isp`) |
+| `cam-tract` | tract-based ISP engine (default `wgpu`; tract CPU engine) |
+| `cam-vulkan` | Direct Vulkan ISP engine (`DirectVulkanEngine`; `direct_vulkan_a`/`direct_vulkan_b`) — DirectVulkan moved here |
+| `cam-native-android` | Low-level Android native bindings (`AHardwareBuffer`) |
+| `onnx-ir-burn-ir` | Lower onnx-ir ONNX graphs onto Burn's IR |
 
 ## Key Features
 
-- **1029 lib tests** (rectifier gate), 0 warnings, **52 ISP blocks**, **36 examples** (+6 MNN-stack examples in `cam-mnn`)
-- **Runtime-feedable parameters**: 11 blocks expose 29 per-frame inputs via `extra_inputs()` — saturation, sharpen, contrast, gamma, WB gains, CCM weights, tone curve, display gamma, and more. Conditional tensors only present when active. See [`docs/api/RUNTIME_PARAMS.md`](../docs/api/RUNTIME_PARAMS.md).
+- **65 ISP blocks** (`IspBlock` implementations in `cam-isp/blocks/`); **36 examples** in `cam-isp` (+6 MNN-stack examples in `cam-mnn`; +6 in `cam-rust/examples/`). Hermetic lib tests run on the `rectifier` gate (no MNN libs) — see `docs/testing/TESTING.md` and AGENTS §3 for the canonical test matrix and counts.
+- **Runtime-feedable parameters**: blocks expose per-frame inputs via `extra_inputs()` — saturation, sharpen, contrast, gamma, WB gains, CCM weights, tone curve, display gamma, and more. Conditional tensors only present when active. See [`docs/api/RUNTIME_PARAMS.md`](../docs/api/RUNTIME_PARAMS.md).
 - **MnnEngine** (`cam-mnn`) — Vulkan GPU acceleration (4K→FHD 57.7 FPS)
-- **IspChainFusion** — 12 fusion rules (R1–R12b), 32+ ops → 12 dispatches
+- **IspFusionPatterns** (`pipeline/fusion_patterns.rs`) — fusion rules retarget standard ONNX ops to ISP `Extra` ops (replaces the removed `IspChainFusion.cpp`)
 - **PipelineBuilder** — Fluent API: `.unpack().demosaic().gamma().sharpen().display().compose()`
-- **5 named presets**: photo, video, night, minimal, from_profile
+- **PipelineProfile presets** — preset profiles composed via `PipelineBuilder` / `GraphComposer`
 - **Runtime 3A**: hot-swap const buffers, workgroup presets, FP16 const packing
 - **Dynamic Tile Workgroup**: Mali (32×8), Adreno (64×4), Apple (16×16)
 - **WarpGridBlock**: unified GDC + EIS + LensShading + Rotation
-- **12 ISP correction blocks**: ChromaticAberration, AutoContrast, TemporalDenoise, HdrMerge, Sharpen, ColorSpace, StereoDepth, Gamma, NoiseEstimate, AspectCrop, DynResize, CoarseHistogram
+- **ISP correction blocks**: WarpGrid(GDC+EIS+LensShading+Rotation), ChromaticAberration, AutoContrast, TemporalDenoise, HdrMerge, Sharpen, ColorSpace, StereoDepth, Gamma, NoiseEstimate, AspectCrop, DynResize, CoarseHistogram
 - **GraphComposer**: compose_auto, compose_full, compose_full_at, compose_and_convert, compose_report, pipeline_flops_estimate, pipeline_memory_estimate, validate_pipeline, validate_with_fixes
 - **PipelineSerializer**: text-based save/load, version migration, block validation
 - **PipelineDiff**: compare two pipeline configs
-- **PipelineBuilder 20+ methods**: block_ids, remove_block, replace_block, all_stats, from_config, summary, validate
+- **PipelineBuilder**: block_ids, remove_block, replace_block, all_stats, from_config, summary, validate
 - **E2E test harness**: ONNX→MNN→Vulkan→verify
-- **CpuEngine** — Full 11-stage software ISP in pure Rust
+- **CpuEngine** — full software ISP in pure Rust
 - **IspController** — AWB (gray world + CCT clamp + zone-weighted), AE (luminance + histogram), CCM (quadratic CCT interpolation + scale/offset + EMA), tone (S-curve + shadow lift + highlight roll), scene-adaptive ISP
 - **Scene-adaptive ISP** — Automatically classifies scene (Dark/Indoor/Sunset/Outdoor/Bright)
 - **AVX2/SSE2 SIMD** — x86_64 backends
@@ -108,16 +116,28 @@ ENGINE=vulkan cargo run --release --example bench_e2e_pipeline -p cam-isp
 
 ## Test Coverage
 
+> Test counts are not duplicated here: they change with every gate run and can
+> only be verified by executing the suite. The canonical source is
+> `docs/testing/TESTING.md` (test tiers — light/heavy/benchmark/device — and
+> the `rectifier` gate) and AGENTS §3 / `.github/workflows/ci.yml` (the exact
+> fmt/clippy/test loops). The commands below are the entry points; run them to
+> get the live counts.
+
 | Suite | Command |
 |-------|--------|
-| cam-isp lib tests (hermetic; 1029 pass / 5 ignored at the C3 gate) | `cargo test --lib -p cam-isp --features rectifier` |
-| cam-mnn tests (42 test executables; need the MNN libs) | `cargo test -p cam-mnn` — CI `rust-test-mnn` |
+| cam-isp lib tests (hermetic — no MNN/ONNX libs) | `cargo test --lib -p cam-isp --features rectifier` |
+| cam-isp lib tests (all features; ort download skipped locally) | `ORT_SKIP_DOWNLOAD=1 cargo check -p cam-isp --lib --all-features` |
+| cam-mnn tests (need the MNN libs) | `cargo test -p cam-mnn` — CI `rust-test-mnn` |
+| cam-mnn tests (compile gate only) | `cargo test -p cam-mnn --tests --no-run` |
+
+GPU/MNN test arms are `#[ignore]`d or live in `cam-rust/cam-mnn/tests/` and need
+`MNN_DIR`/`LD_LIBRARY_PATH` plus a device with Vulkan.
 
 ## Vulkan GPU Performance
 
 The ISP pipeline runs entirely on GPU via MNN Vulkan backend:
 
-- **IspChainFusion** pass fuses standard ONNX ops into ISP-specific VulkanFuse Extra ops
+- **IspFusionPatterns** pass fuses standard ONNX ops into ISP-specific VulkanFuse Extra ops
 - **12 GPU dispatches** for the full 4-stage pipeline (unpack, demosaic, warp, display)
 - **Dynamic workgroup tuning** per GPU (Mali 32×8, Adreno 64×4, Apple 16×16)
 - **Zero-copy** input via memfd/CMA buffers on Android
@@ -125,104 +145,116 @@ The ISP pipeline runs entirely on GPU via MNN Vulkan backend:
 ## Module Map (cam-isp, excerpt)
 
 The MNN engine stack (engine, FFI, buffers, converter, session pool) moved to
-`cam-rust/cam-mnn` in the backend extraction (C1-C3, 2026-12-21); cam-isp keeps
-only the MNN-independent zero-copy routing plan (`mnn_io_plan.rs`).
+`cam-rust/cam-mnn` in backend extraction (C1-C3, 2026-12-21), and the
+DirectVulkan engine moved to `cam-rust/cam-vulkan`. cam-isp keeps only the
+MNN-independent zero-copy routing plan (`mnn_io_plan.rs`) and upload cache
+(`upload_cache.rs`), consumed by `cam-mnn`/`cam-vulkan` through the legal
+`cam-mnn → cam-isp` / `cam-vulkan → cam-isp` edges. The 3A controller lives
+under `control/` (the control/ reorg); `contracts.rs` is the stable seam to
+engine backends; and `onnx_startup.rs` hosts shared ONNX graph assembly used
+by `cam-mnn` and `cam-tract`.
 
 ```
 src/
-├── lib.rs          # Module root + init() (engine registration)
-├── engine.rs       # IspEngine trait, registry, default_tone_params
-├── pipeline.rs     # IspBlock trait, IspFrame, GraphComposer
-├── blocks.rs       # 9 ONNX ISP block implementations
-├── cpu.rs          # CpuEngine — full software ISP (11 stages, 1 test)
-├── controller.rs   # IspController — AWB/AE/CCM/Tone/Zone/Scene (12 tests)
-├── mnn_io_plan.rs  # zero-copy io routing plan (executor: cam-mnn)
-├── onnx/           # OnnxEngine + OnnxModelComposer
-│   ├── mod.rs      # ONNX Runtime integration
-│   └── proto.rs    # Pure-Rust ONNX protobuf encoder (8 tests)
-├── simd/           # SIMD backends
-│   ├── selector.rs # Runtime backend detection
-│   ├── scalar.rs   # Scalar fallback
-│   ├── neon.rs     # ARM64 NEON
-│   ├── neon_fp16.rs # ARM64 NEON+FP16
-│   ├── neon_dotprod.rs # ARM64 NEON+DOTPROD
-│   ├── avx2.rs     # x86_64 AVX2+FMA
-│   └── sse2.rs     # x86_64 SSE2
-├── blocks/         # ISP block implementations
-│   ├── raw_input.rs
-│   ├── normalize.rs
-│   ├── cfa.rs
-│   ├── blc.rs
-│   ├── bayer_wb.rs
-│   ├── demosaic.rs
-│   ├── ccm.rs
+├── lib.rs          # Module root + init() — registers CpuEngine, OnnxEngine
+│                   # (ort) and all built-in blocks. MNN / DirectVulkan engines
+│                   # are registered by cam-mnn::register() /
+│                   # cam_vulkan::register(), not here.
+├── engine.rs       # IspEngine trait + engine registry
+├── contracts.rs    # Stable seam: IspEngine, IspBlock, IspFrame, IspParams,
+│                   # GraphComposer, BlockKind, StageTuning, ColorSpace, …
+├── control/        # 3A controller reorg: ae, af, analyzer (IspController),
+│   ├── mod.rs      #   awb, ccm_engine, exposure, isp, neural, scene,
+│   ├── ae.rs       #   smoothing, stats_feed, tone, zone
+│   ├── af.rs
+│   ├── analyzer.rs
+│   ├── awb.rs
+│   ├── ccm_engine.rs
+│   ├── exposure.rs
+│   ├── isp.rs
+│   ├── neural.rs   # neural controller (rectifier plugin path)
+│   ├── scene.rs
+│   ├── smoothing.rs
+│   ├── stats_feed.rs
 │   ├── tone.rs
-│   ├── display.rs
-│   ├── ee.rs
-│   ├── fcs.rs
-│   ├── ldci.rs
-│   ├── unpack.rs
-│   ├── unpack_cfa.rs
-│   ├── unpack_bayer_fp16.rs
-│   ├── warp.rs
-│   ├── adaptive_downscale.rs
-│   ├── hdr_merge.rs
-│   └── identity.rs
-├── ae.rs           # AutoExposureEngine — exposure time + ISO (6 tests)
-├── af.rs           # AfEngine — autofocus state machine (13 tests)
-├── eis.rs          # EisEngine — gyro stabilization (7 tests)
-├── calibration.rs  # CalibrationStats — quad-level CFA (6 tests)
-├── scene.rs        # SceneClassifier — scene category (9 tests)
-├── predictor.rs    # FastPredictor — CCT-bin averaging (9 tests)
-├── regression.rs   # RegressionModel — OLS (7 tests)
-├── store.rs        # LearnerStore + CameraCharacteristicsStore (15 tests)
-├── genetic.rs      # GeneticOptimizer — GA for ISP params (8 tests)
-├── ccm_engine.rs   # CcmEngine — quadratic CCT CCM (8 tests)
-├── profile.rs      # PipelineProfile — 4 presets (4 tests)
-├── config.rs       # PipelineConfig — editable config (5 tests)
-├── fused.rs        # FusedPipeline — engine wrapper (1 test)
-├── manager.rs      # PipelineManager — build/process (2 tests)
-└── isp_ops.rs      # ISP math operations
+│   └── zone.rs
+├── onnx/           # OnnxEngine (ORT-backed inference, behind `ort`) + proto.rs
+│   ├── mod.rs      # OnnxEngine
+│   └── proto.rs    # Pure-Rust ONNX protobuf encoder
+├── onnx_startup.rs # OnnxStartup + build_onnx_startup() — shared ONNX graph
+│                   # assembly used by cam-mnn and cam-tract
+├── pipeline/       # IspBlock trait, IspFrame, GraphComposer, builder,
+│   ├── mod.rs
+│   ├── builder.rs  # PipelineBuilder fluent API
+│   ├── builder_smart.rs
+│   ├── build.rs
+│   ├── traits.rs
+│   ├── diff.rs
+│   ├── fusion_patterns.rs  # IspFusionPatterns (replaces IspChainFusion.cpp)
+│   ├── validation.rs
+│   ├── snapshot.rs
+│   ├── base.rs
+│   └── types/      # BlockKind, StageTuning, …
+├── blocks/         # 65 IspBlock implementations (directory; was flat blocks.rs)
+│   ├── mod.rs
+│   ├── raw_input.rs, unpack.rs, cfa.rs, demosaic.rs, ccm.rs, tone.rs,
+│   │   display.rs, ee.rs, ldci.rs, fcs.rs, warp.rs, hdr_merge.rs, …
+│   └── stats/      # calibration, channel_means, downscale, histogram,
+│   │               # tone, zone stats blocks
+├── cpu.rs          # CpuEngine — full software ISP (pure Rust)
+├── pipeline_config.rs   # PipelineConfig — editable config
+├── pipeline_builder.rs   # PipelineBuilder
+├── pipeline_builder_smart.rs
+├── config.rs
+├── fused.rs        # FusedPipeline — engine wrapper
+├── manager.rs      # PipelineManager — build/process
+├── isp_ops.rs      # ISP math operations
+├── calibration.rs, genetic.rs, regression.rs, predictor.rs, store.rs,
+├── scene_generator.rs, eis.rs, deshake/, temporal/, hdr.rs, postprocess.rs,
+├── warp.rs, warp_engine.rs, simd/, mnn_io_plan.rs, upload_cache.rs,
+├── controller_api.rs  # ControllerApi trait
+├── cabi.rs         # C ABI (cabi feature)
+└── error.rs
 tests/
 ├── pipeline_test.rs  # engine-agnostic integration tests (MNN arms skip as
 │                     #   unregistered — the MNN engine is not linked here)
 ├── test_profile_onnx.rs  # Profile ONNX generation
-└── ...             # registry probes; the truly-MNN tests live in
-                    #   cam-rust/cam-mnn/tests/
+└── …               # registry probes + rectifier-ONNX probes; MNN tests live
+                    #   in cam-rust/cam-mnn/tests/
 ```
 
 ## Ported Java → Rust
 
-| Java Source | Rust Module | Tests |
-|:------------|:------------|------:|
-| `IspController.kt` + `AwbEngine.kt` + `ToneEngine.kt` | `controller.rs` | 12 |
-| `AfEngine.kt` (367 lines) | `af.rs` | 13 |
-| `GyroEngine.kt` (308 lines) | `eis.rs` | 7 |
-| `CcmEngine.kt` / `CcmComposer.kt` | `ccm_engine.rs` / `controller.rs` | 10 |
-| `GeneticOptimizer.kt` (230 lines) | `genetic.rs` | 8 |
-| `RegressionModel.kt` (237 lines) | `regression.rs` | 7 |
-| `FastPredictor.kt` (241 lines) | `predictor.rs` | 9 |
-| `LearnerDb.kt` + `StatsLearner.kt` | `store.rs` + `scene.rs` | 24 |
-| `CalibrationBlock.kt` (6KB) | `calibration.rs` | 6 |
-| `AutoExposureEngine.kt` | `ae.rs` | 6 |
-| `PipelineProfile.kt` | `profile.rs` | 4 |
-| `PipelineConfig.kt` | `config.rs` | 5 |
-| `PipelineManager.kt` | `manager.rs` | 2 |
-| `FusedPipeline.kt` | `fused.rs` | 1 |
-| `OnnxProto.kt` | `onnx/proto.rs` | 8 |
-| `MnnEngine.kt` | `cam-mnn/src/engine/` | — |
+| Java Source | Rust Module |
+|:------------|:------------|
+| `IspController.kt` + `AwbEngine.kt` + `ToneEngine.kt` | `control/` (`isp.rs`, `awb.rs`, `tone.rs`, `analyzer.rs`) — the control/ reorg |
+| `AfEngine.kt` (367 lines) | `control/af.rs` |
+| `GyroEngine.kt` (308 lines) | `eis.rs` |
+| `CcmEngine.kt` / `CcmComposer.kt` | `control/ccm_engine.rs` + `control/analyzer.rs` |
+| `GeneticOptimizer.kt` (230 lines) | `genetic.rs` |
+| `RegressionModel.kt` (237 lines) | `regression.rs` |
+| `FastPredictor.kt` (241 lines) | `predictor.rs` |
+| `LearnerDb.kt` + `StatsLearner.kt` | `store.rs` + `scene_generator.rs` |
+| `CalibrationBlock.kt` (6KB) | `calibration.rs` |
+| `AutoExposureEngine.kt` | `control/ae.rs` |
+| `PipelineProfile.kt` | `profile/` |
+| `PipelineConfig.kt` | `config.rs` |
+| `PipelineManager.kt` | `manager.rs` |
+| `FusedPipeline.kt` | `fused.rs` |
+| `OnnxProto.kt` | `onnx/proto.rs` |
+| `MnnEngine.kt` | `cam-mnn/src/engine/` |
 
 ## Status
 
 ### ✅ Completed (All Items)
-- 52 ISP blocks, 0 warnings; hermetic lib tests + the MNN tests in `cam-mnn`
+- 65 ISP blocks; hermetic lib tests + the MNN tests in `cam-mnn`
 - Deshake (CPU `DeshakeEngine` + GPU `DeshakeGpuPipeline`) and EIS stabilization
 - HAL/ISP integration module: `ZeroCopyBufferManager`, `CameraIspService`,
-  `AndroidHalIspBridge`, `V4l2IspBridge` (`cam-mnn/src/integration.rs`)
+  `AndroidHalIspBridge` (`cam-mnn/src/integration.rs`)
 - Full GPU ISP pipeline (MNN Vulkan): 4K→FHD 57.7 FPS
-- 12 fusion rules (IspChainFusion.cpp): R1–R12b
-- PipelineBuilder fluent API + 5 presets + config roundtrip
-- 12 correction blocks: WarpGrid(GDC+EIS+LensShading+Rotation), ChromaticAberration, AutoContrast, TemporalDenoise, HdrMerge, Sharpen, ColorSpace, StereoDepth, Gamma, NoiseEstimate, AspectCrop, DynResize
+- Fusion rules: `pipeline/fusion_patterns.rs` (`IspFusionPatterns`; replaces `IspChainFusion.cpp`)
+- PipelineBuilder fluent API + PipelineProfile presets + config roundtrip
+- Correction blocks: WarpGrid(GDC+EIS+LensShading+Rotation), ChromaticAberration, AutoContrast, TemporalDenoise, HdrMerge, Sharpen, ColorSpace, StereoDepth, Gamma, NoiseEstimate, AspectCrop, DynResize
 - Runtime 3A: hot-swap const buffers, workgroup presets, FP16 const packing
 - GraphComposer: compose, compose_full, compose_full_at, compose_and_convert, compose_report, compose_benchmark, pipeline_flops_estimate, pipeline_memory_estimate, validate_pipeline, validate_with_fixes
 - PipelineSerializer: save/load, version migration, block validation
@@ -230,13 +262,13 @@ tests/
 - PipelineSnapshot: capture/restore pipeline state
 - PipelineStats: block_count, block_names, total_nodes, estimated_flops/memory
 - Scene-adaptive ISP (Dark/Indoor/Sunset/Outdoor/Bright)
-- CpuEngine (11-stage software ISP) + IspController (AWB/AE/CCM/Tone)
+- CpuEngine (software ISP) + IspController (AWB/AE/CCM/Tone)
 - SIMD backends: AVX2, SSE2, NEON, NEON-FP16, NEON-DOTPROD
 - MNN Vulkan with dynamic tile workgroup, early-Z rejection
 - V4L2 adapter, Android Camera2 HAL3, Binder HAL
 - ONNX model generator (pure Rust proto encoder)
 - GeneticOptimizer, FastPredictor, RegressionModel, LearnerStore
-- 36 examples all compile
+- 36 examples in cam-isp (+6 MNN-stack examples in cam-mnn; +6 workspace-root examples)
 
 ## Documentation
 
