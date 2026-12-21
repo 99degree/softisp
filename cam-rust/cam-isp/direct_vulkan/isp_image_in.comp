@@ -110,10 +110,13 @@ vec3 isp_color(uint ox, uint oy, uint out_width, uint out_height) {
     // the output pixel's source footprint (demosaic + downscale together).
     // With the crop stage (FLAG_CROP, AspectCropBlock's Slice) the output
     // geometry maps 1:1 onto the input's top-left corner instead of
-    // stretching the whole frame, and the window stays at the 2x2 Bayer
-    // cell — the crop is a geometry change, not a resample. Output pixels
-    // past the input geometry get an empty window (black); the caller
-    // declares the crop rectangle as the output geometry.
+    // stretching the whole frame, and the window scale drops to the 2x2
+    // Bayer-cell minimum — the crop is a geometry change, not a resample.
+    // This is exactly the window the parity snap below produces at 1:1
+    // geometry (in_w/out_w = 1 already floors the scale at 2), so crop
+    // introduces no new footprint behaviour. Output pixels past the input
+    // geometry get an empty window (black); the caller declares the crop
+    // rectangle as the output geometry.
     float sx, sy, cx, cy;
     if ((params.config.x & FLAG_CROP) != 0u) {
         sx = 2.0;
