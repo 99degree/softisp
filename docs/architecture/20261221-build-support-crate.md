@@ -386,8 +386,8 @@ Design notes:
 | `cam-mnn` | `[build-dependencies]`; build.rs keeps `link_mnn`/`link_mnnconvert`/`mnn_*` path helpers local | M1 (first switch — locally verifiable against `~/MNN`, CI-covered by `rust-test-mnn`) |
 | `cam-isp` | `[build-dependencies]`; ort + direct_vulkan spans stay local, call the crate | M2 |
 | `cam-vulkan` | `[build-dependencies]` from day one of the DV move (replaces sketch §3.3 option (a)'s copy) | M3 (gated on the DV move + `dv-blocks`, *not* on this crate) |
-| `anw` | phase 2: `abi::*` for the hardcoded rpaths; `find_clangpp` decision Q6 | M4 (no CI coverage — local APK builds only) |
-| `cam-hal-android` | phase 2: `ndk::*` with its own lib list; fixes the old-generation directive bug in passing | M4 (optional; verify Q7 first) |
+| `anw` | phase 2: `abi::abi_dir` for the hardcoded Termux rpaths (anw/build.rs:18,43,45 → `abi_dir()`-derived, survives a repo move); `emit_runtime_rpaths` is **not** in the landed crate, so `abi_dir()` is used directly; `find_clangpp` decision Q6 open — `find_clangpp()` left untouched | M4 done (local `build-apk.sh` + `readelf -d libsoftisp.so` before/after only — no CI gate; R6) |
+| `cam-hal-android` | phase 2: `ndk::*` adoption **skipped** — Q7 undecided (no android cross build to confirm; `emit_ndk_runtime_libs`/`ndk_sysroot`/`emit_ndk_sysroot_search` are not in the landed crate). Old-generation `cargo:rustc-link-search-native=` directive bug fixed in passing (build.rs:35 → `cargo:rustc-link-search=native=`); the sysroot block stays crate-local | M4 optional, Q7 open — directive fix only |
 | `libcamera-ipa` | not needed (no helpers; only the comment trio — documented in-crate instead) | — |
 
 ---
@@ -500,19 +500,21 @@ Global rules for every step (the C2 scar, generalized — §2.5):
 
 ### M4 — phase 2 (optional, each its own small PR)
 
-- **cam-hal-android:** adopt `ndk::{find_ndk, ndk_sysroot, emit_ndk_sysroot_search}` with its own
-  lib list via `emit_ndk_runtime_libs(&[...])`; the `rustc-link-search-native=` bug is fixed in
-  passing (Q7: confirm the adoption is worth the churn — the crate's sysroot search still won't
-  resolve AOSP-tree libs like `camera3.so`; the win is discovery + host-portability + the valid
-  directive form). **Verify the silent-ignore claim on the next android cross build.**
-- **anw:** adopt `abi::{repo_root, abi_dir, emit_runtime_rpaths}` for the hardcoded Termux rpath
-  lines (anw/build.rs:18,43,45) — the rpath set becomes `abi_dir()`-derived and survives a repo
-  move. `find_clangpp` decision Q6. **No CI coverage for anw** (excluded from every job —
-  ci.yml:346 and the with-MNN doc step): verify with a local `build-apk.sh`/`build-test-libs.sh`
-  engine build + `readelf -d libsoftisp.so` before/after.
+- **anw:** DONE — `abi::abi_dir` replaces the hardcoded Termux rpaths (anw/build.rs:18,43,45); the
+  rpath set is now `abi_dir()`-derived and survives a repo move. `emit_runtime_rpaths` is **not** in
+  the landed crate (the API landed with `abi_dir`/`repo_root` only), so `abi_dir()` is used directly.
+  `find_clangpp` decision Q6 is open — `find_clangpp()` was left untouched (no crate call). Verified
+  locally with `build-apk.sh`/`build-test-libs.sh` + `readelf -d libsoftisp.so` before/after (anw has
+  no CI gate — R6).
+- **cam-hal-android:** `ndk::*` adoption **skipped** — Q7 undecided (no android cross build to
+  confirm; `emit_ndk_runtime_libs`/`ndk_sysroot`/`emit_ndk_sysroot_search` are not in the landed
+  crate, so full adoption would need new crate API). The old-generation `cargo:rustc-link-search-native=`
+  directive bug **was fixed in passing** (build.rs:35 → `cargo:rustc-link-search=native=`); cargo does
+  not recognize the `-native=` key so the sysroot search path was silently never emitted. The sysroot
+  block stays crate-local.
 - **libcamera-ipa/anw/cam-mnn comment trio:** the `--allow-shlib-undefined` + liblog-versioned
   rationale gets one home (a crate doc section or a tiny `emit_shlib_undefined_relaxation()` helper);
-  the three build.rs files cite it.
+  the three build.rs files cite it. Left as follow-up (not part of this M4 slice).
 
 ---
 
