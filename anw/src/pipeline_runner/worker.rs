@@ -462,10 +462,97 @@ fn fake_camera_size(config: &PipelineConfig) -> Option<(u32, u32)> {
     Some(size)
 }
 
+/// Vertical colour bars in the synthetic test plate.
+const PLATE_BARS: usize = 8;
+
+/// SMPTE-like bar colours `[R, G, B]` in 0..=1, in bar order.
+const PLATE_BAR_COLORS: [[f32; 3]; PLATE_BARS] = [
+    [1.0, 1.0, 1.0], // white
+    [1.0, 1.0, 0.0], // yellow
+    [0.0, 1.0, 1.0], // cyan
+    [0.0, 1.0, 0.0], // green
+    [1.0, 0.0, 1.0], // magenta
+    [1.0, 0.0, 0.0], // red
+    [0.0, 0.0, 1.0], // blue
+    [0.0, 0.0, 0.0], // black
+];
+
+/// Steps in the horizontal brightness ramp (one full sawtooth across a row).
+const PLATE_RAMP_STEPS: usize = 64;
+
+/// The CFA channel at site `(x, y)`: 0 = R, 1 = G, 2 = B.
+///
+/// `bayer_pattern` is the ISP encoding (0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR); an
+/// unknown value falls back to RGGB the way the ISP blocks treat it.
+fn cfa_channel(bayer_pattern: i32, x: usize, y: usize) -> usize {
+    // 2x2 phase tables, `[row][column]`, in R/G/B order.
+    const PHASES: [[[usize; 2]; 2]; 4] = [
+        [[0, 1], [1, 2]], // RGGB
+        [[1, 0], [2, 1]], // GRBG
+        [[1, 2], [0, 1]], // GBRG
+        [[2, 1], [1, 0]], // BGGR
+    ];
+    PHASES[bayer_pattern.clamp(0, 3) as usize][y & 1][x & 1]
+}
+
+/// One plate pixel: bar `bar`, ramp step `ramp`, and whether it lies in the
+/// moving bright band, as linear RGB in 0..=1.
+fn plate_color(bar: usize, ramp: usize, band: bool) -> [f32; 3] {
+    let base = PLATE_BAR_COLORS[bar % PLATE_BARS];
+    let ramp_gain = 0.3 + 0.7 * (ramp % PLATE_RAMP_STEPS) as f32 / PLATE_RAMP_STEPS as f32;
+    let band_gain = if band { 1.0 } else { 0.55 };
+    let gain = ramp_gain * band_gain;
+    [base[0] * gain, base[1] * gain, base[2] * gain]
+}
+
+/// Emit the `width x height` colour test plate for frame `seq`.
+///
+/// The bars shift one position per frame, the horizontal ramp phase advances
+/// and a bright band moves vertically, so consecutive frames differ visibly
+/// while each frame is fully deterministic in `seq`. Everything is tracked
+/// with counters, so the generator stays a single pass with no allocation of
+/// its own (the caller owns the frame buffer).
+fn plate_frame(
+    width: usize,
+    height: usize,
+    seq: u64,
+    mut emit: impl FnMut(usize, usize, [f32; 3]),
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let bar_width = width.div_ceil(PLATE_BARS).max(1);
+    let bar_shift = (seq as usize) % PLATE_BARS;
+    let band_height = (height / 8).max(1);
+    let band_shift = (seq as usize).wrapping_mul(37) % height;
+    for y in 0..height {
+        let band = (y + band_shift) % height < band_height;
+        let mut bar = bar_shift;
+        let mut in_bar = 0usize;
+        let mut ramp = (seq as usize).wrapping_mul(7) % PLATE_RAMP_STEPS;
+        let mut ramp_acc = 0usize;
+        for x in 0..width {
+            if in_bar == bar_width {
+                in_bar = 0;
+                bar = (bar + 1) % PLATE_BARS;
+            }
+            emit(x, y, plate_color(bar, ramp, band));
+            in_bar += 1;
+            ramp_acc += PLATE_RAMP_STEPS;
+            if ramp_acc >= width {
+                ramp_acc -= width;
+                ramp = (ramp + 1) % PLATE_RAMP_STEPS;
+            }
+        }
+    }
+}
+
 /// Build one deterministic synthetic RAW16 Bayer frame.
 ///
-/// Values follow a per-pixel LCG scaled into the sensor range so the ISP sees
-/// plausible levels. No camera/AHB handle is attached.
+/// The pixel values are a CFA-aware colour test plate (each site takes its
+/// Bayer channel from the plate colour) scaled into the sensor range, so the
+/// demosaiced output shows recognizable, animated colour bars. No camera/AHB
+/// handle is attached.
 fn generate_fake_frame(
     width: u32,
     height: u32,
@@ -479,14 +566,13 @@ fn generate_fake_frame(
     };
     let black = config.black_level.iter().copied().fold(0.0f32, f32::max);
     let span = (config.sensor_max - black).max(1.0);
-    let scale = span / 16383.0;
-    // 32-bit LCG (Numerical Recipes) gives a deterministic, full-frame pattern.
-    let mut x: u32 = 0x9E37_79B9u32 ^ (width.wrapping_mul(31) ^ height);
-    for i in 0..samples {
-        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let raw = ((x >> 8) & 0x3FFF) as f32; // 14-bit Bayer-like sample
-        data[i] = (black + raw * scale).clamp(0.0, config.sensor_max) as u16;
-    }
+    let pattern = config.bayer_pattern;
+    let sensor_max = config.sensor_max;
+    let stride = width as usize;
+    plate_frame(stride, height as usize, seq, |x, y, color| {
+        let value = color[cfa_channel(pattern, x, y)];
+        data[y * stride + x] = (black + value * span).clamp(0.0, sensor_max) as u16;
+    });
     Some(RawFrame {
         data,
         width,
@@ -526,7 +612,7 @@ fn capture_one(
         state.frames_captured += 1;
         if state.frames_captured == 1 || state.frames_captured.is_multiple_of(100) {
             log::info!(
-                "worker {worker}: fake camera frame {} ({}x{}, deterministic LCG RAW16)",
+                "worker {worker}: fake camera frame {} ({}x{}, CFA colour test plate)",
                 state.frames_captured,
                 frame.width,
                 frame.height
@@ -2116,5 +2202,97 @@ mod tests {
             ((1600, 1200), None)
         );
         assert_eq!(resolve_fake_size(None, None), (FAKE_CAMERA_DEFAULT, None));
+    }
+
+    fn render_plate(width: usize, height: usize, seq: u64) -> Vec<[f32; 3]> {
+        let mut out = vec![[0.0f32; 3]; width * height];
+        plate_frame(width, height, seq, |x, y, color| out[y * width + x] = color);
+        out
+    }
+
+    #[test]
+    fn cfa_channel_follows_each_bayer_phase() {
+        let phases =
+            |pattern| [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(x, y)| cfa_channel(pattern, x, y));
+        assert_eq!(phases(0), [0, 1, 1, 2]); // RGGB
+        assert_eq!(phases(1), [1, 0, 2, 1]); // GRBG
+        assert_eq!(phases(2), [1, 2, 0, 1]); // GBRG
+        assert_eq!(phases(3), [2, 1, 1, 0]); // BGGR
+
+        // The 2x2 phase repeats, and an unknown encoding falls back to RGGB.
+        assert_eq!(cfa_channel(0, 6, 4), cfa_channel(0, 0, 0));
+        assert_eq!(cfa_channel(-1, 1, 0), cfa_channel(0, 1, 0));
+        assert_eq!(cfa_channel(9, 1, 1), cfa_channel(3, 1, 1));
+    }
+
+    #[test]
+    fn cfa_sites_take_only_their_own_channel() {
+        // Under RGGB a pure red plate lights only the R sites.
+        let red = [1.0, 0.0, 0.0];
+        let mut sites = [[0.0f32; 2]; 2];
+        for (y, row) in sites.iter_mut().enumerate() {
+            for (x, site) in row.iter_mut().enumerate() {
+                *site = red[cfa_channel(0, x, y)];
+            }
+        }
+        assert_eq!(sites, [[1.0, 0.0], [0.0, 0.0]]);
+        // White lights every site, black none.
+        for y in 0..2 {
+            for x in 0..2 {
+                let channel = cfa_channel(0, x, y);
+                assert_eq!([1.0f32, 1.0, 1.0][channel], 1.0);
+                assert_eq!([0.0f32; 3][channel], 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn plate_color_keeps_the_bar_hue() {
+        let white = plate_color(0, PLATE_RAMP_STEPS - 1, true);
+        assert!(white.iter().all(|&channel| channel > 0.9));
+        let red = plate_color(5, PLATE_RAMP_STEPS - 1, true);
+        assert!(red[0] > red[1] && red[0] > red[2]);
+        let blue = plate_color(6, PLATE_RAMP_STEPS - 1, true);
+        assert!(blue[2] > blue[0] && blue[2] > blue[1]);
+        assert_eq!(plate_color(7, PLATE_RAMP_STEPS - 1, true), [0.0; 3]);
+        // The ramp and band only scale brightness, never reorder channels.
+        let dim = plate_color(5, 0, false);
+        assert!(dim[0] > dim[1] && dim[0] > dim[2] && dim[0] < red[0]);
+    }
+
+    #[test]
+    fn plate_known_coordinates() {
+        // 80 wide is exactly 8 bars of 10; 8 tall makes the moving band one row.
+        let frame = render_plate(80, 8, 0);
+        let pixel = |frame: &[[f32; 3]], x: usize, y: usize| frame[y * 80 + x];
+        // seq 0 starts on the white bar: all channels equal; row 0 is the
+        // bright band, row 1 is not.
+        let (band, plain) = (pixel(&frame[..], 0, 0), pixel(&frame[..], 0, 1));
+        assert!(band[0] == band[1] && band[1] == band[2]);
+        assert!(band[0] > plain[0]);
+        // Which channels are lit identifies the bar; the ramp only scales
+        // brightness, so every pixel inside one bar keeps the same hue.
+        let hue = |p: [f32; 3]| (p[0] > 0.0, p[1] > 0.0, p[2] > 0.0);
+        assert_eq!(hue(pixel(&frame[..], 9, 0)), (true, true, true)); // white
+        assert_eq!(hue(pixel(&frame[..], 10, 0)), (true, true, false)); // yellow
+        assert_eq!(hue(pixel(&frame[..], 19, 0)), (true, true, false)); // yellow
+        assert_eq!(hue(pixel(&frame[..], 70, 0)), (false, false, false)); // black
+
+        // seq 1 shifts the bars one position: x = 0 is now the yellow bar.
+        let shifted = render_plate(80, 8, 1);
+        assert_eq!(hue(pixel(&shifted[..], 0, 0)), (true, true, false));
+    }
+
+    #[test]
+    fn plate_is_deterministic_and_animates_with_seq() {
+        assert_eq!(render_plate(8, 8, 3), render_plate(8, 8, 3));
+        // Consecutive frames move the bars, the ramp and the band.
+        assert_ne!(render_plate(8, 8, 0), render_plate(8, 8, 1));
+        // Even a full bar cycle still differs (ramp/band phase advanced).
+        assert_ne!(render_plate(8, 8, 0), render_plate(8, 8, PLATE_BARS as u64));
+        // Every sample is a valid plate colour.
+        for color in render_plate(8, 8, 5) {
+            assert!(color.iter().all(|&channel| (0.0..=1.0).contains(&channel)));
+        }
     }
 }
