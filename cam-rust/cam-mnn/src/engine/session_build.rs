@@ -61,16 +61,14 @@ impl MnnEngine {
                         .frame_input_name
                         .as_deref()
                         .and_then(|n| CString::new(n).ok());
-                    let mut all: Vec<Box<dyn IspBlock>> = vec![head];
-                    all.extend(aux);
-                    let refs: Vec<&dyn IspBlock> = all.iter().map(|b| b.as_ref()).collect();
+                    // Shared startup: assemble chain, derive mode, compose ONNX.
+                    let cam_isp::onnx_startup::OnnxStartup { blocks, onnx, .. } =
+                        cam_isp::onnx_startup::build_onnx_startup(head, aux, opset)?;
                     info!(
                         "build [tid={:?}]: composing ONNX from {} blocks",
                         std::thread::current().id(),
-                        refs.len()
+                        blocks.len()
                     );
-                    let onnx =
-                        cam_isp::pipeline::GraphComposer::compose_from_vec(&refs, &[], opset)?;
                     info!(
                         "ONNX [tid={:?}]: {} bytes for MNN conversion",
                         std::thread::current().id(),
@@ -99,7 +97,7 @@ impl MnnEngine {
                     //
                     // `custom_op_types()` is the precise signal: exactly the five
                     // blocks that can emit an `isp.*` Extra op declare it.
-                    let has_fused = chain_has_fused_op(&all);
+                    let has_fused = chain_has_fused_op(&blocks);
                     if has_fused {
                         if self.fp16_storage {
                             warn!(
@@ -119,7 +117,7 @@ impl MnnEngine {
                     // former baked Const initializers: the engine writes them
                     // into MNN Input tensors at inference time.
                     let mut block_defaults: Vec<(String, Vec<u8>)> = Vec::new();
-                    for b in &all {
+                    for b in &blocks {
                         block_defaults.extend(b.extra_input_defaults());
                     }
 
@@ -142,7 +140,7 @@ impl MnnEngine {
                     // Non-float inputs (shapes, sizes, axes) are skipped — an
                     // INT32 payload decoded as f32 is meaningless.
                     const FP16_MAX: f32 = 65504.0;
-                    let non_float: std::collections::HashSet<String> = all
+                    let non_float: std::collections::HashSet<String> = blocks
                         .iter()
                         .flat_map(|b| b.extra_inputs())
                         .filter(|(_, elem, _)| *elem != 1)
