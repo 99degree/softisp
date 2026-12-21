@@ -6,8 +6,8 @@ After syncing to `9bb1d799`, `cargo check --workspace --all-targets` fails in
 `cam-isp`:
 
 - `E0433`: `ToneLutBlock` not in scope at `src/integration.rs:194`
-- `E0609`: `cam_types::ToneParams` has no `gamma` field at `src/mnnengine.rs:1202`
-- `E0609`: `cam_types::ToneParams` has no `curve_lut` field at `src/mnnengine.rs:1208`
+- `E0609`: `cam_types::ToneParams` has no `gamma` field at `src/mnnengine.rs:1202` (pre-split file — historical build-error record)
+- `E0609`: `cam_types::ToneParams` has no `curve_lut` field at `src/mnnengine.rs:1208` (pre-split file — historical build-error record)
 
 `cargo fmt --all -- --check` also fails on the newly added benchmark example.
 
@@ -43,7 +43,7 @@ successive, partially overlapping patches:
 
 1. `integration.rs` wired the new block into the CPU fallback pipeline without
    extending its explicit `use crate::blocks::{...}` import list.
-2. `mnnengine.rs::set_extra_inputs()` was left at the intermediate revision
+2. `set_extra_inputs()` (now `cam-rust/cam-mnn/src/engine/tensors/mod.rs:19`) was left at the intermediate revision
    from `479da0c2`: it writes `tone.gamma` and `tone.curve_lut`, but the local
    `tone` is a `cam_types::ToneParams` (fields `gamma_recip`, no `curve_lut`).
    The 7-point LUT actually lives on `crate::isp_params::IspParams`, which

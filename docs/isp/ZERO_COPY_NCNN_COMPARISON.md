@@ -37,10 +37,10 @@ AImageReader (GPU_SAMPLED_IMAGE usage)
 | `mnn_import_ahb_as_device_memory()` / `mnn_release_ahb_device_memory()` / `mnn_run_ahb_output()` | `cam-rust/cam-isp/mnn_sys/mnn_wrapper.cpp` + `mnn_sys.rs` |
 | `Tensor::setDevicePtr(ahb, MNN_MEMORY_AHARDWAREBUFFER)` → MNN Vulkan `onAcquire` → `VulkanBufferFromAHB` | MNN fork |
 | `AhbOutputSlot` — one per worker, BLOB AHB allocated+locked once, mapping kept for worker lifetime | `anw/src/ahb_output.rs` |
-| Output AHB bound before `resizeSession` (import-before-resize) | `cam-rust/cam-isp/src/mnnengine.rs:prepare()` |
-| **Input AHB now also bound before `resizeSession`** (same import-before-resize ordering) | `cam-rust/cam-isp/src/mnnengine.rs:prepare()` |
-| Input binding persists for worker lifetime; not re-imported per frame | `cam-rust/cam-isp/src/mnnengine.rs:run_prepared()` |
-| `mnn_run_ahb_output` (no `copyToHostTensor`) on AHB output path | `mnnengine.rs:run_prepared()` |
+| Output AHB bound before `resizeSession` (import-before-resize) | `cam-rust/cam-mnn/src/engine/staged.rs::prepare()` |
+| **Input AHB now also bound before `resizeSession`** (same import-before-resize ordering) | `cam-rust/cam-mnn/src/engine/staged.rs::prepare()` |
+| Input binding persists for worker lifetime; not re-imported per frame | `cam-rust/cam-mnn/src/engine/staged.rs::run_prepared()` |
+| `mnn_run_ahb_output` (no `copyToHostTensor`) on AHB output path | `cam-rust/cam-mnn/src/engine/staged.rs::run_prepared()` |
 | `copyFromHostTensor` skipped when input tensor carries `MNN_MEMORY_AHARDWAREBUFFER` | `mnn_wrapper.cpp:mnn_run_true_zero_copy` + `mnn_run_ahb_output` |
 | Zero-copy frames skip `f32_to_u8` narrowing and `copyToHostTensor`; `IspFrame::new_external` carries caller pointer | `mnnengine.rs` |
 
