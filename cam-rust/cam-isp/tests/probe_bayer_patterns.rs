@@ -9,9 +9,16 @@
 //! asserts the picture agrees. A block that assumes RGGB passes for RGGB and
 //! produces a cast for the other three.
 //!
-//! Runs as a normal test with the `mnn` feature; it takes about a second.
+//! Engine-agnostic via `engine_probe!`: the CPU arm runs hermetically at
+//! 256x192 (fast enough for CI); the mnn_vulkan arm needs a Vulkan device.
 //!
-//!   cargo test -p cam-isp --test probe_bayer_patterns
+//! Run:
+//!   cargo test -p cam-isp --test probe_bayer_patterns --features rectifier
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_bayer_patterns --features mnn -- --ignored --nocapture
+//!
+//! (The `mnn_vulkan` arm skips here: MNN is not registered in cam-isp test
+//! binaries after the backend extraction. The MNN-arm device session runs
+//! from the copy of this probe in `cam-mnn/tests/probe_bayer_patterns.rs`.)
 
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
@@ -20,9 +27,12 @@ use cam_isp::profile::PipelineProfile;
 const SCENE: [u16; 3] = [900, 450, 200]; // R, G, B
 
 /// Render `SCENE` encoded as `pattern`, returning the RGB plane means.
-fn render(pattern: i32) -> Option<(f64, f64, f64)> {
-    let (w, h) = (256u32, 192u32);
-
+fn render(
+    engine: &mut dyn IspEngine,
+    w: u32,
+    h: u32,
+    pattern: i32,
+) -> cam_isp::error::IspResult<(f64, f64, f64)> {
     let mut profile = PipelineProfile::MED;
     profile.output_format = OutputFormat::FloatRgb;
     // Turn off the adaptive stages so the measurement is the raw colour path.
@@ -35,8 +45,7 @@ fn render(pattern: i32) -> Option<(f64, f64, f64)> {
     let aux = profile.build_aux_blocks(h as i64, w as i64);
     blocks.extend(aux);
 
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan")?;
-    engine.build(head, blocks, None, 21).ok()?;
+    engine.build(head, blocks, None, 21)?;
 
     // Place each scene channel at the quad position its pattern assigns it.
     let planes = cam_isp::bayer_planes::plane_channels(pattern);
@@ -80,7 +89,7 @@ fn render(pattern: i32) -> Option<(f64, f64, f64)> {
         output_ahb: None,
     };
 
-    let f = engine.process(&params).ok()?;
+    let f = engine.process(&params)?;
     let vals: Vec<f32> = f
         .data
         .as_chunks::<4>()
@@ -90,57 +99,60 @@ fn render(pattern: i32) -> Option<(f64, f64, f64)> {
         .collect();
     let plane = vals.len() / 3;
     if plane == 0 {
-        return None;
+        return Err("empty frame".into());
     }
     let mean = |p: &[f32]| p.iter().map(|v| *v as f64).sum::<f64>() / p.len() as f64;
-    Some((
+    Ok((
         mean(&vals[0..plane]),
         mean(&vals[plane..2 * plane]),
         mean(&vals[2 * plane..]),
     ))
 }
 
-#[test]
-#[ignore = "requires a registered mnn_vulkan engine (never registered in cam-isp test binaries after the backend extraction) and a Vulkan device — render() returns None without them"]
-fn every_pattern_renders_the_same_scene() {
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: every_pattern_renders_the_same_scene__cpu },
+        { engine: mnn_vulkan, test: every_pattern_renders_the_same_scene__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let (w, h) = (256u32, 192u32);
 
-    let names = ["RGGB", "GRBG", "GBRG", "BGGR"];
-    let mut results = Vec::new();
+        let names = ["RGGB", "GRBG", "GBRG", "BGGR"];
+        let mut results = Vec::new();
 
-    for pattern in 0..4 {
-        let Some((r, g, b)) = render(pattern) else {
-            panic!("{} failed to render", names[pattern as usize]);
-        };
-        eprintln!(
-            "{:<5} R {:.4}  G {:.4}  B {:.4}   (R/G {:.3}, B/G {:.3})",
-            names[pattern as usize],
-            r,
-            g,
-            b,
-            r / g.max(1e-9),
-            b / g.max(1e-9)
-        );
-        results.push((pattern, r, g, b));
-    }
+        for pattern in 0..4 {
+            let (r, g, b) = render(&mut *engine, w, h, pattern)?;
+            eprintln!(
+                "{:<5} R {:.4}  G {:.4}  B {:.4}   (R/G {:.3}, B/G {:.3})",
+                names[pattern as usize],
+                r,
+                g,
+                b,
+                r / g.max(1e-9),
+                b / g.max(1e-9)
+            );
+            results.push((pattern, r, g, b));
+        }
 
-    // The same scene through the same optics must come out the same colour,
-    // whatever pattern encodes it on the sensor.
-    let (_, r0, g0, b0) = results[0];
-    for (pattern, r, g, b) in &results[1..] {
-        let name = names[*pattern as usize];
-        assert!(
-            (r - r0).abs() < 0.05 * r0.max(0.05),
-            "{name} red is {r:.4} but RGGB gave {r0:.4} — the red gain landed on \
-             the wrong plane"
-        );
-        assert!(
-            (b - b0).abs() < 0.10 * b0.max(0.05),
-            "{name} blue is {b:.4} but RGGB gave {b0:.4} — the blue gain landed on \
-             the wrong plane"
-        );
-        let _ = (g, g0);
-    }
+        // The same scene through the same optics must come out the same colour,
+        // whatever pattern encodes it on the sensor.
+        let (_, r0, g0, b0) = results[0];
+        for (pattern, r, g, b) in &results[1..] {
+            let name = names[*pattern as usize];
+            assert!(
+                (r - r0).abs() < 0.05 * r0.max(0.05),
+                "{name} red is {r:.4} but RGGB gave {r0:.4} — the red gain landed on \
+                 the wrong plane"
+            );
+            assert!(
+                (b - b0).abs() < 0.10 * b0.max(0.05),
+                "{name} blue is {b:.4} but RGGB gave {b0:.4} — the blue gain landed on \
+                 the wrong plane"
+            );
+            let _ = (g, g0);
+        }
 
-    eprintln!("\nall four patterns agree");
+        eprintln!("\nall four patterns agree");
+        Ok(())
+    });
 }
