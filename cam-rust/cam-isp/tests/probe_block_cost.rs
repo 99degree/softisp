@@ -14,6 +14,9 @@
 //!   cargo test -p cam-isp --test probe_block_cost --features rectifier -- --ignored --nocapture
 //!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_block_cost --features mnn -- --ignored --nocapture
 
+#[macro_use]
+mod common;
+
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 

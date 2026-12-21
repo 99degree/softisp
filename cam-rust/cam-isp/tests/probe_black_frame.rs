@@ -20,6 +20,9 @@
 //! binaries after the backend extraction. The MNN-arm device session runs
 //! from the copy of this probe in `cam-mnn/tests/probe_black_frame.rs`.)
 
+#[macro_use]
+mod common;
+
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 
 fn render(
