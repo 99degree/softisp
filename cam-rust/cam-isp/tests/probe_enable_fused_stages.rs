@@ -15,7 +15,7 @@
 //! Run:
 //!   cargo test -p cam-isp --test probe_enable_fused_stages -- --nocapture --ignored
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::profile::{FuseStages, PipelineProfile};
 
 const W: u32 = 1296;
