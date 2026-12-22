@@ -1,7 +1,7 @@
 //! Why `isp.ccm` returns zeros: a binding-map mismatch, not bad maths.
 //!
 //! `VulkanFuse` places an `isp.*` op's tensors with
-//!
+//
 //!     binding 0 = params, 1 = DEBUG TAP, 2 = CONFIG, 3 = frame in, 4 = out,
 //!     5.. = metadata inputs then outputs
 //!
@@ -20,11 +20,20 @@
 //! declares `input {i:0, list:[0,1]}` and `input {i:1, list:[1,2]}` to put the
 //! frame and the CCM coefficients where the shader actually looks.
 //!
+//! Engine-agnostic via `engine_probe!`: the cpu arm is ignored — CPU ignores the
+//! external CCM block and runs its fixed 16-stage pipeline, so the fused-CCM
+//! binding comparison is MNN-specific; the mnn_vulkan arm needs a Vulkan
+//! device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_isp_ccm_bindings -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_isp_ccm_bindings --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_isp_ccm_bindings --features mnn -- --ignored --nocapture
+
+#[macro_use]
+mod common;
 
 use cam_isp::blocks::*;
-use cam_isp::engine::{OutputFormat, ProcessParams};
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::onnx::proto::Proto;
 use cam_isp::pipeline::{BlockOpsetMode, GraphComposer, IspBlock};
 
@@ -98,7 +107,7 @@ impl IspBlock for CcmPinned {
     }
 }
 
-fn run(use_fusion: bool) -> Option<(f64, f64, f64)> {
+fn run(engine: &mut dyn IspEngine, use_fusion: bool) -> Option<(f64, f64, f64)> {
     let (w, h) = (512u32, 384u32);
     let sample: u16 = 700;
 
@@ -125,7 +134,6 @@ fn run(use_fusion: bool) -> Option<(f64, f64, f64)> {
     GraphComposer::wire_blocks(&mut blocks);
 
     let head = blocks.remove(0);
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan")?;
     if let Err(e) = engine.build(head, blocks, None, 21) {
         eprintln!("  build failed: {e}");
         return None;
@@ -188,47 +196,50 @@ fn run(use_fusion: bool) -> Option<(f64, f64, f64)> {
     Some((mean, peak, min))
 }
 
-#[test]
-#[ignore]
-fn ccm_bindings() {
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: ccm_bindings__cpu, ignore: "CPU ignores the external CCM block; fused-CCM binding comparison is MNN-specific" },
+        { engine: mnn_vulkan, test: ccm_bindings__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let prim = run(&mut *engine, false).expect("primitive chain failed");
+        eprintln!(
+            "primitive CcmBlock : mean {:.4} peak {:.4} min {:.4}",
+            prim.0, prim.1, prim.2
+        );
 
-    let prim = run(false).expect("primitive chain failed");
-    eprintln!(
-        "primitive CcmBlock : mean {:.4} peak {:.4} min {:.4}",
-        prim.0, prim.1, prim.2
-    );
-
-    match run(true) {
-        Some(fused) => {
-            eprintln!(
-                "isp.ccm pinned     : mean {:.4} peak {:.4} min {:.4}",
-                fused.0, fused.1, fused.2
-            );
-            let same = (fused.0 - prim.0).abs() < 1e-3 && (fused.1 - prim.1).abs() < 1e-3;
-            eprintln!();
-            if same {
-                eprintln!("MATCH — fused CCM is equivalent to the primitive Conv form");
-            } else {
-                eprintln!("MISMATCH — the fused `isp.ccm` does not reproduce the Conv form:");
+        match run(&mut *engine, true) {
+            Some(fused) => {
                 eprintln!(
-                    "  mean {:.4} vs {:.4}, min {:.4} vs {:.4}",
-                    fused.0, prim.0, fused.2, prim.2
+                    "isp.ccm pinned     : mean {:.4} peak {:.4} min {:.4}",
+                    fused.0, fused.1, fused.2
                 );
+                let same = (fused.0 - prim.0).abs() < 1e-3 && (fused.1 - prim.1).abs() < 1e-3;
                 eprintln!();
-                eprintln!("Cause: VulkanFuse places the frame at binding 3 and the output at");
-                eprintln!("binding 4, but isp_ccm.comp declares InBuf at binding 1 and OutBuf");
-                eprintln!("at 2 (67 of 82 shaders use that older map). The op therefore reads");
-                eprintln!("the DEBUG TAP buffer — zero-filled — as its input, and writes its");
-                eprintln!("result into CONFIG, which nobody reads. The graph's output tensor");
-                eprintln!("keeps whatever the previous stage left there.");
-                eprintln!();
-                eprintln!("Pinning the bindings with the node's `input` attribute makes");
-                eprintln!("VulkanFuse segfault (mInputBinding[attr->i()] is indexed without");
-                eprintln!("a bounds check), so fusing these ops needs the shaders rebuilt");
-                eprintln!("against the current binding map — not a client-side flag.");
+                if same {
+                    eprintln!("MATCH — fused CCM is equivalent to the primitive Conv form");
+                } else {
+                    eprintln!("MISMATCH — the fused `isp.ccm` does not reproduce the Conv form:");
+                    eprintln!(
+                        "  mean {:.4} vs {:.4}, min {:.4} vs {:.4}",
+                        fused.0, prim.0, fused.2, prim.2
+                    );
+                    eprintln!();
+                    eprintln!("Cause: VulkanFuse places the frame at binding 3 and the output at");
+                    eprintln!("binding 4, but isp_ccm.comp declares InBuf at binding 1 and OutBuf");
+                    eprintln!("at 2 (67 of 82 shaders use that older map). The op therefore reads");
+                    eprintln!("the DEBUG TAP buffer — zero-filled — as its input, and writes its");
+                    eprintln!("result into CONFIG, which nobody reads. The graph's output tensor");
+                    eprintln!("keeps whatever the previous stage left there.");
+                    eprintln!();
+                    eprintln!("Pinning the bindings with the node's `input` attribute makes");
+                    eprintln!("VulkanFuse segfault (mInputBinding[attr->i()] is indexed without");
+                    eprintln!("a bounds check), so fusing these ops needs the shaders rebuilt");
+                    eprintln!("against the current binding map — not a client-side flag.");
+                }
             }
+            None => panic!("fused CCM chain failed to run"),
         }
-        None => panic!("fused CCM chain failed to run"),
-    }
+        Ok(())
+    });
 }

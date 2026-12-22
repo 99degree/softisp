@@ -9,8 +9,17 @@
 //! A working correction must (a) run without error and (b) lift the corners
 //! relative to the centre.
 //!
+//! Engine-agnostic via `engine_probe!`: the cpu arm is ignored — it asserts on
+//! f32 planar corner/centre ratios while the CPU emits BGRA u8 display bytes
+//! and ignores the external LSC block (fixed 16-stage pipeline); the
+//! mnn_vulkan arm needs a Vulkan device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_lsc_post_cfa -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_lsc_post_cfa --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_lsc_post_cfa --features mnn -- --ignored --nocapture
+
+#[macro_use]
+mod common;
 
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
@@ -57,7 +66,7 @@ fn corner_vs_centre(data: &[u8], w: usize, h: usize) -> (f64, f64) {
     (corner, centre)
 }
 
-fn render(lsc: bool) -> Option<Vec<u8>> {
+fn render(engine: &mut dyn IspEngine, lsc: bool) -> Option<Vec<u8>> {
     let (w, h) = (512u32, 384u32);
 
     let mut profile = PipelineProfile::MED;
@@ -73,7 +82,6 @@ fn render(lsc: bool) -> Option<Vec<u8>> {
     let aux = profile.build_aux_blocks(h as i64, w as i64);
     blocks.extend(aux);
 
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan")?;
     engine.build(head, blocks, None, 21).ok()?;
 
     // Vignetted scene: cos^4-ish falloff from the centre, peaks at the middle.
@@ -126,37 +134,40 @@ fn render(lsc: bool) -> Option<Vec<u8>> {
     Some(f.data.into_vec())
 }
 
-#[test]
-#[ignore]
-fn lsc_lifts_the_corners() {
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: lsc_lifts_the_corners__cpu, ignore: "asserts f32 planar corner/centre ratios; CPU emits BGRA u8 and ignores the LSC block" },
+        { engine: mnn_vulkan, test: lsc_lifts_the_corners__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let (w, h) = ((512 / 2) as usize, (384 / 2) as usize);
 
-    let (w, h) = ((512 / 2) as usize, (384 / 2) as usize);
+        let off = render(&mut *engine, false).expect("LSC-off chain failed");
+        let on = render(&mut *engine, true).expect("LSC-on chain failed");
 
-    let off = render(false).expect("LSC-off chain failed");
-    let on = render(true).expect("LSC-on chain failed");
+        let (off_corner, off_centre) = corner_vs_centre(&off, w, h);
+        let (on_corner, on_centre) = corner_vs_centre(&on, w, h);
 
-    let (off_corner, off_centre) = corner_vs_centre(&off, w, h);
-    let (on_corner, on_centre) = corner_vs_centre(&on, w, h);
+        let off_ratio = off_corner / off_centre.max(1e-9);
+        let on_ratio = on_corner / on_centre.max(1e-9);
 
-    let off_ratio = off_corner / off_centre.max(1e-9);
-    let on_ratio = on_corner / on_centre.max(1e-9);
+        eprintln!("LSC off: corner {off_corner:.4}  centre {off_centre:.4}  ratio {off_ratio:.3}");
+        eprintln!("LSC on : corner {on_corner:.4}  centre {on_centre:.4}  ratio {on_ratio:.3}");
 
-    eprintln!("LSC off: corner {off_corner:.4}  centre {off_centre:.4}  ratio {off_ratio:.3}");
-    eprintln!("LSC on : corner {on_corner:.4}  centre {on_centre:.4}  ratio {on_ratio:.3}");
-
-    assert!(
-        off_centre > 0.05,
-        "the scene rendered black, nothing to compare"
-    );
-    assert!(
-        off_ratio < 0.85,
-        "the test scene is not vignetted (corner/centre {off_ratio:.3}); \
-         the correction would have nothing to do"
-    );
-    assert!(
-        on_ratio > off_ratio,
-        "LSC did not lift the corners: ratio {off_ratio:.3} -> {on_ratio:.3}"
-    );
-    eprintln!("corner/centre improved {off_ratio:.3} -> {on_ratio:.3}");
+        assert!(
+            off_centre > 0.05,
+            "the scene rendered black, nothing to compare"
+        );
+        assert!(
+            off_ratio < 0.85,
+            "the test scene is not vignetted (corner/centre {off_ratio:.3}); \
+             the correction would have nothing to do"
+        );
+        assert!(
+            on_ratio > off_ratio,
+            "LSC did not lift the corners: ratio {off_ratio:.3} -> {on_ratio:.3}"
+        );
+        eprintln!("corner/centre improved {off_ratio:.3} -> {on_ratio:.3}");
+        Ok(())
+    });
 }

@@ -5,18 +5,26 @@
 //!
 //! Two things had to be fixed before this could run at all, and both were in
 //! the probe rather than in MNN:
-//!
+//
 //!   * the head block's `ProcessParams` must describe the *packed* frame it is
 //!     actually fed (`W` samples per row, `W*2` bytes), not the sensor geometry
 //!     the chain would have after unpacking;
 //!   * the block needs an input tensor name — it used to default to the empty
 //!     string, which no session can resolve.
 //!
+//! Engine-agnostic via `engine_probe!`: the cpu arm is ignored — CPU ignores the
+//! external unpack_blc block (fixed 16-stage pipeline) and the assertions assume
+//! f32 planar quad output; the mnn_vulkan arm needs a Vulkan device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_unpack_blc_fused -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_unpack_blc_fused --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_unpack_blc_fused --features mnn -- --ignored --nocapture
+
+#[macro_use]
+mod common;
 
 use cam_isp::blocks::{DemosaicBlock, DisplayBlock, NormalizeBlcUnpackCfa};
-use cam_isp::engine::{OutputFormat, ProcessParams};
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::pipeline::{BlockOpsetMode, GraphComposer, IspBlock};
 
 /// Sensor geometry. The packed buffer holds `W * H` samples, two per INT32 word.
@@ -59,134 +67,131 @@ fn expected_quad() -> Vec<f32> {
     out
 }
 
-#[test]
-#[ignore]
-fn unpack_blc_computes_the_quad() {
-    let _ = env_logger::builder()
-        .filter_level(log::LevelFilter::Info)
-        .is_test(false)
-        .try_init();
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: unpack_blc_computes_the_quad__cpu, ignore: "CPU ignores the external unpack_blc block; assertions assume f32 planar quad output" },
+        { engine: mnn_vulkan, test: unpack_blc_computes_the_quad__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let mode = match std::env::var("PROBE_MODE").as_deref() {
+            Ok("prim") => BlockOpsetMode::Primitive,
+            _ => BlockOpsetMode::MnnIspMin,
+        };
+        eprintln!("mode = {mode:?}");
 
-    let mode = match std::env::var("PROBE_MODE").as_deref() {
-        Ok("prim") => BlockOpsetMode::Primitive,
-        _ => BlockOpsetMode::MnnIspMin,
-    };
-    eprintln!("mode = {mode:?}");
+        let block = NormalizeBlcUnpackCfa::new()
+            .with_concrete_dims(H as i64, W as i64)
+            .with_sensor_max(SENSOR_MAX)
+            .with_blc_offsets([BLC; 4])
+            .with_opset_mode(mode);
 
-    let block = NormalizeBlcUnpackCfa::new()
-        .with_concrete_dims(H as i64, W as i64)
-        .with_sensor_max(SENSOR_MAX)
-        .with_blc_offsets([BLC; 4])
-        .with_opset_mode(mode);
+        let mut blocks: Vec<Box<dyn IspBlock>> = vec![
+            Box::new(block),
+            // The op emits a 4-plane quad, so the tail has to consume 4 channels:
+            // demosaic, then display. Feeding the quad straight to `DisplayBlock`
+            // (which expects 3 planes) is a channel mismatch, and MNN reports it by
+            // faulting rather than by returning an error.
+            Box::new(DemosaicBlock::new(2)),
+            Box::new(
+                DisplayBlock::new(W)
+                    .with_output_format(OutputFormat::FloatRgb)
+                    .with_opset_mode(0),
+            ),
+        ];
+        GraphComposer::wire_blocks(&mut blocks);
+        let head = blocks.remove(0);
 
-    let mut blocks: Vec<Box<dyn IspBlock>> = vec![
-        Box::new(block),
-        // The op emits a 4-plane quad, so the tail has to consume 4 channels:
-        // demosaic, then display. Feeding the quad straight to `DisplayBlock`
-        // (which expects 3 planes) is a channel mismatch, and MNN reports it by
-        // faulting rather than by returning an error.
-        Box::new(DemosaicBlock::new(2)),
-        Box::new(
-            DisplayBlock::new(W)
-                .with_output_format(OutputFormat::FloatRgb)
-                .with_opset_mode(0),
-        ),
-    ];
-    GraphComposer::wire_blocks(&mut blocks);
-    let head = blocks.remove(0);
+        engine.build(head, blocks, None, 21).expect("build");
 
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan")
-        .expect("mnn_vulkan engine not registered");
-    engine.build(head, blocks, None, 21).expect("build");
+        let buf = packed_input();
+        // The head consumes the packed frame directly: one sample per pixel of a
+        // W x H INT32 plane, so the geometry is W x H, not the post-unpack quad.
+        let params = ProcessParams {
+            width: W,
+            height: H,
+            stride_width: W,
+            input_row_stride: (W) * 2,
+            buf: &buf,
+            sensor_max: SENSOR_MAX,
+            target_width: W,
+            target_height: H,
+            ccm_matrix: None,
+            tone_params: cam_isp::engine::default_tone_params(),
+            bayer_gains: None,
+            awb_gains: None,
+            bayer_pattern: 2,
+            analog_gain: 1.0,
+            scene_change: 0.0,
+            lsc_gains: None,
+            blc_values: None,
+            warp_grid: None,
+            warp_shading: None,
+            output_format: OutputFormat::FloatRgb,
+            timestamp_ns: 0,
+            isp_params: None,
+            input_buffer: None,
+            output_buffer: None,
+            input_ahb: None,
+            output_ahb: None,
+        };
 
-    let buf = packed_input();
-    // The head consumes the packed frame directly: one sample per pixel of a
-    // W x H INT32 plane, so the geometry is W x H, not the post-unpack quad.
-    let params = ProcessParams {
-        width: W,
-        height: H,
-        stride_width: W,
-        input_row_stride: (W) * 2,
-        buf: &buf,
-        sensor_max: SENSOR_MAX,
-        target_width: W,
-        target_height: H,
-        ccm_matrix: None,
-        tone_params: cam_isp::engine::default_tone_params(),
-        bayer_gains: None,
-        awb_gains: None,
-        bayer_pattern: 2,
-        analog_gain: 1.0,
-        scene_change: 0.0,
-        lsc_gains: None,
-        blc_values: None,
-        warp_grid: None,
-        warp_shading: None,
-        output_format: OutputFormat::FloatRgb,
-        timestamp_ns: 0,
-        isp_params: None,
-        input_buffer: None,
-        output_buffer: None,
-        input_ahb: None,
-        output_ahb: None,
-    };
+        let f = engine.process(&params).expect("process");
 
-    let f = engine.process(&params).expect("process");
-
-    let got: Vec<f32> = f
-        .data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
-    let want = expected_quad();
-    eprintln!(
-        "frame {}x{} -> {} f32 (expected {})",
-        f.width,
-        f.height,
-        got.len(),
-        want.len()
-    );
-
-    assert_eq!(
-        got.len(),
-        want.len(),
-        "output has {} values, the quad is {}",
-        got.len(),
-        want.len()
-    );
-
-    let plane = got.len() / 4;
-    for (i, name) in ["TL", "TR", "BL", "BR"].iter().enumerate() {
-        let g: f64 = got[i * plane..(i + 1) * plane]
+        let got: Vec<f32> = f
+            .data
+            .as_chunks::<4>()
+            .0
             .iter()
-            .map(|v| *v as f64)
-            .sum::<f64>()
-            / plane as f64;
-        let w: f64 = want[i * plane..(i + 1) * plane]
-            .iter()
-            .map(|v| *v as f64)
-            .sum::<f64>()
-            / plane as f64;
-        eprintln!("  {name}: got {g:.4}  want {w:.4}");
-        assert!(
-            (g - w).abs() < 0.01,
-            "{name} plane mean is {g:.4}, expected {w:.4}"
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let want = expected_quad();
+        eprintln!(
+            "frame {}x{} -> {} f32 (expected {})",
+            f.width,
+            f.height,
+            got.len(),
+            want.len()
         );
-    }
 
-    let mut worst = 0.0f64;
-    for (a, b) in got.iter().zip(want.iter()) {
-        let d = (*a as f64 - *b as f64).abs();
-        if d > worst {
-            worst = d;
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "output has {} values, the quad is {}",
+            got.len(),
+            want.len()
+        );
+
+        let plane = got.len() / 4;
+        for (i, name) in ["TL", "TR", "BL", "BR"].iter().enumerate() {
+            let g: f64 = got[i * plane..(i + 1) * plane]
+                .iter()
+                .map(|v| *v as f64)
+                .sum::<f64>()
+                / plane as f64;
+            let w: f64 = want[i * plane..(i + 1) * plane]
+                .iter()
+                .map(|v| *v as f64)
+                .sum::<f64>()
+                / plane as f64;
+            eprintln!("  {name}: got {g:.4}  want {w:.4}");
+            assert!(
+                (g - w).abs() < 0.01,
+                "{name} plane mean is {g:.4}, expected {w:.4}"
+            );
         }
-    }
-    eprintln!("\nworst per-pixel difference {worst:.5}");
-    assert!(
-        worst < 0.01,
-        "fused unpack_blc differs from the computed quad by {worst:.5}"
-    );
+
+        let mut worst = 0.0f64;
+        for (a, b) in got.iter().zip(want.iter()) {
+            let d = (*a as f64 - *b as f64).abs();
+            if d > worst {
+                worst = d;
+            }
+        }
+        eprintln!("\nworst per-pixel difference {worst:.5}");
+        assert!(
+            worst < 0.01,
+            "fused unpack_blc differs from the computed quad by {worst:.5}"
+        );
+        Ok(())
+    });
 }
