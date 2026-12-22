@@ -8,4 +8,8 @@ cam-types = { path = "../cam-types" }
 cam-hal = { path = "../cam-hal" }
 log = { workspace = true }
 thiserror = { workspace = true }
+# Vulkan-loader symbol resolution is delegated to cam-native-android's
+# runtime_symbol (Android only); libc is retained for dlopen/dlclose/RTLD_NOW
+# on all platforms (the loader handle is still dlclosed in `Drop`).
+cam-native-android = { path = "../cam-native-android" }
 libc = "0.2"

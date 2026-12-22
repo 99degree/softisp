@@ -21,6 +21,8 @@
 #![allow(non_snake_case)]
 #![allow(dead_code)]
 
+#[cfg(target_os = "android")]
+use cam_native_android::symbol::runtime_symbol;
 use std::ffi::{c_char, c_void};
 use std::ptr;
 
@@ -142,6 +144,28 @@ pub struct VkLoader {
 unsafe impl Send for VkLoader {}
 unsafe impl Sync for VkLoader {}
 
+/// Loader sonames to try, in order. The project loader (`vulkan.system.so`,
+/// bundled with the app) is preferred; the platform `libvulkan.so` follows
+/// for plain dev builds.
+const LOADER_SONAMES: [&str; 2] = ["vulkan.system.so", "libvulkan.so"];
+
+/// Resolve a Vulkan loader entry point from the candidate libraries, in probe
+/// order.
+///
+/// On Android this delegates to `cam-native-android`'s `runtime_symbol` (one
+/// shot per symbol; null when absent). On other platforms it uses `dlsym` on
+/// the already-opened `handle`.
+#[cfg(target_os = "android")]
+fn resolve_loader_symbol(symbol: &str, _handle: *mut c_void) -> *const c_void {
+    runtime_symbol(&LOADER_SONAMES, symbol)
+}
+
+#[cfg(not(target_os = "android"))]
+fn resolve_loader_symbol(handle: *mut c_void, symbol: &str) -> *const c_void {
+    let c = std::ffi::CString::new(symbol).unwrap();
+    unsafe { libc::dlsym(handle, c.as_ptr()) }
+}
+
 impl VkLoader {
     /// Load the Vulkan loader, preferring the bundled project loader
     /// (`vulkan.system.so`) and falling back to the platform loader
@@ -155,7 +179,7 @@ impl VkLoader {
     /// Must be called on Android where one of the loaders is present.
     pub unsafe fn open() -> Result<Self, String> {
         let mut handle = std::ptr::null_mut();
-        for name in ["vulkan.system.so", "libvulkan.so"] {
+        for &name in LOADER_SONAMES {
             let c_name = std::ffi::CString::new(name).unwrap();
             handle = libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW);
             if !handle.is_null() {
@@ -165,12 +189,8 @@ impl VkLoader {
         if handle.is_null() {
             return Err("dlopen vulkan.system.so/libvulkan.so failed".to_string());
         }
-        let sym = |s: &str| -> *const c_void {
-            let c = std::ffi::CString::new(s).unwrap();
-            libc::dlsym(handle, c.as_ptr())
-        };
-        let raw_create = sym("vkCreateInstance");
-        let raw_gipa = sym("vkGetInstanceProcAddr");
+        let raw_create = resolve_loader_symbol("vkCreateInstance", handle);
+        let raw_gipa = resolve_loader_symbol("vkGetInstanceProcAddr", handle);
         if raw_create.is_null() || raw_gipa.is_null() {
             libc::dlclose(handle);
             return Err("missing Vulkan loader symbols".to_string());
