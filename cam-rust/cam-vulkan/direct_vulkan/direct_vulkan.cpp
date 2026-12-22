@@ -72,6 +72,46 @@ struct DvIspParams {
 
 static_assert(sizeof(DvIspParams) == 128, "DvIspParams must stay at 128 bytes");
 
+// Log bridge into the Rust logger (cam-vulkan/src/ffi.rs). The C++ wrapper is
+// linked into the same library as the Rust facade, so lines routed here land
+// in the host's app log instead of an stderr nobody redirects.
+extern "C" void softisp_dv_log(int level, const char* message);
+
+enum DvLogLevel : int {
+    DV_LOG_ERROR = 1,
+    DV_LOG_WARN = 2,
+    DV_LOG_INFO = 3,
+    DV_LOG_DEBUG = 4,
+};
+
+// printf-style front end over `softisp_dv_log`: formats into a stack buffer
+// and only allocates when a line does not fit.
+static void dv_log(int level, const char* fmt, ...) {
+    char stack[512];
+    va_list args;
+    va_start(args, fmt);
+    const int needed = vsnprintf(stack, sizeof(stack), fmt, args);
+    va_end(args);
+    if (needed < 0) {
+        return;
+    }
+    if (static_cast<size_t>(needed) < sizeof(stack)) {
+        softisp_dv_log(level, stack);
+        return;
+    }
+    std::string heap(static_cast<size_t>(needed) + 1, '\0');
+    va_start(args, fmt);
+    vsnprintf(&heap[0], heap.size(), fmt, args);
+    va_end(args);
+    softisp_dv_log(level, heap.c_str());
+}
+
+using DvClock = std::chrono::steady_clock;
+
+static double dv_ms_since(DvClock::time_point start) {
+    return std::chrono::duration<double, std::milli>(DvClock::now() - start).count();
+}
+
 // Push-constant payload of the input regulation repack (raw16_repack.comp):
 // source geometry plus the camera AHB's row stride in bytes. 16 bytes is the
 // pipeline layout's declared range; the shader mirrors the field order.
@@ -467,6 +507,19 @@ struct AhbInputImage {
     float scale = 1.0f;
 };
 
+// A direct AHB image import the driver refused, remembered so it is not
+// retried every frame. The camera feeds a ring of buffers whose allocation
+// (and therefore format) is fixed per pointer, so (pointer, extent) is the
+// key: the same key means the same buffer and format, and a different buffer
+// or geometry misses the cache. An AHB's format cannot change after
+// allocation, so a format change always arrives as a new pointer.
+struct DirectImportFailure {
+    void* ahb = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::string error;
+};
+
 struct Context {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -558,6 +611,10 @@ struct Context {
     std::vector<FdCacheEntry> fd_cache;
     std::vector<AhbImageCacheEntry> image_cache;
     std::vector<AhbInputImage> input_image_cache;
+    // Direct AHB image imports the driver already refused (negative cache),
+    // so a permanently unsupported buffer costs one failed import, not one
+    // per frame. Bounded: the camera's AHB ring is small.
+    std::vector<DirectImportFailure> direct_failures;
 
     // Input regulation ladder: when the camera AHB cannot be imported as a
     // sampled image (device 2026-12-22: format=0 on Adreno), the AHB is
@@ -574,6 +631,9 @@ struct Context {
     // treatment), 4 = CPU copy (last resort). One line is logged per rung.
     uint32_t regulated_rung = 0;
     bool regulated_logged[5] = {};
+    bool regulated_fail_logged[5] = {};
+    // Fused ISP dispatches, for the throttled submit+fence timing line.
+    uint64_t isp_dispatches = 0;
     // Rung 2: compute repack from the imported AHB buffer into R32F.
     VkDescriptorPool repack_pool = VK_NULL_HANDLE;
     VkDescriptorSet repack_set = VK_NULL_HANDLE;
@@ -1295,12 +1355,12 @@ bool create_sampled_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t 
     DV_CHECK(ctx->get_ahb_properties(ctx->device, static_cast<struct AHardwareBuffer*>(ahb), &props),
              "vkGetAndroidHardwareBufferPropertiesANDROID(input image)");
     // Decisive device log: what the driver says this AHB is.
-    fprintf(stderr,
-            "direct_vulkan: input AHB format=%d externalFormat=%llu formatFeatures=0x%x "
-            "memoryTypeBits=0x%x allocationSize=%llu\n",
-            (int)format.format, (unsigned long long)format.externalFormat,
-            (unsigned)format.formatFeatures, (unsigned)props.memoryTypeBits,
-            (unsigned long long)props.allocationSize);
+    dv_log(DV_LOG_INFO,
+           "direct_vulkan: input AHB format=%d externalFormat=%llu formatFeatures=0x%x "
+           "memoryTypeBits=0x%x allocationSize=%llu",
+           (int)format.format, (unsigned long long)format.externalFormat,
+           (unsigned)format.formatFeatures, (unsigned)props.memoryTypeBits,
+           (unsigned long long)props.allocationSize);
 
     // View formats to try, in order: the driver's own answer first, then - only
     // when it gives none - the explicit normalised formats that can actually be
@@ -1340,10 +1400,10 @@ bool create_sampled_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t 
         if (import_sampled_image(ctx, ahb, width, height, candidate.format,
                                 candidate.external_format, &out->image)) {
             out->scale = scale;
-            fprintf(stderr,
-                    "direct_vulkan: input AHB imported as format=%d external=%llu scale=%g\n",
-                    (int)candidate.format, (unsigned long long)candidate.external_format,
-                    (double)scale);
+            dv_log(DV_LOG_INFO,
+                   "direct_vulkan: input AHB imported as format=%d external=%llu scale=%g",
+                   (int)candidate.format, (unsigned long long)candidate.external_format,
+                   (double)scale);
             imported = true;
             break;
         }
@@ -1839,14 +1899,16 @@ bool record_cpu_pack(Context* ctx, void* ahb, uint32_t width, uint32_t height,
     return end_regulation_commands(ctx);
 }
 
-void log_regulated_rung(Context* ctx, uint32_t rung, const char* what) {
+void log_regulated_rung(Context* ctx, uint32_t rung, const char* what, double ms) {
     if (rung < 5 && ctx->regulated_logged[rung]) {
         return;
     }
     if (rung < 5) {
         ctx->regulated_logged[rung] = true;
     }
-    fprintf(stderr, "direct_vulkan: input AHB regulated on the GPU (rung %u: %s)\n", rung, what);
+    dv_log(DV_LOG_INFO,
+           "direct_vulkan: input AHB regulated on the GPU (rung %u: %s, %.1f ms)", rung, what,
+           ms);
 }
 
 // Runs the ladder after the direct image import failed. Returns the engine-
@@ -1884,6 +1946,10 @@ AhbInputImage* regulate_input_image(Context* ctx, void* ahb, uint32_t width, uin
     }
     for (uint32_t rung : order) {
         bool ok = false;
+        // Each rung records a pack pass and waits on its fence, so its wall
+        // time is a real GPU round trip (plus a CPU copy for rung 4). Logged
+        // once per rung: this runs every frame.
+        const auto rung_t0 = DvClock::now();
         if (rung == 2 && src != nullptr) {
             ok = record_compute_repack(ctx, *src, width, height, stride_bytes);
             scale = 1.0f;
@@ -1894,16 +1960,22 @@ AhbInputImage* regulate_input_image(Context* ctx, void* ahb, uint32_t width, uin
             ok = record_cpu_pack(ctx, ahb, width, height, stride_bytes);
             scale = 65535.0f;
         }
+        const double rung_ms = dv_ms_since(rung_t0);
         if (!ok) {
+            if (rung < 5 && !ctx->regulated_fail_logged[rung]) {
+                ctx->regulated_fail_logged[rung] = true;
+                dv_log(DV_LOG_WARN, "direct_vulkan: regulation rung %u failed after %.1f ms: %s",
+                       rung, rung_ms, g_last_error.c_str());
+            }
             continue;
         }
         ctx->regulated_rung = rung;
         if (rung == 2) {
-            log_regulated_rung(ctx, 2, "buffer import + R32F compute repack");
+            log_regulated_rung(ctx, 2, "buffer import + R32F compute repack", rung_ms);
         } else if (rung == 3) {
-            log_regulated_rung(ctx, 3, "buffer import + R16_UNORM transfer pack");
+            log_regulated_rung(ctx, 3, "buffer import + R16_UNORM transfer pack", rung_ms);
         } else {
-            log_regulated_rung(ctx, 4, "CPU copy + R16_UNORM upload (last resort)");
+            log_regulated_rung(ctx, 4, "CPU copy + R16_UNORM upload (last resort)", rung_ms);
         }
         packed = true;
         break;
@@ -1926,18 +1998,52 @@ AhbInputImage* get_input_image(Context* ctx, void* ahb, uint32_t width, uint32_t
             return &entry;
         }
     }
-    AhbInputImage fresh;
-    if (create_sampled_ahb_image(ctx, ahb, width, height, &fresh)) {
-        fresh.ahb = ahb;
-        ctx->input_image_cache.push_back(fresh);
-        return &ctx->input_image_cache.back();
+    // Negative cache: a buffer/format the driver already refused does not
+    // become importable, so skip the retry (and its property query) until the
+    // buffer or geometry changes.
+    const DirectImportFailure* known = nullptr;
+    for (const auto& failure : ctx->direct_failures) {
+        if (failure.ahb == ahb && failure.width == width && failure.height == height) {
+            known = &failure;
+            break;
+        }
     }
-    const std::string direct_error = g_last_error;
-    // The failed import may have left a partially created image behind.
-    destroy_input_image(ctx, &fresh);
+    std::string direct_error;
+    if (known != nullptr) {
+        direct_error = known->error;
+    } else {
+        AhbInputImage fresh;
+        const auto direct_t0 = DvClock::now();
+        if (create_sampled_ahb_image(ctx, ahb, width, height, &fresh)) {
+            fresh.ahb = ahb;
+            ctx->input_image_cache.push_back(fresh);
+            dv_log(DV_LOG_INFO, "direct_vulkan: input AHB imported directly in %.1f ms",
+                   dv_ms_since(direct_t0));
+            return &ctx->input_image_cache.back();
+        }
+        direct_error = g_last_error;
+        // The failed import may have left a partially created image behind.
+        destroy_input_image(ctx, &fresh);
+        const double direct_ms = dv_ms_since(direct_t0);
+        if (ctx->direct_failures.size() >= 16) {
+            ctx->direct_failures.erase(ctx->direct_failures.begin());
+        }
+        ctx->direct_failures.push_back(DirectImportFailure{ahb, width, height, direct_error});
+        dv_log(DV_LOG_INFO,
+               "direct_vulkan: direct AHB image import failed in %.1f ms; using the regulation "
+               "ladder (this buffer/format is now skipped): %s",
+               direct_ms, direct_error.c_str());
+    }
+    const auto ladder_t0 = DvClock::now();
     AhbInputImage* regulated = regulate_input_image(ctx, ahb, width, height);
     if (regulated != nullptr) {
         g_last_error.clear();
+        if (known != nullptr) {
+            dv_log(DV_LOG_DEBUG,
+                   "direct_vulkan: regulation ladder reused after a cached import failure "
+                   "(%.1f ms)",
+                   dv_ms_since(ladder_t0));
+        }
         return regulated;
     }
     g_last_error = direct_error + "; regulation ladder failed: " + g_last_error;
@@ -2218,10 +2324,18 @@ bool submit_isp_image(Context* ctx, const AhbInputImage& input, const Image& out
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit_info.commandBufferCount = 1;
     submit_info.pCommandBuffers = &ctx->command_buffer;
+    const auto submit_t0 = DvClock::now();
     DV_CHECK(vkQueueSubmit(ctx->queue, 1, &submit_info, ctx->fence), "vkQueueSubmit(isp image)");
     DV_CHECK(vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX),
              "vkWaitForFences(isp image)");
+    const double submit_ms = dv_ms_since(submit_t0);
     read_stats(ctx, stats_out);
+    ctx->isp_dispatches++;
+    if (ctx->isp_dispatches == 1 || ctx->isp_dispatches % 100 == 0) {
+        dv_log(DV_LOG_INFO,
+               "direct_vulkan: isp dispatch=%llu rung=%u submit+fence=%.1f ms",
+               (unsigned long long)ctx->isp_dispatches, ctx->regulated_rung, submit_ms);
+    }
     return true;
 }
 

@@ -58,6 +58,81 @@ fn measure_point(worker: usize, frame: u64, event: &str, elapsed_ns: u64) {
     }
 }
 
+/// Capture cadence of the input-stage sub-bracket line: the first frame, then
+/// every 100th sequence number, matching the other timing lines so it cannot
+/// flood the rotating app log.
+const STAGE_LOG_EVERY: u64 = 100;
+
+/// Output AHB slots kept for the DirectVulkan path.
+///
+/// The presenter holds one slot's lease until the compositor releases it (the
+/// next present), so a single slot serializes the worker with the display: the
+/// worker blocks in `wait_ready` for roughly one present interval every frame.
+/// A small ring lets the worker fill a free slot while the presenter still
+/// reads a previous one. MNN and Burn keep one stable slot - their sessions
+/// import the AHB once and must see the same buffer every frame.
+const DV_OUTPUT_RING: usize = 3;
+
+/// Whether the input-stage line is due for sequence `frame`: the first frame
+/// (0) always logs, then every `every` frame. Pure so it has a hermetic test.
+fn should_log_stage(frame: u64, every: u64) -> bool {
+    frame.is_multiple_of(every)
+}
+
+/// The worker's input-stage sub-brackets, aggregated into one line.
+///
+/// `total_ns` covers the whole window (`stage_t0` to the engine call);
+/// `params_ns` is the ISP parameter build + input binding, `wait_ready_ns` the
+/// output-AHB lease wait and `begin_gpu_window_ns` the AHB lock/import. Split,
+/// they tell presenter backpressure (a large `wait_ready`) apart from input
+/// staging cost.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct StageTimings {
+    total_ns: u64,
+    params_ns: u64,
+    wait_ready_ns: u64,
+    begin_gpu_window_ns: u64,
+}
+
+impl StageTimings {
+    fn ms(ns: u64) -> f64 {
+        ns as f64 / 1_000_000.0
+    }
+
+    fn format(&self, worker: usize, frame: u64) -> String {
+        format!(
+            "worker {worker}: input-stage frame={frame} total={:.1}ms params={:.1}ms \
+             wait_ready={:.1}ms begin_gpu_window={:.1}ms",
+            Self::ms(self.total_ns),
+            Self::ms(self.params_ns),
+            Self::ms(self.wait_ready_ns),
+            Self::ms(self.begin_gpu_window_ns),
+        )
+    }
+}
+
+/// Emit the input-stage line when it is due for `frame`.
+fn log_stage(worker: usize, frame: u64, timings: StageTimings) {
+    if should_log_stage(frame, STAGE_LOG_EVERY) {
+        log::info!("{}", timings.format(worker, frame));
+    }
+}
+
+/// Round-robin index of the first free slot in a ring.
+///
+/// Pure, so the selection is covered without a real AHB. Starts at `next` so
+/// consecutive frames rotate through the ring instead of always taking slot 0
+/// (which would leave the other slots idle and reintroduce the serialization
+/// the ring removes).
+fn pick_free_slot(busy: &[bool], next: usize) -> Option<usize> {
+    if busy.is_empty() {
+        return None;
+    }
+    (0..busy.len())
+        .map(|k| (next + k) % busy.len())
+        .find(|&i| !busy[i])
+}
+
 /// Loop-carried state of one pipeline worker.
 struct WorkerState<'a> {
     /// Capture geometry of the camera frame: the input tensor extent.
@@ -72,7 +147,10 @@ struct WorkerState<'a> {
     /// safe. See [`RETIRED_OUTPUT_SLOTS`].
     retired_slots: Vec<AhbOutputSlot>,
     prepared: Option<PreparedFrame<'a>>,
-    ahb_slot: Option<AhbOutputSlot>,
+    /// Output AHB slots. One for MNN/Burn (their sessions bind a stable
+    /// buffer); [`DV_OUTPUT_RING`] for DirectVulkan, so a presenter lease on
+    /// one slot does not stall the next frame.
+    ahb_ring: Vec<AhbOutputSlot>,
     input_ahb_slot: Option<AhbInputSlot>,
     ahb_wanted_last: bool,
     /// Output buffer binding pre-prepared for the next frame during the
@@ -114,8 +192,9 @@ struct WorkerState<'a> {
 /// presented view for repaints. Extent changes are rare (sensor mode / profile
 /// / rotation), so retaining a few old allocations costs little next to a
 /// use-after-free; by the time this many newer extents have retired the
-/// oldest, every user of it is long gone.
-const RETIRED_OUTPUT_SLOTS: usize = 4;
+/// oldest, every user of it is long gone. Sized for the [`DV_OUTPUT_RING`]
+/// slots retired together on one extent change, plus a previous generation.
+const RETIRED_OUTPUT_SLOTS: usize = 8;
 
 /// Presented extent latched from a finished frame, plus the capture extent it
 /// was derived from.
@@ -220,24 +299,27 @@ fn output_binding_precapture_needed(cached: &Option<cam_types::AhbBinding>) -> b
     cached.is_none()
 }
 
-/// Keep the worker's output AHB slot in sync with the presented extent.
+/// Keep the worker's output AHB ring in sync with the presented extent.
 ///
-/// One AHB per worker, reused while the extent is stable and recreated when it
-/// changes (sensor mode, profile or rotation), so every resolution is
-/// presented 1:1. The extent comes from [`output_slot_extent`]: the latched
-/// presented size while it is current, otherwise the capture geometry (before
-/// the first frame or right after a capture change). Rebinding would leave
-/// MNN's imported VkBuffer pointing at the old buffer, so a size change drops
-/// and recreates the slot (and invalidates any staged prepare). The slot is
-/// always an `R8G8B8A8` image AHB (displayable by SurfaceFlinger, importable as
-/// a texture by the presenter), whatever the present path.
+/// `ring_len` slots per worker, reused while the extent is stable and
+/// recreated when it changes (sensor mode, profile or rotation), so every
+/// resolution is presented 1:1. The extent comes from [`output_slot_extent`]:
+/// the latched presented size while it is current, otherwise the capture
+/// geometry (before the first frame or right after a capture change).
+/// Rebinding would leave MNN's imported VkBuffer pointing at the old buffer,
+/// so a size change drops and recreates every slot (and invalidates any staged
+/// prepare). Each slot is always an `R8G8B8A8` image AHB (displayable by
+/// SurfaceFlinger, importable as a texture by the presenter), whatever the
+/// present path.
 fn refresh_output_slot(
     state: &mut WorkerState<'_>,
     ahb_wanted: bool,
     declared: Option<(u32, u32)>,
+    ring_len: usize,
 ) {
     if !ahb_wanted {
-        if let Some(slot) = state.ahb_slot.take() {
+        let old = std::mem::take(&mut state.ahb_ring);
+        for slot in old {
             retire_slot(state, slot);
         }
         state.prepared_output = None;
@@ -246,29 +328,53 @@ fn refresh_output_slot(
     let Some((w, h)) = output_slot_extent(state.output_extent, state.geometry, declared) else {
         return;
     };
-    let stale = state
-        .ahb_slot
-        .as_ref()
-        .is_none_or(|s| s.width() != w || s.height() != h);
-    if !stale {
+    let same_extent = state
+        .ahb_ring
+        .first()
+        .is_some_and(|s| s.width() == w && s.height() == h);
+    if same_extent && state.ahb_ring.len() == ring_len {
         return;
     }
-    // While the presenter still owns the slot, keep it and retry after the
-    // handoff: swapping now would leave the staged prepare bound to a slot
+    // While the presenter still owns any slot, keep the ring and retry after
+    // the handoff: swapping now would leave the staged prepare bound to a slot
     // that is no longer current.
-    if state.ahb_slot.as_ref().is_some_and(AhbOutputSlot::is_busy) {
+    if state.ahb_ring.iter().any(AhbOutputSlot::is_busy) {
         return;
     }
-    match AhbOutputSlot::new(w, h, 0) {
-        Ok(slot) => {
-            if let Some(old) = state.ahb_slot.replace(slot) {
-                retire_slot(state, old);
+    // Same extent, just fewer slots than wanted (a previous allocation
+    // failed): grow in place so a persistent failure never churns the slots
+    // that already work.
+    if same_extent && state.ahb_ring.len() < ring_len {
+        while state.ahb_ring.len() < ring_len {
+            let index = state.ahb_ring.len();
+            match AhbOutputSlot::new(w, h, index as u64) {
+                Ok(slot) => state.ahb_ring.push(slot),
+                Err(e) => {
+                    log::warn!("AHB output slot unavailable: {e}");
+                    return;
+                }
             }
-            state.prepared = None;
-            state.prepared_output = None;
         }
-        Err(e) => log::warn!("AHB output slot unavailable: {e}"),
+        return;
     }
+    // New extent (or a smaller ring): build the whole ring first, then retire
+    // the old one, so a failed allocation leaves the working ring in place.
+    let mut fresh = Vec::with_capacity(ring_len);
+    for index in 0..ring_len {
+        match AhbOutputSlot::new(w, h, index as u64) {
+            Ok(slot) => fresh.push(slot),
+            Err(e) => {
+                log::warn!("AHB output slot unavailable: {e}");
+                return;
+            }
+        }
+    }
+    let old = std::mem::replace(&mut state.ahb_ring, fresh);
+    for slot in old {
+        retire_slot(state, slot);
+    }
+    state.prepared = None;
+    state.prepared_output = None;
 }
 
 /// Whether a raw camera frame dump is requested.
@@ -867,7 +973,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         output_extent: None,
         retired_slots: Vec::new(),
         prepared: None,
-        ahb_slot: None,
+        ahb_ring: Vec::new(),
         input_ahb_slot: None,
         ahb_wanted_last: false,
         prepared_output: None,
@@ -947,7 +1053,14 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let declared_output = state
             .geometry
             .and_then(|input| engine.as_ahb().and_then(|ahb| ahb.output_extent(input)));
-        refresh_output_slot(&mut state, ahb_wanted, declared_output);
+        // DirectVulkan binds its output AHB per frame, so it can rotate a
+        // small ring; MNN/Burn sessions import one buffer once and keep it.
+        let ring_len = if ahb_native && mnn.is_none() && !burn_active {
+            DV_OUTPUT_RING
+        } else {
+            1
+        };
+        refresh_output_slot(&mut state, ahb_wanted, declared_output, ring_len);
 
         // Pre-prepare the next frame's output buffer binding while the camera
         // fills this frame's buffer. The output slot lives for the session
@@ -956,8 +1069,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // once per slot lifetime, keeps the inference critical path free of
         // the per-frame binding re-derivation. Because it holds no lease it
         // can never keep the presenter from a slot it is still reading.
-        if output_binding_precapture_needed(&state.prepared_output) {
-            if let Some(slot) = state.ahb_slot.as_ref() {
+        // Only the single-slot engines cache the binding: with a ring the
+        // binding depends on which slot this frame leases, so it is derived
+        // per frame instead (cheap metadata, no allocation).
+        if state.ahb_ring.len() == 1 && output_binding_precapture_needed(&state.prepared_output) {
+            if let Some(slot) = state.ahb_ring.first() {
                 #[cfg(feature = "mnn")]
                 let prep_t0 = Instant::now();
                 state.prepared_output = Some(slot.buffers().0);
@@ -1027,7 +1143,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     prepare_params.input_buffer = Some(buf);
                     prepare_params.input_ahb = Some(binding);
                 }
-                if let Some(slot) = state.ahb_slot.as_ref() {
+                if let Some(slot) = state.ahb_ring.first() {
                     let (binding, buf) = slot.buffers();
                     prepare_params.output_buffer = Some(buf);
                     prepare_params.output_ahb = Some(binding);
@@ -1141,7 +1257,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let input_ahb_ok =
             (!input_ahb_off || ahb_native) && (mnn.is_none() || state.mnn_input_ahb_ok);
 
-        if ahb_native && mnn.is_none() && state.ahb_slot.is_none() {
+        if ahb_native && mnn.is_none() && state.ahb_ring.is_empty() {
             // Only the output AHB slot is a hard prerequisite: the input is the
             // camera AHB, which the engine imports itself. No lease is held
             // here, so nothing can be released.
@@ -1276,6 +1392,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let mut burn_ahb_written = false;
         // Whether this frame marked the output AHB slot busy.
         let mut ahb_bound = false;
+        // Which ring slot this frame leased (`ahb_lease` was taken from it).
+        let mut leased_slot: Option<usize> = None;
         // The output slot lease this frame holds. Dropping it releases the
         // slot (only while it is still the owner), so every early exit path is
         // covered; a presentable AHB travels with it in `Done.ahb`.
@@ -1523,21 +1641,38 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             let presenter_in_flight = crate::wgpu_present::in_flight();
             #[cfg(not(feature = "burn-wgpu"))]
             let presenter_in_flight = false;
-            let slot_ready = state.ahb_slot.as_ref().is_some_and(|slot| {
-                // A blocked wait is the usual presenter backpressure; it may
-                // also be aborted by `stop` or by the wedged-presenter
-                // deadline. Only a slot that is actually free afterwards may
-                // be leased again - reporting ready after a cancelled wait is
-                // what made `mark_busy` panic ("output AHB slot leased
-                // twice") on shutdown while the presenter still held it.
-                slot.wait_ready(&stop, !presenter_in_flight)
-            });
+            // Sub-brackets of the input-stage window: everything before the
+            // slot pick is parameter build + input binding, the pick is the
+            // presenter lease wait, and the window calls below are AHB
+            // lock/import. They are logged together by `log_stage`.
+            let params_ns = stage_t0.elapsed().as_nanos() as u64;
+            let wait_t0 = Instant::now();
+            let mut begin_gpu_window_ns = 0u64;
+            // Prefer a free slot (round-robin, so the ring is used evenly);
+            // only block when every slot is leased and the presenter is not
+            // wedged. A blocked wait is the usual presenter backpressure; it
+            // may also be aborted by `stop` or by the wedged-presenter
+            // deadline. Only a slot that is actually free afterwards may be
+            // leased again - reporting ready after a cancelled wait is what
+            // made `mark_busy` panic ("output AHB slot leased twice") on
+            // shutdown while the presenter still held it.
+            let busy: Vec<bool> = state.ahb_ring.iter().map(AhbOutputSlot::is_busy).collect();
+            let rotation = (s as usize) % busy.len().max(1);
+            let mut slot_idx = pick_free_slot(&busy, rotation);
+            if slot_idx.is_none() && !presenter_in_flight && !busy.is_empty() {
+                if state.ahb_ring[rotation].wait_ready(&stop, true) {
+                    slot_idx = Some(rotation);
+                }
+            }
+            let slot_idx = slot_idx.filter(|&index| state.ahb_ring[index].wait_ready(&stop, false));
+            let wait_ready_ns = wait_t0.elapsed().as_nanos() as u64;
+            let slot_ready = slot_idx.is_some();
             if !slot_ready && ahb_wanted {
                 // No GPU window for this frame. Name the reason once per
                 // episode: the first frame after a pipeline (re)start is
                 // expected (the slot extent is only known from a finished
                 // frame), a busy slot or a later repeat is not.
-                let reason = if state.ahb_slot.is_none() {
+                let reason = if state.ahb_ring.is_empty() {
                     "no output AHB yet (first frame after pipeline start or extent change)"
                 } else {
                     "output AHB still leased by the presenter"
@@ -1547,12 +1682,14 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     log::info!("worker {worker}: {reason}; this frame uses the host decode");
                 }
             }
-            if let Some(slot) = state.ahb_slot.as_ref().filter(|_| slot_ready) {
+            if let Some(index) = slot_idx {
+                let slot = &state.ahb_ring[index];
                 // Marking busy here prevents the GPU from overwriting pixels
                 // the presenter may still be reading. The lease is the only
                 // handle that may clear it again.
                 ahb_lease = Some(slot.mark_busy());
                 ahb_bound = true;
+                leased_slot = Some(index);
                 #[cfg(feature = "burn-wgpu")]
                 if let Some(gpu) = burn_wgpu_engine {
                     if let Some(handles) = gpu.gpu_handles() {
@@ -1571,7 +1708,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             // no output_buffer: the engine owns the write and
                             // reports it through the external buffer.
                             if !state.gpu_ahb_disabled && burn_active && !config.float_output() {
-                                match slot.begin_gpu_window(crate::ahb_output::MAP_OWNER_WORKER) {
+                                let window_t0 = Instant::now();
+                                let window =
+                                    slot.begin_gpu_window(crate::ahb_output::MAP_OWNER_WORKER);
+                                begin_gpu_window_ns += window_t0.elapsed().as_nanos() as u64;
+                                match window {
                                     Ok(()) => {
                                         let (binding, _) = slot.buffers();
                                         params.output_ahb = Some(binding);
@@ -1629,8 +1770,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                     }
                                 }
                                 if state.gpu_ahb.is_some() {
-                                    match slot.begin_gpu_window(crate::ahb_output::MAP_OWNER_WORKER)
-                                    {
+                                    let window_t0 = Instant::now();
+                                    let window =
+                                        slot.begin_gpu_window(crate::ahb_output::MAP_OWNER_WORKER);
+                                    begin_gpu_window_ns += window_t0.elapsed().as_nanos() as u64;
+                                    match window {
                                         Ok(()) => {
                                             let (binding, _) = slot.buffers();
                                             params.output_ahb = Some(binding);
@@ -1666,11 +1810,18 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         }
                     }
                 } else if !gpu_ahb_used && !gpu_image_used && !burn_active && mnn.is_none() {
-                    match slot.begin_gpu_window(crate::ahb_output::MAP_OWNER_WORKER) {
+                    let window_t0 = Instant::now();
+                    let window = slot.begin_gpu_window(crate::ahb_output::MAP_OWNER_WORKER);
+                    begin_gpu_window_ns += window_t0.elapsed().as_nanos() as u64;
+                    match window {
                         Ok(()) => {
-                            // Reuse the binding pre-prepared for this slot
-                            // lifetime instead of re-deriving it per frame.
-                            let binding = state.prepared_output.unwrap_or_else(|| slot.buffers().0);
+                            // With a ring the pre-prepared binding belongs to
+                            // slot 0 only, so derive it from the leased slot.
+                            let binding = if state.ahb_ring.len() == 1 {
+                                state.prepared_output.unwrap_or_else(|| slot.buffers().0)
+                            } else {
+                                slot.buffers().0
+                            };
                             params.output_ahb = Some(binding);
                         }
                         Err(e) => {
@@ -1686,7 +1837,18 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 state.ahb_skip_reason = None;
             }
             if ahb_native && mnn.is_none() {
-                stage_ns = stage_t0.elapsed().as_nanos() as u64;
+                let total_ns = stage_t0.elapsed().as_nanos() as u64;
+                log_stage(
+                    worker,
+                    s,
+                    StageTimings {
+                        total_ns,
+                        params_ns,
+                        wait_ready_ns,
+                        begin_gpu_window_ns,
+                    },
+                );
+                stage_ns = total_ns;
                 match engine.process(&params) {
                     Ok(out) => {
                         let kind = if config.float_output() {
@@ -1714,9 +1876,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             presented: false,
                             ahb: ahb_lease.take().map(|lease| AhbFrame {
                                 view: state
-                                    .ahb_slot
-                                    .as_ref()
-                                    .expect("an output lease implies a slot")
+                                    .ahb_ring
+                                    .get(leased_slot.expect("an output lease implies a slot"))
+                                    .expect("an output lease implies a live ring slot")
                                     .view(),
                                 lease,
                             }),
@@ -1768,7 +1930,18 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 }
             }
 
-            stage_ns = stage_t0.elapsed().as_nanos() as u64;
+            let total_ns = stage_t0.elapsed().as_nanos() as u64;
+            log_stage(
+                worker,
+                s,
+                StageTimings {
+                    total_ns,
+                    params_ns,
+                    wait_ready_ns,
+                    begin_gpu_window_ns,
+                },
+            );
+            stage_ns = total_ns;
             let expected = PrepareParams::from(&params);
             #[cfg(feature = "mnn")]
             let staged_result = match (mnn, state.prepared.take()) {
@@ -1817,8 +1990,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         ahb: if pixels_in_ahb {
                             ahb_lease.take().map(|lease| AhbFrame {
                                 view: state
-                                    .ahb_slot
-                                    .as_ref()
+                                    .ahb_ring
+                                    .first()
                                     .expect("an output lease implies a slot")
                                     .view(),
                                 lease,
@@ -2009,7 +2182,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // rotation, so the presenter gets the final geometry.
         #[cfg(feature = "burn-wgpu")]
         if surface_handoff {
-            match (state.ahb_slot.as_ref(), ahb_lease.take()) {
+            match (state.ahb_ring.first(), ahb_lease.take()) {
                 (Some(slot), Some(lease)) => {
                     surface_presented = crate::wgpu_present::submit(
                         slot.view(),
@@ -2055,7 +2228,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             data,
             presented: surface_presented,
             ahb: if gpu_pixels_in_ahb && !surface_presented {
-                match (state.ahb_slot.as_ref(), ahb_lease.take()) {
+                match (state.ahb_ring.first(), ahb_lease.take()) {
                     (Some(slot), Some(lease)) if lease.is_current() => Some(AhbFrame {
                         view: slot.view(),
                         lease,
@@ -2335,6 +2508,51 @@ mod tests {
         // seq 1 shifts the bars one position: x = 0 is now the yellow bar.
         let shifted = render_plate(80, 8, 1);
         assert_eq!(hue(pixel(&shifted[..], 0, 0)), (true, true, false));
+    }
+
+    #[test]
+    fn ring_picks_the_first_free_slot_round_robin() {
+        // Empty ring: nothing to lease.
+        assert_eq!(pick_free_slot(&[], 0), None);
+        // All free: the rotation start wins, so frames spread over the ring.
+        assert_eq!(pick_free_slot(&[false, false, false], 0), Some(0));
+        assert_eq!(pick_free_slot(&[false, false, false], 1), Some(1));
+        assert_eq!(pick_free_slot(&[false, false, false], 2), Some(2));
+        assert_eq!(pick_free_slot(&[false, false, false], 3), Some(0));
+        // A leased slot is skipped, and the search wraps.
+        assert_eq!(pick_free_slot(&[true, false, false], 0), Some(1));
+        assert_eq!(pick_free_slot(&[false, false, true], 2), Some(0));
+        assert_eq!(pick_free_slot(&[false, true, false], 1), Some(2));
+        // Every slot leased: the caller decides whether to block.
+        assert_eq!(pick_free_slot(&[true, true, true], 0), None);
+    }
+
+    #[test]
+    fn input_stage_line_is_rate_limited() {
+        // First frame always logs, then every STAGE_LOG_EVERY.
+        assert!(should_log_stage(0, STAGE_LOG_EVERY));
+        assert!(!should_log_stage(1, STAGE_LOG_EVERY));
+        assert!(!should_log_stage(STAGE_LOG_EVERY - 1, STAGE_LOG_EVERY));
+        assert!(should_log_stage(STAGE_LOG_EVERY, STAGE_LOG_EVERY));
+        assert!(should_log_stage(2 * STAGE_LOG_EVERY, STAGE_LOG_EVERY));
+    }
+
+    #[test]
+    fn stage_timings_format_every_sub_bracket() {
+        let line = StageTimings {
+            total_ns: 305_000_000,
+            params_ns: 1_500_000,
+            wait_ready_ns: 300_000_000,
+            begin_gpu_window_ns: 3_500_000,
+        }
+        .format(1, 42);
+        assert!(line.contains("worker 1: input-stage frame=42"));
+        assert!(line.contains("total=305.0ms"));
+        assert!(line.contains("params=1.5ms"));
+        assert!(line.contains("wait_ready=300.0ms"));
+        assert!(line.contains("begin_gpu_window=3.5ms"));
+        // The default (nothing measured) still formats as zero, never panics.
+        assert!(StageTimings::default().format(0, 0).contains("total=0.0ms"));
     }
 
     #[test]

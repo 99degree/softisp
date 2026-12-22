@@ -10,12 +10,43 @@
 //! ([`EngineBox`]); the host rebuilds them with the same compiler and
 //! sources, which is what makes the vtable line up.
 
+use std::ffi::c_char;
+
 use crate::engine::DirectVulkanEngine;
 use cam_isp::engine::IspEngine;
 use cam_types::dynamic::{
     abi_revision_matches, engine_box, EngineBox, EngineCapabilities, EngineHost,
     ENGINE_ABI_REVISION,
 };
+
+/// Forward one DirectVulkan C++ log line into this library's `log` facade.
+///
+/// The C++ wrapper (`direct_vulkan/direct_vulkan.cpp`) cannot use `log`
+/// directly. In the dlopen build the host logger is installed on this shared
+/// object by [`softisp_vulkan_register`]; in a static build the crate shares
+/// the host's global facade. Either way the line reaches the app's log file
+/// instead of an stderr nobody redirects.
+///
+/// Levels follow [`cam_types::dynamic::LogRecord`]: 1 error, 2 warn, 3 info,
+/// 4 debug, 5 trace.
+///
+/// # Safety
+///
+/// `message` must be a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn softisp_dv_log(level: i32, message: *const c_char) {
+    if message.is_null() {
+        return;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
+    match level {
+        1 => log::error!(target: "direct_vulkan", "{text}"),
+        2 => log::warn!(target: "direct_vulkan", "{text}"),
+        4 => log::debug!(target: "direct_vulkan", "{text}"),
+        5 => log::trace!(target: "direct_vulkan", "{text}"),
+        _ => log::info!(target: "direct_vulkan", "{text}"),
+    }
+}
 
 unsafe extern "C" fn create_vulkan_a() -> EngineBox {
     unsafe { engine_box::<dyn IspEngine>(Box::new(DirectVulkanEngine::new())) }
