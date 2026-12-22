@@ -9,6 +9,7 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
 
+#include <dlfcn.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -136,8 +137,6 @@ constexpr uint32_t DV_FLAG_INVERT = 4u;   // legacy strided preview: invert the 
 [[maybe_unused]] constexpr uint32_t DV_FLAG_ROTATE_MASK = 0x7u;
 [[maybe_unused]] constexpr uint32_t DV_FLAG_COLORSPACE_SHIFT = 11u;
 [[maybe_unused]] constexpr uint32_t DV_FLAG_COLORSPACE_MASK = 0x7u;
-
-extern "C" const NativeHandleLite* AHardwareBuffer_getNativeHandle(const AHardwareBuffer* buffer);
 
 namespace {
 
@@ -301,9 +300,43 @@ void save_pipeline_cache(VkDevice device, VkPipelineCache cache, const char* pat
     }
 }
 
+// ── AHB entry points resolved at runtime ────────────────────────────────────
+//
+// The NDK stub this module links against is the API-24 libandroid.so, which
+// predates AHardwareBuffer (API 26). A direct call would leave the symbol
+// undefined in libcam_vulkan.so with no DT_NEEDED libandroid.so entry (the
+// linker drops -landroid under --as-needed because the stub exports nothing
+// this module uses), and dlopen then fails with
+// `cannot locate symbol "AHardwareBuffer_getNativeHandle"`. Resolve it against
+// the device's real libandroid.so at first use instead — the same runtime
+// dlopen/dlsym pattern mnn_wrapper.cpp uses for its AHB probes. A device
+// without the symbol yields a null pointer, and every caller reports an error
+// instead of crashing.
+using AhbGetNativeHandleFn = const NativeHandleLite* (*)(const AHardwareBuffer*);
+
+AhbGetNativeHandleFn ahb_get_native_handle() {
+    // Function-local static: C++11 guarantees a single thread-safe init.
+    static const AhbGetNativeHandleFn fn = [] {
+        // libnativewindow.so carries the AHB entry points on some API levels.
+        for (const char* name : {"libandroid.so", "libnativewindow.so"}) {
+            void* h = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+            if (h == nullptr) {
+                continue;
+            }
+            if (void* sym = dlsym(h, "AHardwareBuffer_getNativeHandle")) {
+                return reinterpret_cast<AhbGetNativeHandleFn>(sym);
+            }
+        }
+        return static_cast<AhbGetNativeHandleFn>(nullptr);
+    }();
+    return fn;
+}
+
 int ahb_native_fd(void* ahb) {
     auto* handle = static_cast<AHardwareBuffer*>(ahb);
-    const NativeHandleLite* native = handle ? AHardwareBuffer_getNativeHandle(handle) : nullptr;
+    const AhbGetNativeHandleFn get_native_handle = ahb_get_native_handle();
+    const NativeHandleLite* native =
+        handle && get_native_handle ? get_native_handle(handle) : nullptr;
     if (!native || native->numFds < 1 || native->data[0] < 0) {
         return -1;
     }
@@ -321,7 +354,9 @@ struct AhbLayout {
 // lower-API headers, so the RAW16 gralloc layout is read from the native handle.
 bool ahb_layout(void* ahb, AhbLayout* out) {
     auto* handle = static_cast<AHardwareBuffer*>(ahb);
-    const NativeHandleLite* native = handle ? AHardwareBuffer_getNativeHandle(handle) : nullptr;
+    const AhbGetNativeHandleFn get_native_handle = ahb_get_native_handle();
+    const NativeHandleLite* native =
+        handle && get_native_handle ? get_native_handle(handle) : nullptr;
     if (!native || native->numFds < 1 || native->numInts < 7) {
         return false;
     }
@@ -3642,7 +3677,12 @@ int probe_ahb_fd_import(void* ahb_ptr, VkExternalMemoryHandleTypeFlagBits handle
         return -1;
     }
 
-    const NativeHandleLite* handle = AHardwareBuffer_getNativeHandle(ahb);
+    const AhbGetNativeHandleFn get_native_handle = ahb_get_native_handle();
+    if (get_native_handle == nullptr) {
+        snprintf(out, out_len, "%s: AHardwareBuffer_getNativeHandle unavailable", label);
+        return -1;
+    }
+    const NativeHandleLite* handle = get_native_handle(ahb);
     if (!handle || handle->numFds < 1 || handle->data[0] < 0) {
         snprintf(out, out_len, "%s: no native fd (numFds=%d)", label,
                  handle ? handle->numFds : -1);
