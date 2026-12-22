@@ -1301,7 +1301,6 @@ dependencies = [
 name = "cam-binder"
 version = "0.1.0"
 dependencies = [
- "cam-core",
  "cam-hal",
  "cam-hal-android",
  "cam-hal-linux",

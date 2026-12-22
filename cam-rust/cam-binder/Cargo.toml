@@ -13,7 +13,6 @@ path = "src/bin/cam_hal_service.rs"
 
 [dependencies]
 cam-types = { path = "../cam-types" }
-cam-core = { path = "../cam-core" }
 cam-hal = { path = "../cam-hal" }
 cam-isp = { path = "../cam-isp" }
 cam-hal-linux = { path = "../cam-hal-linux", optional = true }
