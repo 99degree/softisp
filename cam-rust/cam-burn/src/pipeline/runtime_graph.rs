@@ -1136,16 +1136,28 @@ impl RuntimeSession {
             })?;
             interpreter.output(&binding.tensor)
         };
-        let calibration = as_float2(take(0)?)?;
-        let rgb = as_float4(take(1)?)?;
-        let zone = as_float4(take(2)?)?;
-        let channel = as_float2(take(3)?)?;
-        let tone = if names.len() > 4 {
+        // The no-stats chain prunes to the display output alone, so its RGB
+        // sits at index 0; the stats-bearing kinds put calibration first.
+        let rgb_index = self.kind.rgb_output_index().ok_or_else(|| {
+            IspError::Config("runtime graph: this pipeline kind has no display output".into())
+        })?;
+        let rgb = as_float4(take(rgb_index)?)?;
+        let has_stats = self.kind.has_stats_outputs();
+        let (calibration, zone, channel) = if has_stats {
+            (
+                Some(as_float2(take(0)?)?),
+                Some(as_float4(take(2)?)?),
+                Some(as_float2(take(3)?)?),
+            )
+        } else {
+            (None, None, None)
+        };
+        let tone = if has_stats && names.len() > 4 {
             Some(as_float1(take(4)?)?)
         } else {
             None
         };
-        let histogram = if names.len() > 5 {
+        let histogram = if has_stats && names.len() > 5 {
             Some(as_float1(take(5)?)?)
         } else {
             None
@@ -1323,6 +1335,7 @@ mod tests {
         let mean = data.iter().sum::<f32>() / data.len() as f32;
         let channel: Vec<f32> = tensors
             .channel
+            .expect("channel output")
             .into_data()
             .convert::<f32>()
             .try_to_vec::<f32>()

@@ -33,6 +33,10 @@
 //!   `cargo test -p cam-burn --features wgpu`. The whole target is
 //!   `required-features = ["wgpu"]`, so the default (no-wgpu) gate skips
 //!   it entirely.
+//! - `bench_4k_to_fhd_fused_ab_short` / `..._fused_ab_long` (ignored) — the
+//!   statistics-cost A/B: the same chain built with `FUSED` and with
+//!   `FUSED.with_stats(false)` (`FUSED_NO_STATS`), each printing its
+//!   upload/forward/decode/stats phase averages and wall/fps.
 //!
 //! The per-frame phase split comes from the engine's own `burn phases:` INFO
 //! lines (throttled: frames 0-2, then every 10th): `run upload` = PRE,
@@ -230,7 +234,13 @@ mod ahb {
 #[test]
 #[ignore = "long (~30 s) burn 4K->FHD zero-copy perf — run explicitly: cargo test -p cam-burn --features wgpu --test bench_4k_to_fhd -- --ignored --nocapture"]
 fn bench_4k_to_fhd_zero_copy_long() {
-    run(Duration::from_secs(30), 20, 400);
+    run_variant(
+        "LITE",
+        PipelineProfile::LITE,
+        Duration::from_secs(30),
+        20,
+        400,
+    );
 }
 
 /// The short variant for `cargo test -p cam-burn --features wgpu` (~2-5 s —
@@ -238,15 +248,55 @@ fn bench_4k_to_fhd_zero_copy_long() {
 /// budget stays small).
 #[test]
 fn bench_4k_to_fhd_zero_copy_short() {
-    run(Duration::from_millis(1200), 2, 8);
+    run_variant(
+        "LITE",
+        PipelineProfile::LITE,
+        Duration::from_millis(1200),
+        2,
+        8,
+    );
 }
 
-/// Build the production LITE chain + the zero-copy display wiring, warm up,
-/// then run frames until `budget` elapses (at least `min_frames`, at most
+/// Offscreen A/B of the statistics cost: the same 4K->FHD zero-copy chain
+/// (AHB input and output) built twice, with FUSED and with
+/// `FUSED.with_stats(false)`. Each variant prints its upload/forward/decode
+/// phase averages and wall time. Short: one measured frame per variant (the
+/// warm-up frame absorbs kernel compilation).
+#[test]
+fn bench_4k_to_fhd_fused_ab_short() {
+    run_ab(Duration::from_millis(1), 1, 1);
+}
+
+/// The longer A/B (ignored): steady-state averages over several frames.
+#[test]
+#[ignore = "long burn 4K->FHD FUSED/FUSED_NO_STATS A/B — run explicitly: cargo test -p cam-burn --features wgpu --test bench_4k_to_fhd -- --ignored --nocapture"]
+fn bench_4k_to_fhd_fused_ab_long() {
+    run_ab(Duration::from_secs(20), 3, 10);
+}
+
+/// Run the stats-on and stats-off FUSED variants back to back so their phase
+/// splits and wall times are directly comparable.
+fn run_ab(budget: Duration, min_frames: usize, max_frames: usize) {
+    for (label, profile) in [
+        ("FUSED", PipelineProfile::FUSED),
+        ("FUSED_NO_STATS", PipelineProfile::FUSED.with_stats(false)),
+    ] {
+        run_variant(label, profile, budget, min_frames, max_frames);
+    }
+}
+
+/// Build `profile`'s chain + the zero-copy display wiring, warm up, then run
+/// frames until `budget` elapses (at least `min_frames`, at most
 /// `max_frames`). Asserts the zero-copy handoff fires on every frame and
-/// prints the wall-time summary; the engine's `burn phases:` INFO lines
-/// carry the PRE/INFER/POST split (visible with `--nocapture`).
-fn run(budget: Duration, min_frames: usize, max_frames: usize) {
+/// prints the wall-time and phase summaries; the engine's `burn phases:` INFO
+/// lines carry the PRE/INFER/POST split (visible with `--nocapture`).
+fn run_variant(
+    label: &str,
+    profile: PipelineProfile,
+    budget: Duration,
+    min_frames: usize,
+    max_frames: usize,
+) {
     let _ = env_logger::builder()
         .is_test(false)
         .filter_level(log::LevelFilter::Info)
@@ -288,19 +338,26 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
     // the AHB-backed input_buffer fallback and also read it for GPU staging.
     // (unlock happens before release at the end.)
 
-    // The LITE profile chain (head `isp_unpack32_blc` — the required
-    // unpack32* head), at sensor dims; the BurnEngine accepts the canonical
-    // profile chains only (its build validates the chain structurally).
-    let profile = PipelineProfile::LITE;
+    // The profile chain at sensor dims; the BurnEngine accepts the canonical
+    // profile chains only (its build validates the chain structurally). With
+    // stats off this is the FUSED display chain alone (`FUSED_NO_STATS`).
     let mut blocks = profile.build_blocks(sensor_w, sensor_h, 0);
-    assert!(!blocks.is_empty(), "LITE profile produced no blocks");
-    let head = blocks.remove(0);
-    assert_eq!(
-        head.id(),
-        "isp_unpack32_blc",
-        "the user requires the unpack32* head"
+    assert!(
+        !blocks.is_empty(),
+        "{} profile produced no blocks",
+        profile.label
     );
+    let head = blocks.remove(0);
+    if label == "LITE" {
+        assert_eq!(
+            head.id(),
+            "isp_unpack32_blc",
+            "the user requires the unpack32* head"
+        );
+    }
+    let head_id = head.id().to_string();
     let aux = profile.build_aux_blocks(sensor_h as i64, sensor_w as i64);
+    let aux_count = aux.len();
     blocks.extend(aux);
 
     let mut engine = BurnEngine::new(BurnBackend::Wgpu);
@@ -321,7 +378,10 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
     let queue = &setup.queue;
 
     println!("Engine: burn_wgpu (BurnEngine, wgpu backend)");
-    println!("Pipeline: LITE chain (head isp_unpack32_blc) + aux stats blocks");
+    println!(
+        "Pipeline: {label} chain (head {}) + {} aux stats blocks",
+        head_id, aux_count
+    );
     println!(
         "Input: {}x{} INT16 -> post-CCM downscale -> {}x{} (FHD)",
         sensor_w, sensor_h, post_w, post_h
@@ -380,6 +440,13 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
     let mut gpu_input_frames = 0usize;
     let mut handoffs = 0usize;
     let mut frames = 0usize;
+    // Engine phase split, summed from each frame's FramePhaseTimings:
+    // upload (prep), forward (inference), decode (display), stats (deferred).
+    let mut upload_ns = 0u64;
+    let mut forward_ns = 0u64;
+    let mut decode_ns = 0u64;
+    let mut stats_ns = 0u64;
+    let mut stats_measured_frames = 0usize;
     while frames < max_frames && (frames < min_frames || start.elapsed() < budget) {
         // Stage this frame's input on the GPU from the AHB-mapped source.
         // This sets gpu_input_pending so frame_tensor() takes the GPU path.
@@ -402,8 +469,26 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
                 if gpu_out {
                     handoffs += 1;
                 }
+                let (mut upload, mut forward, mut decode, mut stats) = (0.0, 0.0, 0.0, 0.0);
+                if let Some(aux) = frame.aux.as_ref() {
+                    if aux.stats_measured {
+                        stats_measured_frames += 1;
+                    }
+                    if let Some(timing) = aux.timing.as_ref() {
+                        upload_ns += timing.tensor_upload_ns;
+                        forward_ns += timing.inference_ns;
+                        decode_ns += timing.output_copy_ns;
+                        stats_ns += timing.readback_ns;
+                        let ms = |ns: u64| ns as f64 / 1e6;
+                        upload = ms(timing.tensor_upload_ns);
+                        forward = ms(timing.inference_ns);
+                        decode = ms(timing.output_copy_ns);
+                        stats = ms(timing.readback_ns);
+                    }
+                }
                 println!(
-                    "  [{:2}] {}x{:<4}  {:7.1}ms  ({} bytes)  gpu_input={} gpu_output={}",
+                    "  [{:2}] {}x{:<4}  {:7.1}ms  ({} bytes)  gpu_input={} gpu_output={} \
+                     phases upload={:.1} forward={:.1} decode={:.1} stats={:.1} ms",
                     frames - 1,
                     frame.width,
                     frame.height,
@@ -411,6 +496,10 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
                     frame.data.len(),
                     staged as u8,
                     gpu_out as u8,
+                    upload,
+                    forward,
+                    decode,
+                    stats,
                 );
                 assert_eq!(frame.width, post_w, "output width");
                 assert_eq!(frame.height, post_h, "output height");
@@ -436,11 +525,19 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
     } else {
         0.0
     };
+    let per_frame = |ns: u64| ns as f64 / 1e6 / frames.max(1) as f64;
     println!();
-    println!("=== burn 4K->FHD Results (wgpu, ZERO-COPY input+output) ===");
+    println!("=== burn 4K->FHD {label} Results (wgpu, ZERO-COPY input+output) ===");
     println!(
         "  Frames: {frames}  Average wall: {:.1}ms/frame  ({:.1} fps)",
         avg_ms, fps
+    );
+    println!(
+        "  Phase averages: upload {:.1} + forward {:.1} + decode {:.1} + stats {:.1} ms/frame",
+        per_frame(upload_ns),
+        per_frame(forward_ns),
+        per_frame(decode_ns),
+        per_frame(stats_ns),
     );
     println!(
         "  GPU input staged (AHB source -> begin_gpu_input/write_buffer): {}/{} frames",
@@ -450,7 +547,10 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
         "  GPU display handoffs (output_ahb/GpuDisplay): {}/{} frames",
         handoffs, frames
     );
-    println!("  Phase split: the `burn phases:` lines above (upload/forward/decode)");
+    println!(
+        "  Stats measured: {stats_measured_frames}/{frames} frames \
+         (the `burn phases:` lines above carry the log-side split)"
+    );
 
     assert!(frames >= min_frames, "ran fewer frames than the minimum");
     assert_eq!(failures, 0, "{failures}/{frames} frames failed");
@@ -462,6 +562,12 @@ fn run(budget: Duration, min_frames: usize, max_frames: usize) {
         handoffs, frames,
         "every frame must exercise the zero-copy output handoff"
     );
+    if !profile.has_stats() {
+        assert_eq!(
+            stats_measured_frames, 0,
+            "the stats-free chain must not report measured statistics"
+        );
+    }
 }
 
 /// Stage one frame's raw Bayer bytes from the AHB-mapped source into the

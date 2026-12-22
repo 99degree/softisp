@@ -22,20 +22,21 @@ pub(super) struct StatsLayout {
 }
 
 impl StatsLayout {
-    pub(super) fn new(tensors: &OutputTensors, bayer_pattern: i32) -> Self {
-        let cal_n = tensors.calibration.dims().iter().product::<usize>();
-        let channel_dims = tensors.channel.dims().to_vec();
+    pub(super) fn new(
+        calibration: &Tensor<2>,
+        zone: &Tensor<4>,
+        channel: &Tensor<2>,
+        tone: Option<&Tensor<1>>,
+        histogram: Option<&Tensor<1>>,
+        bayer_pattern: i32,
+    ) -> Self {
+        let cal_n = calibration.dims().iter().product::<usize>();
+        let channel_dims = channel.dims().to_vec();
         let channel_n = channel_dims.iter().product::<usize>();
-        let zone_dims = tensors.zone.dims().to_vec();
+        let zone_dims = zone.dims().to_vec();
         let zone_n = zone_dims.iter().product::<usize>();
-        let tone_n = tensors
-            .tone
-            .as_ref()
-            .map(|tensor| tensor.dims().iter().product::<usize>());
-        let histogram_n = tensors
-            .histogram
-            .as_ref()
-            .map(|tensor| tensor.dims().iter().product::<usize>());
+        let tone_n = tone.map(|tensor| tensor.dims().iter().product::<usize>());
+        let histogram_n = histogram.map(|tensor| tensor.dims().iter().product::<usize>());
         let channel_off = cal_n;
         let zone_off = channel_off + channel_n;
         let mut next = zone_off + zone_n;

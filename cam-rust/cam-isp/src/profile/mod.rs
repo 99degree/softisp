@@ -1165,10 +1165,9 @@ impl PipelineProfile {
     ///
     /// Engine acceptance: engines that compose arbitrary chains (CPU,
     /// direct_vulkan, tract, MNN) run a no-aux chain unchanged. The Burn
-    /// engine validates against the canonical LITE/MED/HEAVY/FUSED chains —
-    /// aux blocks included — and rejects a no-aux chain until its validation
-    /// grows a no-stats kind (a flagged follow-up; the gate is pinned by a
-    /// test in `cam-burn/src/pipeline/mod.rs`).
+    /// engine accepts it as its `FUSED_NO_STATS` pipeline kind (display chain
+    /// only, no stats outputs) on the IR-IR runtime graph; the structural
+    /// match lives in `cam-burn/src/pipeline/kind.rs`.
     pub fn with_stats(mut self, stats: bool) -> Self {
         if !stats {
             self.use_zone_stats = false;

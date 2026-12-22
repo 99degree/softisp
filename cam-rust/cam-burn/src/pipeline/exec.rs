@@ -144,6 +144,14 @@ impl BurnPipeline {
                 load_weights(&mut model, store.as_mut())?;
                 PipelineModel::Fused(Box::new(model))
             }
+            PipelineKind::FusedNoStats => {
+                // No committed reference model was generated for the no-stats
+                // chain; only the IR-IR runtime graph can execute it.
+                return Err(IspError::Unsupported(
+                    "Burn FUSED_NO_STATS has no generated model; it requires the IR-IR runtime graph"
+                        .into(),
+                ));
+            }
         };
         let (stats_tx, stats_rx) = std::sync::mpsc::channel();
         Ok(Self {
@@ -274,9 +282,9 @@ impl BurnPipeline {
                 );
                 (
                     OutputTensors {
-                        calibration,
-                        zone,
-                        channel,
+                        calibration: Some(calibration),
+                        zone: Some(zone),
+                        channel: Some(channel),
                         tone: None,
                         histogram: None,
                     },
@@ -318,9 +326,9 @@ impl BurnPipeline {
                 );
                 (
                     OutputTensors {
-                        calibration,
-                        zone,
-                        channel,
+                        calibration: Some(calibration),
+                        zone: Some(zone),
+                        channel: Some(channel),
                         tone: Some(tone_stats),
                         histogram: None,
                     },
@@ -383,9 +391,9 @@ impl BurnPipeline {
                 );
                 (
                     OutputTensors {
-                        calibration,
-                        zone,
-                        channel,
+                        calibration: Some(calibration),
+                        zone: Some(zone),
+                        channel: Some(channel),
                         tone: Some(tone_stats),
                         histogram: Some(histogram),
                     },
@@ -440,9 +448,9 @@ impl BurnPipeline {
                 );
                 (
                     OutputTensors {
-                        calibration,
-                        zone,
-                        channel,
+                        calibration: Some(calibration),
+                        zone: Some(zone),
+                        channel: Some(channel),
                         tone: Some(tone_stats),
                         histogram: Some(histogram),
                     },
@@ -1039,16 +1047,36 @@ impl BurnPipeline {
         let forced = params.scene_change > SCENE_CHANGE_THRESHOLD;
         let want_stats = self.mode != cam_isp::contracts::PipelineMode::FrameOnly;
         if want_stats && (forced || stride == 1 || frame_idx.is_multiple_of(stride)) {
-            let layout = StatsLayout::new(&tensors, params.bayer_pattern);
+            let OutputTensors {
+                calibration,
+                zone,
+                channel,
+                tone,
+                histogram,
+            } = tensors;
+            let (Some(calibration), Some(zone), Some(channel)) = (calibration, zone, channel)
+            else {
+                return Err(IspError::Config(
+                    "Burn pipeline mode requested statistics but the graph produced none".into(),
+                ));
+            };
+            let layout = StatsLayout::new(
+                &calibration,
+                &zone,
+                &channel,
+                tone.as_ref(),
+                histogram.as_ref(),
+                params.bayer_pattern,
+            );
             let mut parts = vec![
-                tensors.calibration.reshape([1, layout.cal_n]),
-                tensors.channel.reshape([1, layout.channel_n]),
-                tensors.zone.reshape([1, layout.zone_n]),
+                calibration.reshape([1, layout.cal_n]),
+                channel.reshape([1, layout.channel_n]),
+                zone.reshape([1, layout.zone_n]),
             ];
-            if let Some(tensor) = tensors.tone {
+            if let Some(tensor) = tone {
                 parts.push(tensor.reshape([1, layout.tone_n.unwrap_or(0)]));
             }
-            if let Some(tensor) = tensors.histogram {
+            if let Some(tensor) = histogram {
                 parts.push(tensor.reshape([1, layout.histogram_n.unwrap_or(0)]));
             }
             let batched = Tensor::cat(parts, 1);

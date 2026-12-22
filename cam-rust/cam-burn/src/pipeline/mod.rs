@@ -204,7 +204,11 @@ mod tests {
     fn build_pipeline(kind: PipelineKind) -> BurnPipeline {
         let mut blocks = canonical_blocks(kind);
         let head = blocks.remove(0);
-        BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21, false, false)
+        // The no-stats chain has no generated model; it runs on the IR-IR
+        // runtime graph. Every other kind keeps the generated-model path the
+        // surrounding tests were written against.
+        let runtime_graph = kind == PipelineKind::FusedNoStats;
+        BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21, false, runtime_graph)
             .unwrap_or_else(|error| panic!("{} pipeline: {error}", kind.label()))
     }
 
@@ -219,7 +223,13 @@ mod tests {
         params.output_format = format;
         let controller = Mutex::new(IspController::new());
         let output = pipeline.run(&params, &IspParams::identity(), &controller)?;
-        let stats = wait_stats(&pipeline);
+        // The no-stats chain produces no statistics tensors; waiting for one
+        // would just burn the timeout. Drain the (empty) channel instead.
+        let stats = if kind.has_stats_outputs() {
+            wait_stats(&pipeline)
+        } else {
+            pipeline.take_pending_stats()?
+        };
         Ok((output, stats))
     }
 
@@ -500,25 +510,76 @@ mod tests {
     /// The no-stats FUSED perf profile (`PipelineProfile::with_stats(false)`
     /// in cam-isp — the R3 mirror: an engine that never reads the stats
     /// reduces must not compute them) composes the FUSED display chain
-    /// WITHOUT the aux stats blocks. Burn validates against the canonical
-    /// LITE/MED/HEAVY/FUSED chains — aux blocks included — and so rejects
-    /// it today; running it on Burn needs a no-stats `PipelineKind` plus a
-    /// no-stats input/output contract and the runtime-graph decode branch
-    /// (flagged follow-up). Engines that compose arbitrary chains (CPU,
-    /// direct_vulkan, tract, MNN) run it unchanged. This test pins the gate
-    /// so that follow-up cannot land silently: it must update this test
-    /// together with the kind/validation change.
+    /// WITHOUT the aux stats blocks. It is its own `PipelineKind`
+    /// (`FusedNoStats`): the display chain alone, with the display tensor as
+    /// the only graph output.
     #[test]
-    fn rejects_the_stats_free_fused_chain_until_burn_grows_a_no_stats_kind() {
+    fn detects_the_stats_free_fused_chain() {
         let profile = PipelineProfile::FUSED.with_stats(false);
         let mut blocks = profile.build_blocks(64, 64, 0);
         for block in &mut blocks {
             block.set_opset_mode(BlockOpsetMode::Primitive);
         }
         let head = blocks.remove(0);
-        let error = detect_kind(head.as_ref(), &[]).expect_err(
-            "the stats-free FUSED chain must be rejected until Burn grows a no-stats kind",
+        let (kind, rotate_mode) = detect_kind(head.as_ref(), &blocks)
+            .unwrap_or_else(|error| panic!("stats-free FUSED chain not detected: {error}"));
+        assert_eq!(kind, PipelineKind::FusedNoStats);
+        assert_eq!(rotate_mode, None);
+        // The pruned graph keeps exactly the display tensor, at index 0.
+        assert_eq!(kind.outputs().len(), 1);
+        assert_eq!(kind.outputs()[0], "saturation/output");
+        assert_eq!(kind.rgb_output_index(), Some(0));
+        assert!(!kind.has_stats_outputs());
+    }
+
+    /// The no-stats chain runs end to end and leaves no statistics behind:
+    /// its pruned graph has only the display output, so the decode must skip
+    /// the stats readback instead of looking for missing tensors.
+    #[test]
+    fn no_stats_chain_runs_without_stats_outputs() {
+        if !cfg!(feature = "burn-runtime-graph") {
+            return;
+        }
+        let kind = PipelineKind::FusedNoStats;
+        let pipeline = build_pipeline(kind);
+        // The canonical chain is 64x64; feed the matching frame so the
+        // statically-shaped runtime graph runs at its own geometry.
+        let raw: Vec<u8> = (0..64 * 64)
+            .flat_map(|index| (2000 + (index % 500) as u16).to_le_bytes())
+            .collect();
+        let mut params = ProcessParams::new(64, 64, &raw);
+        params.target_width = 32;
+        params.target_height = 32;
+        params.sensor_max = 4095.0;
+        params.output_format = OutputFormat::Bgra;
+        let controller = Mutex::new(IspController::new());
+        let output = pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("no-stats run");
+        assert_eq!((output.width, output.height), (32, 32));
+        assert!(
+            pipeline
+                .take_pending_stats()
+                .expect("drain stats")
+                .is_none(),
+            "the stats-free chain must not queue a statistics readback"
         );
+    }
+
+    /// Detection matches whole canonical chains only: the display chain plus
+    /// one stray stats block is not a shape any kind describes.
+    #[test]
+    fn rejects_a_display_chain_with_a_partial_stats_tail() {
+        let mut blocks = PipelineProfile::FUSED
+            .with_stats(false)
+            .build_blocks(64, 64, 0);
+        blocks.push(Box::new(cam_isp::blocks::ZoneStatsBlock::new(6, 8)));
+        for block in &mut blocks {
+            block.set_opset_mode(BlockOpsetMode::Primitive);
+        }
+        let head = blocks.remove(0);
+        let error = detect_kind(head.as_ref(), &blocks)
+            .expect_err("a partial stats tail must not match a canonical kind");
         assert!(error.to_string().contains("only supports"));
     }
 
@@ -757,6 +818,11 @@ mod tests {
     #[test]
     fn processes_every_supported_profile() {
         for kind in PipelineKind::ALL {
+            // The no-stats chain has no generated model and runs at the
+            // canonical geometry in `no_stats_chain_runs_without_stats_outputs`.
+            if kind == PipelineKind::FusedNoStats {
+                continue;
+            }
             let (output, stats) = process(kind, OutputFormat::Bgra)
                 .unwrap_or_else(|error| panic!("{}: {error}", kind.label()));
             assert_eq!((output.width, output.height), (WIDTH / 2, HEIGHT / 2));

@@ -3,16 +3,33 @@
 
 use super::*;
 
+/// The FUSED display chain without the aux/stats blocks
+/// (`PipelineProfile::FUSED.with_stats(false)`). It has no committed
+/// generated model, so it runs only on the IR-IR runtime graph.
+const FUSED_NO_STATS_INPUTS: &[&str] = &["raw_frame"];
+/// The no-stats chain's only graph output: the display RGB tensor. Its
+/// position (0) is the whole output contract, unlike the stats-bearing
+/// kinds whose display sits at index 1 behind the calibration tensor.
+#[cfg(any(test, feature = "burn-runtime-graph"))]
+const FUSED_NO_STATS_OUTPUTS: &[&str] = &["saturation/output"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PipelineKind {
     Lite,
     Med,
     Heavy,
     Fused,
+    FusedNoStats,
 }
 
 impl PipelineKind {
-    pub(crate) const ALL: [Self; 4] = [Self::Lite, Self::Med, Self::Heavy, Self::Fused];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Lite,
+        Self::Med,
+        Self::Heavy,
+        Self::Fused,
+        Self::FusedNoStats,
+    ];
 
     pub(crate) fn profile(self) -> PipelineProfile {
         match self {
@@ -20,6 +37,7 @@ impl PipelineKind {
             Self::Med => PipelineProfile::MED,
             Self::Heavy => PipelineProfile::HEAVY,
             Self::Fused => PipelineProfile::FUSED,
+            Self::FusedNoStats => PipelineProfile::FUSED.with_stats(false),
         }
     }
 
@@ -29,6 +47,7 @@ impl PipelineKind {
             Self::Med => "MED",
             Self::Heavy => "HEAVY",
             Self::Fused => "FUSED",
+            Self::FusedNoStats => "FUSED_NO_STATS",
         }
     }
 
@@ -38,6 +57,10 @@ impl PipelineKind {
             Self::Med => pipeline_meta::PIPELINE_MED_INPUTS,
             Self::Heavy => pipeline_meta::PIPELINE_HEAVY_INPUTS,
             Self::Fused => pipeline_meta::PIPELINE_FUSED_INPUTS,
+            // Only the frame boundary is fixed; every parameter input comes
+            // from the canonical no-stats chain itself (`Inputs::from_blocks`
+            // collects the extras the blocks declare).
+            Self::FusedNoStats => FUSED_NO_STATS_INPUTS,
         }
     }
 
@@ -47,7 +70,7 @@ impl PipelineKind {
     /// host-split head `"raw_input_packed_block_frame"`.
     pub(crate) fn frame_input(self) -> &'static str {
         match self {
-            Self::Lite | Self::Fused => "raw_frame",
+            Self::Lite | Self::Fused | Self::FusedNoStats => "raw_frame",
             Self::Med | Self::Heavy => "raw_input_packed_block_frame",
         }
     }
@@ -70,6 +93,29 @@ impl PipelineKind {
             Self::Med => pipeline_meta::PIPELINE_MED_OUTPUTS,
             Self::Heavy => pipeline_meta::PIPELINE_HEAVY_OUTPUTS,
             Self::Fused => pipeline_meta::PIPELINE_FUSED_OUTPUTS,
+            Self::FusedNoStats => FUSED_NO_STATS_OUTPUTS,
+        }
+    }
+
+    /// Whether the graph emits the statistics tensors (calibration, zone,
+    /// channel means and the optional tone/histogram sections). False for the
+    /// no-stats chain: its decode must not touch stats outputs that the
+    /// pruned graph does not produce.
+    #[cfg(any(test, feature = "burn-runtime-graph"))]
+    pub(crate) fn has_stats_outputs(self) -> bool {
+        self != Self::FusedNoStats
+    }
+
+    /// Position of the display RGB tensor in [`Self::outputs`].
+    ///
+    /// The stats-bearing kinds put the calibration tensor first, so the
+    /// display rides at index 1; the no-stats chain has the display alone at
+    /// index 0.
+    #[cfg(any(test, feature = "burn-runtime-graph"))]
+    pub(crate) fn rgb_output_index(self) -> Option<usize> {
+        match self {
+            Self::FusedNoStats => Some(0),
+            _ => Some(1),
         }
     }
 }
@@ -110,11 +156,13 @@ pub(super) fn canonical_blocks_with(
     blocks
 }
 
-/// Canonical chain ids for LITE, MED, HEAVY and FUSED, in `PipelineKind::ALL`
-/// order. Built once: composing a profile wires blocks and logs every stage,
-/// and both engines call detection during startup.
-fn canonical_chain_ids() -> &'static [Vec<String>; 4] {
-    static IDS: OnceLock<[Vec<String>; 4]> = OnceLock::new();
+/// Canonical chain ids for every `PipelineKind`, in `PipelineKind::ALL`
+/// order (LITE, MED, HEAVY, FUSED, FUSED_NO_STATS). Built once: composing a
+/// profile wires blocks and logs every stage, and both engines call detection
+/// during startup.
+fn canonical_chain_ids() -> &'static [Vec<String>; 5] {
+    // One entry per `PipelineKind::ALL` variant.
+    static IDS: OnceLock<[Vec<String>; 5]> = OnceLock::new();
     IDS.get_or_init(|| {
         std::array::from_fn(|index| {
             let blocks = canonical_blocks(PipelineKind::ALL[index]);
@@ -154,7 +202,7 @@ pub(super) fn detect_kind(
         }
     }
     Err(IspError::Unsupported(format!(
-        "Burn engine only supports the LITE, MED, HEAVY and FUSED primitive profile chains; got [{}]",
+        "Burn engine only supports the LITE, MED, HEAVY, FUSED and FUSED_NO_STATS primitive profile chains; got [{}]",
         actual.join(", ")
     )))
 }

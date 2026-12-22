@@ -94,10 +94,14 @@ pub(crate) struct PipelineStats {
     /// consumer never pairs one frame's input with another frame's means.
     pub input: Option<f32>,
 }
+/// Graph outputs of one frame. The stats sections are optional so a chain
+/// without stats blocks (the no-stats FUSED perf chain) can return only the
+/// display tensor instead of fabricating outputs its pruned graph never
+/// produced.
 pub(super) struct OutputTensors {
-    pub(super) calibration: Tensor<2>,
-    pub(super) zone: Tensor<4>,
-    pub(super) channel: Tensor<2>,
+    pub(super) calibration: Option<Tensor<2>>,
+    pub(super) zone: Option<Tensor<4>>,
+    pub(super) channel: Option<Tensor<2>>,
     pub(super) tone: Option<Tensor<1>>,
     pub(super) histogram: Option<Tensor<1>>,
 }
