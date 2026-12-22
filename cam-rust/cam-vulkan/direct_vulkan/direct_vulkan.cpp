@@ -727,6 +727,73 @@ void destroy_buffer(Context* ctx, Buffer* buf) {
     buf->alloc_size = 0;
 }
 
+// Vulkan memory property flag names, for the AHB import log.
+std::string memory_flags_name(VkMemoryPropertyFlags flags) {
+    static const struct {
+        VkMemoryPropertyFlags bit;
+        const char* name;
+    } names[] = {
+        {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "DEVICE_LOCAL"},
+        {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, "HOST_VISIBLE"},
+        {VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, "HOST_COHERENT"},
+        {VK_MEMORY_PROPERTY_HOST_CACHED_BIT, "HOST_CACHED"},
+        {VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, "LAZILY_ALLOCATED"},
+        {VK_MEMORY_PROPERTY_PROTECTED_BIT, "PROTECTED"},
+    };
+    std::string out;
+    for (const auto& entry : names) {
+        if ((flags & entry.bit) == 0) {
+            continue;
+        }
+        if (!out.empty()) {
+            out += '|';
+        }
+        out += entry.name;
+    }
+    return out.empty() ? "0" : out;
+}
+
+// Order in which compatible memory types are tried for an AHB import; lower
+// is tried first.
+//
+// Mirrors anw/src/wgpu_ahb.rs: it prefers a DEVICE_LOCAL type and otherwise
+// takes the first compatible one. On top of that preference:
+//   * HOST_VISIBLE types come before plain DEVICE_LOCAL ones. An
+//     AHardwareBuffer is host-accessible memory; on Adreno type 4 is
+//     DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT while type 3 is DEVICE_LOCAL
+//     only, and wgpu's scan lands on the later, host-visible type.
+//   * LAZILY_ALLOCATED is tried last: it can only back a transient
+//     attachment, never a bound buffer. It still gets an attempt when it is
+//     the only compatible type so the device log shows the driver's answer.
+//   * PROTECTED is tried last too: this device never enables protectedMemory.
+int ahb_memory_type_rank(VkMemoryPropertyFlags flags) {
+    if ((flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0) {
+        return 6;
+    }
+    if ((flags & VK_MEMORY_PROPERTY_PROTECTED_BIT) != 0) {
+        return 7;
+    }
+    const bool device_local = (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+    const bool host_visible = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    const bool host_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    if (device_local && host_visible && host_coherent) {
+        return 0;
+    }
+    if (device_local && host_visible) {
+        return 1;
+    }
+    if (device_local) {
+        return 2;
+    }
+    if (host_visible && host_coherent) {
+        return 3;
+    }
+    if (host_visible) {
+        return 4;
+    }
+    return 5;
+}
+
 bool create_ahb_buffer(Context* ctx, void* ahb, VkDeviceSize logical_size, Buffer* out) {
     if (!ctx->ahb_supported) {
         return fail("AHB import is off: %s",
@@ -781,22 +848,36 @@ bool create_ahb_buffer(Context* ctx, void* ahb, VkDeviceSize logical_size, Buffe
         req.size,
         std::max<VkDeviceSize>(req.size, props.allocationSize),
     };
-    // Prefer a DEVICE_LOCAL memory type (Burn's import does the same): the
-    // driver advertises several compatible types and only some are device
-    // local.
+    // Compatible memory types, best guess first (see ahb_memory_type_rank):
+    // stable insertion sort by rank, index order within a rank.
     uint32_t type_order[32];
+    uint32_t type_rank[32];
     uint32_t type_count = 0;
-    for (uint32_t pass = 0; pass < 2; ++pass) {
-        for (uint32_t i = 0; i < mem_props.memoryTypeCount && i < 32; ++i) {
-            if ((candidates & (1u << i)) == 0) {
-                continue;
-            }
-            const bool device_local =
-                (mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
-            if (device_local == (pass == 0)) {
-                type_order[type_count++] = i;
-            }
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount && i < 32; ++i) {
+        if ((candidates & (1u << i)) == 0) {
+            continue;
         }
+        const uint32_t rank = (uint32_t)ahb_memory_type_rank(mem_props.memoryTypes[i].propertyFlags);
+        uint32_t at = type_count;
+        while (at > 0 && type_rank[at - 1] > rank) {
+            type_rank[at] = type_rank[at - 1];
+            type_order[at] = type_order[at - 1];
+            --at;
+        }
+        type_rank[at] = rank;
+        type_order[at] = i;
+        ++type_count;
+    }
+    // The candidate table in the failure line, so one device log shows which
+    // types the AHB accepts and what they are.
+    std::string type_table;
+    for (uint32_t t = 0; t < type_count; ++t) {
+        const uint32_t i = type_order[t];
+        const VkMemoryPropertyFlags flags = mem_props.memoryTypes[i].propertyFlags;
+        if (!type_table.empty()) {
+            type_table += ' ';
+        }
+        type_table += std::to_string(i) + ":" + memory_flags_name(flags);
     }
     bool allocated = false;
     VkResult last_result = VK_ERROR_INITIALIZATION_FAILED;
@@ -825,13 +906,17 @@ bool create_ahb_buffer(Context* ctx, void* ahb, VkDeviceSize logical_size, Buffe
     if (!allocated) {
         vkDestroyBuffer(ctx->device, out->buffer, nullptr);
         out->buffer = VK_NULL_HANDLE;
-        return fail("AHB import failed: req=%llu ahb=%llu types=0x%x last=%d",
+        return fail("AHB import failed: req=%llu ahb=%llu types=0x%x [%s] last=%d",
                     (unsigned long long)req.size, (unsigned long long)props.allocationSize,
-                    (unsigned)candidates, (int)last_result);
+                    (unsigned)candidates, type_table.c_str(), (int)last_result);
     }
+    const VkMemoryPropertyFlags used_flags = mem_props.memoryTypes[used_type].propertyFlags;
+    const std::string used_flags_name = memory_flags_name(used_flags);
     dv_log(DV_LOG_INFO,
-           "direct_vulkan: AHB imported as buffer size=%llu type=%u (req=%llu ahb=%llu)",
-           (unsigned long long)used_size, (unsigned)used_type, (unsigned long long)req.size,
+           "direct_vulkan: AHB imported as buffer size=%llu type=%u flags=0x%x (%s) "
+           "(req=%llu ahb=%llu)",
+           (unsigned long long)used_size, (unsigned)used_type, (unsigned)used_flags,
+           used_flags_name.c_str(), (unsigned long long)req.size,
            (unsigned long long)props.allocationSize);
 
     DV_CHECK(vkBindBufferMemory(ctx->device, out->buffer, out->memory, 0),

@@ -343,6 +343,58 @@ pub fn ahb_import_allocation_sizes(buffer_requirement: u64, ahb_allocation: u64)
     [buffer_requirement, buffer_requirement.max(ahb_allocation)]
 }
 
+/// Rank of a Vulkan memory type for the AHB buffer import; lower is tried
+/// first.
+///
+/// Mirrors `ahb_memory_type_rank` in
+/// `direct_vulkan/direct_vulkan.cpp`: the import prefers a `DEVICE_LOCAL`
+/// type (as `anw/src/wgpu_ahb.rs` does) and falls back to any compatible one,
+/// but orders the guesses as
+///
+/// 0. `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`
+/// 1. `DEVICE_LOCAL | HOST_VISIBLE`
+/// 2. `DEVICE_LOCAL`
+/// 3. `HOST_VISIBLE | HOST_COHERENT`
+/// 4. `HOST_VISIBLE`
+/// 5. anything else
+/// 6. `LAZILY_ALLOCATED` (only ever backs a transient attachment)
+/// 7. `PROTECTED` (this device never enables protected memory)
+///
+/// `property_flags` is a `VkMemoryPropertyFlags` value.
+pub fn ahb_memory_type_rank(property_flags: u32) -> u32 {
+    const DEVICE_LOCAL: u32 = 0x1;
+    const HOST_VISIBLE: u32 = 0x2;
+    const HOST_COHERENT: u32 = 0x4;
+    const LAZILY_ALLOCATED: u32 = 0x10;
+    const PROTECTED: u32 = 0x20;
+
+    if (property_flags & LAZILY_ALLOCATED) != 0 {
+        return 6;
+    }
+    if (property_flags & PROTECTED) != 0 {
+        return 7;
+    }
+    let device_local = (property_flags & DEVICE_LOCAL) != 0;
+    let host_visible = (property_flags & HOST_VISIBLE) != 0;
+    let host_coherent = (property_flags & HOST_COHERENT) != 0;
+    if device_local && host_visible && host_coherent {
+        return 0;
+    }
+    if device_local && host_visible {
+        return 1;
+    }
+    if device_local {
+        return 2;
+    }
+    if host_visible && host_coherent {
+        return 3;
+    }
+    if host_visible {
+        return 4;
+    }
+    5
+}
+
 impl Default for DvIspParams {
     fn default() -> Self {
         Self {
@@ -1499,5 +1551,36 @@ mod tests {
         assert_eq!(ahb_import_allocation_sizes(4096, 4096), [4096, 4096]);
         // A requirement larger than the AHB keeps the requirement for both.
         assert_eq!(ahb_import_allocation_sizes(8192, 4096), [8192, 8192]);
+    }
+
+    #[test]
+    fn ahb_memory_type_rank_prefers_host_visible_device_local() {
+        // Adreno's two AHB-compatible types: 3 = DEVICE_LOCAL,
+        // 4 = DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT. The host-visible one is
+        // the better guess, so it is tried first.
+        assert_eq!(ahb_memory_type_rank(0x7), 0);
+        assert_eq!(ahb_memory_type_rank(0x1), 2);
+    }
+
+    #[test]
+    fn ahb_memory_type_rank_keeps_lazily_allocated_and_protected_last() {
+        // A lazily allocated type can never back a bound buffer, and this
+        // device never enables protected memory, so both are only attempts of
+        // last resort - after every ordinary type.
+        for ordinary in [0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0xf] {
+            assert!(ahb_memory_type_rank(ordinary) < ahb_memory_type_rank(0x10));
+            assert!(ahb_memory_type_rank(ordinary) < ahb_memory_type_rank(0x20));
+        }
+        assert!(ahb_memory_type_rank(0x10) < ahb_memory_type_rank(0x20));
+    }
+
+    #[test]
+    fn ahb_memory_type_rank_orders_the_non_device_local_fallbacks() {
+        // When no DEVICE_LOCAL type is compatible, host-visible types are the
+        // better guess than a type with no host access at all.
+        assert_eq!(ahb_memory_type_rank(0x6), 3); // HOST_VISIBLE|HOST_COHERENT
+        assert_eq!(ahb_memory_type_rank(0x2), 4); // HOST_VISIBLE
+        assert_eq!(ahb_memory_type_rank(0x8), 5); // HOST_CACHED only
+        assert_eq!(ahb_memory_type_rank(0x0), 5);
     }
 }
