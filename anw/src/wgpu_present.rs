@@ -694,7 +694,14 @@ impl SurfacePresenter {
             );
         }
         trace(15, "submit begin");
-        self.queue.submit(Some(encoder.finish()));
+        // Capture the submission index so we can wait for *this* render pass
+        // only (submission_index: Some) instead of the whole device
+        // (submission_index: None). Waiting for the whole device pulls in
+        // in-flight present/display-engine work and on mobile Vulkan can take
+        // 30-200 ms even though the AHB is zero-copy imported as a texture —
+        // there is no CPU copy. Waiting for just our submission should be
+        // ~0 ms once the GPU has finished the one-draw blit.
+        let submission_index = self.queue.submit(Some(encoder.finish()));
         trace(16, "submit end");
         // The AHB was written on the inference device and the worker already
         // waited for that pack. Wait for this device's copy before releasing
@@ -703,7 +710,7 @@ impl SurfacePresenter {
         // the release.
         trace(27, "copy wait begin");
         let copy_t0 = std::time::Instant::now();
-        if !wait_for_copy(&self.device) {
+        if !wait_for_copy(&self.device, submission_index) {
             // The copy may still be reading the AHB and the device may be
             // wedged: retire the surface path instead of racing the next pack.
             // Only for the current window: a stale job must not kill the next
@@ -1725,11 +1732,19 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 /// Wait (bounded) for this device's copy into the swapchain image.
 ///
 /// The device is private to the presenter, so there is no inference
-/// contention; a timeout means the GPU is wedged and the frame may be
-/// incomplete. The AHB is released either way to keep the worker alive.
-fn wait_for_copy(device: &wgpu::Device) -> bool {
+/// Wait for the GPU to finish the render pass that sampled the imported AHB
+/// texture, so the AHB slot can be released without tearing. Waits for the
+/// *specific* submission (not the whole device): on mobile Vulkan, waiting for
+/// the whole device (`submission_index: None`) pulls in in-flight
+/// present/display-engine work and takes 30-200 ms even though the AHB is
+/// zero-copy imported as a texture — there is no CPU copy. Waiting for just
+/// our submission should be ~0 ms once the GPU has finished the one-draw blit.
+///
+/// Returns `true` when the submission completed before the timeout, `false` on
+/// timeout or error (the AHB is released either way to keep the worker alive).
+fn wait_for_copy(device: &wgpu::Device, submission_index: wgpu::SubmissionIndex) -> bool {
     match device.poll(wgpu::PollType::Wait {
-        submission_index: None,
+        submission_index: Some(submission_index),
         timeout: Some(Duration::from_millis(500)),
     }) {
         Ok(_) => true,
