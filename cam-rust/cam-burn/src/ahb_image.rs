@@ -389,14 +389,21 @@ impl DisplayPack {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        queue.submit(Some(encoder.finish()));
-        // The caller hands the AHB to the presenter without a release fence:
-        // waiting here is what makes that handoff safe (same precedent as the
-        // app-side pack). The poll wall is measured so `wait_ms` stops
-        // under-reporting the biggest drain (hot-path study §6 gap #1).
+        // Wait only for this pack's own submission: the presenter needs this
+        // frame's image written, not the peer worker's later forward on the
+        // shared queue. Waiting for the whole queue (wait_indefinitely) made
+        // `decode` absorb the peer's forward (~235 ms); scoping to the pack
+        // submission lets the workers overlap and drops decode to the pack's
+        // own completion (~2-5 ms on the image path). The output bytes are
+        // identical - the pack render pass is fully complete before we
+        // return, so the AHB handoff stays safe.
+        let submission_index = queue.submit(Some(encoder.finish()));
         let started = telemetry::bracket();
         device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission_index),
+                timeout: None,
+            })
             .map(|_| ())
             .map_err(|error| format!("waiting for the AHB pack: {error}"))?;
         if let Some(start) = started {
