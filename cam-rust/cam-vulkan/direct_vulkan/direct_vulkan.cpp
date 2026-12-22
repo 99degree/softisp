@@ -901,14 +901,18 @@ bool create_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height, 
         return fail("AHB image import is off on this driver; use the dma_buf buffer path");
     }
     // The VkImage is created at the requested extent over the AHB. A linear
-    // image narrower than the allocation's rows would silently shear the
-    // picture (the 07:18 device run presented an upper-left crop that way),
-    // so the allocation must be exactly the extent the shader writes. The
-    // layout ints are read from the native handle (AHardwareBuffer_describe
-    // is API 26+); an unreadable handle keeps the previous behaviour.
+    // image wider or taller than the allocation would run past the buffer's
+    // rows (the 07:18 device run presented an upper-left crop when the image
+    // geometry and the rows disagreed), so the display write must fit inside
+    // the allocation. It need not fill it: gralloc row-aligns the allocation
+    // (a 970-wide R8G8B8A8 slot is allocated 1280 pixels per row on the
+    // Adreno 642L), and Vulkan explicitly allows an imported image to be
+    // narrower than the AHB. The layout ints are read from the native handle
+    // (AHardwareBuffer_describe is API 26+); an unreadable handle keeps the
+    // previous behaviour.
     AhbLayout allocation{};
     if (ahb_layout(ahb, &allocation) && allocation.width != 0 && allocation.height != 0 &&
-        (allocation.width != width || allocation.height != height)) {
+        (width > allocation.width || height > allocation.height)) {
         return fail("output AHB is %ux%u but the display writes %ux%u", allocation.width,
                     allocation.height, width, height);
     }

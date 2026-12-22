@@ -275,6 +275,8 @@ pub(crate) struct AhbView {
     capacity: usize,
     width: u32,
     height: u32,
+    /// Row stride of the mapping in bytes (`0` = unknown, rows are tight).
+    row_stride: u32,
     lease: Arc<SlotLease>,
 }
 
@@ -286,6 +288,7 @@ impl AhbView {
             capacity: slot.capacity,
             width: slot.width,
             height: slot.height,
+            row_stride: slot.row_stride,
             lease: Arc::clone(&slot.lease),
         }
     }
@@ -298,6 +301,7 @@ impl AhbView {
             capacity: 0,
             width: 0,
             height: 0,
+            row_stride: 0,
             lease: Arc::new(SlotLease::new()),
         }
     }
@@ -307,16 +311,20 @@ impl AhbView {
         Arc::clone(&self.allocation)
     }
 
-    /// Bytes the AHB holds: the full image extent (`width * height * 4`). The
+    /// Bytes of frame content the AHB holds: the full image extent
+    /// (`width * height * 4`). Gralloc may pad rows, so the allocation itself
+    /// can be larger - [`Self::pixels`] exposes the padded span and stride. The
     /// presenter imports the AHB as a `VkImage` of exactly this extent on its
     /// own device.
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
     }
 
-    /// The AHB's allocated width/height in pixels — the extent any image
-    /// import must use (it is the allocation shape, not the frame geometry the
-    /// engine happened to decode).
+    /// The AHB's logical width/height in pixels - the extent any image import
+    /// must use (it is the allocation shape, not the frame geometry the engine
+    /// happened to decode). Gralloc may pad the row stride beyond this width
+    /// (see [`Self::pixels`]); Vulkan allows an imported image narrower than
+    /// the allocation.
     pub(crate) fn image_width(&self) -> u32 {
         self.width
     }
@@ -326,12 +334,38 @@ impl AhbView {
     }
 
     /// Bytes the presenter is allowed to read: one BGRA pixel per output pixel.
+    ///
+    /// This is the tightly packed content extent (`width * height * 4`); the
+    /// mapping's rows may be longer (gralloc padding), so a consumer that
+    /// walks rows by index must use [`Self::pixels`] instead.
     pub(crate) fn bytes(&self) -> &[u8] {
         let ptr = self.allocation.map().load(Ordering::Acquire);
         if ptr.is_null() {
             return &[];
         }
         unsafe { std::slice::from_raw_parts(ptr, self.len) }
+    }
+
+    /// Row stride of the mapping in bytes: gralloc pads rows, so a row starts
+    /// here rather than at `width * 4`. `width * 4` when the platform reports
+    /// no stride.
+    pub(crate) fn row_stride(&self) -> usize {
+        effective_row_stride(self.row_stride, self.width)
+    }
+
+    /// The mapped pixels plus the row stride, covering every row.
+    ///
+    /// Unlike [`Self::bytes`], the slice spans the whole padded allocation
+    /// (`row_stride * height`), so row `y` is valid at `y * stride` for every
+    /// row. Empty when the mapping is closed.
+    pub(crate) fn pixels(&self) -> (&[u8], usize) {
+        let stride = self.row_stride();
+        let ptr = self.allocation.map().load(Ordering::Acquire);
+        if ptr.is_null() {
+            return (&[], stride);
+        }
+        let span = stride.saturating_mul(self.height as usize).max(self.len);
+        (unsafe { std::slice::from_raw_parts(ptr, span) }, stride)
     }
 
     /// Open a CPU read window when the AHB is presented by CPU blit. The
@@ -727,6 +761,19 @@ fn image_capacity_bytes(width: u32, height: u32) -> usize {
         .saturating_mul(4)
 }
 
+/// Row stride (bytes) the CPU mapping actually uses.
+///
+/// Gralloc pads image rows, and the descriptor stride is the only authority on
+/// where a row starts. When the platform reports no stride (`0`), rows are
+/// assumed tightly packed at `width * 4`.
+fn effective_row_stride(row_stride: u32, width: u32) -> usize {
+    if row_stride == 0 {
+        width as usize * 4
+    } else {
+        row_stride as usize
+    }
+}
+
 impl AhbOutputSlot {
     /// Allocate and map one display slot: an `R8G8B8A8_UNORM` image AHB at the
     /// frame's real width/height (one byte quad per pixel). MNN fits VkBuffers
@@ -797,6 +844,15 @@ impl AhbOutputSlot {
         slot_debug(format!(
             "allocated {width}x{height} R8G8B8A8 image slot generation={generation} capacity={capacity}B stride={row_stride}B"
         ));
+        // A padded allocation is normal (gralloc row-aligns), but it is the
+        // reason an image narrower than the AHB is legal while a wider one is
+        // not: say it once so a future extent mismatch is diagnosable.
+        if row_stride != 0 && row_stride as usize != width as usize * 4 {
+            log::info!(
+                "output AHB {width}x{height} rows padded to {row_stride}B by gralloc (content {}B/row)",
+                width as usize * 4
+            );
+        }
         Ok(Self {
             allocation: Arc::new(AhbAllocation {
                 ahb,
@@ -1259,6 +1315,14 @@ mod tests {
         // Once the holder releases, a non-blocking check is ready again.
         drop(held);
         assert!(slot.wait_ready(&stop, false));
+    }
+
+    #[test]
+    fn row_stride_falls_back_to_the_tight_extent() {
+        // Gralloc's stride is authoritative when reported; without it rows are
+        // assumed tightly packed.
+        assert_eq!(effective_row_stride(5120, 970), 5120);
+        assert_eq!(effective_row_stride(0, 970), 970 * 4);
     }
 
     #[test]

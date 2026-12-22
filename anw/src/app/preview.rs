@@ -660,20 +660,28 @@ impl Preview {
         // travels separately so the preview releases exactly the frame it
         // presented instead of inferring ownership from `Done.ahb`.
         let ahb_view = done.ahb.as_ref().map(|frame| frame.view.clone());
-        let bytes = match (source, ahb_view.as_ref()) {
+        // The AHB mapping's rows are gralloc-padded, so an AHB source travels
+        // with its row stride; every other source is tightly packed.
+        let (bytes, src_stride) = match (source, ahb_view.as_ref()) {
             (PresentSource::Ahb, Some(_)) if self.ahb_display.is_some() => {
-                cpu_bytes_for_presentation(true, &[])
+                (cpu_bytes_for_presentation(true, &[]), None)
             }
             (PresentSource::Ahb, Some(view)) => {
                 match view.begin_cpu_read(crate::ahb_output::MAP_OWNER_PREVIEW) {
-                    Ok(()) => cpu_bytes_for_presentation(false, view.bytes()),
+                    Ok(()) => {
+                        let (pixels, stride) = view.pixels();
+                        (cpu_bytes_for_presentation(false, pixels), Some(stride))
+                    }
                     Err(e) => {
                         write_line("ERROR", "display", &format!("AHB read window failed: {e}"));
-                        &[] as &[u8]
+                        (&[] as &[u8], None)
                     }
                 }
             }
-            _ => cpu_bytes_for_presentation(false, done.data.as_slice()),
+            _ => (
+                cpu_bytes_for_presentation(false, done.data.as_slice()),
+                None,
+            ),
         };
         let mut ahb_lease = done.ahb.take().map(|frame| frame.lease);
 
@@ -737,7 +745,14 @@ impl Preview {
                         )
                     }
                 }
-                _ => present_frame(target, bytes, done.width, done.height, done.kind),
+                _ => present_frame_strided(
+                    target,
+                    bytes,
+                    src_stride,
+                    done.width,
+                    done.height,
+                    done.kind,
+                ),
             }
         };
         let t_present = present_t0.elapsed();
@@ -994,7 +1009,8 @@ impl Preview {
                 };
                 return;
             }
-            let _ = present_frame(target, view.bytes(), w, h, kind);
+            let (pixels, stride) = view.pixels();
+            let _ = present_frame_strided(target, pixels, Some(stride), w, h, kind);
         } else {
             // Present in place: `data` borrows only `self.last_frame`, which is
             // disjoint from the `ahb_display` borrow above, and nothing mutates

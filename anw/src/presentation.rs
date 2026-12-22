@@ -181,6 +181,19 @@ impl Viewport {
     }
 }
 
+/// Source pixels for a window blit.
+///
+/// A source is `width`×`height` content pixels whose rows start `stride`
+/// bytes apart: gralloc-padded AHB mappings are wider than the frame they
+/// hold, so the stride is always carried alongside the data.
+#[derive(Clone, Copy)]
+struct SourceRows<'a> {
+    data: &'a [u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+}
+
 impl<'a> WindowTarget<'a> {
     /// Reject geometries the platform cannot allocate buffers for.
     fn geometry_check(width: i32, height: i32) -> Result<(), String> {
@@ -310,15 +323,43 @@ impl<'a> WindowTarget<'a> {
         src_h: u32,
         order: PixelOrder,
     ) -> Result<usize, String> {
+        self.present_with_order_strided(src, src_w, src_h, src_w as usize * BYTES_PER_PIXEL, order)
+    }
+
+    /// Like [`Self::present_with_order`], but source rows start `src_stride`
+    /// bytes apart.
+    ///
+    /// A gralloc-padded AHB mapping is wider than the frame it holds: each row
+    /// is `src_stride` bytes and only its first `src_w` pixels are content.
+    /// Walking such a mapping as if it were tight shears the picture row by
+    /// row, so the stride must always come from the allocation.
+    ///
+    /// Returns the number of destination pixels written.
+    pub fn present_with_order_strided(
+        &self,
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        src_stride: usize,
+        order: PixelOrder,
+    ) -> Result<usize, String> {
         let src_w = src_w as usize;
         let src_h = src_h as usize;
         if src_w == 0 || src_h == 0 {
             return Err("source frame has a zero dimension".into());
         }
-        let needed = src_w * src_h * BYTES_PER_PIXEL;
+        let row_bytes = src_w * BYTES_PER_PIXEL;
+        if src_stride < row_bytes {
+            return Err(format!(
+                "source row stride {src_stride}B is shorter than {src_w} pixels ({row_bytes}B)"
+            ));
+        }
+        let needed = src_stride
+            .saturating_mul(src_h - 1)
+            .saturating_add(row_bytes);
         if src.len() < needed {
             return Err(format!(
-                "source frame too small: {} bytes for {src_w}x{src_h} {order:?}, need {needed}",
+                "source frame too small: {} bytes for {src_w}x{src_h} {order:?}, need {needed} (stride {src_stride})",
                 src.len()
             ));
         }
@@ -354,10 +395,16 @@ impl<'a> WindowTarget<'a> {
         if viewport.empty() {
             return Ok(0);
         }
+        let source = SourceRows {
+            data: src,
+            stride: src_stride,
+            width: src_w,
+            height: src_h,
+        };
 
         match pixel_copy(order, format) {
-            PixelCopy::Unknown => Self::blit_bytes(bits, stride, src, src_w, src_h, viewport),
-            copy => Self::blit_words(bits, stride, src, src_w, src_h, viewport, copy),
+            PixelCopy::Unknown => Self::blit_bytes(bits, stride, source, viewport),
+            copy => Self::blit_words(bits, stride, source, viewport, copy),
         }
 
         let bars = dst_w * dst_h - viewport.area();
@@ -369,27 +416,20 @@ impl<'a> WindowTarget<'a> {
 
     /// Byte-wise BGRA→RGBA conversion: the legacy path, kept for window
     /// formats [`pixel_copy`] does not understand.
-    fn blit_bytes(
-        bits: *mut u8,
-        stride: usize,
-        src: &[u8],
-        src_w: usize,
-        src_h: usize,
-        viewport: Viewport,
-    ) {
+    fn blit_bytes(bits: *mut u8, stride: usize, src: SourceRows<'_>, viewport: Viewport) {
         for y in viewport.top..viewport.bottom() {
-            let sy = (y - viewport.top) * src_h / viewport.height;
-            let src_row = sy * src_w * BYTES_PER_PIXEL;
+            let sy = (y - viewport.top) * src.height / viewport.height;
+            let src_row = sy * src.stride;
             let dst_row = unsafe { bits.add(y * stride * BYTES_PER_PIXEL) };
             for x in viewport.left..viewport.right() {
-                let sx = (x - viewport.left) * src_w / viewport.width;
+                let sx = (x - viewport.left) * src.width / viewport.width;
                 let s = src_row + sx * BYTES_PER_PIXEL;
                 // The ISP emits BGRA; the window format is R8G8B8A8.
                 let d = x * BYTES_PER_PIXEL;
                 unsafe {
-                    *dst_row.add(d) = src[s + 2];
-                    *dst_row.add(d + 1) = src[s + 1];
-                    *dst_row.add(d + 2) = src[s];
+                    *dst_row.add(d) = src.data[s + 2];
+                    *dst_row.add(d + 1) = src.data[s + 1];
+                    *dst_row.add(d + 2) = src.data[s];
                     *dst_row.add(d + 3) = 255;
                 }
             }
@@ -402,18 +442,16 @@ impl<'a> WindowTarget<'a> {
     fn blit_words(
         bits: *mut u8,
         stride: usize,
-        src: &[u8],
-        src_w: usize,
-        src_h: usize,
+        src: SourceRows<'_>,
         viewport: Viewport,
         copy: PixelCopy,
     ) {
-        let row_bytes = src_w * BYTES_PER_PIXEL;
+        let row_bytes = src.width * BYTES_PER_PIXEL;
         for y in viewport.top..viewport.bottom() {
-            let sy = (y - viewport.top) * src_h / viewport.height;
-            let src_row = &src[sy * row_bytes..];
+            let sy = (y - viewport.top) * src.height / viewport.height;
+            let src_row = &src.data[sy * src.stride..];
             let dst_row = unsafe { bits.add(y * stride * BYTES_PER_PIXEL) };
-            if copy == PixelCopy::SameOrder && viewport.width == src_w {
+            if copy == PixelCopy::SameOrder && viewport.width == src.width {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         src_row.as_ptr(),
@@ -423,7 +461,7 @@ impl<'a> WindowTarget<'a> {
                 }
                 continue;
             }
-            let mut x_map = NearestIndex::new(src_w, viewport.width);
+            let mut x_map = NearestIndex::new(src.width, viewport.width);
             for x in viewport.left..viewport.right() {
                 let s = x_map.next_index() * BYTES_PER_PIXEL;
                 let word = u32::from_le_bytes([
@@ -555,17 +593,66 @@ mod tests {
         let viewport = Viewport::fit(12, 9, 8, 4);
         let mut legacy = vec![0u8; 12 * 9 * 4];
         let mut words = vec![0u8; 12 * 9 * 4];
-        WindowTarget::blit_bytes(legacy.as_mut_ptr(), 12, &src, 8, 4, viewport);
+        let rows = SourceRows {
+            data: &src,
+            stride: 8 * 4,
+            width: 8,
+            height: 4,
+        };
+        WindowTarget::blit_bytes(legacy.as_mut_ptr(), 12, rows, viewport);
         WindowTarget::blit_words(
             words.as_mut_ptr(),
             12,
-            &src,
-            8,
-            4,
+            rows,
             viewport,
             PixelCopy::SwapRedBlue,
         );
         assert_eq!(legacy, words);
+    }
+
+    #[test]
+    fn blit_words_walks_padded_rows_by_stride() {
+        // A gralloc-padded source: 2 content pixels per row, rows 16 bytes
+        // apart. The blit must read row 1 from offset 16, not from the tight
+        // offset 8 (which would shear the picture).
+        let src = [
+            1u8, 2, 3, 4, 5, 6, 7, 8, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE,
+            0xEE, // row 0 + padding
+            9, 10, 11, 12, 13, 14, 15, 16, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE,
+            0xEE, // row 1 + padding
+        ];
+        let tight: Vec<u8> = src
+            .chunks(16)
+            .flat_map(|row| row[..8].iter().copied())
+            .collect();
+        let viewport = Viewport::fit(2, 2, 2, 2);
+        let mut padded = vec![0u8; 2 * 2 * 4];
+        let mut packed = vec![0u8; 2 * 2 * 4];
+        WindowTarget::blit_words(
+            padded.as_mut_ptr(),
+            2,
+            SourceRows {
+                data: &src,
+                stride: 16,
+                width: 2,
+                height: 2,
+            },
+            viewport,
+            PixelCopy::SwapRedBlue,
+        );
+        WindowTarget::blit_words(
+            packed.as_mut_ptr(),
+            2,
+            SourceRows {
+                data: &tight,
+                stride: 8,
+                width: 2,
+                height: 2,
+            },
+            viewport,
+            PixelCopy::SwapRedBlue,
+        );
+        assert_eq!(padded, packed);
     }
 
     #[test]
@@ -580,9 +667,12 @@ mod tests {
         WindowTarget::blit_words(
             dst.as_mut_ptr(),
             4,
-            &src,
-            2,
-            2,
+            SourceRows {
+                data: &src,
+                stride: 2 * 4,
+                width: 2,
+                height: 2,
+            },
             viewport,
             PixelCopy::SwapRedBlue,
         );
@@ -610,9 +700,12 @@ mod tests {
         WindowTarget::blit_words(
             dst.as_mut_ptr(),
             8,
-            &src,
-            4,
-            4,
+            SourceRows {
+                data: &src,
+                stride: 4 * 4,
+                width: 4,
+                height: 4,
+            },
             viewport,
             PixelCopy::SameOrder,
         );

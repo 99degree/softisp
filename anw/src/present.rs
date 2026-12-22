@@ -71,3 +71,30 @@ pub(crate) fn present_frame(
         }
     }
 }
+
+/// Present a frame whose rows may be padded (`stride` bytes apart).
+///
+/// The AHB output slot is gralloc-allocated, so its mapping rows can be wider
+/// than the frame; the blit must walk them by `stride` or the picture shears.
+/// Only the packed BGRA layout is row-addressed - a planar f32 frame has no
+/// per-row stride - so it falls back to [`present_frame`] (the slot is always
+/// an `R8G8B8A8` image, which the worker only reads as BGRA).
+pub(crate) fn present_frame_strided(
+    target: &WindowTarget<'_>,
+    data: &[u8],
+    stride: Option<usize>,
+    w: u32,
+    h: u32,
+    kind: FrameKind,
+) -> Result<usize, String> {
+    match (kind, stride) {
+        (FrameKind::Bgra, Some(stride)) => target.present_with_order_strided(
+            data,
+            w,
+            h,
+            stride,
+            crate::presentation::PixelOrder::Bgra,
+        ),
+        _ => present_frame(target, data, w, h, kind),
+    }
+}
