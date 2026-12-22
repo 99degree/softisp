@@ -7,3 +7,5 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 thiserror = { workspace = true }
+# dlopen/dlsym to resolve the AHB entry points at runtime on Android.
+libc = { workspace = true }
