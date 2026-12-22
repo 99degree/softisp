@@ -1662,10 +1662,12 @@ fn device_input_spec(
     height: usize,
 ) -> Option<DeviceInputSpec> {
     match (layout, datum) {
-        (FrameLayout::Verbatim, DatumType::I32) if width % 2 == 0 => Some(DeviceInputSpec {
-            datum: DatumType::I32,
-            shape: [1, 1, height, width / 2],
-        }),
+        (FrameLayout::Verbatim, DatumType::I32) if width.is_multiple_of(2) => {
+            Some(DeviceInputSpec {
+                datum: DatumType::I32,
+                shape: [1, 1, height, width / 2],
+            })
+        }
         (FrameLayout::Planar, DatumType::I16) => Some(DeviceInputSpec {
             datum: DatumType::I16,
             shape: [1, 1, height, width],
