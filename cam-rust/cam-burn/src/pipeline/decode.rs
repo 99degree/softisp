@@ -492,3 +492,78 @@ fn pack_u8_mapped(
     pack_u8_into(format, r, g, b, width, height, map.as_mut_slice());
     Ok(FrameBytes::from_mmap(map))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_u8_len_matches_format_contract() {
+        let (w, h) = (8usize, 4usize);
+        assert_eq!(packed_u8_len(OutputFormat::PackedRgb, w, h), w * h * 4);
+        for fmt in [
+            OutputFormat::Bgra,
+            OutputFormat::Rgba,
+            OutputFormat::Argb,
+            OutputFormat::Abgr,
+        ] {
+            assert_eq!(packed_u8_len(fmt, w, h), w * h * 4, "{fmt:?}");
+        }
+        assert_eq!(packed_u8_len(OutputFormat::Rgb, w, h), w * h * 3);
+        assert_eq!(packed_u8_len(OutputFormat::Bgr, w, h), w * h * 3);
+        assert_eq!(packed_u8_len(OutputFormat::FloatRgb, w, h), 0);
+        assert_eq!(packed_u8_len(OutputFormat::FloatBgra, w, h), 0);
+        assert_eq!(packed_u8_len(OutputFormat::Float16Rgb, w, h), 0);
+        assert_eq!(packed_u8_len(OutputFormat::Float16Bgra, w, h), 0);
+    }
+
+    #[test]
+    fn pack_u8_into_writes_bgra_and_refuses_short_buffer() {
+        let (w, h) = (3usize, 2usize);
+        let plane = w * h;
+        let r: Vec<u8> = (0..plane as u8).collect();
+        let g: Vec<u8> = (10..(10 + plane) as u8).collect();
+        let b: Vec<u8> = (20..(20 + plane) as u8).collect();
+
+        let mut out = vec![0u8; plane * 4];
+        let written = pack_u8_into(OutputFormat::Bgra, &r, &g, &b, w, h, &mut out);
+        assert_eq!(written, Some(plane * 4));
+        // BGRA: [blue, green, red, 255] per pixel.
+        for index in 0..plane {
+            let base = index * 4;
+            assert_eq!(out[base], b[index], "pixel {index} blue");
+            assert_eq!(out[base + 1], g[index], "pixel {index} green");
+            assert_eq!(out[base + 2], r[index], "pixel {index} red");
+            assert_eq!(out[base + 3], 255, "pixel {index} alpha");
+        }
+
+        // Too-short buffer: nothing written.
+        let mut short = vec![0u8; plane * 4 - 1];
+        assert_eq!(
+            pack_u8_into(OutputFormat::Bgra, &r, &g, &b, w, h, &mut short),
+            None
+        );
+
+        // Float formats pack nothing.
+        let mut float_out = vec![0u8; plane * 4];
+        assert_eq!(
+            pack_u8_into(OutputFormat::FloatRgb, &r, &g, &b, w, h, &mut float_out),
+            None
+        );
+    }
+
+    #[test]
+    fn pack_u8_into_writes_rgb_tight() {
+        let (w, h) = (2usize, 2usize);
+        let plane = w * h;
+        let r: Vec<u8> = [1, 2, 3, 4].to_vec();
+        let g: Vec<u8> = [5, 6, 7, 8].to_vec();
+        let b: Vec<u8> = [9, 10, 11, 12].to_vec();
+
+        let mut out = vec![0u8; plane * 3];
+        let written = pack_u8_into(OutputFormat::Rgb, &r, &g, &b, w, h, &mut out);
+        assert_eq!(written, Some(plane * 3));
+        let expected: Vec<u8> = vec![1, 5, 9, 2, 6, 10, 3, 7, 11, 4, 8, 12];
+        assert_eq!(out, expected);
+    }
+}
