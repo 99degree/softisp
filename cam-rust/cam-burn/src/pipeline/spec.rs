@@ -99,10 +99,27 @@ impl Inputs {
                 continue;
             }
             if !defaults.contains_key(&key) {
-                log::warn!(
-                    "Burn {} graph input `{name}` is declared by the chain but has no default",
-                    kind.label()
-                );
+                // Same stance as the first loop: on the runtime graph an input
+                // with no block default is normal (the engine binds it per
+                // frame, or it is a dead declaration the lowered graph never
+                // consumes). The no-stats FUSED chain is runtime-only, and its
+                // `vignetting_lsc/gain_map` is exactly that dead declaration:
+                // the in-graph LSC form reads `vignetting_lsc/strength`, which
+                // `apply_runtime_inputs` rebinds every frame from the
+                // controller. Only the generated-model path needs the loud
+                // warning, because there a zero-filled spec would silently
+                // become a black frame.
+                if runtime_graph {
+                    log::debug!(
+                        "Burn {} graph input `{name}` has no block default (bound at runtime or unused)",
+                        kind.label()
+                    );
+                } else {
+                    log::warn!(
+                        "Burn {} graph input `{name}` is declared by the chain but has no default",
+                        kind.label()
+                    );
+                }
             }
             specs.insert(
                 name.clone(),
