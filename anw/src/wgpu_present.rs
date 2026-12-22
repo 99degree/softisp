@@ -1218,6 +1218,10 @@ pub(crate) fn prewarm() {
                     presenter,
                 ));
             }
+            // The surface owns the window from configuration on, not from
+            // the first presented job: the CPU blit must not lock it in
+            // between (ANativeWindow_lock then fails EINVAL).
+            WINDOW_OWNED.store(true, Ordering::Release);
             log::info!("surface prewarmed in {} ms", started.elapsed().as_millis());
         }
         Err(error) => log::warn!("surface prewarm failed: {error}"),
