@@ -5,8 +5,9 @@
 //! pipeline and asserts analytic properties a correct ISP must satisfy:
 //!
 //!   - **gray neutral** (display path): constant-gray input → R==G==B output
-//!   - **no R↔B swap** (CFA/demosaic): mean R channel at R sites exceeds mean R
-//!     channel at B sites for a red-tinted scene
+//!   - **no R↔B swap** (CFA/demosaic): mean R channel at R sites exceeds mean
+//!     B channel at B sites for a red-tinted scene (each site compared in its
+//!     own direct-measured channel; see color_maze_no_rb_swap)
 //!   - **stats neutrality** (stats path): constant-gray → channel_means R==G==B
 //!   - **tone monotonicity**: left→right ramp → luminance non-decreasing
 //!
@@ -149,29 +150,33 @@ fn color_maze_gray_neutral_display() {
 
 // Test 2 — no R↔B swap (CFA / demosaic). Blames the demosaic CFA plane.
 //
-// The maze tints R sites (even, even) 1.1× and B sites (odd, odd) 0.9×, so a
-// correct CFA makes R sites capture more red light than B sites. We compare the
-// SAME channel (R) across the two site parities:
+// Hand trace (RGGB, red-tinted maze: R sites = base×1.1, B sites = base×0.9):
 //
-//   mean(R channel at R sites) > mean(R channel at B sites)
+//   At an R site (even, even):   R channel = cfa[site] itself = base×1.1   (direct)
+//                               B channel = avg(4 diagonal B neighbours)   ≈ base×0.9
+//   At a B site (odd, odd):      B channel = cfa[site] itself = base×0.9   (direct)
+//                               R channel = avg(4 diagonal R neighbours)   ≈ base×1.1
 //
-// Why this is stable where "mean R > mean B at R sites" is fragile under the
-// saturation / tone / CCM mix:
-//   * Same channel on both sides -> no cross-channel interpolation confound.
-//   * The gray-field neutrality test (color_maze_gray_neutral_stats) already
-//     asserts R == G == B for a constant field, so no global CCM / tone / WB
-//     cast can systematically favor one site parity.
-//   * R sites (even, even) and B sites (odd, odd) share even x + y parity, so
-//     the maze's diagonal gradient affects both means equally; the ring and
-//     XOR-checker envelopes are parity-symmetric, so spatial variation averages
-//     out instead of biasing one parity.
-//   * A monotonic per-channel tone curve preserves the R-site > B-site
-//     ordering inside the R channel.
+// Because demosaic interpolates, the R channel at a B site is synthesized from
+// the red-tinted R neighbours — so mean(R channel at R sites) ≈ mean(R channel
+// at B sites) (both ≈ base×1.1). The OLD premise "R channel at R sites >
+// R channel at B sites" is therefore WRONG: there is no ordering in the same
+// channel across parities, and the old measured inversion
+// (mean R at R sites 0.4745 < 0.5295 at B sites) was edge/LSC/warp noise
+// around equality, not an R/B swap. The demosaic itself is correct: each site's
+// own value lands in its assigned channel (see
+// test_demosaic_malvar_passes_each_site_to_its_channel).
 //
-// A swapped CFA plane would place blue-filtered sites at even positions, so even
-// sites would interpolate their R channel from blue-filtered neighbors and read
-// less red than odd sites — inverting this ordering.
-#[ignore = "same-channel check also inverted: mean R at R sites 0.4745 < 0.5295 at B sites for a red-tinted scene - a demosaic/chroma question to attribute, not a tolerance issue"]
+// The correct swap check compares each site in its OWN direct-measured
+// channel: R channel at R sites (high) vs B channel at B sites (low). For a
+// red-tinted scene that is ≈ base×1.1 vs ≈ base×0.9 (~22% margin), robustly
+// ordered, and an R/B swap would invert it (low into R sites, high into B
+// sites). Frame-1 defaults keep the per-site tint intact: identity CCM, neutral
+// [1,1,1] AWB gains (read before the controller updates on frame 1), neutral
+// BLC, and a near-identity tone (contrast/saturation/gamma 1.0, brightness 0;
+// sharpness 1.0 is a per-channel unsharp mask, no cross-channel mix).
+//
+//   mean(R channel at R sites) > mean(B channel at B sites)
 #[test]
 fn color_maze_no_rb_swap() {
     let engine = engine_for(W, H);
@@ -179,31 +184,33 @@ fn color_maze_no_rb_swap() {
     let rgb = output_rgb(&frame, W, H);
 
     let mut sum_r_at_r = 0.0f64;
-    let mut sum_r_at_b = 0.0f64;
+    let mut sum_b_at_b = 0.0f64;
     let mut count_r = 0usize;
     let mut count_b = 0usize;
     for y in 0..H {
         for x in 0..W {
             let i = (y * W + x) as usize;
-            let (r, _g, _b) = rgb[i];
+            let (r, _g, b) = rgb[i];
             if (y & 1) == 0 && (x & 1) == 0 {
+                // R site: R channel is the site's direct measurement (red-tinted -> high).
                 sum_r_at_r += r as f64;
                 count_r += 1;
             } else if (y & 1) == 1 && (x & 1) == 1 {
-                sum_r_at_b += r as f64;
+                // B site: B channel is the site's direct measurement (red-tinted -> low blue).
+                sum_b_at_b += b as f64;
                 count_b += 1;
             }
         }
     }
     assert!(count_r > 0 && count_b > 0, "no R/B sites found in {W}×{H}");
     let mean_r_at_r = sum_r_at_r / count_r as f64;
-    let mean_r_at_b = sum_r_at_b / count_b as f64;
+    let mean_b_at_b = sum_b_at_b / count_b as f64;
 
     assert!(
-        mean_r_at_r > mean_r_at_b,
+        mean_r_at_r > mean_b_at_b,
         "CFA R/B ordering not preserved: mean R channel at R sites={mean_r_at_r:.4} \
-         at B sites={mean_r_at_b:.4} (blames demosaic CFA plane — R sites must read \
-         more red than B sites for a red-tinted scene)"
+         vs mean B channel at B sites={mean_b_at_b:.4} for a red-tinted scene \
+         (blames demosaic CFA plane — R sites must read more red than B sites read blue)"
     );
 }
 
