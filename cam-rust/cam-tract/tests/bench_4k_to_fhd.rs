@@ -106,7 +106,8 @@ mod ahb {
     }
 
     pub fn release(ptr: *mut c_void) {
-        ahb_release(AhbHandle::from_raw(ptr));
+        // SAFETY: `ptr` came from this module's allocate helper and is released once here.
+        unsafe { ahb_release(AhbHandle::from_raw(ptr)) };
     }
 }
 
