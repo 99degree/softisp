@@ -166,6 +166,13 @@ pub struct DirectVulkanStages {
     /// Display conversion to the output format.
     pub display: bool,
     /// Resampling to the output geometry.
+    ///
+    /// Set when the chain carries an explicit downscale/resize stage (the
+    /// post-CCM RGB tail, LITE's declared working size). The demosaic's 2x
+    /// reduction and the orientation rotate are not stages of their own:
+    /// they are part of the base geometry the shader always maps through
+    /// `max(in/out, 2)` windows, and they are what
+    /// [`DirectVulkanPlan::display_extent`] describes.
     pub downscale: bool,
     /// Coarse luma histogram and CFA channel means.
     pub stats: bool,
@@ -217,6 +224,19 @@ pub struct DirectVulkanPlan {
     /// The `RotateBlock` mode the chain declares (0 = none). Read through
     /// [`IspBlock::rotate_mode`], the same channel the Burn engine uses.
     pub rotate_mode: i32,
+    /// Final display geometry `(width, height)` the chain declares, in chain
+    /// order: of the geometry stages that report
+    /// [`IspBlock::declared_extents`] (`RotateBlock`, then `DisplayBlock`), the
+    /// last one wins - `DisplayBlock` is the tail stage, with the post-CCM
+    /// downscale and orientation already applied. `None` for a hand-built
+    /// chain with no display stage.
+    ///
+    /// This is the geometry the fused shader must write: `isp_color` maps an
+    /// output pixel onto the Bayer frame with a `max(in/out, 2)`-wide window,
+    /// so declaring the chain's RGB extent is what folds demosaic (and any
+    /// requested tail downscale) into the one dispatch. See
+    /// [`DirectVulkanPlan::params`].
+    pub display_extent: Option<(u32, u32)>,
 }
 
 impl DirectVulkanPlan {
@@ -262,7 +282,20 @@ impl DirectVulkanPlan {
                 self.rotate_mode = mode;
             }
         }
+        // The chain's geometry is declared by its geometry stages, in order:
+        // `RotateBlock` declares the swap, `DisplayBlock` the final display
+        // extent. The last declaration is the output the shader must write.
+        // Only those two stages are read: the statistics branches appended
+        // after the display (`build_aux_blocks`) also declare extents, but for
+        // their reduced tensors.
         let kinds = block.kinds();
+        if block.rotate_mode().is_some() || kinds.iter().any(|k| k.is_a(BlockKind::Display)) {
+            if let Some((_, (out_h, out_w))) = block.declared_extents() {
+                if out_h > 0 && out_w > 0 {
+                    self.display_extent = Some((out_w as u32, out_h as u32));
+                }
+            }
+        }
         if kinds.is_empty() {
             // Blocks that report no kind (e.g. `AdaptiveDownscaleBlock`) are
             // recognised by what they do.
@@ -527,6 +560,20 @@ impl DirectVulkanPlan {
         self.unsupported.is_empty()
     }
 
+    /// Output extent `(width, height)` this plan writes, when the chain fixes
+    /// it.
+    ///
+    /// The display geometry the chain declares, except for a crop chain: the
+    /// crop rectangle is the caller's declaration (`ProcessParams::target_*`),
+    /// which the plan cannot know. `None` means the caller's target stays
+    /// authoritative.
+    pub fn output_extent(&self) -> Option<(u32, u32)> {
+        if self.stages.crop {
+            return None;
+        }
+        self.display_extent
+    }
+
     /// Build the shader's parameter block for one frame.
     ///
     /// Values come from [`ProcessParams`] first; `controller` fills the ones
@@ -640,7 +687,19 @@ impl DirectVulkanPlan {
         // the nominal sample (no silent mis-warp). The grid itself travels out
         // of band: `p.warp_grid` + `out_width/out_height` are passed to the
         // `run_*_isp` FFI entries and staged to binding 2 per dispatch.
-        if self.stages.warp && p.warp_grid.is_some() {
+        // The stabilizer's grid carries one sample per INPUT pixel, but the
+        // shader indexes it by output pixel. When the display geometry differs
+        // from the input geometry (the normal case: demosaic halves it and a
+        // 90/270 turn swaps it) the host must resample the grid to the output
+        // geometry first - a step this engine does not implement (device
+        // question #1 in `classify_kind`'s Warp arm). Leaving the flag clear
+        // degrades to the nominal sample exactly like a Warp block without a
+        // grid, instead of mis-indexing the grid.
+        let grid_fits_output = match self.output_extent() {
+            Some((w, h)) => (w, h) == (p.width.max(1), p.height.max(1)),
+            None => true,
+        };
+        if self.stages.warp && p.warp_grid.is_some() && grid_fits_output {
             flags |= DV_FLAG_WARP;
         }
         // The colour-space selector rides in its own flags sub-field; a chain
@@ -652,11 +711,23 @@ impl DirectVulkanPlan {
             None
         };
 
+        // The shader writes the chain's display geometry, not the caller's
+        // target: the fused ISP reproduces the chain, and the chain's tail
+        // (demosaic -> optional post-CCM downscale -> orientation) is what
+        // defines the output extent. `ProcessParams::target_width/height` is
+        // only a fallback for a hand-built chain with no display stage. The
+        // crop stage is the exception: its rectangle is a caller contract
+        // (the shader maps output pixels 1:1 onto the input's top-left
+        // corner), so the caller's declared geometry stays authoritative.
+        let (out_width, out_height) = self
+            .output_extent()
+            .unwrap_or((p.target_width.max(1), p.target_height.max(1)));
+
         let mut params = DvIspParams {
             in_width: p.width.max(1),
             in_height: p.height.max(1),
-            out_width: p.target_width.max(1),
-            out_height: p.target_height.max(1),
+            out_width,
+            out_height,
             flags,
             config_y: p.bayer_pattern.clamp(0, 3) as u32,
             input_stride_bytes: p.input_row_stride.max(p.width.saturating_mul(2)),
@@ -762,7 +833,77 @@ mod tests {
     }
 
     #[test]
-    fn params_fold_process_values_and_keep_geometry() {
+    fn display_extent_is_the_chain_tail_not_the_capture_geometry() {
+        // FUSED at 320x180 demosaics to a 160x90 RGB tail (no tail downscale
+        // at this size), and the display block declares exactly that. The
+        // fused shader's output extent must be the chain's, not the sensor's.
+        let plan = walk(PipelineProfile::FUSED);
+        assert_eq!(plan.display_extent, Some((160, 90)));
+        assert_ne!(plan.display_extent, Some((320, 180)));
+    }
+
+    #[test]
+    fn display_extent_follows_the_orientation_rotate() {
+        let mut profile = PipelineProfile::FUSED;
+        profile.rotate_mode = 3;
+        let plan = walk(profile);
+        // RotateBlock mode 3 swaps the RGB tail: 160x90 -> 90x160.
+        assert_eq!(plan.display_extent, Some((90, 160)));
+        let raw = vec![0u8; 320 * 180 * 2];
+        let params = plan.params(&ProcessParams::new(320, 180, &raw), None);
+        assert_eq!((params.out_width, params.out_height), (90, 160));
+        assert_eq!(params.rotate_mode(), 3);
+    }
+
+    #[test]
+    fn display_extent_follows_a_requested_tail_downscale() {
+        let mut profile = PipelineProfile::FUSED;
+        // 160x90 RGB tail -> 80x45 post-CCM, then display at 80x45.
+        profile.post_ccm_downscale = (80, 45);
+        let plan = walk(profile);
+        assert_eq!(plan.display_extent, Some((80, 45)));
+    }
+
+    #[test]
+    fn a_crop_chain_leaves_the_output_geometry_to_the_caller() {
+        // AspectCropBlock's rectangle is a caller declaration: the shader maps
+        // output pixels 1:1 onto the input's top-left corner, so the plan must
+        // not impose the display extent over the caller's target.
+        let crop = cam_isp::blocks::AspectCropBlock::ratio_16_9();
+        let display = cam_isp::blocks::DisplayBlock::new(64).with_concrete_dims(36, 64);
+        let plan = DirectVulkanPlan::from_blocks(&crop, &[Box::new(display)]);
+        assert!(plan.stages.crop);
+        assert_eq!(plan.display_extent, Some((64, 36)));
+        assert_eq!(plan.output_extent(), None);
+    }
+
+    #[test]
+    fn warp_is_skipped_when_the_grid_geometry_no_longer_matches_the_output() {
+        // The stabilizer's grid is one sample per input pixel and the shader
+        // indexes it by output pixel. At 16x8 in and 8x4 out the grid would be
+        // mis-indexed, so the stage stays off (nominal sample) rather than
+        // warping with a quarter of the grid.
+        let warp = cam_isp::blocks::WarpGridBlock::new(16, 8);
+        let display = cam_isp::blocks::DisplayBlock::new(8).with_concrete_dims(4, 8);
+        let plan = DirectVulkanPlan::from_blocks(&warp, &[Box::new(display)]);
+        assert_eq!(plan.display_extent, Some((8, 4)));
+        let raw = vec![0u8; 16 * 8 * 2];
+        let grid = [0.0f32; 16 * 8 * 2];
+        let mut p = ProcessParams::new(16, 8, &raw);
+        p.warp_grid = Some(&grid[..]);
+        assert_eq!(plan.params(&p, None).flags & DV_FLAG_WARP, 0);
+
+        // At 1:1 geometry the grid lines up and the flag rides.
+        let warp_only = DirectVulkanPlan::from_blocks(&warp, &[]);
+        assert_eq!(warp_only.display_extent, None);
+        assert_eq!(
+            warp_only.params(&p, None).flags & DV_FLAG_WARP,
+            DV_FLAG_WARP
+        );
+    }
+
+    #[test]
+    fn params_fold_process_values_and_declare_the_chain_geometry() {
         let plan = walk(PipelineProfile::FUSED);
         let raw = vec![0u8; 64 * 32 * 2];
         let mut p = ProcessParams::new(64, 32, &raw);
@@ -776,14 +917,32 @@ mod tests {
         let params = plan.params(&p, None);
         assert_eq!(params.in_width, 64);
         assert_eq!(params.in_height, 32);
-        assert_eq!(params.out_width, 32);
-        assert_eq!(params.out_height, 16);
+        // The chain declares its display geometry (FUSED built at 320x180 is
+        // 160x90 after demosaic), and the fused shader reproduces the chain:
+        // it supersedes the caller's capture-sized target.
+        assert_eq!(params.out_width, 160);
+        assert_eq!(params.out_height, 90);
         assert_eq!(params.flags & DV_FLAG_ISP, DV_FLAG_ISP);
         assert_eq!(params.bayer_pattern(), 1);
         assert_eq!(params.sensor_max, 4095.0);
         assert_eq!(params.blc, [16.0; 4]);
         assert_eq!(params.wb, [2.0, 1.0, 1.0, 0.5]);
         assert_eq!(params.ccm[0], 0.5);
+    }
+
+    #[test]
+    fn params_fall_back_to_the_requested_geometry_without_a_display_stage() {
+        // A hand-built chain with no display block declares no output
+        // extent: the caller's target stays authoritative.
+        let head = cam_isp::blocks::BayerProcBlock::new();
+        let plan = DirectVulkanPlan::from_blocks(&head, &[]);
+        assert_eq!(plan.display_extent, None);
+        let raw = vec![0u8; 64 * 32 * 2];
+        let mut p = ProcessParams::new(64, 32, &raw);
+        p.target_width = 32;
+        p.target_height = 16;
+        let params = plan.params(&p, None);
+        assert_eq!((params.out_width, params.out_height), (32, 16));
     }
 
     #[test]

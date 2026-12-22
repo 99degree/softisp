@@ -390,6 +390,19 @@ impl IspBlock for DisplayBlock {
         Some(&self.frame_tensor)
     }
 
+    /// The display stage is the last geometry stage of the chain: it reads the
+    /// tail frame (post-CCM tail downscale, post orientation rotate) and
+    /// writes the same extent. Reporting it gives a fused engine the chain's
+    /// final display geometry without having to re-derive it from the tail
+    /// blocks.
+    fn declared_extents(&self) -> Option<((i64, i64), (i64, i64))> {
+        let (h, w) = (self.in_h?, self.in_w?);
+        if h <= 0 || w <= 0 {
+            return None;
+        }
+        Some(((h, w), (h, w)))
+    }
+
     fn input_value_info(&self) -> Option<Vec<u8>> {
         match (self.in_h, self.in_w) {
             (Some(h), Some(w)) => Some(Proto::value_info(

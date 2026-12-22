@@ -900,6 +900,18 @@ bool create_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height, 
     if (!ctx->ahb_supported || !ctx->get_ahb_properties || !ahb || width == 0 || height == 0) {
         return fail("AHB image import is off on this driver; use the dma_buf buffer path");
     }
+    // The VkImage is created at the requested extent over the AHB. A linear
+    // image narrower than the allocation's rows would silently shear the
+    // picture (the 07:18 device run presented an upper-left crop that way),
+    // so the allocation must be exactly the extent the shader writes. The
+    // layout ints are read from the native handle (AHardwareBuffer_describe
+    // is API 26+); an unreadable handle keeps the previous behaviour.
+    AhbLayout alloc{};
+    if (ahb_layout(ahb, &alloc) && alloc.width != 0 && alloc.height != 0 &&
+        (alloc.width != width || alloc.height != height)) {
+        return fail("output AHB is %ux%u but the display writes %ux%u", alloc.width,
+                    alloc.height, width, height);
+    }
 
     VkAndroidHardwareBufferFormatPropertiesANDROID format{};
     format.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;

@@ -682,6 +682,18 @@ pub trait AhbEngine: Send + Sync {
     /// worker must hand that buffer's lease to the presenter instead of
     /// expecting owned bytes in the returned frame.
     fn output_handoff(&self) -> bool;
+
+    /// Output extent `(width, height)` this engine will write for an input
+    /// frame of `input`, when the pipeline (not the frame) fixes it.
+    ///
+    /// The worker sizes the output AHB from this before the first finished
+    /// frame and after a capture change, instead of assuming the capture
+    /// extent. An engine whose output geometry follows the caller's target
+    /// keeps the default: `None` means "not stated", and the worker falls
+    /// back to the capture geometry.
+    fn output_extent(&self, _input: (u32, u32)) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// Opaque handles to the wgpu runtime a GPU engine owns.

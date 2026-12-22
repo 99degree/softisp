@@ -203,8 +203,8 @@ impl IspEngine for DirectVulkanEngine {
         }
         self.loaded = true;
         info!(
-            "DirectVulkanEngine ready — direct vulkan profile: {} mode={} plan={:?}",
-            self.profile.summary, self.profile.mode, self.plan.stages
+            "DirectVulkanEngine ready — direct vulkan profile: {} mode={} plan={:?} display_extent={:?}",
+            self.profile.summary, self.profile.mode, self.plan.stages, self.plan.display_extent
         );
         Ok(())
     }
@@ -249,6 +249,24 @@ impl IspEngine for DirectVulkanEngine {
             }
             params
         };
+        // The output VkImage is created at the shader's output extent over the
+        // AHB, so the AHB allocation must be exactly that extent: a linear
+        // image narrower than the buffer's rows would shear the picture (the
+        // 07:18 device run presented an upper-left crop this way). When the
+        // chain declares its display geometry the worker sizes the slot from
+        // it (`AhbEngine::output_extent`), so a mismatch is a slot-lifecycle
+        // bug: fail the frame instead of writing a wrongly-strided image. The
+        // slot is swapped on a later iteration once its presenter releases it.
+        if self.plan.output_extent().is_some()
+            && output.width != 0
+            && output.height != 0
+            && (output.width != params.out_width || output.height != params.out_height)
+        {
+            return Err(IspError::Pipeline(format!(
+                "output AHB is {}x{} but the chain writes {}x{}",
+                output.width, output.height, params.out_width, params.out_height
+            )));
+        }
         // Input side: the AHB path binds the camera slot as a sampled VkImage;
         // the dma_buf fd route stays for drivers without the AHB extension.
         // Output side: the slot's own format decides image vs raw-byte import.
@@ -320,9 +338,14 @@ impl IspEngine for DirectVulkanEngine {
         // the GPU write completes. Pass as `Option<IspIoBuffer>` output_io
         // alongside `ProcessParams` (do NOT edit its exhaustive struct
         // literals — 61-site blast radius).
+        // The frame extent is what the shader actually wrote: the chain's
+        // display geometry (demosaic halving, any post-CCM tail downscale and
+        // the orientation rotate), not the capture extent. The worker latches
+        // this and sizes the output AHB from it, so the slot, the imported
+        // VkImage and the presenter all agree.
         let mut frame = IspFrame::new_external(
-            p.target_width.max(1),
-            p.target_height.max(1),
+            params.out_width.max(1),
+            params.out_height.max(1),
             FrameFormat::Rgba8888,
         );
         if want_stats {
@@ -368,6 +391,14 @@ impl AhbEngine for DirectVulkanEngine {
         // returns an external frame with no owned bytes; the worker must hand
         // the buffer lease to the presenter.
         true
+    }
+
+    fn output_extent(&self, _input: (u32, u32)) -> Option<(u32, u32)> {
+        // The chain fixes the written extent (display geometry), so the
+        // worker can size the output AHB before the first finished frame.
+        // A crop chain is the exception: its rectangle is the caller's
+        // declaration, which the plan does not know.
+        self.plan.output_extent()
     }
 }
 

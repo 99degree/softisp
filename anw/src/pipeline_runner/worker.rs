@@ -149,18 +149,19 @@ fn next_output_extent(
 /// Extent the output AHB should have right now.
 ///
 /// The latched presented extent while it belongs to the current capture
-/// geometry. Right after a capture change the latch is stale (the output may
-/// have grown past the slot), so the capture extent - an upper bound for the
-/// pipeline output - stands in until the next successful frame re-latches.
-/// Before the first frame there is nothing but the capture extent.
+/// geometry. Otherwise the engine's declared output extent (the pipeline's
+/// display geometry, when it fixes one) is authoritative: right after a
+/// capture change the latch is stale, and the capture extent is only an upper
+/// bound for a pipeline that resamples or rotates down. A capture extent is
+/// the last resort - before the first frame when the engine declares nothing.
 fn output_slot_extent(
     latch: Option<OutputExtent>,
     capture: Option<(u32, u32)>,
+    declared: Option<(u32, u32)>,
 ) -> Option<(u32, u32)> {
     match (latch, capture) {
-        (Some(latch), Some(capture)) if latch.capture != capture => Some(capture),
-        (Some(latch), _) => Some(latch.presented),
-        (None, capture) => capture,
+        (Some(latch), Some(capture)) if latch.capture == capture => Some(latch.presented),
+        _ => declared.or(capture),
     }
 }
 
@@ -230,7 +231,11 @@ fn output_binding_precapture_needed(cached: &Option<cam_types::AhbBinding>) -> b
 /// and recreates the slot (and invalidates any staged prepare). The slot is
 /// always an `R8G8B8A8` image AHB (displayable by SurfaceFlinger, importable as
 /// a texture by the presenter), whatever the present path.
-fn refresh_output_slot(state: &mut WorkerState<'_>, ahb_wanted: bool) {
+fn refresh_output_slot(
+    state: &mut WorkerState<'_>,
+    ahb_wanted: bool,
+    declared: Option<(u32, u32)>,
+) {
     if !ahb_wanted {
         if let Some(slot) = state.ahb_slot.take() {
             retire_slot(state, slot);
@@ -238,7 +243,7 @@ fn refresh_output_slot(state: &mut WorkerState<'_>, ahb_wanted: bool) {
         state.prepared_output = None;
         return;
     }
-    let Some((w, h)) = output_slot_extent(state.output_extent, state.geometry) else {
+    let Some((w, h)) = output_slot_extent(state.output_extent, state.geometry, declared) else {
         return;
     };
     let stale = state
@@ -939,7 +944,10 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 }
             );
         }
-        refresh_output_slot(&mut state, ahb_wanted);
+        let declared_output = state
+            .geometry
+            .and_then(|input| engine.as_ahb().and_then(|ahb| ahb.output_extent(input)));
+        refresh_output_slot(&mut state, ahb_wanted, declared_output);
 
         // Pre-prepare the next frame's output buffer binding while the camera
         // fills this frame's buffer. The output slot lives for the session
@@ -1516,17 +1524,13 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             #[cfg(not(feature = "burn-wgpu"))]
             let presenter_in_flight = false;
             let slot_ready = state.ahb_slot.as_ref().is_some_and(|slot| {
-                if slot.wait_free_timeout(Duration::from_millis(0)) {
-                    return true;
-                }
-                if presenter_in_flight {
-                    return false;
-                }
-                // No surface job: the holder is the AHB presenter, the usual
-                // backpressure wait. `stop` lets `cancel()`/`TerminateWindow`
-                // join the worker instead of hanging on a lost callback.
-                slot.wait_free(&stop);
-                true
+                // A blocked wait is the usual presenter backpressure; it may
+                // also be aborted by `stop` or by the wedged-presenter
+                // deadline. Only a slot that is actually free afterwards may
+                // be leased again - reporting ready after a cancelled wait is
+                // what made `mark_busy` panic ("output AHB slot leased
+                // twice") on shutdown while the presenter still held it.
+                slot.wait_ready(&stop, !presenter_in_flight)
             });
             if !slot_ready && ahb_wanted {
                 // No GPU window for this frame. Name the reason once per
@@ -2144,18 +2148,25 @@ mod tests {
     }
 
     #[test]
-    fn output_slot_falls_back_to_capture_after_a_capture_change() {
+    fn output_slot_prefers_the_engine_extent_after_a_capture_change() {
         // While the capture geometry matches the latch, the presented extent
         // sizes the slot (1:1).
         let latch = next_output_extent(None, Some((600, 800)), (1600, 1200));
         assert_eq!(
-            output_slot_extent(latch, Some((1600, 1200))),
+            output_slot_extent(latch, Some((1600, 1200)), Some((600, 800))),
             Some((600, 800))
         );
-        // A new sensor mode leaves the latch stale: the capture extent is a
-        // safe upper bound until the next successful frame re-latches.
+        // A new sensor mode leaves the latch stale: the engine's declared
+        // output extent is authoritative until the next successful frame
+        // re-latches, not the (now only upper-bound) capture extent.
         assert_eq!(
-            output_slot_extent(latch, Some((3200, 2400))),
+            output_slot_extent(latch, Some((3200, 2400)), Some((1200, 1600))),
+            Some((1200, 1600))
+        );
+        // An engine that declares nothing keeps the capture extent as the
+        // safe upper bound.
+        assert_eq!(
+            output_slot_extent(latch, Some((3200, 2400)), None),
             Some((3200, 2400))
         );
     }
@@ -2163,10 +2174,22 @@ mod tests {
     #[test]
     fn output_slot_is_the_capture_extent_before_the_first_frame() {
         assert_eq!(
-            output_slot_extent(None, Some((1600, 1200))),
+            output_slot_extent(None, Some((1600, 1200)), None),
             Some((1600, 1200))
         );
-        assert_eq!(output_slot_extent(None, None), None);
+        assert_eq!(output_slot_extent(None, None, None), None);
+    }
+
+    #[test]
+    fn output_slot_is_the_engine_extent_before_the_first_frame() {
+        // A fused engine whose display geometry differs from the capture
+        // (demosaic halving + rotate) sizes its AHB correctly from the first
+        // frame instead of importing a smaller VkImage over a capture-sized
+        // allocation.
+        assert_eq!(
+            output_slot_extent(None, Some((2592, 1940)), Some((970, 1296))),
+            Some((970, 1296))
+        );
     }
 
     #[cfg(feature = "mnn")]

@@ -987,6 +987,25 @@ impl AhbOutputSlot {
     pub(crate) fn wait_free_timeout(&self, timeout: Duration) -> bool {
         self.lease.wait_timeout(timeout, self.generation)
     }
+
+    /// Whether the slot can be leased right now, optionally waiting first.
+    ///
+    /// The answer is the slot's real state, never "the wait returned": a
+    /// blocking [`Self::wait_free`] also returns when the wait was cancelled
+    /// (`stop`, worker exiting) or when its deadline retired a wedged lease.
+    /// A caller that treats the return as permission to `mark_busy` would
+    /// panic on a slot the presenter still owns; this only reports `true`
+    /// when the lease is free afterwards.
+    pub(crate) fn wait_ready(&self, stop: &AtomicBool, block: bool) -> bool {
+        if self.wait_free_timeout(Duration::from_millis(0)) {
+            return true;
+        }
+        if !block {
+            return false;
+        }
+        self.wait_free(stop);
+        self.wait_free_timeout(Duration::from_millis(0))
+    }
 }
 
 /// Longest `wait_free` waits for a wedged presenter before reclaiming the
@@ -1035,6 +1054,11 @@ fn drain_release_fence(fd: c_int, generation: u64) {
 
 impl Drop for AhbOutputSlot {
     fn drop(&mut self) {
+        // A compositor release callback may still run after this slot is
+        // gone. Tell it up front: it then closes its release fence itself
+        // instead of storing it for a drain that will never happen (audit
+        // defect #9).
+        self.lease.dropped.store(true, Ordering::Release);
         // A fence can still be pending if the slot is torn down between a
         // Path B present and the next `wait_free` (engine switch, stop).
         // Close it: the callback that owns it is gone with the slot.
@@ -1210,5 +1234,50 @@ mod tests {
         let stop = AtomicBool::new(true);
         slot.wait_free(&stop);
         assert!(slot.is_busy());
+    }
+
+    #[test]
+    fn a_cancelled_wait_does_not_report_the_slot_ready() {
+        // Regression for "output AHB slot leased twice": `wait_free` returns
+        // immediately on `stop` while the presenter still holds the slot, and
+        // the worker used to treat that return as permission to `mark_busy`.
+        // `wait_ready` reports the lease's real state instead.
+        let slot = AhbOutputSlot {
+            allocation: AhbAllocation::detached(),
+            capacity: 4,
+            width: 1,
+            height: 1,
+            row_stride: 4,
+            generation: 1,
+            lease: Arc::new(SlotLease::new()),
+        };
+        let held = slot.mark_busy();
+        let stop = AtomicBool::new(true);
+        assert!(!slot.wait_ready(&stop, true));
+        assert!(slot.is_busy());
+
+        // Once the holder releases, a non-blocking check is ready again.
+        drop(held);
+        assert!(slot.wait_ready(&stop, false));
+    }
+
+    #[test]
+    fn dropping_the_slot_tells_a_late_release_callback() {
+        // The compositor may release the buffer after the preview dropped its
+        // slot: the callback must then close its fence itself instead of
+        // storing it for a drain that will never run (audit defect #9).
+        let lease = Arc::new(SlotLease::new());
+        let slot = AhbOutputSlot {
+            allocation: AhbAllocation::detached(),
+            capacity: 4,
+            width: 1,
+            height: 1,
+            row_stride: 4,
+            generation: 1,
+            lease: Arc::clone(&lease),
+        };
+        assert!(!lease.dropped.load(Ordering::Acquire));
+        drop(slot);
+        assert!(lease.dropped.load(Ordering::Acquire));
     }
 }
