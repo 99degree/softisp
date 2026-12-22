@@ -34,7 +34,7 @@ const H: u32 = 48;
 
 /// Build a loaded CpuEngine for a `w × h` frame. CPU ignores the blocks, but
 /// `build()` is still required (it marks the engine loaded).
-fn engine_for(w: u32, h: u32) -> CpuEngine {
+fn engine_for(_w: u32, _h: u32) -> CpuEngine {
     let mut engine = CpuEngine::new();
     let head: Box<dyn IspBlock> = Box::new(RawInputBlock::new());
     engine
@@ -98,7 +98,7 @@ fn gray_bayer(w: u32, h: u32, value: u16) -> Vec<u8> {
 /// Left→right ramp: site value grows linearly with x.
 fn ramp_bayer(w: u32, h: u32) -> Vec<u8> {
     let mut buf = Vec::with_capacity((w * h * 2) as usize);
-    for y in 0..h {
+    for _y in 0..h {
         for x in 0..w {
             let v = ((x as f32 / w as f32) * SENSOR_MAX).round() as u16;
             buf.extend_from_slice(&v.to_le_bytes());
@@ -184,7 +184,7 @@ fn color_maze_no_rb_swap() {
     let mut count_b = 0usize;
     for y in 0..H {
         for x in 0..W {
-            let i = ((y * W + x) as usize);
+            let i = (y * W + x) as usize;
             let (r, _g, _b) = rgb[i];
             if (y & 1) == 0 && (x & 1) == 0 {
                 sum_r_at_r += r as f64;
@@ -265,14 +265,12 @@ fn color_maze_tone_monotonic() {
 
     let quarter = (W as usize) / 4;
     let left: f32 = (0..H)
-        .flat_map(|y| (0..quarter).map(move |x| (y as usize * W as usize + x)))
+        .flat_map(|y| (0..quarter).map(move |x| y as usize * W as usize + x))
         .map(|i| lum[i])
         .sum::<f32>()
         / ((H as usize) * quarter) as f32;
     let right: f32 = (0..H)
-        .flat_map(|y| {
-            ((W as usize) * 3 / 4..W as usize).map(move |x| (y as usize * W as usize + x))
-        })
+        .flat_map(|y| ((W as usize) * 3 / 4..W as usize).map(move |x| y as usize * W as usize + x))
         .map(|i| lum[i])
         .sum::<f32>()
         / ((H as usize) * (W as usize - (W as usize) * 3 / 4)) as f32;
@@ -310,7 +308,7 @@ mod gen_tests {
         for y in 0..4u32 {
             for x in 1..16u32 {
                 assert!(
-                    px[((y * 16 + x) as usize)] >= px[((y * 16 + x - 1) as usize)],
+                    px[(y * 16 + x) as usize] >= px[(y * 16 + x - 1) as usize],
                     "ramp must be non-decreasing in x"
                 );
             }
