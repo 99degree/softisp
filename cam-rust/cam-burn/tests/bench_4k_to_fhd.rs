@@ -67,28 +67,34 @@ mod ahb {
         pub rfu1: u64,
     }
 
+    /// `AHardwareBuffer_Desc` as filled by `AHardwareBuffer_describe` (the
+    /// NDK field order: width, height, layers, format, usage, stride, ...).
     #[repr(C)]
     #[derive(Default)]
     pub struct AhbProps {
-        pub format: u32,
-        pub layers: u32,
         pub width: u32,
         pub height: u32,
+        pub layers: u32,
+        pub format: u32,
         pub usage: u64,
         pub stride: u32,
-        pub size: u32,
         pub rfu0: u32,
         pub rfu1: u64,
-        pub rfu2: u64,
         // Generous trailing padding: newer NDK `AHardwareBuffer_describe`
         // implementations write more fields; the padding keeps their writes
         // inside this struct regardless of the device's NDK version.
-        // `stride`/`size` sit at fixed offsets above.
+        pub rfu2: u64,
         pub rfu3: u64,
         pub rfu4: u64,
         pub rfu5: u64,
-        pub rfu6: u64,
-        pub rfu7: u64,
+    }
+
+    impl AhbProps {
+        /// Bytes the buffer spans: `stride * height` (there is no size field
+        /// in `AHardwareBuffer_Desc`).
+        pub fn byte_len(&self) -> usize {
+            self.stride as usize * self.height.max(1) as usize
+        }
     }
 
     static LIB: OnceLock<usize> = OnceLock::new();
@@ -140,7 +146,7 @@ mod ahb {
                 ptr, &mut props,
             )
         };
-        (ptr, props.size as usize, props.stride)
+        (ptr, props.byte_len(), props.stride)
     }
 
     /// Allocate a BLOB AHB (CPU-readable/writable) big enough for `len` bytes.
@@ -174,7 +180,7 @@ mod ahb {
                 ptr, &mut props,
             )
         };
-        (ptr, props.size as usize)
+        (ptr, props.byte_len())
     }
 
     /// Lock an AHB for CPU read+write and return the mapped pointer.
