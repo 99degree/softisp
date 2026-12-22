@@ -866,10 +866,20 @@ impl AhbOutputSlot {
     /// [`MAP_OWNER_WORKER`]); a different context is refused (audit defect
     /// #10).
     pub(crate) fn begin_gpu_window(&self, owner: u64) -> Result<(), String> {
+        let map_owner = self.allocation.map_owner();
+        // A freshly allocated slot is CPU-mapped but untagged (`MAP_OWNER_FREE`).
+        // That initial mapping is the worker's own, so tag it before the
+        // ownership-checked unlock; a window held by another context (e.g. the
+        // preview's read) is still refused.
+        if !self.allocation.map().load(Ordering::Acquire).is_null()
+            && map_owner.load(Ordering::Acquire) == MAP_OWNER_FREE
+        {
+            map_owner.store(owner, Ordering::Release);
+        }
         unlock_map(
             self.allocation.ahb(),
             self.allocation.map(),
-            self.allocation.map_owner(),
+            map_owner,
             owner,
         )
     }

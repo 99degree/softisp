@@ -21,6 +21,29 @@ const HAL3A_LOG_EVERY: u64 = 100;
 /// from its own stats (feeding it from both would double-apply).
 const HAL_FALLBACK_WORKER: usize = 1;
 
+/// `IspEngine::backend_name` of the DirectVulkan engine.
+///
+/// The engine is dlopen'd from `libcam_vulkan.so`, so a concrete-type
+/// downcast cannot identify it across the shared-library boundary (TypeId is
+/// not stable there). The backend name is plain data and is the marker the
+/// preview and profile selection already key on; no other engine reports it.
+const DIRECT_VULKAN_BACKEND: &str = "direct_vulkan";
+
+/// Whether `name` is the DirectVulkan engine's backend name.
+fn is_direct_vulkan_backend(name: &str) -> bool {
+    name == DIRECT_VULKAN_BACKEND
+}
+
+/// Whether a worker needs the AHB input/output slots for its engine.
+///
+/// Direct Vulkan does even on its own: `DirectVulkanEngine::process` requires
+/// an input and an output AHB, so gating its slots on the MNN/Burn engine being
+/// active would starve it (the device symptom: every frame rejected with
+/// "requires input and output AHardwareBuffers").
+fn worker_uses_ahb(mnn: bool, burn: bool, direct: bool) -> bool {
+    mnn || burn || direct
+}
+
 /// Measure-point logging: how often a per-frame phase timestamp is emitted.
 /// The first frame always logs so a cold run shows the full ordering.
 #[cfg(feature = "mnn")]
@@ -793,29 +816,13 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
     // reads (no readback, no CPU blit).
     #[cfg(feature = "burn-wgpu")]
     let burn_wgpu_engine = gpu_engine.filter(|engine| engine.gpu_handles().is_some());
-    #[cfg(feature = "burn-wgpu")]
-    // Escape hatch for field debugging: force the CPU output window even
-    // when the AHB import works. `SOFTISP_BURN_GPU_AHB_OFF` or the marker file.
-    #[cfg(feature = "burn-wgpu")]
-    // Input counterpart: de-interleave the camera AHB into Burn's input tensor
-    // on the GPU. Same off switches, `-input-` in the name.
-    #[cfg(feature = "burn-wgpu")]
-    #[cfg(feature = "burn-wgpu")]
-    #[cfg(feature = "burn-wgpu")]
-    #[cfg(feature = "direct_vulkan")]
-    let direct = engine.as_any().downcast_ref::<DirectVulkanEngine>();
-    #[cfg(feature = "direct_vulkan")]
-    let direct_active = direct.is_some();
-    #[cfg(not(feature = "direct_vulkan"))]
-    let direct_active = false;
-    #[cfg(feature = "direct_vulkan")]
-    let direct_fd_input = direct.is_some_and(|engine| engine.supports_dma_buf());
-    #[cfg(not(feature = "direct_vulkan"))]
-    let direct_fd_input = false;
-    #[cfg(feature = "direct_vulkan")]
-    let uses_ahb = mnn.is_some() || burn_active || direct.is_some();
-    #[cfg(not(feature = "direct_vulkan"))]
-    let uses_ahb = mnn.is_some() || burn_active;
+    // The DirectVulkan engine is loaded from libcam_vulkan.so by the shim, so
+    // a concrete-type downcast (TypeId) cannot see it across the shared-library
+    // boundary. Its backend name is the stable cross-boundary marker the
+    // preview and profile selection already key on, and no other engine
+    // reports it.
+    let direct_active = is_direct_vulkan_backend(engine.backend_name());
+    let uses_ahb = worker_uses_ahb(mnn.is_some(), burn_active, direct_active);
     let input_ahb_off = input_ahb_disabled(
         crate::runtime_config::INPUT_AHB.enabled(),
         crate::runtime_config::INPUT_AHB_OFF.enabled(),
@@ -847,9 +854,8 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
     // Active input configuration for this worker, logged once up front: every
     // frame in the loop below is gated on these flags.
     log::info!(
-        "worker {worker}: config input_ahb={} dma_buf={} direct={} mnn={}",
+        "worker {worker}: config input_ahb={} direct={} mnn={}",
         !input_ahb_off || direct_active,
-        direct_fd_input,
         direct_active,
         mnn.is_some()
     );
@@ -1143,14 +1149,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         let input_ahb_ok =
             (!input_ahb_off || direct_active) && (mnn.is_none() || state.mnn_input_ahb_ok);
 
-        #[cfg(feature = "direct_vulkan")]
-        if direct_active
-            && mnn.is_none()
-            && (state.input_ahb_slot.is_none() || state.ahb_slot.is_none())
-        {
-            // No lease is held here: the frame never reached the slot. The old
-            // unconditional clear could free a slot the presenter still owned.
-            log::debug!("direct Vulkan waiting for AHB slots; dropping warmup frame");
+        if direct_active && mnn.is_none() && state.ahb_slot.is_none() {
+            // Only the output AHB slot is a hard prerequisite: the input comes
+            // from the camera AHB or, when there is none, from the pooled
+            // input slot. No lease is held here, so nothing can be released.
+            log::debug!("direct Vulkan waiting for the output AHB slot; dropping warmup frame");
             continue;
         }
 
@@ -1168,13 +1171,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         }
 
         let stage_t0 = Instant::now();
-        // On dma_buf-capable drivers the camera AHB fd is imported straight
-        // into Vulkan and the shader follows its row stride. Drivers without
-        // that extension still need the stable BLOB input slot and its single
-        // de-stride copy.
-        // Burn consumes the camera AHB through a CPU mapping (locked below),
-        // so it keeps the handle instead of dropping to the host copy.
-        let camera_ahb = if !input_ahb_ok || (direct_active && !direct_fd_input) {
+        // Direct Vulkan reads the camera AHB as a sampled VkImage (or its
+        // dma-buf fd) and owns stride handling itself, so it binds the camera
+        // AHB whenever one is attached regardless of the dma-buf capability.
+        // MNN and Burn keep the existing policy: an AHB input that is not
+        // allowed falls back to the host / pooled staging path.
+        let camera_ahb = if !input_ahb_ok {
             None
         } else {
             frame.ahb.as_ref().map(|ahb| ahb.ptr())
@@ -1695,8 +1697,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 // episode and gets its own reason line.
                 state.ahb_skip_reason = None;
             }
-            #[cfg(feature = "direct_vulkan")]
-            if direct.is_some() && mnn.is_none() {
+            if direct_active && mnn.is_none() {
                 stage_ns = stage_t0.elapsed().as_nanos() as u64;
                 match engine.process(&params) {
                     Ok(out) => {
@@ -2107,6 +2108,34 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_vulkan_is_identified_by_backend_name() {
+        // The engine is dlopen'd, so its backend name is the only marker that
+        // survives the shared-library boundary. It must match exactly, and no
+        // other engine may be mistaken for it.
+        assert!(is_direct_vulkan_backend("direct_vulkan"));
+        // The registry names are not the backend name.
+        assert!(!is_direct_vulkan_backend("direct_vulkan_a"));
+        assert!(!is_direct_vulkan_backend("burn_wgpu"));
+        assert!(!is_direct_vulkan_backend("mnn_vulkan"));
+        assert!(!is_direct_vulkan_backend("CPU"));
+        assert!(!is_direct_vulkan_backend(""));
+    }
+
+    #[test]
+    fn direct_vulkan_alone_needs_the_ahb_slots() {
+        // Regression: the direct engine was excluded from `uses_ahb` in the
+        // production build, so no output AHB slot was ever created and every
+        // frame was rejected. Direct alone must request the slots.
+        assert!(worker_uses_ahb(false, false, true));
+        // The pre-existing engines keep their behaviour.
+        assert!(worker_uses_ahb(true, false, false));
+        assert!(worker_uses_ahb(false, true, false));
+        assert!(worker_uses_ahb(true, true, true));
+        // No AHB engine: no slots.
+        assert!(!worker_uses_ahb(false, false, false));
+    }
 
     #[test]
     fn output_extent_latches_the_presented_size() {
