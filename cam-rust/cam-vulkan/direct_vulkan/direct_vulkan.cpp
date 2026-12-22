@@ -1855,20 +1855,42 @@ AhbInputImage* regulate_input_image(Context* ctx, void* ahb, uint32_t width, uin
 
     float scale = 1.0f;
     bool packed = false;
-    if (src != nullptr) {
-        if (record_compute_repack(ctx, *src, width, height, stride_bytes)) {
-            log_regulated_rung(ctx, 2, "buffer import + R32F compute repack");
-            packed = true;
-        } else if (record_transfer_pack(ctx, *src, width, height, stride_bytes)) {
-            log_regulated_rung(ctx, 3, "buffer import + R16_UNORM transfer pack");
-            scale = 65535.0f;
-            packed = true;
-        }
+    // Prefer the rung that already worked so a persistently failing rung does
+    // not recreate the pack target (and its image format) every frame.
+    uint32_t order[3] = {2, 3, 4};
+    if (ctx->regulated_rung == 3) {
+        order[0] = 3;
+        order[1] = 2;
+    } else if (ctx->regulated_rung == 4) {
+        order[0] = 4;
+        order[1] = 2;
+        order[2] = 3;
     }
-    if (!packed && record_cpu_pack(ctx, ahb, width, height, stride_bytes)) {
-        log_regulated_rung(ctx, 4, "CPU copy + R16_UNORM upload (last resort)");
-        scale = 65535.0f;
+    for (uint32_t rung : order) {
+        bool ok = false;
+        if (rung == 2 && src != nullptr) {
+            ok = record_compute_repack(ctx, *src, width, height, stride_bytes);
+            scale = 1.0f;
+        } else if (rung == 3 && src != nullptr) {
+            ok = record_transfer_pack(ctx, *src, width, height, stride_bytes);
+            scale = 65535.0f;
+        } else if (rung == 4) {
+            ok = record_cpu_pack(ctx, ahb, width, height, stride_bytes);
+            scale = 65535.0f;
+        }
+        if (!ok) {
+            continue;
+        }
+        ctx->regulated_rung = rung;
+        if (rung == 2) {
+            log_regulated_rung(ctx, 2, "buffer import + R32F compute repack");
+        } else if (rung == 3) {
+            log_regulated_rung(ctx, 3, "buffer import + R16_UNORM transfer pack");
+        } else {
+            log_regulated_rung(ctx, 4, "CPU copy + R16_UNORM upload (last resort)");
+        }
         packed = true;
+        break;
     }
     if (!packed) {
         return nullptr;
