@@ -29,6 +29,7 @@
 #include "raw16_bgra_image_spv.inc"
 #include "raw16_bgra_spv.inc"
 #include "raw16_bgra_strided_spv.inc"
+#include "raw16_repack_spv.inc"
 #include "stats_spv.inc"
 #include "isp_image_in_spv.inc"
 #include "stats_image_in_spv.inc"
@@ -70,6 +71,18 @@ struct DvIspParams {
 };
 
 static_assert(sizeof(DvIspParams) == 128, "DvIspParams must stay at 128 bytes");
+
+// Push-constant payload of the input regulation repack (raw16_repack.comp):
+// source geometry plus the camera AHB's row stride in bytes. 16 bytes is the
+// pipeline layout's declared range; the shader mirrors the field order.
+struct DvRepackParams {
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_bytes;
+    uint32_t reserved;
+};
+
+static_assert(sizeof(DvRepackParams) == 16, "DvRepackParams must stay at 16 bytes");
 
 // Statistics readback shared with cam-vulkan/src/sys.rs:508. The shader
 // writes per-workgroup plane sums, per-zone sums and calibration accumulators;
@@ -343,6 +356,47 @@ int ahb_native_fd(void* ahb) {
     return native->data[0];
 }
 
+// The CPU read lock is only the ladder's last resort, so it follows the same
+// runtime resolution as the native-handle entry point (the API-24 stub this
+// module links against predates AHardwareBuffer).
+struct ARectLite {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+using AhbLockFn = int (*)(AHardwareBuffer*, uint64_t, int32_t, const ARectLite*, void**);
+using AhbUnlockFn = int (*)(AHardwareBuffer*, int32_t*);
+
+template <typename Fn>
+Fn ahb_resolve(const char* symbol) {
+    for (const char* name : {"libandroid.so", "libnativewindow.so"}) {
+        void* h = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+        if (h == nullptr) {
+            continue;
+        }
+        if (void* sym = dlsym(h, symbol)) {
+            return reinterpret_cast<Fn>(sym);
+        }
+    }
+    return static_cast<Fn>(nullptr);
+}
+
+AhbLockFn ahb_lock_fn() {
+    static const AhbLockFn fn = ahb_resolve<AhbLockFn>("AHardwareBuffer_lock");
+    return fn;
+}
+
+AhbUnlockFn ahb_unlock_fn() {
+    static const AhbUnlockFn fn = ahb_resolve<AhbUnlockFn>("AHardwareBuffer_unlock");
+    return fn;
+}
+
+// CPU_READ_OFTEN; a buffer that was not created with a CPU-read usage refuses
+// the lock, which is exactly why this rung is last.
+constexpr uint64_t DV_AHB_USAGE_CPU_READ_OFTEN = 0x3ull;
+
 struct AhbLayout {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -504,6 +558,31 @@ struct Context {
     std::vector<FdCacheEntry> fd_cache;
     std::vector<AhbImageCacheEntry> image_cache;
     std::vector<AhbInputImage> input_image_cache;
+
+    // Input regulation ladder: when the camera AHB cannot be imported as a
+    // sampled image (device 2026-12-22: format=0 on Adreno), the AHB is
+    // imported as a VkBuffer and a GPU pass writes this engine-owned image,
+    // which the ISP then samples like any other input view. The camera AHB is
+    // a ring of buffers whose contents change every frame, so the pack pass
+    // reruns per frame; only the buffer import and this target are reused.
+    Image regulated_image;
+    VkFormat regulated_format = VK_FORMAT_UNDEFINED;
+    VkSampler regulated_sampler = VK_NULL_HANDLE;
+    AhbInputImage regulated_input;
+    // 0 = no rung chosen yet; 2 = compute repack (Burn's GPU de-interleave
+    // method), 3 = transfer pack into a compatible image (present-layer
+    // treatment), 4 = CPU copy (last resort). One line is logged per rung.
+    uint32_t regulated_rung = 0;
+    bool regulated_logged[5] = {};
+    // Rung 2: compute repack from the imported AHB buffer into R32F.
+    VkDescriptorPool repack_pool = VK_NULL_HANDLE;
+    VkDescriptorSet repack_set = VK_NULL_HANDLE;
+    VkDescriptorSetLayout repack_layout = VK_NULL_HANDLE;
+    VkPipelineLayout repack_pipeline_layout = VK_NULL_HANDLE;
+    VkPipeline repack_pipeline = VK_NULL_HANDLE;
+    // Rung 4: host-visible staging for the CPU copy.
+    Buffer cpu_staging;
+    void* cpu_staging_map = nullptr;
 
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_ahb_properties = nullptr;
     PFN_vkGetMemoryFdPropertiesKHR get_fd_properties = nullptr;
@@ -1265,6 +1344,544 @@ bool create_sampled_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t 
     return prepare_input_image(ctx, out);
 }
 
+// ── Input regulation ladder ─────────────────────────────────────────────────
+//
+// Device evidence (2026-12-22): the Adreno driver refuses to sample the camera
+// AHB as a VkImage (format=0, externalFormat=0), so the direct import above
+// cannot be the only path. The ladder keeps it primary and falls through only
+// on failure, each rung doing its work on this engine's GPU:
+//
+//   1. direct AHB image import (create_sampled_ahb_image above);
+//   2. buffer import + compute repack into an engine-owned R32F image - the
+//      method the Burn engine uses for its GPU input staging
+//      (begin_gpu_input / anw/src/wgpu_input.rs: import the AHB as a buffer,
+//      de-interleave/repack on the GPU into the engine's expected input);
+//   3. transfer pack into a compatible engine image - the present-layer
+//      treatment, applied to the input: a GPU copy into an image the driver
+//      can sample, with the AHB row stride carried by VkBufferImageCopy;
+//   4. CPU copy through AHardwareBuffer_lock, only as the last resort.
+//
+// Rung 2 is exact: R32F represents every u16 exactly and the shader only
+// re-addresses samples by stride. Rung 3 stores the same u16 in R16_UNORM,
+// which the ISP reads back as v/65535 then scales by 65535 - exact for all
+// 16-bit integers. Neither filters or rounds.
+
+uint32_t find_memory_type(Context* ctx, uint32_t bits, VkMemoryPropertyFlags want) {
+    VkPhysicalDeviceMemoryProperties props{};
+    vkGetPhysicalDeviceMemoryProperties(ctx->physical, &props);
+    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+        if ((bits & (1u << i)) != 0 && (props.memoryTypes[i].propertyFlags & want) == want) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+bool format_supports(Context* ctx, VkFormat format, VkFormatFeatureFlags need) {
+    VkFormatProperties props{};
+    vkGetPhysicalDeviceFormatProperties(ctx->physical, format, &props);
+    return (props.optimalTilingFeatures & need) == need;
+}
+
+// Engine-owned pack target, recreated only when the rung (format), geometry or
+// usage changes. Its contents are rewritten every frame.
+bool ensure_regulated_image(Context* ctx, uint32_t width, uint32_t height, VkFormat format,
+                            VkImageUsageFlags usage) {
+    if (ctx->regulated_image.image != VK_NULL_HANDLE && ctx->regulated_format == format &&
+        ctx->regulated_image.width == width && ctx->regulated_image.height == height) {
+        return true;
+    }
+    destroy_image(ctx, &ctx->regulated_image);
+    ctx->regulated_format = VK_FORMAT_UNDEFINED;
+
+    VkImageCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent.width = width;
+    info.extent.height = height;
+    info.extent.depth = 1;
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    DV_CHECK(vkCreateImage(ctx->device, &info, nullptr, &ctx->regulated_image.image),
+             "vkCreateImage(regulated input)");
+
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(ctx->device, ctx->regulated_image.image, &req);
+    uint32_t type = find_memory_type(ctx, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == UINT32_MAX) {
+        destroy_image(ctx, &ctx->regulated_image);
+        return fail("no device-local memory type for the regulated input image");
+    }
+    VkMemoryAllocateInfo alloc{};
+    alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = type;
+    if (vkAllocateMemory(ctx->device, &alloc, nullptr, &ctx->regulated_image.memory) !=
+        VK_SUCCESS) {
+        destroy_image(ctx, &ctx->regulated_image);
+        return fail("vkAllocateMemory(regulated input) failed: type=%u size=%llu", type,
+                    (unsigned long long)req.size);
+    }
+    DV_CHECK(vkBindImageMemory(ctx->device, ctx->regulated_image.image,
+                              ctx->regulated_image.memory, 0),
+             "vkBindImageMemory(regulated input)");
+
+    VkImageViewCreateInfo view{};
+    view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view.image = ctx->regulated_image.image;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = format;
+    view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    view.subresourceRange.levelCount = 1;
+    view.subresourceRange.layerCount = 1;
+    DV_CHECK(vkCreateImageView(ctx->device, &view, nullptr, &ctx->regulated_image.view),
+             "vkCreateImageView(regulated input)");
+
+    ctx->regulated_image.width = width;
+    ctx->regulated_image.height = height;
+    ctx->regulated_format = format;
+    return true;
+}
+
+bool ensure_regulated_sampler(Context* ctx) {
+    if (ctx->regulated_sampler != VK_NULL_HANDLE) {
+        return true;
+    }
+    VkSamplerCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    info.magFilter = VK_FILTER_NEAREST;
+    info.minFilter = VK_FILTER_NEAREST;
+    info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.maxLod = 0.0f;
+    DV_CHECK(vkCreateSampler(ctx->device, &info, nullptr, &ctx->regulated_sampler),
+             "vkCreateSampler(regulated input)");
+    return true;
+}
+
+bool begin_regulation_commands(Context* ctx) {
+    DV_CHECK(vkResetFences(ctx->device, 1, &ctx->fence), "vkResetFences(regulate input)");
+    DV_CHECK(vkResetCommandBuffer(ctx->command_buffer, 0), "vkResetCommandBuffer(regulate input)");
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    DV_CHECK(vkBeginCommandBuffer(ctx->command_buffer, &begin),
+             "vkBeginCommandBuffer(regulate input)");
+    return true;
+}
+
+bool end_regulation_commands(Context* ctx) {
+    DV_CHECK(vkEndCommandBuffer(ctx->command_buffer), "vkEndCommandBuffer(regulate input)");
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &ctx->command_buffer;
+    DV_CHECK(vkQueueSubmit(ctx->queue, 1, &submit, ctx->fence), "vkQueueSubmit(regulate input)");
+    DV_CHECK(vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX),
+             "vkWaitForFences(regulate input)");
+    return true;
+}
+
+void regulate_barrier(Context* ctx, VkImageLayout old_layout, VkImageLayout new_layout,
+                      VkAccessFlags src_access, VkAccessFlags dst_access,
+                      VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout = old_layout;
+    barrier.newLayout = new_layout;
+    barrier.srcAccessMask = src_access;
+    barrier.dstAccessMask = dst_access;
+    barrier.image = ctx->regulated_image.image;
+    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.levelCount = 1;
+    barrier.subresourceRange.layerCount = 1;
+    vkCmdPipelineBarrier(ctx->command_buffer, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1,
+                         &barrier);
+}
+
+bool ensure_repack_pipeline(Context* ctx) {
+    if (ctx->repack_pipeline != VK_NULL_HANDLE) {
+        return true;
+    }
+    VkShaderModuleCreateInfo shader_info{};
+    shader_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    shader_info.codeSize = RAW16_REPACK_SPV_LEN;
+    shader_info.pCode = reinterpret_cast<const uint32_t*>(RAW16_REPACK_SPV);
+    VkShaderModule shader = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(ctx->device, &shader_info, nullptr, &shader) != VK_SUCCESS) {
+        return fail("vkCreateShaderModule(repack) failed");
+    }
+    // A failed setup leaves nothing behind: the ladder retries this on every
+    // frame, so a partial layout/pool would leak per attempt.
+    auto cleanup = [ctx, shader] {
+        vkDestroyShaderModule(ctx->device, shader, nullptr);
+        if (ctx->repack_pipeline_layout != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(ctx->device, ctx->repack_pipeline_layout, nullptr);
+            ctx->repack_pipeline_layout = VK_NULL_HANDLE;
+        }
+        if (ctx->repack_pool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(ctx->device, ctx->repack_pool, nullptr);
+            ctx->repack_pool = VK_NULL_HANDLE;
+        }
+        if (ctx->repack_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(ctx->device, ctx->repack_layout, nullptr);
+            ctx->repack_layout = VK_NULL_HANDLE;
+        }
+    };
+
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo layout_info{};
+    layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layout_info.bindingCount = 2;
+    layout_info.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(ctx->device, &layout_info, nullptr, &ctx->repack_layout) !=
+        VK_SUCCESS) {
+        cleanup();
+        return fail("vkCreateDescriptorSetLayout(repack) failed");
+    }
+
+    VkDescriptorPoolSize sizes[2]{};
+    sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    sizes[0].descriptorCount = 1;
+    sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    sizes[1].descriptorCount = 1;
+    VkDescriptorPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.maxSets = 1;
+    pool_info.poolSizeCount = 2;
+    pool_info.pPoolSizes = sizes;
+    if (vkCreateDescriptorPool(ctx->device, &pool_info, nullptr, &ctx->repack_pool) != VK_SUCCESS) {
+        cleanup();
+        return fail("vkCreateDescriptorPool(repack) failed");
+    }
+    VkDescriptorSetAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    alloc_info.descriptorPool = ctx->repack_pool;
+    alloc_info.descriptorSetCount = 1;
+    alloc_info.pSetLayouts = &ctx->repack_layout;
+    if (vkAllocateDescriptorSets(ctx->device, &alloc_info, &ctx->repack_set) != VK_SUCCESS) {
+        cleanup();
+        return fail("vkAllocateDescriptorSets(repack) failed");
+    }
+
+    VkPushConstantRange range{};
+    range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    range.size = sizeof(DvRepackParams);
+    VkPipelineLayoutCreateInfo pipeline_layout_info{};
+    pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipeline_layout_info.setLayoutCount = 1;
+    pipeline_layout_info.pSetLayouts = &ctx->repack_layout;
+    pipeline_layout_info.pushConstantRangeCount = 1;
+    pipeline_layout_info.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(ctx->device, &pipeline_layout_info, nullptr,
+                               &ctx->repack_pipeline_layout) != VK_SUCCESS) {
+        cleanup();
+        return fail("vkCreatePipelineLayout(repack) failed");
+    }
+
+    VkComputePipelineCreateInfo pipeline_info{};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pipeline_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipeline_info.stage.module = shader;
+    pipeline_info.stage.pName = "main";
+    pipeline_info.layout = ctx->repack_pipeline_layout;
+    VkResult rc = vkCreateComputePipelines(ctx->device, ctx->pipeline_cache, 1, &pipeline_info,
+                                          nullptr, &ctx->repack_pipeline);
+    if (rc != VK_SUCCESS) {
+        cleanup();
+        // The failed create leaves the handle undefined; a driver-created
+        // pipeline on an error return is leaked rather than destroyed blind.
+        ctx->repack_pipeline = VK_NULL_HANDLE;
+        return fail("vkCreateComputePipelines(repack) failed: VkResult=%d", (int)rc);
+    }
+    vkDestroyShaderModule(ctx->device, shader, nullptr);
+    return true;
+}
+
+// Rung 2: the AHB buffer is read as u16 samples (stride-aware) and written
+// into an engine-owned R32F image. This is the DV mirror of Burn's GPU input
+// de-interleave.
+bool record_compute_repack(Context* ctx, const Buffer& src, uint32_t width, uint32_t height,
+                           uint32_t stride_bytes) {
+    const VkFormatFeatureFlags need =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    if (!format_supports(ctx, VK_FORMAT_R32_SFLOAT, need)) {
+        return fail("R32F is not sampleable and storable on this driver");
+    }
+    if (!ensure_regulated_image(ctx, width, height, VK_FORMAT_R32_SFLOAT,
+                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT) ||
+        !ensure_repack_pipeline(ctx) || !ensure_regulated_sampler(ctx)) {
+        return false;
+    }
+
+    VkDescriptorBufferInfo in_info{};
+    in_info.buffer = src.buffer;
+    in_info.range = src.logical_size;
+    VkDescriptorImageInfo out_info{};
+    out_info.imageView = ctx->regulated_image.view;
+    out_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = ctx->repack_set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[0].pBufferInfo = &in_info;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = ctx->repack_set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[1].pImageInfo = &out_info;
+    vkUpdateDescriptorSets(ctx->device, 2, writes, 0, nullptr);
+
+    if (!begin_regulation_commands(ctx)) {
+        return false;
+    }
+    regulate_barrier(ctx, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                     VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    vkCmdBindPipeline(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->repack_pipeline);
+    DvRepackParams params{width, height, stride_bytes, 0};
+    vkCmdPushConstants(ctx->command_buffer, ctx->repack_pipeline_layout,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
+    vkCmdBindDescriptorSets(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            ctx->repack_pipeline_layout, 0, 1, &ctx->repack_set, 0, nullptr);
+    uint32_t pixels = width * height;
+    vkCmdDispatch(ctx->command_buffer, (pixels + 255u) / 256u, 1, 1);
+    regulate_barrier(ctx, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    return end_regulation_commands(ctx);
+}
+
+// Rung 3: the present-layer treatment applied to the input - a GPU transfer of
+// the AHB rows into a compatible engine image. VkBufferImageCopy carries the
+// AHB row stride, so the copy is exact u16 texels with no shader and no CPU.
+bool record_transfer_pack(Context* ctx, const Buffer& src, uint32_t width, uint32_t height,
+                          uint32_t stride_bytes) {
+    const VkFormatFeatureFlags need =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if (!format_supports(ctx, VK_FORMAT_R16_UNORM, need)) {
+        return fail("R16_UNORM is not sampleable and transfer-dst on this driver");
+    }
+    if (!ensure_regulated_image(ctx, width, height, VK_FORMAT_R16_UNORM,
+                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        !ensure_regulated_sampler(ctx)) {
+        return false;
+    }
+    if ((stride_bytes & 1u) != 0) {
+        return fail("RAW16 row stride %u is not sample-aligned", stride_bytes);
+    }
+
+    VkBufferImageCopy region{};
+    region.bufferOffset = 0;
+    region.bufferRowLength = stride_bytes / 2u; // texels, one u16 per texel
+    region.bufferImageHeight = height;
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width = width;
+    region.imageExtent.height = height;
+    region.imageExtent.depth = 1;
+
+    if (!begin_regulation_commands(ctx)) {
+        return false;
+    }
+    regulate_barrier(ctx, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdCopyBufferToImage(ctx->command_buffer, src.buffer, ctx->regulated_image.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    regulate_barrier(ctx, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    return end_regulation_commands(ctx);
+}
+
+// Rung 4: the last resort. Lock the AHB, copy its width-wide rows into a
+// host-visible staging buffer, unlock, then upload with the same
+// stride-aware transfer as rung 3.
+bool record_cpu_pack(Context* ctx, void* ahb, uint32_t width, uint32_t height,
+                     uint32_t stride_bytes) {
+    AhbLockFn lock = ahb_lock_fn();
+    AhbUnlockFn unlock = ahb_unlock_fn();
+    if (lock == nullptr || unlock == nullptr) {
+        return fail("AHardwareBuffer_lock/unlock are unavailable");
+    }
+    const VkFormatFeatureFlags need =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if (!format_supports(ctx, VK_FORMAT_R16_UNORM, need)) {
+        return fail("R16_UNORM is not sampleable and transfer-dst on this driver");
+    }
+    if (!ensure_regulated_image(ctx, width, height, VK_FORMAT_R16_UNORM,
+                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        !ensure_regulated_sampler(ctx)) {
+        return false;
+    }
+
+    void* data = nullptr;
+    if (lock(static_cast<AHardwareBuffer*>(ahb), DV_AHB_USAGE_CPU_READ_OFTEN, -1, nullptr,
+             &data) != 0 ||
+        data == nullptr) {
+        return fail("AHardwareBuffer_lock(CPU_READ) refused by the camera buffer");
+    }
+
+    VkDeviceSize row_bytes = (VkDeviceSize)width * 2u;
+    VkDeviceSize staging_size = row_bytes * height;
+    bool staged = ctx->cpu_staging.buffer != VK_NULL_HANDLE &&
+                  ctx->cpu_staging.alloc_size >= staging_size;
+    if (!staged) {
+        if (ctx->cpu_staging_map != nullptr) {
+            vkUnmapMemory(ctx->device, ctx->cpu_staging.memory);
+            ctx->cpu_staging_map = nullptr;
+        }
+        destroy_buffer(ctx, &ctx->cpu_staging);
+        VkBufferCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        info.size = staging_size;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(ctx->device, &info, nullptr, &ctx->cpu_staging.buffer) ==
+            VK_SUCCESS) {
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(ctx->device, ctx->cpu_staging.buffer, &req);
+            uint32_t type = find_memory_type(ctx, req.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo alloc{};
+            alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            alloc.allocationSize = req.size;
+            alloc.memoryTypeIndex = type;
+            staged = type != UINT32_MAX &&
+                     vkAllocateMemory(ctx->device, &alloc, nullptr,
+                                      &ctx->cpu_staging.memory) == VK_SUCCESS &&
+                     vkBindBufferMemory(ctx->device, ctx->cpu_staging.buffer,
+                                        ctx->cpu_staging.memory, 0) == VK_SUCCESS &&
+                     vkMapMemory(ctx->device, ctx->cpu_staging.memory, 0, VK_WHOLE_SIZE, 0,
+                                 &ctx->cpu_staging_map) == VK_SUCCESS;
+            if (staged) {
+                ctx->cpu_staging.logical_size = staging_size;
+                ctx->cpu_staging.alloc_size = req.size;
+            }
+        }
+        if (!staged) {
+            unlock(static_cast<AHardwareBuffer*>(ahb), nullptr);
+            destroy_buffer(ctx, &ctx->cpu_staging);
+            ctx->cpu_staging_map = nullptr;
+            return fail("no host-visible staging for the CPU input copy");
+        }
+    }
+    for (uint32_t y = 0; y < height; ++y) {
+        std::memcpy(static_cast<uint8_t*>(ctx->cpu_staging_map) + (VkDeviceSize)y * row_bytes,
+                    static_cast<const uint8_t*>(data) + (VkDeviceSize)y * stride_bytes,
+                    (size_t)row_bytes);
+    }
+    unlock(static_cast<AHardwareBuffer*>(ahb), nullptr);
+
+    VkBufferImageCopy region{};
+    region.bufferOffset = 0;
+    region.bufferRowLength = 0; // tightly packed staging rows
+    region.bufferImageHeight = height;
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width = width;
+    region.imageExtent.height = height;
+    region.imageExtent.depth = 1;
+
+    if (!begin_regulation_commands(ctx)) {
+        return false;
+    }
+    regulate_barrier(ctx, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdCopyBufferToImage(ctx->command_buffer, ctx->cpu_staging.buffer,
+                           ctx->regulated_image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                           &region);
+    regulate_barrier(ctx, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    return end_regulation_commands(ctx);
+}
+
+void log_regulated_rung(Context* ctx, uint32_t rung, const char* what) {
+    if (rung < 5 && ctx->regulated_logged[rung]) {
+        return;
+    }
+    if (rung < 5) {
+        ctx->regulated_logged[rung] = true;
+    }
+    fprintf(stderr, "direct_vulkan: input AHB regulated on the GPU (rung %u: %s)\n", rung, what);
+}
+
+// Runs the ladder after the direct image import failed. Returns the engine-
+// owned input view the ISP samples, or null when every rung failed.
+AhbInputImage* regulate_input_image(Context* ctx, void* ahb, uint32_t width, uint32_t height) {
+    AhbLayout layout{};
+    uint32_t stride_bytes = width * 2u;
+    if (ahb_layout(ahb, &layout) && layout.stride >= width) {
+        stride_bytes = layout.stride * 2u;
+    }
+    // The repack reads u32 words, so the imported range is rounded up: the
+    // last sample can share a word with the padding past the last row.
+    const VkDeviceSize need_in = ((VkDeviceSize)stride_bytes * height + 3u) & ~3ull;
+
+    Buffer* src = nullptr;
+    if (ctx->ahb_supported) {
+        src = get_ahb_buffer(ctx, ahb, need_in);
+    }
+    if (src == nullptr && ctx->fd_supported) {
+        src = get_fd_buffer(ctx, ahb, need_in);
+    }
+
+    float scale = 1.0f;
+    bool packed = false;
+    if (src != nullptr) {
+        if (record_compute_repack(ctx, *src, width, height, stride_bytes)) {
+            log_regulated_rung(ctx, 2, "buffer import + R32F compute repack");
+            packed = true;
+        } else if (record_transfer_pack(ctx, *src, width, height, stride_bytes)) {
+            log_regulated_rung(ctx, 3, "buffer import + R16_UNORM transfer pack");
+            scale = 65535.0f;
+            packed = true;
+        }
+    }
+    if (!packed && record_cpu_pack(ctx, ahb, width, height, stride_bytes)) {
+        log_regulated_rung(ctx, 4, "CPU copy + R16_UNORM upload (last resort)");
+        scale = 65535.0f;
+        packed = true;
+    }
+    if (!packed) {
+        return nullptr;
+    }
+    ctx->regulated_input = AhbInputImage{};
+    ctx->regulated_input.image = ctx->regulated_image;
+    ctx->regulated_input.sampler = ctx->regulated_sampler;
+    ctx->regulated_input.scale = scale;
+    return &ctx->regulated_input;
+}
+
+void destroy_input_image(Context* ctx, AhbInputImage* input);
+
 AhbInputImage* get_input_image(Context* ctx, void* ahb, uint32_t width, uint32_t height) {
     for (auto& entry : ctx->input_image_cache) {
         if (entry.ahb == ahb && entry.image.width == width && entry.image.height == height) {
@@ -1272,12 +1889,21 @@ AhbInputImage* get_input_image(Context* ctx, void* ahb, uint32_t width, uint32_t
         }
     }
     AhbInputImage fresh;
-    if (!create_sampled_ahb_image(ctx, ahb, width, height, &fresh)) {
-        return nullptr;
+    if (create_sampled_ahb_image(ctx, ahb, width, height, &fresh)) {
+        fresh.ahb = ahb;
+        ctx->input_image_cache.push_back(fresh);
+        return &ctx->input_image_cache.back();
     }
-    fresh.ahb = ahb;
-    ctx->input_image_cache.push_back(fresh);
-    return &ctx->input_image_cache.back();
+    const std::string direct_error = g_last_error;
+    // The failed import may have left a partially created image behind.
+    destroy_input_image(ctx, &fresh);
+    AhbInputImage* regulated = regulate_input_image(ctx, ahb, width, height);
+    if (regulated != nullptr) {
+        g_last_error.clear();
+        return regulated;
+    }
+    g_last_error = direct_error + "; regulation ladder failed: " + g_last_error;
+    return nullptr;
 }
 
 void destroy_input_image(Context* ctx, AhbInputImage* input) {
@@ -2516,6 +3142,28 @@ void dv_context_destroy(void* handle) {
             destroy_input_image(ctx, &entry);
         }
         ctx->input_image_cache.clear();
+        if (ctx->regulated_sampler != VK_NULL_HANDLE) {
+            vkDestroySampler(ctx->device, ctx->regulated_sampler, nullptr);
+            ctx->regulated_sampler = VK_NULL_HANDLE;
+        }
+        destroy_image(ctx, &ctx->regulated_image);
+        if (ctx->cpu_staging_map != nullptr) {
+            vkUnmapMemory(ctx->device, ctx->cpu_staging.memory);
+            ctx->cpu_staging_map = nullptr;
+        }
+        destroy_buffer(ctx, &ctx->cpu_staging);
+        if (ctx->repack_pipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(ctx->device, ctx->repack_pipeline, nullptr);
+        }
+        if (ctx->repack_pipeline_layout != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(ctx->device, ctx->repack_pipeline_layout, nullptr);
+        }
+        if (ctx->repack_pool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(ctx->device, ctx->repack_pool, nullptr);
+        }
+        if (ctx->repack_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(ctx->device, ctx->repack_layout, nullptr);
+        }
         if (ctx->isp_in_pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(ctx->device, ctx->isp_in_pipeline, nullptr);
         }

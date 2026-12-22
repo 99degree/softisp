@@ -312,6 +312,23 @@ pub struct DvIspParams {
 
 const _: () = assert!(std::mem::size_of::<DvIspParams>() == 128);
 
+/// Bytes of one RAW16 camera plane, from the AHB gralloc row stride (in
+/// samples) and the height.
+///
+/// Mirrors the extent math of the C++ input regulation ladder
+/// (`regulate_input_image` in `direct_vulkan/direct_vulkan.cpp`): the AHB is
+/// imported as a VkBuffer sized `row_stride * height * 2`, and a stride
+/// smaller than the width is not a usable layout, so the tight `width * 2`
+/// stride is assumed instead. Both the compute repack and the transfer pack
+/// address rows with this stride, so a mismatch here would clip the last rows.
+pub fn raw16_plane_bytes(width: u32, height: u32, row_stride_samples: Option<u32>) -> u64 {
+    let stride = match row_stride_samples {
+        Some(stride) if stride >= width => u64::from(stride),
+        _ => u64::from(width),
+    };
+    stride * u64::from(height) * 2
+}
+
 impl Default for DvIspParams {
     fn default() -> Self {
         Self {
@@ -1413,5 +1430,25 @@ mod tests {
         let fallback = PathBuf::from("/sdcard/download/softisp-dv-pipeline-cache.bin");
         assert_eq!(pipeline_cache_path_from(None), fallback);
         assert_eq!(pipeline_cache_path_from(Some(OsStr::new(""))), fallback);
+    }
+
+    #[test]
+    fn raw16_plane_bytes_is_two_bytes_per_sample() {
+        // Tightly packed 640x480: 640 * 480 * 2.
+        assert_eq!(raw16_plane_bytes(640, 480, None), 640u64 * 480 * 2);
+        assert_eq!(raw16_plane_bytes(640, 480, Some(640)), 640u64 * 480 * 2);
+    }
+
+    #[test]
+    fn raw16_plane_bytes_keeps_the_gralloc_row_padding() {
+        // A 640-wide frame in a 768-sample gralloc row: every row is padded.
+        assert_eq!(raw16_plane_bytes(640, 480, Some(768)), 768u64 * 480 * 2);
+    }
+
+    #[test]
+    fn raw16_plane_bytes_rejects_a_stride_narrower_than_the_width() {
+        // A bogus layout must not under-size the import; fall back to tight.
+        assert_eq!(raw16_plane_bytes(640, 480, Some(320)), 640u64 * 480 * 2);
+        assert_eq!(raw16_plane_bytes(640, 480, Some(0)), 640u64 * 480 * 2);
     }
 }

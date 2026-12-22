@@ -1,0 +1,47 @@
+#version 450
+
+// RAW16 camera plane -> engine-owned R32F sampled image.
+//
+// This is the DirectVulkan mirror of the Burn engine's GPU input staging
+// (`BurnEngine::begin_gpu_input` + `anw/src/wgpu_input.rs`): the camera AHB is
+// imported as a VkBuffer on this engine's device and a compute pass writes the
+// engine's expected input, with no CPU touch of the frame. The ISP shader reads
+// the result as a float sampled image, so R32F holds every u16 sample exactly
+// (float32 represents all integers up to 2^24) - this is a format/layout
+// conversion, never a filter and never a rounding step.
+//
+// Rows are addressed through the AHB's native byte stride, exactly like the
+// strided buffer ISP shader (raw16_bgra_strided.comp): one little-endian u16
+// sample per pixel, two samples per u32 word.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf {
+    uint words[];
+} in_buf;
+
+layout(r32f, set = 0, binding = 1) writeonly uniform image2D out_img;
+
+// 16 bytes: geometry plus the source row stride in bytes. Mirrored by
+// DvRepackParams in direct_vulkan.cpp; change both together.
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint stride_bytes;
+    uint reserved;
+} params;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    uint pixels = params.width * params.height;
+    if (index >= pixels) {
+        return;
+    }
+    uint x = index % params.width;
+    uint y = index / params.width;
+    uint stride = params.stride_bytes != 0u ? params.stride_bytes : params.width * 2u;
+    uint byte_offset = y * stride + x * 2u;
+    uint word = in_buf.words[byte_offset >> 2u];
+    uint value = (word >> ((byte_offset & 3u) * 8u)) & 0xffffu;
+    imageStore(out_img, ivec2(int(x), int(y)), vec4(float(value), 0.0, 0.0, 0.0));
+}

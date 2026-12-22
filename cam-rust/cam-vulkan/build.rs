@@ -74,6 +74,9 @@ fn link_direct_vulkan() {
     println!("cargo:rerun-if-changed=direct_vulkan/isp_image_in.comp");
     println!("cargo:rerun-if-changed=direct_vulkan/isp_image_in.spv");
     println!("cargo:rerun-if-changed=direct_vulkan/isp_image_in_spv.inc");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_repack.comp");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_repack.spv");
+    println!("cargo:rerun-if-changed=direct_vulkan/raw16_repack_spv.inc");
 
     let mut build = cc::Build::new();
     build
