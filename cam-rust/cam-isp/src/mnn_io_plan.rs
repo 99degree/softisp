@@ -366,7 +366,6 @@ mod tests {
             ahb: None,
             acquire: SyncFenceToken::NONE,
             release: SyncFenceToken::NONE,
-            ahb: None,
         }
     }
 
