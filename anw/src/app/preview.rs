@@ -729,7 +729,7 @@ impl Preview {
                     release_handed_off = release.is_some();
                     unsafe {
                         cam_engine_common::present::present(
-                            &mut display,
+                            display,
                             ahb_ptr,
                             done.width,
                             done.height,
@@ -990,7 +990,7 @@ impl Preview {
         if let Some(view) = view {
             if let Some(display) = self.ahb_display.as_mut() {
                 let _ = unsafe {
-                    cam_engine_common::present::present(&mut display, view.ahb_ptr(), w, h, None)
+                    cam_engine_common::present::present(display, view.ahb_ptr(), w, h, None)
                 };
                 return;
             }

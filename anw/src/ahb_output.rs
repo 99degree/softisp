@@ -51,7 +51,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use cam_engine_common::present::ReleaseCb;
 use cam_types::{AhbBinding, AhbFenceTokens};
 use ndk_sys as sys;
 
