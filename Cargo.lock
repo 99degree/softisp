@@ -1306,7 +1306,6 @@ dependencies = [
  "cam-hal-android",
  "cam-hal-linux",
  "cam-isp",
- "cam-mnn",
  "cam-types",
  "clap",
  "env_logger 0.11.11",
