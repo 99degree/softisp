@@ -769,33 +769,75 @@ bool create_ahb_buffer(Context* ctx, void* ahb, VkDeviceSize logical_size, Buffe
     dedicated.pNext = &import;
     dedicated.buffer = out->buffer;
 
-    VkDeviceSize allocation_size = std::max<VkDeviceSize>(req.size, props.allocationSize);
     uint32_t candidates = req.memoryTypeBits & props.memoryTypeBits;
-    bool allocated = false;
-    for (uint32_t i = 0; i < 32 && !allocated; ++i) {
-        if ((candidates & (1u << i)) == 0 || i >= mem_props.memoryTypeCount) {
-            continue;
+    // Allocation sizes, in the order they are tried:
+    //   1. the buffer's own memory requirement - the size the Burn engine's
+    //      camera-input AHB import (anw/src/wgpu_ahb.rs) uses successfully on
+    //      this driver even when the AHB allocation is larger;
+    //   2. max(requirement, AHB allocationSize) - the size the Vulkan spec's
+    //      AHB-import rule asks for, kept as the second attempt so existing
+    //      importers that rely on it (the output AHB) keep their behaviour.
+    const VkDeviceSize sizes[] = {
+        req.size,
+        std::max<VkDeviceSize>(req.size, props.allocationSize),
+    };
+    // Prefer a DEVICE_LOCAL memory type (Burn's import does the same): the
+    // driver advertises several compatible types and only some are device
+    // local.
+    uint32_t type_order[32];
+    uint32_t type_count = 0;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount && i < 32; ++i) {
+            if ((candidates & (1u << i)) == 0) {
+                continue;
+            }
+            const bool device_local =
+                (mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            if (device_local == (pass == 0)) {
+                type_order[type_count++] = i;
+            }
         }
-        VkMemoryAllocateInfo alloc{};
-        alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        alloc.pNext = &dedicated;
-        alloc.allocationSize = allocation_size;
-        alloc.memoryTypeIndex = i;
-        VkResult rc = vkAllocateMemory(ctx->device, &alloc, nullptr, &out->memory);
-        allocated = rc == VK_SUCCESS;
+    }
+    bool allocated = false;
+    VkResult last_result = VK_ERROR_INITIALIZATION_FAILED;
+    VkDeviceSize used_size = 0;
+    uint32_t used_type = 0;
+    for (VkDeviceSize allocation_size : sizes) {
+        for (uint32_t t = 0; t < type_count && !allocated; ++t) {
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            VkMemoryAllocateInfo alloc{};
+            alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            alloc.pNext = &dedicated;
+            alloc.allocationSize = allocation_size;
+            alloc.memoryTypeIndex = type_order[t];
+            last_result = vkAllocateMemory(ctx->device, &alloc, nullptr, &memory);
+            if (last_result == VK_SUCCESS) {
+                out->memory = memory;
+                used_size = allocation_size;
+                used_type = type_order[t];
+                allocated = true;
+            }
+        }
+        if (allocated) {
+            break;
+        }
     }
     if (!allocated) {
         vkDestroyBuffer(ctx->device, out->buffer, nullptr);
         out->buffer = VK_NULL_HANDLE;
-        return fail("AHB import failed: req=%llu ahb=%llu types=0x%x",
+        return fail("AHB import failed: req=%llu ahb=%llu types=0x%x last=%d",
                     (unsigned long long)req.size, (unsigned long long)props.allocationSize,
-                    (unsigned)candidates);
+                    (unsigned)candidates, (int)last_result);
     }
+    dv_log(DV_LOG_INFO,
+           "direct_vulkan: AHB imported as buffer size=%llu type=%u (req=%llu ahb=%llu)",
+           (unsigned long long)used_size, (unsigned)used_type, (unsigned long long)req.size,
+           (unsigned long long)props.allocationSize);
 
     DV_CHECK(vkBindBufferMemory(ctx->device, out->buffer, out->memory, 0),
              "vkBindBufferMemory(AHB)");
     out->logical_size = logical_size;
-    out->alloc_size = allocation_size;
+    out->alloc_size = used_size;
     return true;
 }
 

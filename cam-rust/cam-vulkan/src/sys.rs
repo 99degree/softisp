@@ -329,6 +329,20 @@ pub fn raw16_plane_bytes(width: u32, height: u32, row_stride_samples: Option<u32
     stride * u64::from(height) * 2
 }
 
+/// Allocation sizes the input-AHB buffer import tries, in order.
+///
+/// Mirrors `create_ahb_buffer` in `direct_vulkan/direct_vulkan.cpp`: the
+/// buffer's own memory requirement first (the size the Burn engine's
+/// camera-input AHB import uses successfully on this Adreno driver even when
+/// the AHB allocation is larger), then the larger of that requirement and the
+/// AHB allocation size (the size the Vulkan AHB-import rule asks for, kept as
+/// the second attempt for importers that rely on it). Both entries are at
+/// least `buffer_requirement`; the second is never smaller than
+/// `ahb_allocation`.
+pub fn ahb_import_allocation_sizes(buffer_requirement: u64, ahb_allocation: u64) -> [u64; 2] {
+    [buffer_requirement, buffer_requirement.max(ahb_allocation)]
+}
+
 impl Default for DvIspParams {
     fn default() -> Self {
         Self {
@@ -1450,5 +1464,40 @@ mod tests {
         // A bogus layout must not under-size the import; fall back to tight.
         assert_eq!(raw16_plane_bytes(640, 480, Some(320)), 640u64 * 480 * 2);
         assert_eq!(raw16_plane_bytes(640, 480, Some(0)), 640u64 * 480 * 2);
+    }
+
+    #[test]
+    fn ahb_import_tries_the_buffer_requirement_before_the_ahb_size() {
+        // The camera case from the device log: the AHB allocation is larger
+        // than the VkBuffer requirement (10059776 vs 10056960), and the
+        // requirement-sized attempt is the one Burn's import succeeds with.
+        assert_eq!(
+            ahb_import_allocation_sizes(10056960, 10059776),
+            [10056960, 10059776]
+        );
+    }
+
+    #[test]
+    fn ahb_import_never_allocates_below_the_buffer_requirement() {
+        // The requirement is the floor for every attempt, whatever the AHB
+        // reports: a smaller allocation could not back the buffer.
+        for ahb in [0u64, 4096, 10056959, 10056960, 10059776, u64::MAX] {
+            let sizes = ahb_import_allocation_sizes(10056960, ahb);
+            assert!(sizes[0] >= 10056960, "{sizes:?}");
+            assert!(sizes[1] >= 10056960, "{sizes:?}");
+            // The second attempt covers the AHB-import rule: never smaller
+            // than the AHB allocation itself.
+            assert!(sizes[1] >= ahb, "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn ahb_import_second_attempt_never_shrinks_below_the_first() {
+        // No AHB allocation (or an exactly matching one): both attempts are
+        // the same size, so the C++ loop's second pass repeats the first.
+        assert_eq!(ahb_import_allocation_sizes(4096, 0), [4096, 4096]);
+        assert_eq!(ahb_import_allocation_sizes(4096, 4096), [4096, 4096]);
+        // A requirement larger than the AHB keeps the requirement for both.
+        assert_eq!(ahb_import_allocation_sizes(8192, 4096), [8192, 8192]);
     }
 }
