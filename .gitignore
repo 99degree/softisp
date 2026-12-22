@@ -172,3 +172,4 @@ log.txt
 # *.raw, sidecars) stay outside the repo or are ignored here.
 fuzz/testdata/sensors/*
 !fuzz/testdata/sensors/.gitkeep
+.agent/
