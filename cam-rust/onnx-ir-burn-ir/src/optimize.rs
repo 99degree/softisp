@@ -46,6 +46,7 @@
 //! IR dtype alone is not a proof that the cast is a no-op.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use burn_backend::{DType, Shape};
 use burn_ir::{
@@ -112,6 +113,41 @@ impl core::fmt::Display for OptimizationStats {
             self.folded_identities,
         )
     }
+}
+
+/// Reserved `Custom` op id marking a conceptual ISP block boundary.
+///
+/// The marker carries no computation: the runtime skips it, and the optimizer
+/// treats it as an opaque barrier that is never removed or reordered. It only
+/// delimits submit batches ([`batch_ranges`]) so the `isp.*` block structure
+/// stays explicit in the IR without collapsing the blocks into one fused op.
+pub const BATCH_BOUNDARY: &str = "softisp.batch_boundary";
+
+fn is_batch_boundary(op: &OperationIr) -> bool {
+    matches!(op, OperationIr::Custom(custom) if custom.id == BATCH_BOUNDARY)
+}
+
+/// Split an operation list into the batches delimited by [`BATCH_BOUNDARY`]
+/// markers.
+///
+/// Markers are boundaries, not batch members, so an empty batch (two markers
+/// in a row, or a leading/trailing marker) is omitted. The ranges index the
+/// original slice, in execution order.
+pub fn batch_ranges(operations: &[OperationIr]) -> Vec<Range<usize>> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    for (index, op) in operations.iter().enumerate() {
+        if is_batch_boundary(op) {
+            if start < index {
+                batches.push(start..index);
+            }
+            start = index + 1;
+        }
+    }
+    if start < operations.len() {
+        batches.push(start..operations.len());
+    }
+    batches
 }
 
 /// Optimize one lowered graph in place and report what changed.

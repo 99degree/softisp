@@ -44,7 +44,7 @@ use onnx_ir::Node;
 
 pub use context::{Initializer, LoweredGraph, ValueBinding};
 pub use error::LowerError;
-pub use optimize::{optimize_lowered, OptimizationStats};
+pub use optimize::{batch_ranges, optimize_lowered, OptimizationStats, BATCH_BOUNDARY};
 
 use context::LoweringContext;
 

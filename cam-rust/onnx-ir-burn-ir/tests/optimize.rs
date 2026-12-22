@@ -8,12 +8,14 @@
 
 use burn_backend::{DType, Shape};
 use burn_ir::{
-    BinaryOpIr, BoolOperationIr, GraphIr, InitOperationIr, NumericOperationIr, OperationIr,
-    PermuteOpIr, ReduceDimOpIr, ReduceOpIr, ScalarIr, ScalarOpIr, ShapeOpIr, TensorId, TensorIr,
-    TensorStatus, UnaryOpIr,
+    BinaryOpIr, BoolOperationIr, CustomOpIr, GraphIr, InitOperationIr, NumericOperationIr,
+    OperationIr, PermuteOpIr, ReduceDimOpIr, ReduceOpIr, ScalarIr, ScalarOpIr, ShapeOpIr, TensorId,
+    TensorIr, TensorStatus, UnaryOpIr,
 };
 use onnx_ir::ir::TensorData;
-use onnx_ir_burn_ir::{optimize_lowered, Initializer, LoweredGraph, ValueBinding};
+use onnx_ir_burn_ir::{
+    batch_ranges, optimize_lowered, Initializer, LoweredGraph, ValueBinding, BATCH_BOUNDARY,
+};
 
 fn tensor(id: u64, shape: &[usize], status: TensorStatus) -> TensorIr {
     TensorIr {
@@ -803,4 +805,141 @@ fn multiply_by_a_non_one_scalar_is_kept() {
 
     assert_eq!(stats.folded_identities, 0);
     assert_eq!(graph.graph.operations.len(), 3);
+}
+
+fn boundary() -> OperationIr {
+    OperationIr::Custom(CustomOpIr::new(BATCH_BOUNDARY, &[], &[]))
+}
+
+fn without_markers(operations: &[OperationIr]) -> Vec<OperationIr> {
+    operations
+        .iter()
+        .filter(|op| !matches!(op, OperationIr::Custom(custom) if custom.id == BATCH_BOUNDARY))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn batch_ranges_split_at_markers() {
+    let operations = vec![
+        add(
+            tensor(0, &[2], TensorStatus::ReadOnly),
+            tensor(1, &[2], TensorStatus::ReadOnly),
+            tensor(2, &[2], TensorStatus::NotInit),
+        ),
+        boundary(),
+        add(
+            tensor(2, &[2], TensorStatus::ReadOnly),
+            tensor(3, &[2], TensorStatus::ReadOnly),
+            tensor(4, &[2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(4, &[2], TensorStatus::ReadOnly),
+            tensor(5, &[2], TensorStatus::ReadOnly),
+            tensor(6, &[2], TensorStatus::NotInit),
+        ),
+        boundary(),
+        add(
+            tensor(6, &[2], TensorStatus::ReadOnly),
+            tensor(7, &[2], TensorStatus::ReadOnly),
+            tensor(8, &[2], TensorStatus::NotInit),
+        ),
+    ];
+
+    assert_eq!(batch_ranges(&operations), vec![0..1, 2..4, 5..6]);
+}
+
+#[test]
+fn batch_ranges_skip_empty_batches() {
+    let operations = vec![
+        boundary(),
+        add(
+            tensor(0, &[2], TensorStatus::ReadOnly),
+            tensor(1, &[2], TensorStatus::ReadOnly),
+            tensor(2, &[2], TensorStatus::NotInit),
+        ),
+        boundary(),
+        boundary(),
+        add(
+            tensor(2, &[2], TensorStatus::ReadOnly),
+            tensor(3, &[2], TensorStatus::ReadOnly),
+            tensor(4, &[2], TensorStatus::NotInit),
+        ),
+        boundary(),
+    ];
+
+    assert_eq!(batch_ranges(&operations), vec![1..2, 4..5]);
+}
+
+#[test]
+fn boundary_marker_survives_optimization_and_keeps_order() {
+    let out = tensor(6, &[2], TensorStatus::NotInit);
+    let operations = vec![
+        add(
+            tensor(0, &[2], TensorStatus::ReadOnly),
+            tensor(1, &[2], TensorStatus::ReadOnly),
+            tensor(2, &[2], TensorStatus::NotInit),
+        ),
+        boundary(),
+        neg(
+            tensor(2, &[2], TensorStatus::ReadWrite),
+            tensor(3, &[2], TensorStatus::NotInit),
+        ),
+        neg(
+            tensor(3, &[2], TensorStatus::ReadWrite),
+            tensor(4, &[2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(4, &[2], TensorStatus::ReadWrite),
+            tensor(5, &[2], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations.clone(), vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.fused_involutions, 1);
+    assert_eq!(graph.graph.operations.len(), 3);
+    assert!(matches!(
+        &graph.graph.operations[1],
+        OperationIr::Custom(custom) if custom.id == BATCH_BOUNDARY
+    ));
+    assert_eq!(batch_ranges(&graph.graph.operations), vec![0..1, 2..3]);
+}
+
+#[test]
+fn marker_does_not_change_the_optimized_computation() {
+    let out = tensor(6, &[2], TensorStatus::NotInit);
+    let operations = vec![
+        add(
+            tensor(0, &[2], TensorStatus::ReadOnly),
+            tensor(1, &[2], TensorStatus::ReadOnly),
+            tensor(2, &[2], TensorStatus::NotInit),
+        ),
+        neg(
+            tensor(2, &[2], TensorStatus::ReadWrite),
+            tensor(3, &[2], TensorStatus::NotInit),
+        ),
+        neg(
+            tensor(3, &[2], TensorStatus::ReadWrite),
+            tensor(4, &[2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(4, &[2], TensorStatus::ReadWrite),
+            tensor(5, &[2], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut with_marker = lowered(operations.clone(), vec![out.clone()]);
+    with_marker.graph.operations.insert(1, boundary());
+    let mut without_marker = lowered(operations, vec![out]);
+
+    optimize_lowered(&mut with_marker);
+    optimize_lowered(&mut without_marker);
+
+    assert_eq!(
+        without_markers(&with_marker.graph.operations),
+        without_marker.graph.operations
+    );
 }

@@ -477,6 +477,9 @@ impl<'a> Interpreter<'a> {
             OperationIr::Bool(op) => self.bool_op(op),
             OperationIr::Module(op) => self.module(op),
             OperationIr::Activation(op) => self.activation(op),
+            // Conceptual ISP block boundaries carry no computation: they only
+            // delimit submit batches for the optimizer (`batch_ranges`).
+            OperationIr::Custom(op) if op.id == onnx_ir_burn_ir::BATCH_BOUNDARY => Ok(()),
             other => Err(unsupported_operation("top-level", other)),
         }
     }
