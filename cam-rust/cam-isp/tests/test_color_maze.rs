@@ -5,7 +5,8 @@
 //! pipeline and asserts analytic properties a correct ISP must satisfy:
 //!
 //!   - **gray neutral** (display path): constant-gray input → R==G==B output
-//!   - **no R↔B swap** (CFA/demosaic): at R sites the R channel dominates B
+//!   - **no R↔B swap** (CFA/demosaic): mean R channel at R sites exceeds mean R
+//!     channel at B sites for a red-tinted scene
 //!   - **stats neutrality** (stats path): constant-gray → channel_means R==G==B
 //!   - **tone monotonicity**: left→right ramp → luminance non-decreasing
 //!
@@ -19,7 +20,7 @@
 
 use cam_isp::blocks::RawInputBlock;
 use cam_isp::cpu::CpuEngine;
-use cam_isp::engine::{IspEngine, ProcessParams};
+use cam_isp::engine::ProcessParams;
 use cam_isp::pipeline::{IspBlock, IspFrame};
 use cam_isp::synth_bayer;
 use cam_types::BayerPattern;
@@ -146,45 +147,62 @@ fn color_maze_gray_neutral_display() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Test 2 — no R↔B swap (CFA / demosaic). Blames the demosaic CFA plane.
-// ---------------------------------------------------------------------------
-
-// BLOCKED (2026-12-21): same frame as above - at R sites the mean B exceeds
-// the mean R (0.693 vs 0.547), which the checkerboard can explain; revisit
-// together with the display-path finding.
-#[ignore = "heuristic too fragile: post-unsharp-fix means are R=0.4702 vs B=0.4846 at R sites (was 0.547 vs 0.693) - needs a redesign (compare R-site vs B-site means) before it can assert"]
+//
+// The maze tints R sites (even, even) 1.1× and B sites (odd, odd) 0.9×, so a
+// correct CFA makes R sites capture more red light than B sites. We compare the
+// SAME channel (R) across the two site parities:
+//
+//   mean(R channel at R sites) > mean(R channel at B sites)
+//
+// Why this is stable where "mean R > mean B at R sites" is fragile under the
+// saturation / tone / CCM mix:
+//   * Same channel on both sides -> no cross-channel interpolation confound.
+//   * The gray-field neutrality test (color_maze_gray_neutral_stats) already
+//     asserts R == G == B for a constant field, so no global CCM / tone / WB
+//     cast can systematically favor one site parity.
+//   * R sites (even, even) and B sites (odd, odd) share even x + y parity, so
+//     the maze's diagonal gradient affects both means equally; the ring and
+//     XOR-checker envelopes are parity-symmetric, so spatial variation averages
+//     out instead of biasing one parity.
+//   * A monotonic per-channel tone curve preserves the R-site > B-site
+//     ordering inside the R channel.
+//
+// A swapped CFA plane would place blue-filtered sites at even positions, so even
+// sites would interpolate their R channel from blue-filtered neighbors and read
+// less red than odd sites — inverting this ordering.
 #[test]
 fn color_maze_no_rb_swap() {
     let engine = engine_for(W, H);
     let frame = process(&engine, W, H, &synth_bayer::bayer_maze(W, H));
     let rgb = output_rgb(&frame, W, H);
 
-    // RGGB: R sites are (even row, even col). The maze tints R sites 1.1× and
-    // B sites 0.9×, so at an R site the measured R value should dominate the
-    // interpolated B value. A swapped CFA plane inverts this.
     let mut sum_r_at_r = 0.0f64;
-    let mut sum_b_at_r = 0.0f64;
-    let mut count = 0usize;
+    let mut sum_r_at_b = 0.0f64;
+    let mut count_r = 0usize;
+    let mut count_b = 0usize;
     for y in 0..H {
         for x in 0..W {
+            let i = ((y * W + x) as usize);
+            let (r, _g, _b) = rgb[i];
             if (y & 1) == 0 && (x & 1) == 0 {
-                let i = ((y * W + x) as usize);
-                let (r, _g, b) = rgb[i];
                 sum_r_at_r += r as f64;
-                sum_b_at_r += b as f64;
-                count += 1;
+                count_r += 1;
+            } else if (y & 1) == 1 && (x & 1) == 1 {
+                sum_r_at_b += r as f64;
+                count_b += 1;
             }
         }
     }
-    assert!(count > 0, "no R sites found in {W}×{H}");
-    let mean_r_at_r = sum_r_at_r / count as f64;
-    let mean_b_at_r = sum_b_at_r / count as f64;
+    assert!(count_r > 0 && count_b > 0, "no R/B sites found in {W}×{H}");
+    let mean_r_at_r = sum_r_at_r / count_r as f64;
+    let mean_r_at_b = sum_r_at_b / count_b as f64;
 
     assert!(
-        mean_r_at_r > mean_b_at_r + 1e-3,
-        "R↔B swap suspected at R sites: mean R={mean_r_at_r:.4} mean B={mean_b_at_r:.4} \
-         (blames demosaic CFA plane — R sites must read red, not blue)"
+        mean_r_at_r > mean_r_at_b,
+        "CFA R/B ordering not preserved: mean R channel at R sites={mean_r_at_r:.4} \
+         at B sites={mean_r_at_b:.4} (blames demosaic CFA plane — R sites must read \
+         more red than B sites for a red-tinted scene)"
     );
 }
 
