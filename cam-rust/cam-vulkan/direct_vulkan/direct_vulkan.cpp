@@ -906,11 +906,11 @@ bool create_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height, 
     // so the allocation must be exactly the extent the shader writes. The
     // layout ints are read from the native handle (AHardwareBuffer_describe
     // is API 26+); an unreadable handle keeps the previous behaviour.
-    AhbLayout alloc{};
-    if (ahb_layout(ahb, &alloc) && alloc.width != 0 && alloc.height != 0 &&
-        (alloc.width != width || alloc.height != height)) {
-        return fail("output AHB is %ux%u but the display writes %ux%u", alloc.width,
-                    alloc.height, width, height);
+    AhbLayout allocation{};
+    if (ahb_layout(ahb, &allocation) && allocation.width != 0 && allocation.height != 0 &&
+        (allocation.width != width || allocation.height != height)) {
+        return fail("output AHB is %ux%u but the display writes %ux%u", allocation.width,
+                    allocation.height, width, height);
     }
 
     VkAndroidHardwareBufferFormatPropertiesANDROID format{};
@@ -955,10 +955,10 @@ bool create_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height, 
     dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
     dedicated.pNext = &import;
     dedicated.image = out->image;
-    VkMemoryAllocateInfo alloc{};
-    alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    alloc.pNext = &dedicated;
-    alloc.allocationSize = props.allocationSize;
+    VkMemoryAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.pNext = &dedicated;
+    alloc_info.allocationSize = props.allocationSize;
 
     uint32_t mask = props.memoryTypeBits & requirements.memoryRequirements.memoryTypeBits;
     bool allocated = false;
@@ -966,8 +966,8 @@ bool create_ahb_image(Context* ctx, void* ahb, uint32_t width, uint32_t height, 
         if ((mask & (1u << i)) == 0) {
             continue;
         }
-        alloc.memoryTypeIndex = i;
-        if (vkAllocateMemory(ctx->device, &alloc, nullptr, &out->memory) == VK_SUCCESS) {
+        alloc_info.memoryTypeIndex = i;
+        if (vkAllocateMemory(ctx->device, &alloc_info, nullptr, &out->memory) == VK_SUCCESS) {
             allocated = true;
             break;
         }
