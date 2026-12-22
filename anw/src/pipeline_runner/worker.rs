@@ -6,6 +6,7 @@ use crate::camera::{
     comparison_due, format_comparison, hal_controller_input, latest_hal3a_ref, CtrlSnapshot,
 };
 use crate::startup::{self as startup, Phase};
+use cam_isp::engine::AhbEngine;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Captured-frame cadence of the HAL 3A comparison line: the first frame,
@@ -21,27 +22,14 @@ const HAL3A_LOG_EVERY: u64 = 100;
 /// from its own stats (feeding it from both would double-apply).
 const HAL_FALLBACK_WORKER: usize = 1;
 
-/// `IspEngine::backend_name` of the DirectVulkan engine.
-///
-/// The engine is dlopen'd from `libcam_vulkan.so`, so a concrete-type
-/// downcast cannot identify it across the shared-library boundary (TypeId is
-/// not stable there). The backend name is plain data and is the marker the
-/// preview and profile selection already key on; no other engine reports it.
-const DIRECT_VULKAN_BACKEND: &str = "direct_vulkan";
-
-/// Whether `name` is the DirectVulkan engine's backend name.
-fn is_direct_vulkan_backend(name: &str) -> bool {
-    name == DIRECT_VULKAN_BACKEND
-}
-
 /// Whether a worker needs the AHB input/output slots for its engine.
 ///
 /// Direct Vulkan does even on its own: `DirectVulkanEngine::process` requires
 /// an input and an output AHB, so gating its slots on the MNN/Burn engine being
 /// active would starve it (the device symptom: every frame rejected with
 /// "requires input and output AHardwareBuffers").
-fn worker_uses_ahb(mnn: bool, burn: bool, direct: bool) -> bool {
-    mnn || burn || direct
+fn worker_uses_ahb(mnn: bool, burn: bool, ahb_native: bool) -> bool {
+    mnn || burn || ahb_native
 }
 
 /// Measure-point logging: how often a per-frame phase timestamp is emitted.
@@ -816,13 +804,11 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
     // reads (no readback, no CPU blit).
     #[cfg(feature = "burn-wgpu")]
     let burn_wgpu_engine = gpu_engine.filter(|engine| engine.gpu_handles().is_some());
-    // The DirectVulkan engine is loaded from libcam_vulkan.so by the shim, so
-    // a concrete-type downcast (TypeId) cannot see it across the shared-library
-    // boundary. Its backend name is the stable cross-boundary marker the
-    // preview and profile selection already key on, and no other engine
-    // reports it.
-    let direct_active = is_direct_vulkan_backend(engine.backend_name());
-    let uses_ahb = worker_uses_ahb(mnn.is_some(), burn_active, direct_active);
+    // AHB-native capability, reached through the trait like Burn's GPU hooks:
+    // a concrete-type downcast cannot cross the shared-library boundary the
+    // engines are loaded through.
+    let ahb_native = engine.as_ahb().is_some_and(|ahb| ahb.output_handoff());
+    let uses_ahb = worker_uses_ahb(mnn.is_some(), burn_active, ahb_native);
     let input_ahb_off = input_ahb_disabled(
         crate::runtime_config::INPUT_AHB.enabled(),
         crate::runtime_config::INPUT_AHB_OFF.enabled(),
@@ -854,9 +840,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
     // Active input configuration for this worker, logged once up front: every
     // frame in the loop below is gated on these flags.
     log::info!(
-        "worker {worker}: config input_ahb={} direct={} mnn={}",
-        !input_ahb_off || direct_active,
-        direct_active,
+        "worker {worker}: config input_ahb={} ahb_native={} mnn={}",
+        !input_ahb_off || ahb_native,
+        ahb_native,
         mnn.is_some()
     );
     if hal_controller && worker == HAL_FALLBACK_WORKER {
@@ -985,11 +971,10 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         //
         // The camera AHB import is opt-in for MNN because its acquire fence is
         // not waited and MNN skips the host upload when the input tensor is
-        // AHB-backed (9e9f67ba), inferring on zeros. The direct Vulkan worker
-        // is exempt: its engine has no host input path at all — `process`
-        // requires `input_ahb` — so gating it on the MNN switch left
-        // `state.input_ahb_slot` permanently None and the warmup guard below
-        // dropped every captured frame at debug level.
+        // AHB-backed (9e9f67ba), inferring on zeros. AHB-native engines
+        // (DirectVulkan) have no such concern: they bind the camera AHB
+        // directly and never use the pooled BLOB slot, so creating it would
+        // only reserve a large unused AHB.
         //
         // The pooled input slot is gated on the GLOBAL AHB switch only, NOT on
         // the camera-format latch `state.mnn_input_ahb_ok`: the slot is a
@@ -1001,7 +986,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // never create a slot for RAW16 cameras: `state.geometry` is only
         // known after the first capture, and the latch flips in that same
         // first frame — leaving MNN on the per-frame copyFromHostTensor upload.
-        let input_slot_ok = !input_ahb_off || direct_active;
+        let input_slot_ok = !input_ahb_off && !ahb_native;
         if uses_ahb && input_slot_ok {
             if let Some((w, h)) = state.geometry {
                 let stale = state
@@ -1143,16 +1128,16 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             }
         }
         // Re-evaluated: this frame's AHB may have latched `state.mnn_input_ahb_ok`
-        // above. Direct stays exempt from the MNN-oriented opt-out for the
-        // same reason as the slot creation — the camera fd binding is the
-        // only input `DirectVulkanEngine::process` accepts.
+        // above. An AHB-native engine stays exempt from the MNN-oriented
+        // opt-out: the camera AHB is the only input `DirectVulkanEngine::process`
+        // accepts.
         let input_ahb_ok =
-            (!input_ahb_off || direct_active) && (mnn.is_none() || state.mnn_input_ahb_ok);
+            (!input_ahb_off || ahb_native) && (mnn.is_none() || state.mnn_input_ahb_ok);
 
-        if direct_active && mnn.is_none() && state.ahb_slot.is_none() {
-            // Only the output AHB slot is a hard prerequisite: the input comes
-            // from the camera AHB or, when there is none, from the pooled
-            // input slot. No lease is held here, so nothing can be released.
+        if ahb_native && mnn.is_none() && state.ahb_slot.is_none() {
+            // Only the output AHB slot is a hard prerequisite: the input is the
+            // camera AHB, which the engine imports itself. No lease is held
+            // here, so nothing can be released.
             log::debug!("direct Vulkan waiting for the output AHB slot; dropping warmup frame");
             continue;
         }
@@ -1697,7 +1682,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 // episode and gets its own reason line.
                 state.ahb_skip_reason = None;
             }
-            if direct_active && mnn.is_none() {
+            if ahb_native && mnn.is_none() {
                 stage_ns = stage_t0.elapsed().as_nanos() as u64;
                 match engine.process(&params) {
                     Ok(out) => {
@@ -2110,21 +2095,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn direct_vulkan_is_identified_by_backend_name() {
-        // The engine is dlopen'd, so its backend name is the only marker that
-        // survives the shared-library boundary. It must match exactly, and no
-        // other engine may be mistaken for it.
-        assert!(is_direct_vulkan_backend("direct_vulkan"));
-        // The registry names are not the backend name.
-        assert!(!is_direct_vulkan_backend("direct_vulkan_a"));
-        assert!(!is_direct_vulkan_backend("burn_wgpu"));
-        assert!(!is_direct_vulkan_backend("mnn_vulkan"));
-        assert!(!is_direct_vulkan_backend("CPU"));
-        assert!(!is_direct_vulkan_backend(""));
-    }
-
-    #[test]
-    fn direct_vulkan_alone_needs_the_ahb_slots() {
+    fn ahb_native_alone_needs_the_ahb_slots() {
         // Regression: the direct engine was excluded from `uses_ahb` in the
         // production build, so no output AHB slot was ever created and every
         // frame was rejected. Direct alone must request the slots.

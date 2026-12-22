@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cam_isp::controller::IspController;
-use cam_isp::engine::{EngineCapabilities, EngineFactory, IspEngine, ProcessParams};
+use cam_isp::engine::{AhbEngine, EngineCapabilities, EngineFactory, IspEngine, ProcessParams};
 use cam_isp::error::{IspError, IspResult};
 use cam_isp::pipeline::types::{IspAuxOutput, IspFrame};
 use cam_isp::pipeline::IspBlock;
@@ -174,6 +174,10 @@ impl IspEngine for DirectVulkanEngine {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+
+    fn as_ahb(&self) -> Option<&dyn AhbEngine> {
+        Some(self)
     }
 
     fn build(
@@ -355,6 +359,15 @@ impl IspEngine for DirectVulkanEngine {
         frame.inference_duration_ns = t0.elapsed().as_nanos() as u64;
         frame.timestamp_ns = p.timestamp_ns;
         Ok(frame)
+    }
+}
+
+impl AhbEngine for DirectVulkanEngine {
+    fn output_handoff(&self) -> bool {
+        // process() writes the display into the caller's output AHB and
+        // returns an external frame with no owned bytes; the worker must hand
+        // the buffer lease to the presenter.
+        true
     }
 }
 

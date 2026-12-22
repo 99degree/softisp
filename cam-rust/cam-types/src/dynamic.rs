@@ -203,7 +203,9 @@ pub type EngineHost = PluginHost<RegisterEngine>;
 /// Revision 4 added [`EngineCapabilities`] to the registration callback, so
 /// the host can filter engines by what they declare instead of constructing
 /// each one just to query it.
-pub const ENGINE_ABI_REVISION: u32 = 4;
+/// Revision 5 added `IspEngine::as_ahb` (the AHB I/O capability trait), one
+/// more vtable slot, so every engine shared object must be rebuilt with it.
+pub const ENGINE_ABI_REVISION: u32 = 5;
 
 /// Forwards one log record from a loaded engine library to the host logger.
 ///

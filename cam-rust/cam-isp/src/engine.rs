@@ -660,6 +660,28 @@ pub trait IspEngine: Send + Sync {
     fn as_gpu(&self) -> Option<&dyn GpuEngine> {
         None
     }
+
+    /// The AHB I/O capability, when this engine reads and writes the caller's
+    /// Android hardware buffers directly.
+    ///
+    /// Same reason as [`IspEngine::as_gpu`]: the engine may be loaded from a
+    /// shared library, where a concrete-type downcast cannot cross the
+    /// boundary. Engines that do not touch AHBs return `None`.
+    fn as_ahb(&self) -> Option<&dyn AhbEngine> {
+        None
+    }
+}
+
+/// The AHB I/O an engine performs directly on the caller's buffers.
+///
+/// Reached through [`IspEngine::as_ahb`] instead of a concrete-type downcast,
+/// mirroring [`GpuEngine`]: the engine may live in a shared object, so the
+/// capability must be dispatched through the trait object.
+pub trait AhbEngine: Send + Sync {
+    /// The engine writes its display into `ProcessParams::output_ahb`, so the
+    /// worker must hand that buffer's lease to the presenter instead of
+    /// expecting owned bytes in the returned frame.
+    fn output_handoff(&self) -> bool;
 }
 
 /// Opaque handles to the wgpu runtime a GPU engine owns.
@@ -1116,6 +1138,63 @@ mod tests {
         assert!(stats_only.satisfies(stats_only));
         assert!(!stats_only.satisfies(image));
         assert!(!image.satisfies(stats_only));
+    }
+
+    #[test]
+    fn ahb_capability_is_reached_without_a_backend_name() {
+        // A probe with a deliberately unrelated backend name: the worker must
+        // learn the AHB contract from the capability, never from the name.
+        struct AhbProbe;
+        impl AhbEngine for AhbProbe {
+            fn output_handoff(&self) -> bool {
+                true
+            }
+        }
+        struct Probe {
+            ahb: AhbProbe,
+            controller: Mutex<IspController>,
+        }
+        impl IspEngine for Probe {
+            fn backend_name(&self) -> &'static str {
+                "unrelated_engine_name"
+            }
+            fn priority(&self) -> i32 {
+                0
+            }
+            fn is_loaded(&self) -> bool {
+                true
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+            fn as_ahb(&self) -> Option<&dyn AhbEngine> {
+                Some(&self.ahb)
+            }
+            fn controller(&self) -> &Mutex<IspController> {
+                &self.controller
+            }
+            fn build(
+                &mut self,
+                _pipeline_head: Box<dyn IspBlock>,
+                _aux_blocks: Vec<Box<dyn IspBlock>>,
+                _warp_block: Option<Box<dyn IspBlock>>,
+                _opset_version: i64,
+            ) -> crate::error::IspResult<()> {
+                Ok(())
+            }
+            fn process(&self, _params: &ProcessParams) -> crate::error::IspResult<IspFrame> {
+                Err(crate::error::IspError::Unsupported("probe".into()))
+            }
+        }
+        let probe = Probe {
+            ahb: AhbProbe,
+            controller: Mutex::new(IspController::new()),
+        };
+        assert_eq!(probe.backend_name(), "unrelated_engine_name");
+        assert!(probe.as_ahb().is_some_and(|ahb| ahb.output_handoff()));
     }
 
     /// Minimal engine whose only interesting property is its capability set.

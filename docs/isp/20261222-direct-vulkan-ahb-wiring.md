@@ -41,20 +41,42 @@ through the DirectVulkan-specific logic).
 
 ## Fix
 
-### 1. Identify DirectVulkan across the `dlopen` boundary
+### 1. Reach the AHB capability through the engine trait
 
-`anw/src/pipeline_runner/worker.rs` now keys on the backend name instead of a
-downcast:
+`anw/src/pipeline_runner/worker.rs` now asks the engine, exactly the way Burn's
+GPU hooks are reached (`IspEngine::as_gpu` → `GpuEngine`), instead of matching
+a name or downcasting:
 
 ```rust
-let direct_active = is_direct_vulkan_backend(engine.backend_name());
-let uses_ahb = worker_uses_ahb(mnn.is_some(), burn_active, direct_active);
+let ahb_native = engine.as_ahb().is_some_and(|ahb| ahb.output_handoff());
+let uses_ahb = worker_uses_ahb(mnn.is_some(), burn_active, ahb_native);
 ```
 
-`DirectVulkanEngine::backend_name()` returns the stable `"direct_vulkan"`
-string (`cam-rust/cam-vulkan/src/engine.rs:157-159`), which is plain data and
-already used as the engine marker by the preview and profile selection. No
-other engine reports it.
+`IspEngine::as_ahb` returns `Option<&dyn AhbEngine>` (default `None`);
+`AhbEngine::output_handoff` says the engine writes the display into the
+caller's output AHB and returns no owned bytes. `DirectVulkanEngine` implements
+both (`cam-rust/cam-vulkan/src/engine.rs`). Because this is trait-object
+dispatch inside the engine's own `.so`, it survives the `dlopen` boundary where
+`TypeId`-based downcasts do not.
+
+Why this seam over the alternatives:
+
+- **Extending `EngineCapabilities`** (option 1) was evaluated: it is
+  `#[repr(C)]` registry data and would work, but it is a crossing type, so one
+  new bit costs an ABI bump *and* edits to every explicit capability literal
+  (cam-isp tests, `neural.rs`, cam-rectifier) plus the registration callbacks,
+  for a bit only the worker's per-frame path reads. The static registry caps
+  answer "what does this engine do" for **selection**; the AHB handoff is a
+  per-frame worker decision.
+- **Implementing `GpuEngine`** (option 2) is rejected: `GpuEngine` is the
+  wgpu-runtime contract (`gpu_handles()` returns wgpu device/queue pointers)
+  and DirectVulkan has its own `ash` context, no wgpu. Worse,
+  `burn_active = engine.as_gpu().is_some()` (worker.rs) gates Burn-only
+  behaviour, so returning `Some` for DirectVulkan would route it through the
+  Burn branches.
+
+Either seam needs `ENGINE_ABI_REVISION` bumped because the `IspEngine` vtable
+changed; this one is 4 → 5 in `cam-rust/cam-types/src/dynamic.rs`.
 
 The `#[cfg(feature = "direct_vulkan")]` gates on the DirectVulkan process arm,
 the warmup guard and the camera-AHB policy are removed; the feature only gates
@@ -67,14 +89,14 @@ the static registration of the engine, not the runtime behaviour.
 imports the AHB itself (as a sampled `VkImage` via
 `dv_run_ahb_image_isp`, or its dma-buf fd via `dv_run_ahb_fd_image_isp`) and
 owns stride handling. MNN/Burn keep the previous policy byte-for-byte: for them
-`direct_active` is false, so the old and new expressions are identical.
+`ahb_native` is false, so the old and new expressions are identical.
 
-The warmup guard now only requires the output slot; the input comes from the
-camera AHB or, when there is none, the pooled input slot.
+The warmup guard now only requires the output slot; the input is the camera
+AHB, which the engine imports itself.
 
 ### 3. Output AHB window
 
-With `direct_active` true the existing branch
+With `ahb_native` true the existing branch
 `!gpu_ahb_used && !gpu_image_used && !burn_active && mnn.is_none()` runs:
 it takes the output slot lease, calls `begin_gpu_window(MAP_OWNER_WORKER)` and
 sets `params.output_ahb`. The DirectVulkan process arm then hands the lease to
@@ -128,19 +150,22 @@ no cross-engine sharing requirement.
 
 ## Tests
 
-Hermetic tests added in `worker.rs`:
+Hermetic tests added:
 
-- `direct_vulkan_is_identified_by_backend_name` — exact match, and the
-  registry names / other engines are not mistaken for it.
-- `direct_vulkan_alone_needs_the_ahb_slots` — `worker_uses_ahb(false, false,
-  true)` must be true (the regression), with the other engines unchanged.
+- `cam-isp` `ahb_capability_is_reached_without_a_backend_name` — a probe
+  engine whose backend name is `"unrelated_engine_name"` still exposes the AHB
+  contract through `as_ahb`, proving no name string is consulted.
+- `worker.rs` `ahb_native_alone_needs_the_ahb_slots` — `worker_uses_ahb(false,
+  false, true)` must be true (the regression), with the other engines
+  unchanged.
 
 The AHB allocation/window fixes need an Android device (no AHB on the host), so
 they are covered by the device run below.
 
 ## Expected log lines on the next device run
 
-- `worker N: config input_ahb=true direct=true mnn=false` (was `direct=false`).
+- `worker N: config input_ahb=true ahb_native=true mnn=false` (was
+  `direct=false`).
 - `worker N: output AHB on (presenter consumes AHB)` once (was never printed).
 - No `process failed: invalid input: DirectVulkanEngine requires input and
   output AHardwareBuffers`.
@@ -152,13 +177,12 @@ they are covered by the device run below.
 
 ## Assumptions
 
-- `IspEngine::backend_name()` is `"direct_vulkan"` for the dlopen'd engine
-  (verified in the device log: `ISP engine: direct_vulkan`).
+- `DirectVulkanEngine::as_ahb()` is `Some` and reports `output_handoff() ==
+  true`; other engines leave the default `None`.
 - The camera AHB is RAW16 and importable by DirectVulkan (`ahb_import=1` on the
   device: `driver=Adreno (TM) 642L dma_buf=0 ... ahb_import=1`).
 - The output slot is an `R8G8B8A8` image with `GPU_FRAMEBUFFER |
   GPU_SAMPLED_IMAGE`, which `dv_run_ahb_image_isp` accepts.
-- No other engine returns the `"direct_vulkan"` backend name.
 
 ## Verification commands
 
@@ -176,10 +200,9 @@ cargo test -p softisp-anw --lib --no-fail-fast
 ## Follow-ups (for the parent to record)
 
 - Enable the capture skip-CPU copy for DirectVulkan
-  (`set_raw_ahb_input((burn_active || direct_active) && !input_ahb_off)`) once
+  (`set_raw_ahb_input((burn_active || ahb_native) && !input_ahb_off)`) once
   the AHB-only path is device-verified; today the camera still makes a host
   copy the engine never uses.
-- The input-slot capacity in `anw/src/ahb_input.rs` is still selected by the
-  compile-time `direct_vulkan` feature; in the production build it takes the
-  MNN-sized branch even though the slot is unused by DirectVulkan. Revisit
-  with the GPU input-regulation fallback.
+- Revisit the compile-time capacity split in `anw/src/ahb_input.rs` with the
+  GPU input-regulation fallback: AHB-native engines no longer create the
+  pooled input slot, so that branch now only serves MNN.
