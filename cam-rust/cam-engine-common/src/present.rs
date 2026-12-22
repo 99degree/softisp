@@ -140,6 +140,7 @@ impl Default for PendingRelease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
     fn dangling_ptr() -> *const c_void {
         std::ptr::NonNull::<c_void>::dangling().as_ptr()
