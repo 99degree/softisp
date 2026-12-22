@@ -1878,7 +1878,7 @@ fn frame_tensor_io(
                     )
                 }
                 DeviceInputRung::Reject => Err(IspError::Unsupported(format!(
-                    "tract: Device-backed IspIoBuffer input ({layout:?} -> {:?} {:?}, \
+                    "tract: Device-backed IspIoBuffer input ({:?} -> {:?} {:?}, \
                      {}x{}, stride {} B, {} B) is not wired yet: importing it as a wgpu buffer \
                      on tract's own Vulkan device needs an AHB/dma-buf import that cam-tract \
                      does not have (no ash/wgpu dep; tract-wgpu only wraps an existing \
