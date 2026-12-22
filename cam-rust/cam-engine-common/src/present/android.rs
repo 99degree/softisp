@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{missing_api_message, missing_symbols};
+use super::{missing_api_message, missing_symbols, PendingRelease};
 
 // ── Function pointer types ──────────────────────────────────────────────
 
@@ -202,6 +202,11 @@ pub struct AhbLayer {
     /// The layer's buffer was cleared and further presents are dropped until
     /// [`AhbLayer::show`].
     hidden: bool,
+    /// Release callbacks handed to SurfaceFlinger via `setBufferWithRelease`
+    /// whose buffers the compositor has not released yet. Completed with
+    /// fence `-1` by `hide()`/`drop()` so a never-consumed buffer on a hidden
+    /// layer cannot strand a slot lease forever.
+    pending: PendingRelease,
 }
 
 unsafe impl Send for AhbLayer {}
@@ -229,7 +234,16 @@ impl AhbLayer {
             window_width: 0,
             window_height: 0,
             hidden: false,
+            pending: PendingRelease::new(),
         })
+    }
+
+    /// Raw pointer to this layer's pending-release list, for the presenter to
+    /// stamp onto release contexts handed to SurfaceFlinger. The completion
+    /// trampoline unregisters itself on first fire so `complete_all` never
+    /// invokes an already-freed context.
+    pub fn pending_mut(&mut self) -> *mut PendingRelease {
+        &mut self.pending as *mut PendingRelease
     }
 
     /// Detach the layer's buffer and drop further presents until
@@ -256,6 +270,12 @@ impl AhbLayer {
         (self.loader.txn_apply)(txn);
         (self.loader.txn_delete)(txn);
         self.hidden = true;
+        // The null-buffer transaction detaches any buffer the compositor has
+        // not yet released. Complete the pending release callbacks with fence
+        // -1: the compositor will not consume a buffer on a hidden layer, so
+        // its callbacks for these buffers never fire and the slots would be
+        // stranded forever without this.
+        self.pending.complete_all(-1);
         log::info!("ahb-present: hid the AHB layer (another presenter owns the window)");
         Ok(())
     }
@@ -276,6 +296,10 @@ impl AhbLayer {
 
 impl Drop for AhbLayer {
     fn drop(&mut self) {
+        // Complete any pending release callbacks before detaching the layer:
+        // the compositor will never consume buffers on a layer that is going
+        // away, so their callbacks never fire and the slots would be stranded.
+        self.pending.complete_all(-1);
         if !self.control.is_null() {
             (self.loader.release)(self.control);
         }
@@ -357,6 +381,11 @@ pub unsafe fn present(
     // without it the callback runs right away with fence -1, as before.
     match (layer.loader.txn_set_buffer_with_release, release) {
         (Some(set_buffer_with_release), Some((context, callback))) => {
+            // Track this callback so hide()/drop() can complete it with fence
+            // -1 if the layer is detached before the compositor fires it. A
+            // buffer never consumed on a hidden layer never generates a
+            // release, so the caller's slot would otherwise stay busy forever.
+            layer.pending.register(context, callback);
             set_buffer_with_release(txn, layer.control, ahb, -1, context, callback);
         }
         (_, release) => {

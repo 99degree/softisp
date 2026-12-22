@@ -5,9 +5,16 @@
 
 use std::os::raw::{c_int, c_void};
 
+use super::PendingRelease;
+
 /// Opaque handle to one present layer — a stub on non-Android hosts; no
 /// layer can be created without `ASurfaceControl`.
-pub struct AhbLayer;
+pub struct AhbLayer {
+    /// Pending release callbacks handed to SurfaceFlinger. The stub never
+    /// presents successfully, so this stays empty; it exists to keep the
+    /// `AhbLayer` interface identical to the Android build.
+    pending: PendingRelease,
+}
 
 /// Release callback type — defined for API parity with the Android build.
 pub type ReleaseCb = extern "C" fn(*mut c_void, release_fence_fd: c_int);
@@ -27,6 +34,12 @@ impl AhbLayer {
     pub fn show(&mut self) {
         // `self` is not used: no layer exists on this host to re-attach.
         let _ = self;
+    }
+
+    /// Pointer to the (always empty) pending-release list, for interface
+    /// symmetry with the Android build.
+    pub fn pending_mut(&mut self) -> *mut PendingRelease {
+        &mut self.pending as *mut PendingRelease
     }
 }
 
