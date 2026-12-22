@@ -33,7 +33,7 @@ use std::time::Instant;
 
 use cam_isp::blocks::*;
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
-use cam_isp::pipeline::{BlockOpsetMode, GraphComposer, IspBlock};
+use cam_isp::pipeline::{GraphComposer, IspBlock};
 
 /// Where a local MNN checkout keeps the shader sources.
 fn shader_dir() -> Option<PathBuf> {
@@ -58,14 +58,6 @@ fn shader_is_stub(comp: &str) -> Option<bool> {
 #[derive(Clone, Copy, Default)]
 struct Enable {
     display: bool,
-}
-
-fn mode(on: bool) -> BlockOpsetMode {
-    if on {
-        BlockOpsetMode::MnnIspMin
-    } else {
-        BlockOpsetMode::Primitive
-    }
 }
 
 struct Measurement {

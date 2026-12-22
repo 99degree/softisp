@@ -10,7 +10,6 @@ use std::path::Path;
 
 use cam_isp::blocks::*;
 use cam_isp::engine::OutputFormat;
-use cam_isp::onnx::proto::Proto;
 use cam_isp::pipeline::IspBlock;
 
 /// A documented runtime parameter (extra_input).
@@ -28,7 +27,12 @@ struct DocParam {
 /// A documented tensor (input/output of block).
 struct DocTensor {
     block_id: &'static str,
+    /// Documented but not yet rendered in the markdown output; kept as
+    /// scaffolding for the generator.
+    #[allow(dead_code)]
     block_desc: String,
+    /// Same as `block_desc`: reserved for future markdown sections.
+    #[allow(dead_code)]
     config: String,
     is_input: bool,
     tensor_name: String,
@@ -60,8 +64,13 @@ fn shape_str(s: &[i64]) -> String {
     }
 }
 
-/// Parse ONNX ValueInfoProto bytes to extract (name, elem_type, shape)
-fn parse_value_info(vi_bytes: &[u8]) -> (String, i64, Vec<i64>) {
+/// Parse ONNX ValueInfoProto bytes to extract (name, elem_type, shape).
+///
+/// Kept as documentation of the ONNX proto shape (ValueInfoProto → name /
+/// elem_type / shape) even though the body is a stub that returns empty.
+/// This example is not a library, so dead code here is intentional scaffolding.
+#[allow(dead_code)]
+fn parse_value_info(_vi_bytes: &[u8]) -> (String, i64, Vec<i64>) {
     // The Proto::value_info creates a ValueInfoProto with:
     // - name (string)
     // - type: TensorTypeProto with elem_type and shape
@@ -75,6 +84,11 @@ fn parse_value_info(vi_bytes: &[u8]) -> (String, i64, Vec<i64>) {
     ("".into(), 0, vec![])
 }
 
+/// Known tensor specs for blocks, used as reference when documenting
+/// input/output tensors. Kept as scaffolding for the generator even though
+/// it is not called by the current implementation; the doc values here are
+/// the source of truth for the markdown output.
+#[allow(dead_code)]
 fn known_tensor_info(name: &str, block_id: &str) -> Option<(String, i64, Vec<i64>)> {
     match (block_id, name) {
         // DemosaicCcmBlock

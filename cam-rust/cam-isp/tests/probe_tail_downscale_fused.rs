@@ -61,7 +61,6 @@ fn render(engine: &mut dyn IspEngine, fused: bool) -> Option<(Vec<f32>, f64, usi
     GraphComposer::wire_blocks(&mut blocks);
 
     let head = blocks.remove(0);
-    let n = blocks.len() + 1;
     engine.build(head, blocks, None, 21).ok()?;
 
     let sample: u16 = 600;
