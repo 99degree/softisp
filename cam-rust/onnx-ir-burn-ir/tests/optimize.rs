@@ -8,8 +8,9 @@
 
 use burn_backend::{DType, Shape};
 use burn_ir::{
-    BinaryOpIr, GraphIr, InitOperationIr, NumericOperationIr, OperationIr, ReduceDimOpIr, ScalarIr,
-    ScalarOpIr, ShapeOpIr, TensorId, TensorIr, TensorStatus,
+    BinaryOpIr, BoolOperationIr, GraphIr, InitOperationIr, NumericOperationIr, OperationIr,
+    PermuteOpIr, ReduceDimOpIr, ReduceOpIr, ScalarIr, ScalarOpIr, ShapeOpIr, TensorId, TensorIr,
+    TensorStatus, UnaryOpIr,
 };
 use onnx_ir::ir::TensorData;
 use onnx_ir_burn_ir::{optimize_lowered, Initializer, LoweredGraph, ValueBinding};
@@ -36,6 +37,57 @@ fn reshape(input: TensorIr, shape: &[usize], out: TensorIr) -> OperationIr {
         Shape::from(shape.to_vec()),
         || out.id,
     )))
+}
+
+fn mul(lhs: TensorIr, rhs: TensorIr, out: TensorIr) -> OperationIr {
+    OperationIr::NumericFloat(
+        DType::F32,
+        NumericOperationIr::Mul(BinaryOpIr { lhs, rhs, out }),
+    )
+}
+
+fn neg(input: TensorIr, out: TensorIr) -> OperationIr {
+    OperationIr::NumericFloat(
+        DType::F32,
+        NumericOperationIr::Neg(UnaryOpIr { input, out }),
+    )
+}
+
+fn abs(input: TensorIr, out: TensorIr) -> OperationIr {
+    OperationIr::NumericFloat(
+        DType::F32,
+        NumericOperationIr::Abs(UnaryOpIr { input, out }),
+    )
+}
+
+fn not(input: TensorIr, out: TensorIr) -> OperationIr {
+    OperationIr::Bool(BoolOperationIr::Not(UnaryOpIr { input, out }))
+}
+
+fn and(lhs: TensorIr, rhs: TensorIr, out: TensorIr) -> OperationIr {
+    OperationIr::Bool(BoolOperationIr::And(BinaryOpIr { lhs, rhs, out }))
+}
+
+fn permute(input: TensorIr, axes: &[usize], out: TensorIr) -> OperationIr {
+    OperationIr::BaseFloat(burn_ir::BaseOperationIr::Permute(PermuteOpIr {
+        input,
+        out,
+        axes: axes.to_vec(),
+    }))
+}
+
+fn sum_reduce(input: TensorIr, out: TensorIr) -> OperationIr {
+    OperationIr::NumericFloat(
+        DType::F32,
+        NumericOperationIr::Sum(ReduceOpIr { input, out }),
+    )
+}
+
+fn max_reduce(input: TensorIr, out: TensorIr) -> OperationIr {
+    OperationIr::NumericFloat(
+        DType::F32,
+        NumericOperationIr::Max(ReduceOpIr { input, out }),
+    )
 }
 
 fn clamp_min(lhs: TensorIr, bound: f64, out: TensorIr) -> OperationIr {
@@ -428,4 +480,327 @@ fn optimization_is_idempotent() {
 
     assert_eq!(stats.eliminated(), 0);
     assert_eq!(graph.graph.operations, once);
+}
+
+#[test]
+fn permute_chain_is_composed() {
+    let out = tensor(4, &[4, 3, 2], TensorStatus::NotInit);
+    let operations = vec![
+        permute(
+            tensor(0, &[2, 3, 4], TensorStatus::ReadWrite),
+            &[2, 0, 1],
+            tensor(1, &[4, 2, 3], TensorStatus::NotInit),
+        ),
+        permute(
+            tensor(1, &[4, 2, 3], TensorStatus::ReadWrite),
+            &[0, 2, 1],
+            tensor(2, &[4, 3, 2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(2, &[4, 3, 2], TensorStatus::ReadWrite),
+            tensor(3, &[4, 3, 2], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.composed_permutes, 1);
+    assert_eq!(graph.graph.operations.len(), 2);
+    let OperationIr::BaseFloat(burn_ir::BaseOperationIr::Permute(op)) = &graph.graph.operations[0]
+    else {
+        panic!("expected permute");
+    };
+    assert_eq!(op.input.id, TensorId::new(0));
+    assert_eq!(op.axes, vec![2, 1, 0]);
+    assert_eq!(op.out.shape, Shape::new([4, 3, 2]));
+}
+
+#[test]
+fn permute_chain_with_a_shared_intermediate_is_kept() {
+    let out = tensor(5, &[4, 3, 2], TensorStatus::NotInit);
+    let operations = vec![
+        permute(
+            tensor(0, &[2, 3, 4], TensorStatus::ReadWrite),
+            &[2, 0, 1],
+            tensor(1, &[4, 2, 3], TensorStatus::NotInit),
+        ),
+        permute(
+            tensor(1, &[4, 2, 3], TensorStatus::ReadWrite),
+            &[0, 2, 1],
+            tensor(2, &[4, 3, 2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(1, &[4, 2, 3], TensorStatus::ReadOnly),
+            tensor(2, &[4, 3, 2], TensorStatus::ReadWrite),
+            tensor(3, &[4, 3, 2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(3, &[4, 3, 2], TensorStatus::ReadWrite),
+            tensor(4, &[4, 3, 2], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.composed_permutes, 0);
+    assert_eq!(graph.graph.operations.len(), 4);
+}
+
+#[test]
+fn identity_permute_is_aliased() {
+    let out = tensor(3, &[2, 3], TensorStatus::NotInit);
+    let operations = vec![
+        permute(
+            tensor(0, &[2, 3], TensorStatus::ReadWrite),
+            &[0, 1],
+            tensor(1, &[2, 3], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(1, &[2, 3], TensorStatus::ReadWrite),
+            tensor(2, &[2, 3], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.redundant_operations, 1);
+    assert_eq!(graph.graph.operations.len(), 1);
+    let OperationIr::NumericFloat(_, NumericOperationIr::Add(op)) = &graph.graph.operations[0]
+    else {
+        panic!("expected add");
+    };
+    assert_eq!(op.lhs.id, TensorId::new(0));
+}
+
+#[test]
+fn double_negation_is_undone() {
+    let out = tensor(3, &[2], TensorStatus::NotInit);
+    let operations = vec![
+        neg(
+            tensor(0, &[2], TensorStatus::ReadWrite),
+            tensor(1, &[2], TensorStatus::NotInit),
+        ),
+        neg(
+            tensor(1, &[2], TensorStatus::ReadWrite),
+            tensor(2, &[2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(2, &[2], TensorStatus::ReadWrite),
+            tensor(4, &[2], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.fused_involutions, 1);
+    assert_eq!(graph.graph.operations.len(), 1);
+    let OperationIr::NumericFloat(_, NumericOperationIr::Add(op)) = &graph.graph.operations[0]
+    else {
+        panic!("expected add");
+    };
+    assert_eq!(op.lhs.id, TensorId::new(0));
+}
+
+#[test]
+fn double_bool_not_is_undone() {
+    let out = tensor(3, &[2], TensorStatus::NotInit);
+    let operations = vec![
+        not(
+            tensor(0, &[2], TensorStatus::ReadWrite),
+            tensor(1, &[2], TensorStatus::NotInit),
+        ),
+        not(
+            tensor(1, &[2], TensorStatus::ReadWrite),
+            tensor(2, &[2], TensorStatus::NotInit),
+        ),
+        and(
+            tensor(2, &[2], TensorStatus::ReadWrite),
+            tensor(4, &[2], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.fused_involutions, 1);
+    assert_eq!(graph.graph.operations.len(), 1);
+    let OperationIr::Bool(BoolOperationIr::And(op)) = &graph.graph.operations[0] else {
+        panic!("expected and");
+    };
+    assert_eq!(op.lhs.id, TensorId::new(0));
+}
+
+#[test]
+fn abs_abs_collapses_to_one() {
+    let out = tensor(3, &[2], TensorStatus::NotInit);
+    let operations = vec![
+        abs(
+            tensor(0, &[2], TensorStatus::ReadWrite),
+            tensor(1, &[2], TensorStatus::NotInit),
+        ),
+        abs(
+            tensor(1, &[2], TensorStatus::ReadWrite),
+            tensor(2, &[2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(2, &[2], TensorStatus::ReadWrite),
+            tensor(4, &[2], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.fused_involutions, 1);
+    assert_eq!(graph.graph.operations.len(), 2);
+    assert!(matches!(
+        &graph.graph.operations[0],
+        OperationIr::NumericFloat(_, NumericOperationIr::Abs(_))
+    ));
+    let OperationIr::NumericFloat(_, NumericOperationIr::Add(op)) = &graph.graph.operations[1]
+    else {
+        panic!("expected add");
+    };
+    assert_eq!(op.lhs.id, TensorId::new(1));
+}
+
+#[test]
+fn reduce_of_a_single_element_collapses() {
+    let out = tensor(3, &[1], TensorStatus::NotInit);
+    let operations = vec![
+        sum_reduce(
+            tensor(0, &[2, 3], TensorStatus::ReadWrite),
+            tensor(1, &[1], TensorStatus::NotInit),
+        ),
+        max_reduce(
+            tensor(1, &[1], TensorStatus::ReadWrite),
+            tensor(2, &[1], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(2, &[1], TensorStatus::ReadWrite),
+            tensor(4, &[1], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.fused_reductions, 1);
+    assert_eq!(graph.graph.operations.len(), 2);
+    assert!(matches!(
+        &graph.graph.operations[0],
+        OperationIr::NumericFloat(_, NumericOperationIr::Sum(_))
+    ));
+    let OperationIr::NumericFloat(_, NumericOperationIr::Add(op)) = &graph.graph.operations[1]
+    else {
+        panic!("expected add");
+    };
+    assert_eq!(op.lhs.id, TensorId::new(1));
+}
+
+#[test]
+fn reduce_of_a_multi_element_tensor_is_kept() {
+    let out = tensor(3, &[1], TensorStatus::NotInit);
+    let operations = vec![
+        sum_reduce(
+            tensor(0, &[2, 3], TensorStatus::ReadWrite),
+            tensor(1, &[2], TensorStatus::NotInit),
+        ),
+        max_reduce(
+            tensor(1, &[2], TensorStatus::ReadWrite),
+            tensor(2, &[1], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(2, &[1], TensorStatus::ReadWrite),
+            tensor(4, &[1], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.fused_reductions, 0);
+    assert_eq!(graph.graph.operations.len(), 3);
+}
+
+#[test]
+fn multiply_by_one_is_removed() {
+    let init = InitOperationIr::create(Shape::new([1]), DType::F32, || TensorId::new(10));
+    let constant = init.out.clone();
+    let out = tensor(3, &[2], TensorStatus::NotInit);
+    let operations = vec![
+        OperationIr::Init(init),
+        mul(
+            tensor(0, &[2], TensorStatus::ReadWrite),
+            constant.clone(),
+            tensor(1, &[2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(1, &[2], TensorStatus::ReadWrite),
+            tensor(2, &[2], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+    graph.graph.inputs = vec![constant.id, TensorId::new(0), TensorId::new(2)];
+    graph.initializers = vec![Initializer {
+        name: "one".into(),
+        tensor: constant,
+        data: TensorData::new(vec![1.0f32], Shape::new([1])),
+    }];
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.folded_identities, 1);
+    assert!(graph.initializers.is_empty());
+    assert_eq!(graph.graph.operations.len(), 1);
+    let OperationIr::NumericFloat(_, NumericOperationIr::Add(op)) = &graph.graph.operations[0]
+    else {
+        panic!("expected add");
+    };
+    assert_eq!(op.lhs.id, TensorId::new(0));
+}
+
+#[test]
+fn multiply_by_a_non_one_scalar_is_kept() {
+    let init = InitOperationIr::create(Shape::new([1]), DType::F32, || TensorId::new(10));
+    let constant = init.out.clone();
+    let out = tensor(3, &[2], TensorStatus::NotInit);
+    let operations = vec![
+        OperationIr::Init(init),
+        mul(
+            tensor(0, &[2], TensorStatus::ReadWrite),
+            constant.clone(),
+            tensor(1, &[2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(1, &[2], TensorStatus::ReadWrite),
+            tensor(2, &[2], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+    graph.graph.inputs = vec![constant.id, TensorId::new(0), TensorId::new(2)];
+    graph.initializers = vec![Initializer {
+        name: "two".into(),
+        tensor: constant,
+        data: TensorData::new(vec![2.0f32], Shape::new([1])),
+    }];
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.folded_identities, 0);
+    assert_eq!(graph.graph.operations.len(), 3);
 }

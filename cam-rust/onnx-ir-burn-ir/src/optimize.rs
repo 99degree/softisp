@@ -12,12 +12,31 @@
 //! - `ClampMin`/`ClampMax` consolidation
 //!   (`ClampMin(ClampMin(x, a), b) == ClampMin(x, max(a, b))`, same for max);
 //! - constant folding of a `Reshape` applied to a single-use initializer
-//!   (the payload bytes are unchanged, only the declared shape moves).
+//!   (the payload bytes are unchanged, only the declared shape moves);
+//! - composition of adjacent data-movement ops and cancellation of bit-exact
+//!   involutions: `Permute(Permute(x, p1), p2) == Permute(x, p2 . p1)`, an
+//!   identity `Permute` is a view, `Neg(Neg(x)) == x`, `Not(Not(x)) == x`,
+//!   `Abs(Abs(x)) == Abs(x)`, and a full reduction of a one-element tensor is
+//!   the identity (`Sum(Sum(x)) == Sum(x)`, ...);
+//! - removal of element-wise identities whose scalar operand is a constant
+//!   (`Mul(x, 1) == x`, `Div(x, 1) == x`).
 //!
 //! It never changes a dtype, a rounding point, or broadcast semantics, and it
 //! never crosses the ONNX -> MNN three-stage isolation (this is the Burn-only
 //! runtime path). Operations keep their relative order; only removed entries
 //! disappear, so the result is deterministic.
+//!
+//! Deliberately *not* fused, because they would move a rounding point or
+//! change broadcast semantics and so could not stay byte-identical:
+//! - `Mul(Mul(x, a), b) -> Mul(x, a*b)` and `Add(Add(x, a), b) -> Add(x, a+b)`:
+//!   floating-point multiply/add are not associative, so the reassociated form
+//!   rounds at a different point;
+//! - `Add(Mul(x, s), b)`: Burn IR has no fused scale+bias op to land in;
+//! - multi-axis reduce chains into `SumDims`/`MeanDims`: the accumulator order
+//!   changes and float sums are order-dependent;
+//! - `Cast` chains and cast elimination (see below);
+//! - `Reshape(Transpose(x))` and similar mixed view rewrites, which are not
+//!   provably equivalent for an arbitrary reshape target.
 //!
 //! A `Cast` is deliberately never removed just because its declared input and
 //! output dtypes match. Burn IR tags a comparison output with its *operand*
@@ -28,9 +47,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use burn_backend::{DType, Shape};
 use burn_ir::{
-    BaseOperationIr, CastOpIr, IrVisitorMut, NumericOperationIr, OperationIr, ScalarIr, ScalarOpIr,
-    ShapeOpIr, TensorId, TensorIr, TensorStatus,
+    BaseOperationIr, BinaryOpIr, BoolOperationIr, CastOpIr, IrVisitorMut, NumericOperationIr,
+    OperationIr, PermuteOpIr, ReduceOpIr, ScalarIr, ScalarOpIr, ShapeOpIr, TensorId, TensorIr,
+    TensorStatus, UnaryOpIr,
 };
 use onnx_ir::ir::TensorData;
 
@@ -53,6 +74,16 @@ pub struct OptimizationStats {
     pub folded_constants: usize,
     /// Clamp pairs merged into one clamp.
     pub fused_clamps: usize,
+    /// Adjacent `Permute` operations composed into one.
+    pub composed_permutes: usize,
+    /// Bit-exact involutions/idempotent pairs collapsed (`Neg(Neg)`,
+    /// `Not(Not)`, `Abs(Abs)`).
+    pub fused_involutions: usize,
+    /// Full reductions of a one-element tensor folded into their producer.
+    pub fused_reductions: usize,
+    /// Element-wise identities with a constant operand removed
+    /// (`Mul(x, 1)`, `Div(x, 1)`).
+    pub folded_identities: usize,
 }
 
 impl OptimizationStats {
@@ -66,7 +97,8 @@ impl core::fmt::Display for OptimizationStats {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "{} -> {} ops (dead={}, inits={}, redundant={}, folded={}, clamps={})",
+            "{} -> {} ops (dead={}, inits={}, redundant={}, folded={}, clamps={}, \
+             permutes={}, involutions={}, reductions={}, identities={})",
             self.before,
             self.after,
             self.dead_operations,
@@ -74,6 +106,10 @@ impl core::fmt::Display for OptimizationStats {
             self.redundant_operations,
             self.folded_constants,
             self.fused_clamps,
+            self.composed_permutes,
+            self.fused_involutions,
+            self.fused_reductions,
+            self.folded_identities,
         )
     }
 }
@@ -94,6 +130,10 @@ pub fn optimize_lowered(lowered: &mut LoweredGraph) -> OptimizationStats {
         let mut changed = eliminate_one_redundant(lowered, &pinned, &mut stats);
         changed |= consolidate_one_clamp(lowered, &pinned, &mut stats);
         changed |= fold_one_constant_reshape(lowered, &pinned, &mut stats);
+        changed |= compose_one_permute(lowered, &pinned, &mut stats);
+        changed |= fuse_one_involution(lowered, &pinned, &mut stats);
+        changed |= fuse_one_reduction(lowered, &pinned, &mut stats);
+        changed |= fold_one_identity(lowered, &pinned, &mut stats);
 
         let (dead, inits) = dead_code_elimination(lowered);
         stats.dead_operations += dead;
@@ -363,6 +403,29 @@ fn eliminate_one_redundant(
             stats.redundant_operations += 1;
             return true;
         }
+
+        // An identity permutation is a pure copy: alias it away like an
+        // identity reshape.
+        if let Some(permute) = as_permute(op) {
+            if permute.input.id != permute.out.id
+                && permute.axes.len() == permute.input.shape.rank()
+                && permute
+                    .axes
+                    .iter()
+                    .enumerate()
+                    .all(|(axis, &value)| axis == value)
+                && can_alias(lowered, permute.out.id, pinned)
+            {
+                let to = TensorIr {
+                    status: TensorStatus::ReadOnly,
+                    ..permute.input.clone()
+                };
+                let from = permute.out.id;
+                alias(lowered, from, &to, index);
+                stats.redundant_operations += 1;
+                return true;
+            }
+        }
     }
     false
 }
@@ -549,6 +612,305 @@ fn fold_one_constant_reshape(
         };
         alias(lowered, from, &to, index);
         stats.folded_constants += 1;
+        return true;
+    }
+    false
+}
+
+fn as_permute(op: &OperationIr) -> Option<&PermuteOpIr> {
+    match op {
+        OperationIr::BaseFloat(BaseOperationIr::Permute(permute))
+        | OperationIr::BaseInt(BaseOperationIr::Permute(permute))
+        | OperationIr::BaseBool(BaseOperationIr::Permute(permute)) => Some(permute),
+        _ => None,
+    }
+}
+
+fn permute_mut(op: &mut OperationIr) -> Option<&mut PermuteOpIr> {
+    match op {
+        OperationIr::BaseFloat(BaseOperationIr::Permute(permute))
+        | OperationIr::BaseInt(BaseOperationIr::Permute(permute))
+        | OperationIr::BaseBool(BaseOperationIr::Permute(permute)) => Some(permute),
+        _ => None,
+    }
+}
+
+/// `shape` reordered by `axes`, or `None` when `axes` is not a permutation of
+/// the shape's dimensions.
+fn permuted_shape(shape: &Shape, axes: &[usize]) -> Option<Shape> {
+    if axes.len() != shape.rank() {
+        return None;
+    }
+    let mut seen = vec![false; axes.len()];
+    let mut dims = Vec::with_capacity(axes.len());
+    for &axis in axes {
+        if axis >= axes.len() || seen[axis] {
+            return None;
+        }
+        seen[axis] = true;
+        dims.push(shape[axis]);
+    }
+    Some(Shape::from(dims))
+}
+
+/// Compose `Permute(Permute(x, p1), p2)` into `Permute(x, p2 . p1)` when the
+/// intermediate is single-use. Data movement only, so the values are
+/// unchanged by construction.
+#[allow(clippy::needless_range_loop)] // the body mutates the graph in place
+fn compose_one_permute(
+    lowered: &mut LoweredGraph,
+    pinned: &HashSet<TensorId>,
+    stats: &mut OptimizationStats,
+) -> bool {
+    for index in 0..lowered.graph.operations.len() {
+        let Some(outer) = as_permute(&lowered.graph.operations[index]) else {
+            continue;
+        };
+        let input_id = outer.input.id;
+        let outer_axes = outer.axes.clone();
+        let out_shape = outer.out.shape.clone();
+        let Some(producer) = producer_index(&lowered.graph.operations, input_id) else {
+            continue;
+        };
+        if producer >= index || pinned.contains(&input_id) {
+            continue;
+        }
+        if use_count(&lowered.graph.operations, input_id) != 1 {
+            continue;
+        }
+        let Some(inner) = as_permute(&lowered.graph.operations[producer]) else {
+            continue;
+        };
+        if inner.out.id != input_id || inner.input.id == input_id {
+            continue;
+        }
+        let inner_axes = inner.axes.clone();
+        let inner_input = inner.input.clone();
+        // out[k] = outer_in[outer_axes[k]] = x[inner_axes[outer_axes[k]]].
+        let Some(composed) = outer_axes
+            .iter()
+            .map(|&axis| inner_axes.get(axis).copied())
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        // The composed view must still produce the shape the graph expects.
+        if permuted_shape(&inner_input.shape, &composed) != Some(out_shape) {
+            continue;
+        }
+        let Some(permute) = permute_mut(&mut lowered.graph.operations[index]) else {
+            continue;
+        };
+        permute.input = TensorIr {
+            status: TensorStatus::ReadOnly,
+            ..inner_input
+        };
+        permute.axes = composed;
+        stats.composed_permutes += 1;
+        return true;
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnaryKind {
+    Neg,
+    Not,
+    Abs,
+}
+
+fn unary_info(op: &OperationIr) -> Option<(UnaryKind, &UnaryOpIr)> {
+    match op {
+        OperationIr::NumericFloat(_, NumericOperationIr::Neg(unary))
+        | OperationIr::NumericInt(_, NumericOperationIr::Neg(unary)) => {
+            Some((UnaryKind::Neg, unary))
+        }
+        OperationIr::Bool(BoolOperationIr::Not(unary)) => Some((UnaryKind::Not, unary)),
+        OperationIr::NumericFloat(_, NumericOperationIr::Abs(unary))
+        | OperationIr::NumericInt(_, NumericOperationIr::Abs(unary)) => {
+            Some((UnaryKind::Abs, unary))
+        }
+        _ => None,
+    }
+}
+
+/// Collapse bit-exact unary pairs: `Neg(Neg(x)) == x`, `Not(Not(x)) == x`,
+/// `Abs(Abs(x)) == Abs(x)`.
+#[allow(clippy::needless_range_loop)] // the body mutates the graph in place
+fn fuse_one_involution(
+    lowered: &mut LoweredGraph,
+    pinned: &HashSet<TensorId>,
+    stats: &mut OptimizationStats,
+) -> bool {
+    for index in 0..lowered.graph.operations.len() {
+        let Some((kind, outer)) = unary_info(&lowered.graph.operations[index]) else {
+            continue;
+        };
+        let input_id = outer.input.id;
+        let out_id = outer.out.id;
+        let Some(producer) = producer_index(&lowered.graph.operations, input_id) else {
+            continue;
+        };
+        if producer >= index || pinned.contains(&input_id) {
+            continue;
+        }
+        if use_count(&lowered.graph.operations, input_id) != 1 {
+            continue;
+        }
+        let Some((inner_kind, inner)) = unary_info(&lowered.graph.operations[producer]) else {
+            continue;
+        };
+        if inner_kind != kind || inner.out.id != input_id || inner.input.id == input_id {
+            continue;
+        }
+        if !can_alias(lowered, out_id, pinned) {
+            continue;
+        }
+        // Neg/Not are involutions (undo to the input); Abs is idempotent (the
+        // inner result already is the answer).
+        let target = match kind {
+            UnaryKind::Abs => inner.out.clone(),
+            UnaryKind::Neg | UnaryKind::Not => inner.input.clone(),
+        };
+        let to = TensorIr {
+            status: TensorStatus::ReadOnly,
+            ..target
+        };
+        alias(lowered, out_id, &to, index);
+        stats.fused_involutions += 1;
+        return true;
+    }
+    false
+}
+
+fn as_reduce_value(op: &OperationIr) -> Option<&ReduceOpIr> {
+    let numeric = match op {
+        OperationIr::NumericFloat(_, numeric) | OperationIr::NumericInt(_, numeric) => numeric,
+        _ => return None,
+    };
+    match numeric {
+        // MaxAbs is not an identity on a single element (it takes |x|), so it
+        // is intentionally absent.
+        NumericOperationIr::Mean(reduce)
+        | NumericOperationIr::Sum(reduce)
+        | NumericOperationIr::Prod(reduce)
+        | NumericOperationIr::Max(reduce)
+        | NumericOperationIr::Min(reduce) => Some(reduce),
+        _ => None,
+    }
+}
+
+/// A full reduction of a one-element tensor returns that element exactly, so
+/// `Reduce(Reduce(x))` collapses to the inner reduction.
+#[allow(clippy::needless_range_loop)] // the body mutates the graph in place
+fn fuse_one_reduction(
+    lowered: &mut LoweredGraph,
+    pinned: &HashSet<TensorId>,
+    stats: &mut OptimizationStats,
+) -> bool {
+    for index in 0..lowered.graph.operations.len() {
+        let Some(outer) = as_reduce_value(&lowered.graph.operations[index]) else {
+            continue;
+        };
+        let input_id = outer.input.id;
+        let out_id = outer.out.id;
+        let Some(producer) = producer_index(&lowered.graph.operations, input_id) else {
+            continue;
+        };
+        if producer >= index || pinned.contains(&input_id) {
+            continue;
+        }
+        if use_count(&lowered.graph.operations, input_id) != 1 {
+            continue;
+        }
+        let Some(inner) = as_reduce_value(&lowered.graph.operations[producer]) else {
+            continue;
+        };
+        if inner.out.id != input_id || inner.out.shape.num_elements() != 1 {
+            continue;
+        }
+        if !can_alias(lowered, out_id, pinned) {
+            continue;
+        }
+        let to = TensorIr {
+            status: TensorStatus::ReadOnly,
+            ..inner.out.clone()
+        };
+        alias(lowered, out_id, &to, index);
+        stats.fused_reductions += 1;
+        return true;
+    }
+    false
+}
+
+/// The value of a single-element F32 initializer, if `id` is one.
+fn constant_f32(lowered: &LoweredGraph, id: TensorId) -> Option<f32> {
+    let init = lowered
+        .initializers
+        .iter()
+        .find(|init| init.tensor.id == id)?;
+    if init.tensor.dtype != DType::F32 || init.data.num_elements() != 1 {
+        return None;
+    }
+    init.data
+        .as_slice::<f32>()
+        .ok()
+        .and_then(|values| values.first().copied())
+}
+
+fn as_binary_mul(op: &OperationIr) -> Option<&BinaryOpIr> {
+    match op {
+        OperationIr::NumericFloat(_, NumericOperationIr::Mul(binary))
+        | OperationIr::NumericInt(_, NumericOperationIr::Mul(binary)) => Some(binary),
+        _ => None,
+    }
+}
+
+fn as_binary_div(op: &OperationIr) -> Option<&BinaryOpIr> {
+    match op {
+        OperationIr::NumericFloat(_, NumericOperationIr::Div(binary))
+        | OperationIr::NumericInt(_, NumericOperationIr::Div(binary)) => Some(binary),
+        _ => None,
+    }
+}
+
+fn is_exact_one(value: f32) -> bool {
+    value.to_bits() == 1.0f32.to_bits()
+}
+
+/// Remove element-wise identities with a constant operand: `Mul(x, 1) == x`
+/// and `Div(x, 1) == x` (bit-exact: multiplying or dividing by exactly `1.0`
+/// returns the operand unchanged).
+#[allow(clippy::needless_range_loop)] // the body mutates the graph in place
+fn fold_one_identity(
+    lowered: &mut LoweredGraph,
+    pinned: &HashSet<TensorId>,
+    stats: &mut OptimizationStats,
+) -> bool {
+    for index in 0..lowered.graph.operations.len() {
+        let op = &lowered.graph.operations[index];
+        let is_div = as_binary_div(op).is_some();
+        let Some(binary) = as_binary_mul(op).or_else(|| as_binary_div(op)) else {
+            continue;
+        };
+        let (lhs, rhs, out) = (binary.lhs.clone(), binary.rhs.clone(), binary.out.id);
+        // Only the right operand of Div may be the identity divisor.
+        let target = if constant_f32(lowered, rhs.id).is_some_and(is_exact_one) {
+            lhs
+        } else if !is_div && constant_f32(lowered, lhs.id).is_some_and(is_exact_one) {
+            rhs
+        } else {
+            continue;
+        };
+        if target.id == out || !can_alias(lowered, out, pinned) {
+            continue;
+        }
+        let to = TensorIr {
+            status: TensorStatus::ReadOnly,
+            ..target
+        };
+        alias(lowered, out, &to, index);
+        stats.folded_identities += 1;
         return true;
     }
     false
