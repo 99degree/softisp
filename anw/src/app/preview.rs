@@ -16,6 +16,22 @@ fn ahb_sink_allowed(surface_owns_window: bool, surface_failed: bool) -> bool {
     !surface_owns_window || surface_failed
 }
 
+/// Whether the preview should present this frame itself (CPU blit or Path B)
+/// rather than leaving the window to the surface swapchain.
+///
+/// The preview presents only when the worker did not already submit the frame
+/// to the swapchain and the AHB sink is allowed: before the surface takes the
+/// window, or once the surface path has retired. When the surface owns the
+/// window and is healthy, `ANativeWindow_lock` would fail with `EINVAL`, so
+/// the preview skips and lets the swapchain show its buffer.
+fn preview_presents(
+    worker_presented: bool,
+    surface_owns_window: bool,
+    surface_failed: bool,
+) -> bool {
+    !worker_presented && ahb_sink_allowed(surface_owns_window, surface_failed)
+}
+
 /// Whether the black-screen trap may log right now: at most once per second,
 /// so a sustained black period prints one line per second instead of spam.
 static LAST_BLACK_SCREEN_WARN: AtomicU64 = AtomicU64::new(0);
@@ -683,6 +699,12 @@ impl Preview {
                 None,
             ),
         };
+        // Lease invariant: `Done.ahb`'s lease is taken here and released exactly
+        // once on every path out of this function. There is no `return` between
+        // this point and the release below, `AhbLease::Drop` covers any scope
+        // exit that drops it without an explicit release, and Path B hands the
+        // lease to the compositor's buffer-release callback (which
+        // `cam_engine_common::present::present` always invokes, even on error).
         let mut ahb_lease = done.ahb.take().map(|frame| frame.lease);
 
         let present_t0 = Instant::now();
@@ -698,7 +720,7 @@ impl Preview {
         #[cfg(not(feature = "burn-wgpu"))]
         let surface_failed = false;
         let mut release_handed_off = false;
-        let presented = if done.presented || !ahb_sink_allowed(surface_owns, surface_failed) {
+        let presented = if !preview_presents(done.presented, surface_owns, surface_failed) {
             // The worker already presented it through the swapchain, or the
             // swapchain owns the window and the surface path is healthy:
             // keep the AHB layer hidden.
@@ -1058,6 +1080,8 @@ mod tests {
     fn ahb_sink_yields_to_the_surface_until_it_stalls() {
         // Before the swapchain presents, the AHB layer is the only sink.
         assert!(ahb_sink_allowed(false, false));
+        // A failed surface retires and hands the window back to the AHB path.
+        assert!(ahb_sink_allowed(false, true));
         // Once the swapchain owns the window the AHB layer stays hidden:
         // presenting both is the two-preview bug.
         assert!(!ahb_sink_allowed(true, false));
@@ -1065,5 +1089,20 @@ mod tests {
         // the preview is not frozen; a merely stalled but healthy surface does
         // not (re-showing would put two producers on the window).
         assert!(ahb_sink_allowed(true, true));
+    }
+
+    #[test]
+    fn preview_presents_follows_the_window_ownership_table() {
+        // `preview_presents` decides whether the preview itself blits/hands off
+        // (true) or skips and lets the surface swapchain show its buffer (false).
+        // worker_presented, surface_owns_window, surface_failed => presents
+        assert_eq!(preview_presents(false, false, false), true); // cold start: preview blits
+        assert_eq!(preview_presents(false, false, true), true); // retired surface: preview takes over
+        assert_eq!(preview_presents(false, true, false), false); // surface owns, healthy: skip (fixes EINVAL)
+        assert_eq!(preview_presents(false, true, true), true); // surface retired: preview re-shows
+        assert_eq!(preview_presents(true, false, false), false); // worker submitted: skip
+        assert_eq!(preview_presents(true, true, false), false); // worker submitted: skip
+        assert_eq!(preview_presents(true, false, true), false); // worker submitted: skip
+        assert_eq!(preview_presents(true, true, true), false); // worker submitted: skip
     }
 }

@@ -1155,10 +1155,10 @@ static WINDOW_OWNED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the swapchain owns the window (it has presented at least once).
 ///
-/// Unused after C2 switched anw to the cam-engine-common AHB layer (the
-/// `burn-wgpu` arm of `present::window_owned_by_surface` is gone). Kept with
-/// an allow because C3 deletes `wgpu_present` wholesale; removing it here
-/// would pre-empt C3's file deletion.
+/// Used by [`crate::present::window_owned_by_surface`] to keep the CPU/AHB
+/// present paths off the window once the swapchain owns it. Kept with an allow
+/// because C3 deletes `wgpu_present` wholesale; removing it here would
+/// pre-empt C3's file deletion.
 #[allow(dead_code)]
 pub(crate) fn owns_window() -> bool {
     WINDOW_OWNED.load(Ordering::Acquire)

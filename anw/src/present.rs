@@ -40,12 +40,19 @@ pub(crate) fn repaint_allowed(ahb_display: bool) -> bool {
 /// Whether the wgpu surface swapchain owns the window's buffer queue.
 ///
 /// After the swapchain presented once, `ANativeWindow_lock`/dequeue from the
-/// AHB or CPU present paths fails, so they must stay out of the window.
-/// The AHB layer (cam-engine-common) is now the only presenter anw wires to
-/// the window, so the swapchain never owns it. `hide()`/`show()` on the layer
-/// keep the single-presenter contract instead.
+/// CPU or AHB present paths fails, so they must stay out of the window.
+/// `wgpu_present::owns_window` tracks the latch: it is set once `present_job`
+/// queues a frame to the swapchain and reset by `on_window_terminated`.
+/// Without `burn-wgpu` there is no surface, so it never owns the window.
 pub(crate) fn window_owned_by_surface() -> bool {
-    false
+    #[cfg(feature = "burn-wgpu")]
+    {
+        crate::wgpu_present::owns_window()
+    }
+    #[cfg(not(feature = "burn-wgpu"))]
+    {
+        false
+    }
 }
 /// Present a frame regardless of how it is encoded.
 pub(crate) fn present_frame(
