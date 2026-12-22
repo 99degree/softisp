@@ -924,13 +924,17 @@ impl Preview {
             // stats (zero extra cost) and the output means are in `content`
             // above. A lit input with a black output is a contradiction worth
             // a loud, throttled diagnostic with the full AE/AWB/tone context.
-            // Rate-limited to once per second.
+            // Rate-limited to once per second. Only a MEASURED output can
+            // prove the screen black: an unmeasured zero-copy AHB frame
+            // reports zero means without reading any pixels.
             let cfg = BlackScreenConfig::from_flags();
-            if should_trap(
-                done.raw.mean,
-                (content.mean_r, content.mean_g, content.mean_b),
-                &cfg,
-            ) && black_screen_warn_due()
+            if measured
+                && should_trap(
+                    done.raw.mean,
+                    (content.mean_r, content.mean_g, content.mean_b),
+                    &cfg,
+                )
+                && black_screen_warn_due()
             {
                 let controller = self
                     .controller
