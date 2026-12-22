@@ -365,6 +365,7 @@ mod tests {
             backing: IoBacking::Host,
             acquire: SyncFenceToken::NONE,
             release: SyncFenceToken::NONE,
+            ahb: None,
         }
     }
 
