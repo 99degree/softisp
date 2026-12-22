@@ -1659,10 +1659,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             let busy: Vec<bool> = state.ahb_ring.iter().map(AhbOutputSlot::is_busy).collect();
             let rotation = (s as usize) % busy.len().max(1);
             let mut slot_idx = pick_free_slot(&busy, rotation);
-            if slot_idx.is_none() && !presenter_in_flight && !busy.is_empty() {
-                if state.ahb_ring[rotation].wait_ready(&stop, true) {
-                    slot_idx = Some(rotation);
-                }
+            if slot_idx.is_none()
+                && !presenter_in_flight
+                && !busy.is_empty()
+                && state.ahb_ring[rotation].wait_ready(&stop, true)
+            {
+                slot_idx = Some(rotation);
             }
             let slot_idx = slot_idx.filter(|&index| state.ahb_ring[index].wait_ready(&stop, false));
             let wait_ready_ns = wait_t0.elapsed().as_nanos() as u64;
