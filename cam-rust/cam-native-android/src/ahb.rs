@@ -178,8 +178,14 @@ mod api {
         // functions matching the NDK signatures, and the never-closed handles
         // keep them valid for the process lifetime.
         Ok(AhbApi {
-            allocate: unsafe { std::mem::transmute(resolve("AHardwareBuffer_allocate")) },
-            release: unsafe { std::mem::transmute(resolve("AHardwareBuffer_release")) },
+            allocate: unsafe {
+                std::mem::transmute::<*const c_void, AllocateFn>(resolve(
+                    "AHardwareBuffer_allocate",
+                ))
+            },
+            release: unsafe {
+                std::mem::transmute::<*const c_void, ReleaseFn>(resolve("AHardwareBuffer_release"))
+            },
         })
     }
 }
