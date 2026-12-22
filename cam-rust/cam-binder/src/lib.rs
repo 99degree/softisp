@@ -69,7 +69,6 @@
 //! |---------|-------------|
 //! | `v4l2` | Enable V4L2 camera capture (requires rscam) |
 //! | `android` | Enable Android-specific binder registration |
-//! | `mnn` | Enable MNN inference engine |
 //!
 //! ## Architecture
 //!

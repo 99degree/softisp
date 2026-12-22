@@ -277,53 +277,6 @@ fn test_hwb_bridge_multi_format_acquire() {
     assert_eq!(bridge.stats().fallback_count, 0);
 }
 
-// ── CameraIspService wiring (mnn feature gate) ─────────────────────────────
-//
-// When built with `--features mnn`, these tests verify the ISP pipeline
-// attaches correctly and the Bayer→RGB fallback chain works.
-
-#[test]
-#[cfg(feature = "mnn")]
-fn test_isp_service_set_and_capture() {
-    // Build a CameraIspService backed by the CPU engine pipeline
-    let isp = match cam_mnn::integration::CameraIspService::new("cpu", 1023.0, 0) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("ISP init skipped ({}), test requires MNN libs", e);
-            return;
-        }
-    };
-
-    let bridge = V4l2AidlBridge::new("/dev/video0");
-    bridge.set_sensor(SensorSpec {
-        name: "test-sensor".into(),
-        width: 640,
-        height: 480,
-        bayer_pattern: BayerPattern::Rggb,
-        bit_depth: 10,
-        frame_rate_hz: 30,
-    });
-    bridge.set_isp_service(isp);
-
-    // Capture stub with ISP — should produce RGBA frame
-    let cb = TestCallback::new();
-    let result = bridge.capture_and_forward(&cb);
-    assert!(
-        result.is_ok(),
-        "capture with ISP should succeed: {:?}",
-        result
-    );
-
-    let frame = cb.last_frame().expect("frame received");
-    assert_eq!(frame.width, 640);
-    assert_eq!(frame.height, 480);
-    assert_eq!(frame.format, 0x1);
-    // Data should be non-zero if ISP actually processed (not all-zero synthetic)
-    if frame.data.iter().any(|&b| b != 0) {
-        println!("ISP produced non-zero frame data (good)");
-    }
-}
-
 // ── Error Handling ─────────────────────────────────────────────────────────
 
 #[test]
