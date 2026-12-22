@@ -26,7 +26,7 @@
 #[macro_use]
 mod common;
 
-use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
+use cam_isp::engine::{OutputFormat, ProcessParams};
 use cam_isp::pipeline::IspBlock;
 use cam_isp::profile::PipelineProfile;
 

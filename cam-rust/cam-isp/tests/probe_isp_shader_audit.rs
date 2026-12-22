@@ -13,7 +13,7 @@
 //! Run:
 //!   cargo test -p cam-isp --test probe_isp_shader_audit -- --nocapture --ignored
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Where a local MNN checkout keeps the shader sources, if there is one.
 fn mnn_shader_dirs() -> Vec<PathBuf> {
