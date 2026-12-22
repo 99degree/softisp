@@ -61,7 +61,7 @@ pub(super) struct Preview {
     /// lifetime; falls back to `WindowTarget::present()` if it fails to open.
     /// Hidden once the wgpu swapchain owns the window; shown again only once
     /// the surface path retires.
-    pub(super) ahb_display: Option<AhbDisplay>,
+    pub(super) ahb_display: Option<cam_engine_common::present::AhbLayer>,
 }
 
 /// What a build attempt needs to know about the camera and the window.
@@ -728,7 +728,13 @@ impl Preview {
                     };
                     release_handed_off = release.is_some();
                     unsafe {
-                        display.present_ahb_raw(ahb_ptr, bytes, done.width, done.height, release)
+                        cam_engine_common::present::present(
+                            &mut display,
+                            ahb_ptr,
+                            done.width,
+                            done.height,
+                            release,
+                        )
                     }
                 }
                 _ => present_frame(target, bytes, done.width, done.height, done.kind),
@@ -983,7 +989,9 @@ impl Preview {
         let view = ahb.clone();
         if let Some(view) = view {
             if let Some(display) = self.ahb_display.as_mut() {
-                let _ = unsafe { display.present_ahb_raw(view.ahb_ptr(), &[], w, h, None) };
+                let _ = unsafe {
+                    cam_engine_common::present::present(&mut display, view.ahb_ptr(), w, h, None)
+                };
                 return;
             }
             let _ = present_frame(target, view.bytes(), w, h, kind);

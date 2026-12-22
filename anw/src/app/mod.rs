@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::ahb_display::AhbDisplay;
 use crate::ahb_output::AhbView;
 use crate::camera::{take_fatal_camera_error, CameraSession, RawFrame};
 use crate::crashlog::{self, write_line};

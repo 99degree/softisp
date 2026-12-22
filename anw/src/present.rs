@@ -41,15 +41,11 @@ pub(crate) fn repaint_allowed(ahb_display: bool) -> bool {
 ///
 /// After the swapchain presented once, `ANativeWindow_lock`/dequeue from the
 /// AHB or CPU present paths fails, so they must stay out of the window.
+/// The AHB layer (cam-engine-common) is now the only presenter anw wires to
+/// the window, so the swapchain never owns it. `hide()`/`show()` on the layer
+/// keep the single-presenter contract instead.
 pub(crate) fn window_owned_by_surface() -> bool {
-    #[cfg(feature = "burn-wgpu")]
-    {
-        crate::wgpu_present::owns_window()
-    }
-    #[cfg(not(feature = "burn-wgpu"))]
-    {
-        false
-    }
+    false
 }
 /// Present a frame regardless of how it is encoded.
 pub(crate) fn present_frame(

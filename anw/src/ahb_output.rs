@@ -51,6 +51,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use cam_engine_common::present::ReleaseCb;
 use cam_types::{AhbBinding, AhbFenceTokens};
 use ndk_sys as sys;
 
@@ -383,7 +384,7 @@ impl AhbView {
         !self.lease.is_free()
     }
 
-    /// Release context for [`crate::ahb_display::PfnBufferRelease`].
+    /// Release context for [`cam_engine_common::present::ReleaseCb`].
     ///
     /// The compositor invokes the callback when it releases the presented
     /// buffer, possibly with a fence fd that signals only when the release
@@ -393,7 +394,7 @@ impl AhbView {
     pub(crate) fn release_context(
         &self,
         lease: AhbLease,
-    ) -> (*mut std::ffi::c_void, crate::ahb_display::PfnBufferRelease) {
+    ) -> (*mut std::ffi::c_void, cam_engine_common::present::ReleaseCb) {
         // The compositor may hold the buffer after the preview stopped
         // tracking it, so the callback context keeps the allocation alive
         // until the release callback actually runs.
@@ -537,7 +538,7 @@ impl AhbLease {
     pub(crate) fn into_release_context(
         mut self,
         allocation: Arc<AhbAllocation>,
-    ) -> (*mut std::ffi::c_void, crate::ahb_display::PfnBufferRelease) {
+    ) -> (*mut std::ffi::c_void, cam_engine_common::present::ReleaseCb) {
         let token = self
             .token
             .take()

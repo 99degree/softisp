@@ -84,7 +84,7 @@ pub(super) fn android_main(app: AndroidApp) {
     // never shows, which looks exactly like a black frame. The failure is
     // logged at ERROR with every absent symbol named, and output AHB is
     // disabled before the first worker starts.
-    let ahb_display_api = match crate::ahb_display::probe() {
+    let ahb_display_api = match cam_engine_common::present::probe() {
         Ok(()) => true,
         Err(e) => {
             write_line(
@@ -312,9 +312,11 @@ pub(super) fn android_main(app: AndroidApp) {
                         // control can still fail (null window, driver quirk);
                         // that failure is loud too and also forces host output.
                         if ahb_display_api {
-                            let ahb_display =
-                                unsafe { AhbDisplay::new(win.ptr().as_ptr() as *mut c_void) };
-                            match ahb_display {
+                            match unsafe {
+                                cam_engine_common::present::create_layer(
+                                    win.ptr().as_ptr() as *mut c_void
+                                )
+                            } {
                                 Ok(display) => {
                                     // The presenter consumes the AHB on the GPU, so
                                     // workers may write their output straight into it.
