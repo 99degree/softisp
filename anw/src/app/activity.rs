@@ -26,10 +26,17 @@ pub(super) fn android_main(app: AndroidApp) {
     // app's private directory is the one cache root it is guaranteed to own
     // (the process has no HOME). The engine logs and ignores a failure.
     if let Some(dir) = app.internal_data_path() {
-        std::env::set_var(
-            "SOFTISP_PIPELINE_CACHE_DIR",
-            dir.join("wgpu-pipeline-cache"),
-        );
+        let cache_dir = dir.join("wgpu-pipeline-cache");
+        // The engine writes the cache file into this directory; a missing one
+        // makes the save fail silently (the load then starts empty every
+        // launch and the SPIR-V -> ISA compile is paid again).
+        if let Err(error) = std::fs::create_dir_all(&cache_dir) {
+            log::warn!(
+                "could not create the pipeline cache dir {}: {error}",
+                cache_dir.display()
+            );
+        }
+        std::env::set_var("SOFTISP_PIPELINE_CACHE_DIR", cache_dir);
     }
 
     // Register the ISP engines and builtin blocks before anything selects one.
