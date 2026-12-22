@@ -11,8 +11,7 @@
 //! callback, and the `probe`/`available` availability state machine. Each
 //! public item notes where its logic came from.
 
-use std::os::raw::{c_int, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::raw::c_void;
 
 #[cfg(target_os = "android")]
 mod android;
@@ -62,9 +61,9 @@ fn missing_api_message(missing: &[&str]) -> String {
 // ── Public API, real on Android, stubbed elsewhere ───────────────────────
 
 #[cfg(target_os = "android")]
-pub use android::{available, create_layer, probe, AhbLayer, ReleaseCb};
+pub use android::{available, create_layer, present, probe, AhbLayer, ReleaseCb};
 #[cfg(not(target_os = "android"))]
-pub use stub::{available, create_layer, probe, AhbLayer, ReleaseCb};
+pub use stub::{available, create_layer, present, probe, AhbLayer, ReleaseCb};
 
 // ── Hermetic unit tests (pure helpers only; no libnativewindow.so needed) ─
 

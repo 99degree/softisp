@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{missing_api_message, missing_symbols, REQUIRED_SYMBOLS};
+use super::{missing_api_message, missing_symbols};
 
 // ── Function pointer types ──────────────────────────────────────────────
 
@@ -217,7 +217,9 @@ impl AhbLayer {
     ///
     /// `window` must be a valid `ANativeWindow*` pointer.
     fn new(window: *mut c_void) -> Result<Self, String> {
-        let loader = SurfaceControlLoader::open()?;
+        // SAFETY: the caller contract above guarantees `window` is a valid
+        // ANativeWindow; the loader resolves the system entry points.
+        let loader = unsafe { SurfaceControlLoader::open() }?;
         let control = (loader.create_from_window)(window);
         if control.is_null() {
             return Err("ASurfaceControl_createFromWindow returned null".into());
