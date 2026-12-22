@@ -286,6 +286,14 @@ impl IspIoBuffer {
 /// the symbol at runtime keeps bionic's implementation when it is present
 /// while still linking everywhere; the syscall (Linux >= 3.17) is the fallback.
 ///
+/// Why not `cam-native-android`'s [`runtime_symbol`]:
+/// that primitive is `target_os = "android"`-gated, while `memfd_create` is
+/// needed on all Unix hosts this crate compiles on (Linux and Android).
+/// Re-pointing here would add an Android-only indirection — and a new
+/// dependency — for a function that works on Linux without `dlsym`.
+/// `libc` is already a direct dependency and `RTLD_DEFAULT` works on both
+/// targets, so the existing dlsym-with-syscall-fallback approach is kept.
+///
 /// # Safety
 /// `name` must be a valid NUL-terminated string for the duration of the call.
 #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -30,6 +30,7 @@ env_logger = { workspace = true }
 libc = { workspace = true }
 cam-isp = { path = "../cam-isp" }
 cam-types = { path = "../cam-types" }
+cam-native-android = { path = "../cam-native-android" }
 
 [features]
 default = ["wgpu"]

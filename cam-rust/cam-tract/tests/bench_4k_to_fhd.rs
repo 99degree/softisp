@@ -39,8 +39,7 @@
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 use cam_tract::TractEngine;
-use std::os::raw::{c_int, c_void};
-use std::sync::OnceLock;
+use std::os::raw::c_void;
 use std::time::{Duration, Instant};
 
 /// The AHardwareBuffer entry points, resolved at RUNTIME from the device's
@@ -48,66 +47,12 @@ use std::time::{Duration, Instant};
 /// the default API level may predate the symbols).
 mod ahb {
     use super::*;
-
-    #[repr(C)]
-    #[derive(Default)]
-    pub struct AhbDesc {
-        pub width: u32,
-        pub height: u32,
-        pub layers: u32,
-        pub format: u32,
-        pub usage: u64,
-        pub stride: u32,
-        pub rfu0: u32,
-        pub rfu1: u64,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    pub struct AhbProps {
-        pub format: u32,
-        pub layers: u32,
-        pub width: u32,
-        pub height: u32,
-        pub usage: u64,
-        pub stride: u32,
-        pub size: u32,
-        pub rfu0: u32,
-        pub rfu1: u64,
-        pub rfu2: u64,
-        pub rfu3: u64,
-        pub rfu4: u64,
-        pub rfu5: u64,
-        pub rfu6: u64,
-        pub rfu7: u64,
-    }
-
-    static LIB: OnceLock<usize> = OnceLock::new();
-
-    fn lib() -> *mut c_void {
-        *LIB.get_or_init(|| {
-            let name = std::ffi::CString::new("libandroid.so").expect("static name");
-            (unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY) }) as usize
-        }) as *mut c_void
-    }
-
-    fn sym(name: &str) -> *mut c_void {
-        let l = lib();
-        assert!(
-            !l.is_null(),
-            "dlopen(libandroid.so) failed — needs an Android device"
-        );
-        let cname = std::ffi::CString::new(name).expect("static name");
-        let s = unsafe { libc::dlsym(l, cname.as_ptr()) };
-        assert!(!s.is_null(), "libandroid.so does not export {name}");
-        s
-    }
+    use cam_native_android::ahb::{ahb_allocate, ahb_describe, ahb_lock, ahb_release, ahb_unlock};
+    use cam_types::isp_io::AhbHandle;
 
     /// Allocate a BLOB AHB (CPU-readable/writable) big enough for `len` bytes.
     pub fn allocate_blob(len: usize) -> (*mut c_void, usize) {
-        type AllocFn = unsafe extern "C" fn(*const AhbDesc, *mut *mut c_void) -> c_int;
-        type DescribeFn = unsafe extern "C" fn(*mut c_void, *mut AhbProps);
-        let desc = AhbDesc {
+        let desc = cam_native_android::ahb::Desc {
             width: len as u32,
             height: 1,
             layers: 1,
@@ -117,33 +62,28 @@ mod ahb {
             usage: 0x3,
             ..Default::default()
         };
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe {
-            std::mem::transmute::<*mut c_void, AllocFn>(sym("AHardwareBuffer_allocate"))(
-                &desc, &mut ptr,
-            )
-        };
+        let mut ptr: *mut cam_native_android::ahb::AHardwareBuffer = std::ptr::null_mut();
+        let rc = unsafe { ahb_allocate(&desc, &mut ptr) };
         assert_eq!(
             rc, 0,
             "AHardwareBuffer_allocate(BLOB,{len}) failed (rc {rc})"
         );
-        let mut props = AhbProps::default();
-        unsafe {
-            std::mem::transmute::<*mut c_void, DescribeFn>(sym("AHardwareBuffer_describe"))(
-                ptr, &mut props,
-            )
-        };
-        (ptr, props.size as usize)
+        // SAFETY: `ptr` was just allocated by `AHardwareBuffer_allocate`.
+        let handle = unsafe { AhbHandle::from_raw(ptr as *mut c_void) };
+        let described = unsafe { ahb_describe(handle) }
+            .expect("AHardwareBuffer_describe should succeed for a fresh allocation");
+        (
+            ptr as *mut c_void,
+            described.stride as usize * described.height.max(1) as usize,
+        )
     }
 
     /// Lock an AHB for CPU read+write and return the mapped pointer.
     pub fn lock_read_write(ptr: *mut c_void) -> *mut u8 {
-        type LockFn =
-            unsafe extern "C" fn(*mut c_void, u64, i32, *const c_void, *mut *mut c_void) -> c_int;
         let mut out: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
-            std::mem::transmute::<*mut c_void, LockFn>(sym("AHardwareBuffer_lock"))(
-                ptr,
+            ahb_lock(
+                AhbHandle::from_raw(ptr),
                 0x3,
                 -1,
                 std::ptr::null(),
@@ -155,13 +95,8 @@ mod ahb {
     }
 
     pub fn unlock(ptr: *mut c_void) {
-        type UnlockFn = unsafe extern "C" fn(*mut c_void, *mut i32) -> c_int;
         let mut fence: i32 = -1;
-        let rc = unsafe {
-            std::mem::transmute::<*mut c_void, UnlockFn>(sym("AHardwareBuffer_unlock"))(
-                ptr, &mut fence,
-            )
-        };
+        let rc = unsafe { ahb_unlock(AhbHandle::from_raw(ptr), &mut fence) };
         assert_eq!(rc, 0, "AHardwareBuffer_unlock failed (rc {rc})");
         if fence >= 0 {
             unsafe {
@@ -171,10 +106,7 @@ mod ahb {
     }
 
     pub fn release(ptr: *mut c_void) {
-        type ReleaseFn = unsafe extern "C" fn(*mut c_void);
-        unsafe {
-            std::mem::transmute::<*mut c_void, ReleaseFn>(sym("AHardwareBuffer_release"))(ptr)
-        };
+        ahb_release(AhbHandle::from_raw(ptr));
     }
 }
 
