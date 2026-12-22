@@ -11,6 +11,7 @@
 //! [`Error::Unavailable`] instead of failing to load the library. Every
 //! symbol reference is gated on `target_os = "android"`.
 
+use cam_types::isp_io::AhbHandle;
 use std::ffi::c_void;
 
 /// `AHARDWAREBUFFER_FORMAT_BLOB` (0x21) — raw byte containers such as the
@@ -131,10 +132,31 @@ mod api {
     pub(super) type AllocateFn =
         unsafe extern "C" fn(*const Desc, *mut *mut AHardwareBuffer) -> i32;
     pub(super) type ReleaseFn = unsafe extern "C" fn(*mut AHardwareBuffer);
+    /// Optional entry points (API 26+): resolved when present, null otherwise.
+    pub(super) type AcquireFn = unsafe extern "C" fn(*mut AHardwareBuffer);
+    pub(super) type DescribeFn = unsafe extern "C" fn(*const AHardwareBuffer, *mut Desc);
+    pub(super) type GetNativeHandleFn = unsafe extern "C" fn(*const AHardwareBuffer) -> *mut c_void;
 
     pub(super) struct AhbApi {
         pub allocate: AllocateFn,
         pub release: ReleaseFn,
+        /// Optional: absent on devices predating the symbol.
+        pub acquire: Option<AcquireFn>,
+        pub describe: Option<DescribeFn>,
+        pub get_native_handle: Option<GetNativeHandleFn>,
+    }
+
+    /// Transmute a resolved symbol into its fn pointer, or None when absent.
+    ///
+    /// # Safety
+    ///
+    /// `symbol` must be null or point to a function matching `T`.
+    unsafe fn optional<T: Copy>(symbol: *const c_void) -> Option<T> {
+        if symbol.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&symbol) })
+        }
     }
 
     static API: OnceLock<Result<AhbApi, String>> = OnceLock::new();
@@ -186,6 +208,12 @@ mod api {
             release: unsafe {
                 std::mem::transmute::<*const c_void, ReleaseFn>(resolve("AHardwareBuffer_release"))
             },
+            // SAFETY: each resolved pointer is checked non-null and, when
+            // present, matches the NDK signature; the handles stay open for
+            // the process lifetime. An absent symbol stays None.
+            acquire: unsafe { optional(resolve("AHardwareBuffer_acquire")) },
+            describe: unsafe { optional(resolve("AHardwareBuffer_describe")) },
+            get_native_handle: unsafe { optional(resolve("AHardwareBuffer_getNativeHandle")) },
         })
     }
 }
@@ -233,6 +261,93 @@ impl Drop for Ahb {
             let _ = &self.ptr;
         }
     }
+}
+
+// ── Operations over a borrowed handle (the AHB sidecar of cam-types' io) ──
+
+/// Acquire an extra reference on `handle`.
+///
+/// No-op on a null handle, on hosts, and on devices predating
+/// `AHardwareBuffer_acquire` (API 26): the symbol is resolved at runtime, so
+/// the call degrades instead of failing to link.
+///
+/// # Safety
+///
+/// `handle` must be a live `AHardwareBuffer*` (or null).
+pub unsafe fn ahb_acquire(handle: AhbHandle) {
+    if handle.is_null() {
+        return;
+    }
+    #[cfg(target_os = "android")]
+    if let Ok(api) = api::get() {
+        if let Some(acquire) = api.acquire {
+            // SAFETY: the caller vouches for the handle; the fn matches the NDK.
+            unsafe { acquire(handle.as_ptr().cast()) }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = handle;
+}
+
+/// Release the reference taken by [`ahb_acquire`] (the same rules apply).
+///
+/// # Safety
+///
+/// `handle` must be a live `AHardwareBuffer*` (or null).
+pub unsafe fn ahb_release(handle: AhbHandle) {
+    if handle.is_null() {
+        return;
+    }
+    #[cfg(target_os = "android")]
+    if let Ok(api) = api::get() {
+        // SAFETY: the caller vouches for the handle; release is a required
+        // symbol (the API would not have loaded without it).
+        unsafe { (api.release)(handle.as_ptr().cast()) }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = handle;
+}
+
+/// Describe `handle`, or `None` on a null handle / host / a device without
+/// `AHardwareBuffer_describe`.
+///
+/// # Safety
+///
+/// `handle` must be a live `AHardwareBuffer*` (or null).
+pub unsafe fn ahb_describe(handle: AhbHandle) -> Option<Desc> {
+    if handle.is_null() {
+        return None;
+    }
+    #[cfg(target_os = "android")]
+    if let Ok(api) = api::get() {
+        if let Some(describe) = api.describe {
+            let mut desc = Desc::default();
+            // SAFETY: the caller vouches for the handle; `desc` is a valid
+            // out-parameter with the NDK layout (asserted by a unit test).
+            unsafe { describe(handle.as_ptr().cast(), &mut desc) };
+            return Some(desc);
+        }
+    }
+    None
+}
+
+/// The dma-buf fd behind `handle`, or null when unavailable.
+///
+/// # Safety
+///
+/// `handle` must be a live `AHardwareBuffer*` (or null).
+pub unsafe fn ahb_get_native_handle(handle: AhbHandle) -> *mut c_void {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    #[cfg(target_os = "android")]
+    if let Ok(api) = api::get() {
+        if let Some(get_native_handle) = api.get_native_handle {
+            // SAFETY: the caller vouches for the handle.
+            return unsafe { get_native_handle(handle.as_ptr().cast()) };
+        }
+    }
+    std::ptr::null_mut()
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@
 
 use crate::FrameFormat;
 use crate::SyncFenceToken;
+use std::ffi::c_void;
 
 /// Where the memory lives: host (memfd, CPU/mmap access) or device (dma-buf,
 /// zero-copy eligible). THE sole engine branch: `Device` = dma-buf → GPU
@@ -57,6 +58,58 @@ impl Default for IoLayout {
     }
 }
 
+/// An opaque, non-owning handle to an Android `AHardwareBuffer`.
+///
+/// cam-types owns the type but no FFI: it is just a `*mut c_void` token that
+/// engines pass around. The actual `AHardwareBuffer_acquire`/`release` (and
+/// `describe`/`getNativeHandle`) live in `cam-native-android` as free
+/// functions over this handle, resolved via `dlsym` at runtime so this crate
+/// stays dependency-free and compiles on non-Android hosts.
+///
+/// # Ownership contract
+///
+/// `AhbHandle` is non-owning and `Copy`: copying it duplicates the pointer,
+/// not a reference count, and cam-types performs no validation on the pointer.
+/// The engine that stores an `AhbHandle` in an [`IspIoBuffer`] is responsible
+/// for pairing `cam_native_android::ahb_acquire` with
+/// `cam_native_android::ahb_release` exactly once.
+///
+/// Never fabricate an `AhbHandle` from a bare fd: `fd -> AHB` is one-way
+/// (`AHardwareBuffer_getNativeHandle` yields an fd, never the reverse), so an
+/// AHB sidecar is only meaningful when the buffer genuinely originated from an
+/// AHB. Engines that require an AHB must reject `Unsupported` when `ahb` is
+/// absent (as MNN does for its Device rung).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AhbHandle(*mut c_void);
+
+impl AhbHandle {
+    /// Wrap a raw `AHardwareBuffer*` as an `AhbHandle`.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be a valid `AHardwareBuffer*` or null. cam-types performs
+    /// no validation; the caller owns the lifetime and refcounting contract.
+    pub unsafe fn from_raw(ptr: *mut c_void) -> Self {
+        Self(ptr)
+    }
+
+    /// A null handle — no AHB sidecar.
+    pub const fn null() -> Self {
+        Self(std::ptr::null_mut())
+    }
+
+    /// The raw `*mut c_void` (`AHardwareBuffer*`) behind the handle.
+    pub fn as_ptr(self) -> *mut c_void {
+        self.0
+    }
+
+    /// Whether this is the null handle (no AHB sidecar).
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+}
+
 /// A zero-copy-capable I/O buffer handle, one type for input and output.
 ///
 /// The handle IS an fd (the flat, fd-only simplification of the earlier
@@ -91,6 +144,16 @@ pub struct IspIoBuffer {
     pub backing: IoBacking,
     pub acquire: SyncFenceToken,
     pub release: SyncFenceToken,
+    /// Optional AHB sidecar describing the same buffer as `fd`.
+    ///
+    /// Present only when the buffer genuinely originated from an
+    /// `AHardwareBuffer` (AHB-origin buffers carry stride/format/usage the fd
+    /// alone loses); `None` for dma-buf/memfd-origin buffers and on
+    /// non-Android. `fd` remains the primary, universal handle — this field is
+    /// metadata, never a substitute for it. Never fabricate an `AhbHandle`
+    /// from a bare fd; engines that require an AHB reject `Unsupported` when
+    /// this is `None`.
+    pub ahb: Option<AhbHandle>,
 }
 
 impl Default for IspIoBuffer {
@@ -105,6 +168,7 @@ impl Default for IspIoBuffer {
             backing: IoBacking::default(),
             acquire: SyncFenceToken::NONE,
             release: SyncFenceToken::NONE,
+            ahb: None,
         }
     }
 }
@@ -176,7 +240,40 @@ impl IspIoBuffer {
             backing: IoBacking::Host,
             acquire: SyncFenceToken::NONE,
             release: SyncFenceToken::NONE,
+            ahb: None,
         })
+    }
+}
+
+impl IspIoBuffer {
+    /// Attach an optional AHB sidecar to this handle.
+    ///
+    /// `fd` remains the primary handle; `ahb` is metadata describing the same
+    /// buffer. Passing `None` (or a null `AhbHandle`) means "no AHB sidecar":
+    /// a null handle is normalized to `None` so that `ahb.is_some()` always
+    /// implies a non-null handle.
+    pub fn with_ahb(mut self, ahb: Option<AhbHandle>) -> Self {
+        self.ahb = ahb.filter(|h| !h.is_null());
+        self
+    }
+
+    /// Return the row stride to use for this buffer.
+    ///
+    /// Prefers the AHB-derived stride when an AHB is present — the AHB carries
+    /// the true allocation stride (e.g. gralloc row padding) that `IoLayout`
+    /// alone may lose — and falls back to `layout_fallback` (`IoLayout.stride`)
+    /// otherwise.
+    ///
+    /// `ahb_stride` is the stride reported by the AHB via
+    /// `AHardwareBuffer_describe` (resolved at runtime in
+    /// `cam-native-android`); pass `None` when there is no AHB or it reports
+    /// no stride. This crate's `AhbHandle` is opaque (no FFI), so the stride
+    /// value must be supplied by the caller that resolved it.
+    pub fn row_stride_or(&self, ahb_stride: Option<u32>, layout_fallback: u32) -> u32 {
+        match self.ahb {
+            Some(_) => ahb_stride.unwrap_or(layout_fallback),
+            None => layout_fallback,
+        }
     }
 }
 
@@ -472,5 +569,84 @@ mod tests {
         assert_eq!(io_fd_size(i32::MAX), None);
         // SAFETY: the test owns the fd.
         unsafe { libc::close(buffer.fd) };
+    }
+
+    /// `AhbHandle` is an opaque, non-owning pointer token: null vs non-null,
+    /// round-trips through `as_ptr`, defaults to null, and is `Copy`.
+    #[test]
+    fn ahb_handle_null_and_round_trip() {
+        let null = AhbHandle::null();
+        assert!(null.is_null());
+        assert_eq!(null.as_ptr(), std::ptr::null_mut());
+        assert_eq!(AhbHandle::default(), null);
+
+        let dangling: *mut c_void = 0x1_0000_0000 as *mut c_void;
+        // SAFETY: cam-types never dereferences the pointer; it is an opaque token.
+        let handle = unsafe { AhbHandle::from_raw(dangling) };
+        assert!(!handle.is_null());
+        assert_eq!(handle.as_ptr(), dangling);
+
+        // Copy duplicates the pointer, not a reference count.
+        let copy = handle;
+        assert!(!copy.is_null());
+        assert_eq!(copy.as_ptr(), dangling);
+    }
+
+    /// `IspIoBuffer::default()` carries no AHB sidecar; `with_ahb` attaches and
+    /// detaches it while leaving the fd (the primary handle) untouched. A null
+    /// handle is normalized to `None`.
+    #[test]
+    fn isp_io_buffer_ahb_sidecar_with_ahb() {
+        let base = IspIoBuffer::default();
+        assert!(base.ahb.is_none());
+        assert_eq!(base.fd, 0);
+
+        let dangling: *mut c_void = 0x1_0000_0000 as *mut c_void;
+        // SAFETY: opaque token, never dereferenced here.
+        let handle = unsafe { AhbHandle::from_raw(dangling) };
+        assert!(!handle.is_null());
+        let with = base.with_ahb(Some(handle));
+        assert!(with.ahb.is_some());
+        assert!(!with.ahb.unwrap().is_null());
+
+        // A null handle is normalized to `None`.
+        let null = AhbHandle::null();
+        assert!(base.with_ahb(Some(null)).ahb.is_none());
+
+        let without = with.with_ahb(None);
+        assert!(without.ahb.is_none());
+        assert_eq!(without.fd, base.fd);
+    }
+
+    /// `row_stride_or` prefers an AHB-derived stride when an AHB is present and
+    /// falls back to `IoLayout.stride` otherwise.
+    #[test]
+    fn row_stride_or_prefers_ahb_stride() {
+        let layout = IoLayout {
+            stride: 32,
+            ..IoLayout::default()
+        };
+        let dangling: *mut c_void = 0x1_0000_0000 as *mut c_void;
+        // SAFETY: opaque token, never dereferenced here.
+        let handle = unsafe { AhbHandle::from_raw(dangling) };
+
+        // No AHB → layout fallback regardless of the offered AHB stride.
+        let no_ahb = IspIoBuffer {
+            layout,
+            ..IspIoBuffer::default()
+        };
+        assert_eq!(no_ahb.row_stride_or(Some(64), layout.stride), layout.stride);
+        assert_eq!(no_ahb.row_stride_or(None, layout.stride), layout.stride);
+
+        // AHB present → the AHB stride wins when reported.
+        let with_ahb = IspIoBuffer {
+            layout,
+            ahb: Some(handle),
+            ..IspIoBuffer::default()
+        };
+        assert_eq!(with_ahb.row_stride_or(Some(64), layout.stride), 64);
+
+        // AHB present but no stride reported → fall back to the layout.
+        assert_eq!(with_ahb.row_stride_or(None, layout.stride), layout.stride);
     }
 }

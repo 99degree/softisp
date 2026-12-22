@@ -9,3 +9,4 @@ license = "GPL-3.0-or-later"
 thiserror = { workspace = true }
 # dlopen/dlsym to resolve the AHB entry points at runtime on Android.
 libc = { workspace = true }
+cam-types = { path = "../cam-types" }
