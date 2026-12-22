@@ -1641,6 +1641,136 @@ fn frame_tensor_from_bytes(
     tensor.map_err(|e| IspError::Onnx(format!("tract: frame tensor: {e}")))
 }
 
+/// The graph-input shape a `Device`-backed RAW16 plane can bind with no host
+/// copy or transform.
+///
+/// Only heads that consume the plane verbatim have a device form: the
+/// packed-INT32 verbatim head (`[1,1,H,W/2]` I32) and the planar INT16 head
+/// (`[1,1,H,W]` I16). The other arms are host transformations by definition
+/// (Planar/F32 widens u16→f32, Packed/I32 splits the even/odd lanes), so they
+/// stay on the host-copy path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeviceInputSpec {
+    datum: DatumType,
+    shape: [usize; 4],
+}
+
+fn device_input_spec(
+    layout: FrameLayout,
+    datum: DatumType,
+    width: usize,
+    height: usize,
+) -> Option<DeviceInputSpec> {
+    match (layout, datum) {
+        (FrameLayout::Verbatim, DatumType::I32) if width % 2 == 0 => Some(DeviceInputSpec {
+            datum: DatumType::I32,
+            shape: [1, 1, height, width / 2],
+        }),
+        (FrameLayout::Planar, DatumType::I16) => Some(DeviceInputSpec {
+            datum: DatumType::I16,
+            shape: [1, 1, height, width],
+        }),
+        _ => None,
+    }
+}
+
+/// Byte extent of a strided RAW16 plane.
+///
+/// The last row is never clipped: it starts at `(height-1)*stride` and holds
+/// `width*2` bytes, so the region that must be backed is
+/// `(height-1)*stride + width*2`. A stride below one row cannot hold a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeviceInputExtent {
+    row_bytes: usize,
+    stride: usize,
+    needed: usize,
+    /// Rows are already at the graph pitch (no GPU repack needed).
+    tight: bool,
+}
+
+fn device_input_extent(stride: u32, width: usize, height: usize) -> IspResult<DeviceInputExtent> {
+    let row_bytes = width.checked_mul(2).ok_or_else(|| {
+        IspError::InvalidInput(format!("tract: device input width {width} overflows a row"))
+    })?;
+    let stride = if stride == 0 {
+        row_bytes
+    } else {
+        stride as usize
+    };
+    if stride < row_bytes {
+        return Err(IspError::InvalidInput(format!(
+            "tract: device input stride {stride} B is smaller than one {row_bytes} B RAW16 row"
+        )));
+    }
+    let needed = height
+        .saturating_sub(1)
+        .checked_mul(stride)
+        .and_then(|rows| rows.checked_add(row_bytes))
+        .ok_or_else(|| {
+            IspError::InvalidInput(format!(
+                "tract: device input {width}x{height} at stride {stride} B overflows"
+            ))
+        })?;
+    Ok(DeviceInputExtent {
+        row_bytes,
+        stride,
+        needed,
+        tight: stride == row_bytes,
+    })
+}
+
+/// What the tract device can actually do with a `Device`-backed handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeviceInputCaps {
+    /// cam-tract can import the handle's memory as a wgpu buffer on its own
+    /// Vulkan device (`wgpu::Device::create_buffer_from_hal` over an
+    /// AHB/dma-buf allocation).
+    import: bool,
+    /// Rows are tightly packed at the graph pitch.
+    tight: bool,
+    /// The memory can be read on the host (memfd read / AHB CPU lock).
+    host_readable: bool,
+}
+
+/// The selected input rung for a `Device`-backed handle, mirroring the
+/// DirectVulkan regulation ladder's policy for a buffer consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceInputRung {
+    /// Import and bind the buffer directly (tight rows, no repack).
+    ImportDirect,
+    /// Import and repack padded rows on the GPU before the head.
+    ImportRepack,
+    /// No import: read the memory on the host and upload (the copy path).
+    HostCopy,
+    /// Nothing can read the memory: reject the handle.
+    Reject,
+}
+
+fn select_device_input_rung(caps: DeviceInputCaps) -> DeviceInputRung {
+    match caps {
+        DeviceInputCaps {
+            import: true,
+            tight: true,
+            ..
+        } => DeviceInputRung::ImportDirect,
+        DeviceInputCaps {
+            import: true,
+            tight: false,
+            ..
+        } => DeviceInputRung::ImportRepack,
+        DeviceInputCaps {
+            import: false,
+            host_readable: true,
+            ..
+        } => DeviceInputRung::HostCopy,
+        DeviceInputCaps {
+            import: false,
+            host_readable: false,
+            ..
+        } => DeviceInputRung::Reject,
+    }
+}
+
 /// Build the frame input tensor with the optional unified zero-copy io
 /// handle (design `docs/isp/20261220-unified-zero-copy-api-design.md` §5).
 ///
@@ -1660,6 +1790,14 @@ fn frame_tensor_from_bytes(
 /// (`p.width`/`p.height`); `io.layout.stride` is the memfd's real row pitch
 /// and is honored (padded rows are repacked tight); the rest of `io.layout`
 /// describes the memory region for the future Device bind.
+///
+/// The Device arm first checks the zero-copy tensor form
+/// ([`device_input_spec`]) and the strided extent ([`device_input_extent`]),
+/// then consults the rung policy ([`select_device_input_rung`]). With no
+/// AHB/dma-buf import available it rejects rather than silently memcpy: the
+/// caller asked for zero copy and a hidden host copy would defeat the purpose
+/// without saying so. A handle that cannot even hold its rows is rejected as
+/// invalid input, not as "unsupported".
 fn frame_tensor_io(
     layout: FrameLayout,
     datum: DatumType,
@@ -1683,25 +1821,73 @@ fn frame_tensor_io(
             frame_tensor_from_bytes(layout, datum, p.width as usize, p.height as usize, &bytes)
         }
         IoBacking::Device => {
-            // TODO(zero-copy): B2b — the CANONICAL zero-copy path: import
-            // the dma-buf fd through tract's own Vulkan device (the fd is
-            // a plain i32 in cam-types, so it crosses the anw→engine .so
-            // boundary with no anw/libsoftisp dependency) and bind the
-            // memory as the verbatim INT32 [1,1,H,W/2] input (feasibility
-            // doc §3 Branch 1, design doc Phase 2). Gate: Adreno
-            // external-memory AHB import device validation —
-            // `wgpu_ahb::import_ahb_buffer` is `pub(crate)` in anw (the
-            // exposure gap) and cam-tract is a dlopen'd .so with no
-            // ash/wgpu-hal dep of its own. Until then a Device-backed
-            // handle is rejected, never silently memcpy'd: the caller
-            // asked for zero copy and a hidden host copy would defeat the
-            // purpose without saying so.
-            Err(IspError::Unsupported(
-                "tract: Device-backed IspIoBuffer input is not wired yet (B2b \
-                 zero-copy, device-gated; design \
-                 docs/isp/20261220-unified-zero-copy-api-design.md Phase 2)"
-                    .into(),
-            ))
+            // The zero-copy device bind is only meaningful for a head that
+            // consumes the RAW16 plane verbatim; anything else is a host
+            // transform and has no device tensor form.
+            let spec = device_input_spec(layout, datum, p.width as usize, p.height as usize)
+                .ok_or_else(|| {
+                    IspError::Unsupported(format!(
+                        "tract: Device-backed input has no zero-copy tensor form for \
+                         {datum:?} {layout:?} (only Verbatim/I32 and Planar/I16 bind a RAW16 \
+                         plane without a host transform)"
+                    ))
+                })?;
+            let extent =
+                device_input_extent(io.layout.stride, p.width as usize, p.height as usize)?;
+            if io.len < extent.needed {
+                return Err(IspError::InvalidInput(format!(
+                    "tract: device input handle backs {} bytes, but {} rows of {} B at stride \
+                     {} B need {} B",
+                    io.len, p.height, extent.row_bytes, extent.stride, extent.needed
+                )));
+            }
+            // The import capability is the blocker: cam-tract has no
+            // AHB/dma-buf import of its own (see the feasibility doc
+            // docs/isp/20261223-tract-input-device-arm.md). A dma-buf fd is
+            // not host-readable (only an AHB CPU lock is), so with no import
+            // there is no rung left but reject.
+            let caps = DeviceInputCaps {
+                import: false,
+                tight: extent.tight,
+                host_readable: false,
+            };
+            match select_device_input_rung(caps) {
+                DeviceInputRung::ImportDirect | DeviceInputRung::ImportRepack => {
+                    // Unreachable while `import` is false; the bind itself is
+                    // `tract_wgpu::WgpuContext::wrap_external_tensor(buffer,
+                    // spec.datum, &spec.shape, &strides)` once the buffer can
+                    // be created from the handle.
+                    Err(IspError::Unsupported(
+                        "tract: Device-backed input import is not wired yet".into(),
+                    ))
+                }
+                DeviceInputRung::HostCopy => {
+                    let bytes = io_host_frame_bytes(io)?;
+                    let bytes = host_rows_tight(
+                        io.layout.stride,
+                        p.width as usize,
+                        p.height as usize,
+                        bytes,
+                    )?;
+                    frame_tensor_from_bytes(
+                        layout,
+                        datum,
+                        p.width as usize,
+                        p.height as usize,
+                        &bytes,
+                    )
+                }
+                DeviceInputRung::Reject => Err(IspError::Unsupported(format!(
+                    "tract: Device-backed IspIoBuffer input ({layout:?} -> {:?} {:?}, \
+                     {}x{}, stride {} B, {} B) is not wired yet: importing it as a wgpu buffer \
+                     on tract's own Vulkan device needs an AHB/dma-buf import that cam-tract \
+                     does not have (no ash/wgpu dep; tract-wgpu only wraps an existing \
+                     buffer). B2b zero-copy, device-gated; design \
+                     docs/isp/20261220-unified-zero-copy-api-design.md Phase 2, feasibility \
+                     docs/isp/20261223-tract-input-device-arm.md",
+                    layout, spec.datum, spec.shape, p.width, p.height, extent.stride, io.len
+                ))),
+            }
         }
     }
 }
@@ -3355,6 +3541,181 @@ mod tests {
                 "{layout:?} a sub-row stride must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn device_input_spec_only_admits_verbatim_heads() {
+        assert_eq!(
+            device_input_spec(FrameLayout::Verbatim, DatumType::I32, 8, 2),
+            Some(DeviceInputSpec {
+                datum: DatumType::I32,
+                shape: [1, 1, 2, 4]
+            })
+        );
+        assert_eq!(
+            device_input_spec(FrameLayout::Planar, DatumType::I16, 8, 2),
+            Some(DeviceInputSpec {
+                datum: DatumType::I16,
+                shape: [1, 1, 2, 8]
+            })
+        );
+        // Host transforms (F32 widening, lane split) have no device form.
+        assert_eq!(
+            device_input_spec(FrameLayout::Planar, DatumType::F32, 8, 2),
+            None
+        );
+        assert_eq!(
+            device_input_spec(FrameLayout::Packed, DatumType::I32, 8, 2),
+            None
+        );
+        // An odd width has no exact packed-word shape.
+        assert_eq!(
+            device_input_spec(FrameLayout::Verbatim, DatumType::I32, 7, 2),
+            None
+        );
+    }
+
+    #[test]
+    fn device_input_extent_never_clips_the_last_row() {
+        // Tight: stride 0 and stride == one row are the same extent.
+        let tight = device_input_extent(0, 8, 3).unwrap();
+        assert_eq!(
+            tight,
+            DeviceInputExtent {
+                row_bytes: 16,
+                stride: 16,
+                needed: 48,
+                tight: true
+            }
+        );
+        assert_eq!(device_input_extent(16, 8, 3).unwrap(), tight);
+        // Padded: 24 B rows, but the last row is 16 B (never a full stride).
+        assert_eq!(
+            device_input_extent(24, 8, 3).unwrap(),
+            DeviceInputExtent {
+                row_bytes: 16,
+                stride: 24,
+                needed: 64,
+                tight: false
+            }
+        );
+        // One row needs exactly one row.
+        assert_eq!(device_input_extent(24, 8, 1).unwrap().needed, 16);
+        // A stride below one row cannot hold a row.
+        assert!(device_input_extent(8, 8, 3).is_err());
+    }
+
+    #[test]
+    fn device_input_rung_prefers_import_then_host_copy_then_reject() {
+        let tight = DeviceInputCaps {
+            import: true,
+            tight: true,
+            host_readable: false,
+        };
+        assert_eq!(
+            select_device_input_rung(tight),
+            DeviceInputRung::ImportDirect
+        );
+        assert_eq!(
+            select_device_input_rung(DeviceInputCaps {
+                tight: false,
+                ..tight
+            }),
+            DeviceInputRung::ImportRepack
+        );
+        // Import wins over a host-readable handle.
+        assert_eq!(
+            select_device_input_rung(DeviceInputCaps {
+                host_readable: true,
+                ..tight
+            }),
+            DeviceInputRung::ImportDirect
+        );
+        // No import but host-readable: the copy fallback.
+        let copy = DeviceInputCaps {
+            import: false,
+            tight: true,
+            host_readable: true,
+        };
+        assert_eq!(select_device_input_rung(copy), DeviceInputRung::HostCopy);
+        // Nothing can read it: reject (padded rows do not change that).
+        let reject = DeviceInputCaps {
+            import: false,
+            tight: true,
+            host_readable: false,
+        };
+        assert_eq!(select_device_input_rung(reject), DeviceInputRung::Reject);
+        assert_eq!(
+            select_device_input_rung(DeviceInputCaps {
+                tight: false,
+                ..reject
+            }),
+            DeviceInputRung::Reject
+        );
+    }
+
+    /// The Device arm validates the layout and extent before rejecting, so a
+    /// handle that cannot hold its rows is an invalid-input error while a
+    /// well-formed handle with no import is "unsupported".
+    #[test]
+    fn device_io_arm_validates_extent_then_rejects_without_import() {
+        let width = 4u32;
+        let height = 2u32;
+        let row_bytes = width as usize * 2;
+        let empty: [u8; 0] = [];
+        let params = ProcessParams::new(width, height, &empty);
+        let handle = |stride: u32, len: usize| IspIoBuffer {
+            fd: 0,
+            len,
+            layout: IoLayout {
+                width,
+                height,
+                stride,
+                format: FrameFormat::RawSensor,
+            },
+            backing: IoBacking::Device,
+            ..Default::default()
+        };
+        // Well-formed tight handle: no import available -> Unsupported.
+        let tight = handle(0, row_bytes * height as usize);
+        let error = frame_tensor_io(FrameLayout::Verbatim, DatumType::I32, &params, Some(&tight))
+            .err()
+            .expect("no device import yet");
+        assert!(matches!(&error, IspError::Unsupported(_)), "{error:?}");
+        // Padded but fully backed: still Unsupported (a repack rung would be needed).
+        let padded = handle(row_bytes as u32 + 8, row_bytes * height as usize + 8);
+        assert!(matches!(
+            frame_tensor_io(
+                FrameLayout::Verbatim,
+                DatumType::I32,
+                &params,
+                Some(&padded)
+            ),
+            Err(IspError::Unsupported(_))
+        ));
+        // A handle shorter than its last row: InvalidInput, not Unsupported.
+        let short = handle(0, row_bytes * height as usize - 1);
+        assert!(matches!(
+            frame_tensor_io(FrameLayout::Verbatim, DatumType::I32, &params, Some(&short)),
+            Err(IspError::InvalidInput(_))
+        ));
+        // A sub-row stride: InvalidInput.
+        let sheared = handle(4, row_bytes * height as usize);
+        assert!(matches!(
+            frame_tensor_io(
+                FrameLayout::Verbatim,
+                DatumType::I32,
+                &params,
+                Some(&sheared)
+            ),
+            Err(IspError::InvalidInput(_))
+        ));
+        // A layout with no device tensor form: Unsupported.
+        let f32_io = handle(0, row_bytes * height as usize);
+        assert!(matches!(
+            frame_tensor_io(FrameLayout::Planar, DatumType::F32, &params, Some(&f32_io)),
+            Err(IspError::Unsupported(_))
+        ));
     }
 
     #[test]
