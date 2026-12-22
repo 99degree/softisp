@@ -67,7 +67,6 @@ frames/
 *.o
 *.obj
 *.so
-!mnn_wrapper.o
 *.mnn
 __pycache__/
 *.pyc
