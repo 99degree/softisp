@@ -6,7 +6,6 @@ use crate::camera::{
     comparison_due, format_comparison, hal_controller_input, latest_hal3a_ref, CtrlSnapshot,
 };
 use crate::startup::{self as startup, Phase};
-use cam_isp::engine::AhbEngine;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Captured-frame cadence of the HAL 3A comparison line: the first frame,
