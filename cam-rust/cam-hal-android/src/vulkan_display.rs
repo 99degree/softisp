@@ -179,7 +179,7 @@ impl VkLoader {
     /// Must be called on Android where one of the loaders is present.
     pub unsafe fn open() -> Result<Self, String> {
         let mut handle = std::ptr::null_mut();
-        for &name in LOADER_SONAMES {
+        for name in LOADER_SONAMES {
             let c_name = std::ffi::CString::new(name).unwrap();
             handle = libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW);
             if !handle.is_null() {
