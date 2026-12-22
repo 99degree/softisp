@@ -997,20 +997,25 @@ impl BurnEngine {
         // waits — a CPU line's `drain_ms=0` is the wgpu-only drain probe being
         // absent, not a free drain — so the tag keeps the CPU phase walls
         // visible without letting their lines be compared against tract's
-        // wgpu-only ones. The trailing `engine=<tag>` field separates the two
-        // ping-pong engines' lines (per-engine accumulator slots, keyed by
-        // construction order): appended last so the existing column set and
-        // order stay stable for device-log parsing.
+        // wgpu-only ones. `gpu_ms` is the device-timestamp span inside
+        // `fwd_ms` (cubecl profile window over the forward replay): `gpu_ms ≈
+        // fwd_ms` means the forward wall is GPU execution, `gpu_ms ≪ fwd_ms`
+        // means it is CPU submission/queue latency. It reads 0 when the
+        // adapter has no `TIMESTAMP_QUERY`. The trailing `engine=<tag>` field
+        // separates the two ping-pong engines' lines (per-engine accumulator
+        // slots, keyed by construction order): appended last so the existing
+        // column set and order stay stable for device-log parsing.
         if telemetry::enabled() {
             let snapshot = telemetry::take_frame(self.telemetry_tag);
             let ms = |ns: u64| ns as f64 / 1e6;
             log::info!(
-                "{} timing: fwd_ms={:.3} wait_ms={:.3} drain_ms={:.3} \
+                "{} timing: fwd_ms={:.3} gpu_ms={:.3} wait_ms={:.3} drain_ms={:.3} \
                  display_ms={:.3} stats_ms={:.3} rect_ms={:.3} dispatches≈{} \
                  upload_bytes={} readback_bytes={} sync_points={} gpu_input={} gpu_display={} \
                  engine={}",
                 self.backend.id(),
                 ms(snapshot.fwd_ns),
+                ms(snapshot.gpu_ns),
                 ms(snapshot.wait_ns),
                 ms(snapshot.drain_ns),
                 ms(snapshot.display_ns),

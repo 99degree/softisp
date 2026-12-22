@@ -23,6 +23,7 @@ bytes = { workspace = true }
 burn-wgpu = { version = "0.22.1", optional = true, default-features = false, features = ["vulkan"] }
 burn-dispatch = { version = "0.22.1", optional = true, default-features = false }
 cubecl = { version = "0.11.4", optional = true, default-features = false }
+cubecl-environment = { version = "0.11.4", optional = true }
 onnx-ir = { version = "0.22", optional = true }
 onnx-ir-burn-ir = { path = "../onnx-ir-burn-ir", optional = true }
 burn-ir = { version = "0.22", optional = true }
@@ -54,7 +55,7 @@ vulkan = ["burn/vulkan"]
 # and it turns on the SPIR-V compiler: `burn-wgpu/vulkan` -> `cubecl/vulkan`
 # -> `cubecl-wgpu/spirv`, so kernels are assembled to SPIR-V and handed to
 # the driver instead of being translated from WGSL by naga first.
-wgpu = ["burn/wgpu", "burn/vulkan", "burn/extension", "dep:burn-wgpu", "dep:burn-dispatch", "dep:cubecl", "dep:ash"]
+wgpu = ["burn/wgpu", "burn/vulkan", "burn/extension", "dep:burn-wgpu", "dep:burn-dispatch", "dep:cubecl", "dep:cubecl-environment", "dep:ash"]
 
 [dev-dependencies]
 env_logger = { workspace = true }

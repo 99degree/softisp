@@ -44,6 +44,10 @@
 //! - `stats_ns`: deliberately excluded from `wait_ns` — the deferred stats
 //!   readback belongs to the previous frame's tensors, so keeping it its own
 //!   column makes the frame skew visible (design §6 risk 5).
+//! - `gpu_ns`: the device-timestamp span of the forward replay window
+//!   (`cubecl` `profile_start`/`profile_end`), i.e. how much of `fwd_ns` was
+//!   GPU execution rather than CPU submission/queue latency. Zero (omitted
+//!   from the line) when the adapter has no `TIMESTAMP_QUERY`.
 //! - `dispatches`: an UPPER BOUND — the lowered-graph op count captured at
 //!   session build (the runtime graph replays the same op list every frame);
 //!   exact counting needs the vendored cubecl-wgpu counter (Option A).
@@ -67,6 +71,8 @@ struct VkTiming {
     stats_ns: AtomicU64,
     /// Rectifier readback wall (rectifier worker thread).
     rect_ns: AtomicU64,
+    /// Device-timestamp span of the forward replay (cubecl GPU profile).
+    gpu_ns: AtomicU64,
     /// Dispatch upper bound: the lowered-graph op count (per-graph constant).
     dispatches: AtomicU64,
     /// Host→device upload bytes.
@@ -94,6 +100,7 @@ impl VkTiming {
             display_ns: AtomicU64::new(0),
             stats_ns: AtomicU64::new(0),
             rect_ns: AtomicU64::new(0),
+            gpu_ns: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
             upload_bytes: AtomicU64::new(0),
             upload_count: AtomicU64::new(0),
@@ -141,6 +148,12 @@ impl VkTiming {
 
     fn forward(&self, ns: u64) {
         self.fwd_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// The forward replay's device-timestamp span: GPU execution time, kept
+    /// separate from the `fwd_ns` wall it is compared against.
+    fn gpu(&self, ns: u64) {
+        self.gpu_ns.fetch_add(ns, Ordering::Relaxed);
     }
 
     /// A `cube.client.flush()` wall: with the forward wall it is the phase-1
@@ -206,6 +219,7 @@ impl VkTiming {
             display_ns: self.display_ns.swap(0, Ordering::Relaxed),
             stats_ns: self.stats_ns.swap(0, Ordering::Relaxed),
             rect_ns: self.rect_ns.swap(0, Ordering::Relaxed),
+            gpu_ns: self.gpu_ns.swap(0, Ordering::Relaxed),
             // The dispatch bound is a per-graph constant, not a per-frame
             // count: read it, do not reset it.
             dispatches: self.dispatches.load(Ordering::Relaxed),
@@ -441,6 +455,17 @@ pub fn note_flush(ns: u64) {
     }
 }
 
+/// Add the forward replay's device-timestamp span to `gpu_ms`: the GPU
+/// execution time inside the `fwd_ms` wall (cubecl `profile_start`/
+/// `profile_end`). Omitted when the adapter has no `TIMESTAMP_QUERY`.
+pub fn note_gpu(ns: u64) {
+    if enabled() {
+        if let Some(slot) = slot() {
+            slot.gpu(ns);
+        }
+    }
+}
+
 /// Attribute one display readback: `ns` wall + `bytes` payload. Feeds
 /// `display_ms`, `wait_ms` and `sync_points`, and counts the readback.
 pub fn note_display(ns: u64, bytes: u64) {
@@ -516,6 +541,8 @@ pub struct FrameSnapshot {
     pub display_ns: u64,
     pub stats_ns: u64,
     pub rect_ns: u64,
+    /// Device-timestamp span of the forward replay (0 when unmeasured).
+    pub gpu_ns: u64,
     pub dispatches: u64,
     pub upload_bytes: u64,
     pub upload_count: u64,
@@ -575,6 +602,7 @@ mod tests {
         timing.sync();
         timing.forward(7_000);
         timing.flush(10);
+        timing.gpu(4_000);
         timing.dispatch(42);
         timing.gpu_input();
         timing.gpu_display();
@@ -587,6 +615,7 @@ mod tests {
         assert_eq!(snapshot.display_ns, 1_000);
         assert_eq!(snapshot.stats_ns, 2_000);
         assert_eq!(snapshot.rect_ns, 500);
+        assert_eq!(snapshot.gpu_ns, 4_000);
         assert_eq!(snapshot.dispatches, 42);
         assert_eq!(snapshot.upload_bytes, 150);
         assert_eq!(snapshot.upload_count, 2);
@@ -607,6 +636,7 @@ mod tests {
         assert_eq!(empty.display_ns, 0);
         assert_eq!(empty.stats_ns, 0);
         assert_eq!(empty.rect_ns, 0);
+        assert_eq!(empty.gpu_ns, 0);
         assert_eq!(empty.dispatches, 42);
         assert_eq!(empty.upload_bytes, 0);
         assert_eq!(empty.upload_count, 0);
@@ -661,6 +691,7 @@ mod tests {
         note_dispatch(999);
         note_forward(999);
         note_flush(999);
+        note_gpu(999);
         note_display(999, 999);
         note_stats(999, 999);
         note_rect(999, 999);
@@ -676,6 +707,7 @@ mod tests {
         assert_eq!(snapshot.display_ns, 0);
         assert_eq!(snapshot.stats_ns, 0);
         assert_eq!(snapshot.rect_ns, 0);
+        assert_eq!(snapshot.gpu_ns, 0);
         // `note_dispatch` stores (not accumulates) and `take_frame` reads the
         // bound WITHOUT resetting it, so it is the one field that can carry a
         // value in from an earlier gate-ON run: compare against the primed

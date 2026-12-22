@@ -22,6 +22,95 @@ where
     Ok(())
 }
 
+/// Set once the adapter turns out to have no `TIMESTAMP_QUERY`: later frames
+/// skip the profile window entirely (its system-timing fallback syncs).
+#[cfg(feature = "wgpu")]
+static GPU_TIMING_UNSUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "wgpu")]
+static GPU_TIMING_WARNED: std::sync::Once = std::sync::Once::new();
+
+/// An open cubecl device-timestamp window over the forward replay.
+///
+/// Dropping it without [`GpuProfile::finish`] abandons the window, so an error
+/// inside the replay cannot leave it open (an open window costs on every
+/// backend until it is ended or abandoned).
+#[cfg(feature = "wgpu")]
+struct GpuProfile {
+    client: cubecl::client::Client,
+    window: Option<cubecl::client::ProfileWindow>,
+}
+
+#[cfg(feature = "wgpu")]
+impl Drop for GpuProfile {
+    fn drop(&mut self) {
+        if let Some(window) = self.window.take() {
+            self.client.profile_abandon(window);
+        }
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl GpuProfile {
+    /// Close the window and record the device-timestamp span as `gpu_ms`.
+    ///
+    /// The span is the GPU execution inside `fwd_ms`; comparing the two
+    /// separates a GPU-bound forward from CPU submission/queue latency. A
+    /// system-timing fallback (no `TIMESTAMP_QUERY`) is discarded, not
+    /// reported as a GPU span, and latches [`GPU_TIMING_UNSUPPORTED`] so later
+    /// frames do not pay its sync.
+    fn finish(mut self) {
+        use std::sync::atomic::Ordering;
+
+        let Some(window) = self.window.take() else {
+            return;
+        };
+        let Ok(duration) = self.client.profile_end(window) else {
+            return;
+        };
+        if duration.timing_method() != cubecl::profile::TimingMethod::Device {
+            GPU_TIMING_UNSUPPORTED.store(true, Ordering::Relaxed);
+            GPU_TIMING_WARNED.call_once(|| {
+                log::info!(
+                    "burn gpu_ms unavailable: adapter has no TIMESTAMP_QUERY (system timing fallback)"
+                )
+            });
+            return;
+        }
+        match cubecl_environment::future::block_on(duration.resolve()) {
+            Some(ticks) => telemetry::note_gpu(ticks.duration().as_nanos() as u64),
+            None => GPU_TIMING_WARNED.call_once(|| {
+                log::info!(
+                    "burn gpu_ms unavailable: the profiling window carried no GPU measurement"
+                )
+            }),
+        }
+    }
+}
+
+/// Open a cubecl device-timestamp window on the pipeline's wgpu stream.
+///
+/// `None` when telemetry is off, off the wgpu backend, when the adapter lacks
+/// `TIMESTAMP_QUERY` (latched after the first detection), or when the client
+/// refuses a window.
+#[cfg(feature = "wgpu")]
+fn gpu_profile_start(device: &Device) -> Option<GpuProfile> {
+    use std::sync::atomic::Ordering;
+
+    if !telemetry::enabled() || GPU_TIMING_UNSUPPORTED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let burn_dispatch::DispatchDevice::Cube(cube) = device.as_dispatch() else {
+        return None;
+    };
+    let client = cube.client();
+    let window = client.profile_start().ok()?;
+    Some(GpuProfile {
+        client,
+        window: Some(window),
+    })
+}
+
 impl BurnPipeline {
     pub(crate) fn new(
         head: &dyn IspBlock,
@@ -251,6 +340,8 @@ impl BurnPipeline {
         self.last_prep_ns
             .store(prep_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let forward_started = Instant::now();
+        #[cfg(feature = "wgpu")]
+        let gpu_profile = gpu_profile_start(&self.device);
         let runtime = RuntimeInputs {
             inputs: &inputs,
             device: &self.device,
@@ -464,6 +555,13 @@ impl BurnPipeline {
         // The forward wall bridges into the telemetry `fwd_ms` (the phase-1
         // submit proxy, together with the `cube.client.flush()` wall).
         telemetry::note_forward(forward_ns);
+        // Close the device-timestamp window after the wall is captured: the
+        // resolve waits for the GPU readback, which is the `gpu_ms` span, not
+        // part of `fwd_ms`.
+        #[cfg(feature = "wgpu")]
+        if let Some(profile) = gpu_profile {
+            profile.finish();
+        }
         let decode_started = Instant::now();
         let output = self.decode(tensors, rgb, params);
         self.last_decode_ns.store(
