@@ -11,6 +11,8 @@
 //! hand out a physical device. Headless runners have no driver and report
 //! zero; a phone or workstation reports at least one. That is what we probe.
 
+#[cfg(target_os = "android")]
+use cam_native_android::symbol::SymbolSet;
 use std::ffi::{c_char, c_void};
 use std::sync::OnceLock;
 
@@ -43,11 +45,61 @@ type VkDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void);
 /// (`vulkan.system.so`, bundled with the app) is preferred so probes use
 /// the same loader as the runtime; the platform names follow for plain dev
 /// builds (Android ships `libvulkan.so`, desktop Linux `libvulkan.so.1`).
-const LOADER_SONAMES: [&[u8]; 3] = [
-    b"vulkan.system.so\0",
-    b"libvulkan.so\0",
-    b"libvulkan.so.1\0",
+const LOADER_SONAMES: [&str; 3] = ["vulkan.system.so", "libvulkan.so", "libvulkan.so.1"];
+
+/// The core Vulkan 1.0 loader entry points the probe needs, in resolution
+/// order. If any is absent from every candidate library the driver is treated
+/// as unusable (count 0).
+const LOADER_SYMBOLS: [&str; 3] = [
+    "vkCreateInstance",
+    "vkEnumeratePhysicalDevices",
+    "vkDestroyInstance",
 ];
+
+/// Resolve the three core Vulkan 1.0 loader entry points from the candidate
+/// libraries, in probe order.
+///
+/// On Android this delegates to `cam-native-android`'s `SymbolSet` (batch
+/// resolve; a symbol no library exports is stored as null). On other
+/// platforms it falls back to a direct `libc` `dlopen`/`dlsym` from the first
+/// library that opens. The probe order, required symbols, and null-when-absent
+/// handling are identical on both.
+fn loader_symbols() -> Option<(*const c_void, *const c_void, *const c_void)> {
+    #[cfg(target_os = "android")]
+    {
+        let set = SymbolSet::resolve(&LOADER_SONAMES, &LOADER_SYMBOLS).ok()?;
+        Some((
+            set.get(LOADER_SYMBOLS[0]),
+            set.get(LOADER_SYMBOLS[1]),
+            set.get(LOADER_SYMBOLS[2]),
+        ))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut loader = std::ptr::null_mut();
+        for &name in LOADER_SONAMES {
+            let Ok(c_name) = std::ffi::CString::new(name) else {
+                continue;
+            };
+            loader = unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW) };
+            if !loader.is_null() {
+                break;
+            }
+        }
+        if loader.is_null() {
+            return None;
+        }
+        let sym = |name: &str| -> *const c_void {
+            let c = std::ffi::CString::new(name).unwrap();
+            unsafe { libc::dlsym(loader, c.as_ptr()) }
+        };
+        Some((
+            sym(LOADER_SYMBOLS[0]),
+            sym(LOADER_SYMBOLS[1]),
+            sym(LOADER_SYMBOLS[2]),
+        ))
+    }
+}
 
 /// Count the Vulkan physical devices the loader can enumerate.
 ///
@@ -58,22 +110,12 @@ fn enumerate_physical_device_count() -> u32 {
     // null before use, the create-info is fully initialised, and the instance
     // is destroyed on every path that created one.
     unsafe {
-        let mut loader = std::ptr::null_mut();
-        for soname in LOADER_SONAMES {
-            loader = libc::dlopen(soname.as_ptr() as *const c_char, libc::RTLD_NOW);
-            if !loader.is_null() {
-                break;
-            }
-        }
-        if loader.is_null() {
+        let Some((create, enumerate, destroy)) = loader_symbols() else {
             return 0;
-        }
-
-        let sym = |name: &[u8]| libc::dlsym(loader, name.as_ptr() as *const c_char);
-        let create: VkCreateInstance = std::mem::transmute(sym(b"vkCreateInstance\0"));
-        let enumerate: VkEnumeratePhysicalDevices =
-            std::mem::transmute(sym(b"vkEnumeratePhysicalDevices\0"));
-        let destroy: VkDestroyInstance = std::mem::transmute(sym(b"vkDestroyInstance\0"));
+        };
+        let create: VkCreateInstance = std::mem::transmute(create);
+        let enumerate: VkEnumeratePhysicalDevices = std::mem::transmute(enumerate);
+        let destroy: VkDestroyInstance = std::mem::transmute(destroy);
         // The loader's ABI version is all we get to test against; if any core
         // 1.0 entry point is missing, treat the driver as unusable.
         if Option::<VkCreateInstance>::from(create).is_none()

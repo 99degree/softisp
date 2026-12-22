@@ -31,6 +31,10 @@ cam-types = { path = "../cam-types" }
 cam-engine-common = { path = "../cam-engine-common" }
 log = { workspace = true }
 # memfd/CMA/mmap syscalls in the buffer stack moved from cam-isp (C1).
+# Vulkan-loader symbol resolution is delegated to cam-native-android's
+# SymbolSet/runtime_symbol (Android only); libc is retained for the direct
+# dlopen/dlsym fallback used on non-Android hosts.
+cam-native-android = { path = "../cam-native-android" }
 libc = "0.2"
 # Non-Linux fallback in `buffer::memfd` (anonymous temp file); mirrors
 # cam-isp's dependency so the moved code keeps its cross-platform posture.
