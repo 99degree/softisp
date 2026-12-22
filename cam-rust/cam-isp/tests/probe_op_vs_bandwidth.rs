@@ -2,7 +2,7 @@
 //!
 //! The MED chain is 132 ops and takes ~390 ms to infer at 1296x970. Both
 //! explanations predict that:
-//!
+//
 //!   * bandwidth — 132 ops x 40 MB of 4-channel f32 traffic = 5.3 GB, which at
 //!     the 13.7 GB/s this implies is exactly mobile LPDDR's ceiling;
 //!   * dispatch  — 132 kernels x ~3 ms each is the same 390 ms.
@@ -12,16 +12,30 @@
 //! with op count. If it is bandwidth, it grows too — so it also times one chain
 //! at 1/4 the pixels, where bandwidth-bound work must drop ~4x.
 //!
+//! Engine-agnostic via `engine_probe!`: report-only (eprintln tables, no
+//! assertions beyond the baseline). The cpu arm is ignored at 1296x970 — slow
+//! on the fixed 16-stage pipeline; the mnn_vulkan arm needs a device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_op_vs_bandwidth -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_op_vs_bandwidth --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_op_vs_bandwidth --features mnn -- --ignored --nocapture
+
+#[macro_use]
+mod common;
 
 use std::time::Instant;
 
 use cam_isp::blocks::*;
-use cam_isp::engine::{OutputFormat, ProcessParams};
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::pipeline::{GraphComposer, IspBlock};
 
-fn time_chain(tag: &str, w: u32, h: u32, extra: Vec<Box<dyn IspBlock>>) {
+fn time_chain(
+    tag: &str,
+    engine: &mut dyn IspEngine,
+    w: u32,
+    h: u32,
+    extra: Vec<Box<dyn IspBlock>>,
+) {
     let sample: u16 = 512;
 
     let mut blocks: Vec<Box<dyn IspBlock>> = vec![
@@ -43,10 +57,6 @@ fn time_chain(tag: &str, w: u32, h: u32, extra: Vec<Box<dyn IspBlock>>) {
 
     let head = blocks.remove(0);
     let n_ops = blocks.len();
-    let mut engine = match cam_isp::engine::select_engine_by_name("mnn_vulkan") {
-        Some(e) => e,
-        None => return,
-    };
     if engine.build(head, blocks, None, 21).is_err() {
         eprintln!("{tag:<34} BUILD FAIL");
         return;
@@ -111,85 +121,93 @@ fn time_chain(tag: &str, w: u32, h: u32, extra: Vec<Box<dyn IspBlock>>) {
     );
 }
 
-#[test]
-#[ignore]
-fn ops_or_bandwidth() {
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: ops_or_bandwidth__cpu, ignore: "1296x970 MED chains on CPU are slow; run locally" },
+        { engine: mnn_vulkan, test: ops_or_bandwidth__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let (w, h) = (1296u32, 970u32);
+        let (qw, qh) = (648u32, 485u32);
 
-    let (w, h) = (1296u32, 970u32);
-    let (qw, qh) = (648u32, 485u32);
+        // Same resolution, growing block count.
+        time_chain("5 blocks  @1296x970", &mut *engine, w, h, vec![]);
+        time_chain(
+            "7 blocks  @1296x970",
+            &mut *engine,
+            w,
+            h,
+            vec![
+                Box::new(CcmBlock::with_instance("ccm")),
+                Box::new(ToneBlock::new()),
+            ],
+        );
+        time_chain(
+            "11 blocks @1296x970",
+            &mut *engine,
+            w,
+            h,
+            vec![
+                Box::new(CcmBlock::with_instance("ccm")),
+                Box::new(ToneBlock::new()),
+                Box::new(SaturationBlock::new_default()),
+                Box::new(EeBlock::new().with_opset_mode(cam_isp::pipeline::BlockOpsetMode::Primitive)),
+                Box::new(GammaBlock::new(2.2)),
+                Box::new(SharpenBlock::new(0.5)),
+            ],
+        );
 
-    // Same resolution, growing block count.
-    time_chain("5 blocks  @1296x970", w, h, vec![]);
-    time_chain(
-        "7 blocks  @1296x970",
-        w,
-        h,
-        vec![
-            Box::new(CcmBlock::with_instance("ccm")),
-            Box::new(ToneBlock::new()),
-        ],
-    );
-    time_chain(
-        "11 blocks @1296x970",
-        w,
-        h,
-        vec![
-            Box::new(CcmBlock::with_instance("ccm")),
-            Box::new(ToneBlock::new()),
-            Box::new(SaturationBlock::new_default()),
-            Box::new(EeBlock::new().with_opset_mode(cam_isp::pipeline::BlockOpsetMode::Primitive)),
-            Box::new(GammaBlock::new(2.2)),
-            Box::new(SharpenBlock::new(0.5)),
-        ],
-    );
+        // Tiny frames: whatever cost remains cannot be pixel work, so it is the
+        // per-inference fixed overhead (driver submit + GPU->CPU sync).
+        eprintln!();
+        time_chain("5 blocks  @256x192  (tiny)", &mut *engine, 256, 192, vec![]);
 
-    // Tiny frames: whatever cost remains cannot be pixel work, so it is the
-    // per-inference fixed overhead (driver submit + GPU->CPU sync).
-    eprintln!();
-    time_chain("5 blocks  @256x192  (tiny)", 256, 192, vec![]);
+        // Tiny frames with a growing op count: pixel work is ~0 here, so any growth
+        // is per-op dispatch overhead as opposed to per-inference overhead.
+        eprintln!();
+        time_chain("5 blocks  @64x48 (tiny)", &mut *engine, 64, 48, vec![]);
+        time_chain(
+            "7 blocks  @64x48 (tiny)",
+            &mut *engine,
+            64,
+            48,
+            vec![
+                Box::new(CcmBlock::with_instance("ccm")),
+                Box::new(ToneBlock::new()),
+            ],
+        );
+        time_chain(
+            "11 blocks @64x48 (tiny)",
+            &mut *engine,
+            64,
+            48,
+            vec![
+                Box::new(CcmBlock::with_instance("ccm")),
+                Box::new(ToneBlock::new()),
+                Box::new(SaturationBlock::new_default()),
+                Box::new(EeBlock::new().with_opset_mode(cam_isp::pipeline::BlockOpsetMode::Primitive)),
+                Box::new(GammaBlock::new(2.2)),
+                Box::new(SharpenBlock::new(0.5)),
+            ],
+        );
 
-    // Tiny frames with a growing op count: pixel work is ~0 here, so any growth
-    // is per-op dispatch overhead as opposed to per-inference overhead.
-    eprintln!();
-    time_chain("5 blocks  @64x48 (tiny)", 64, 48, vec![]);
-    time_chain(
-        "7 blocks  @64x48 (tiny)",
-        64,
-        48,
-        vec![
-            Box::new(CcmBlock::with_instance("ccm")),
-            Box::new(ToneBlock::new()),
-        ],
-    );
-    time_chain(
-        "11 blocks @64x48 (tiny)",
-        64,
-        48,
-        vec![
-            Box::new(CcmBlock::with_instance("ccm")),
-            Box::new(ToneBlock::new()),
-            Box::new(SaturationBlock::new_default()),
-            Box::new(EeBlock::new().with_opset_mode(cam_isp::pipeline::BlockOpsetMode::Primitive)),
-            Box::new(GammaBlock::new(2.2)),
-            Box::new(SharpenBlock::new(0.5)),
-        ],
-    );
-
-    // Quarter the pixels, same chain as the first case.
-    eprintln!();
-    time_chain("5 blocks  @648x485  (1/4 px)", qw, qh, vec![]);
-    time_chain(
-        "11 blocks @648x485  (1/4 px)",
-        qw,
-        qh,
-        vec![
-            Box::new(CcmBlock::with_instance("ccm")),
-            Box::new(ToneBlock::new()),
-            Box::new(SaturationBlock::new_default()),
-            Box::new(EeBlock::new().with_opset_mode(cam_isp::pipeline::BlockOpsetMode::Primitive)),
-            Box::new(GammaBlock::new(2.2)),
-            Box::new(SharpenBlock::new(0.5)),
-        ],
-    );
+        // Quarter the pixels, same chain as the first case.
+        eprintln!();
+        time_chain("5 blocks  @648x485  (1/4 px)", &mut *engine, qw, qh, vec![]);
+        time_chain(
+            "11 blocks @648x485  (1/4 px)",
+            &mut *engine,
+            qw,
+            qh,
+            vec![
+                Box::new(CcmBlock::with_instance("ccm")),
+                Box::new(ToneBlock::new()),
+                Box::new(SaturationBlock::new_default()),
+                Box::new(EeBlock::new().with_opset_mode(cam_isp::pipeline::BlockOpsetMode::Primitive)),
+                Box::new(GammaBlock::new(2.2)),
+                Box::new(SharpenBlock::new(0.5)),
+            ],
+        );
+        Ok(())
+    });
 }

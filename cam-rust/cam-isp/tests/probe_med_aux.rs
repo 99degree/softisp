@@ -6,8 +6,16 @@
 //! that walks every pixel, and the aux blocks (`build_aux_blocks`) that feed the
 //! 3A controller.
 //!
+//! Engine-agnostic via `engine_probe!`: report-only (eprintln tables, no
+//! assertions beyond the baseline). The cpu arm is ignored at 2592x1940 — slow
+//! on the fixed 16-stage pipeline; the mnn_vulkan arm needs a device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_med_aux -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_med_aux --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_med_aux --features mnn -- --ignored --nocapture
+
+#[macro_use]
+mod common;
 
 use std::time::Instant;
 
@@ -15,7 +23,7 @@ use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::pipeline::IspBlock;
 use cam_isp::profile::PipelineProfile;
 
-fn measure(tag: &str, w: u32, h: u32, with_aux: bool) {
+fn measure(tag: &str, engine: &mut dyn IspEngine, w: u32, h: u32, with_aux: bool) {
     let sample: u16 = 512;
 
     let mut profile = PipelineProfile::MED;
@@ -38,10 +46,6 @@ fn measure(tag: &str, w: u32, h: u32, with_aux: bool) {
         0
     };
 
-    let mut engine = match cam_isp::engine::select_engine_by_name("mnn_vulkan") {
-        Some(e) => e,
-        None => return,
-    };
     if engine.build(head, blocks, None, 21).is_err() {
         eprintln!("{tag:<34} BUILD FAIL");
         return;
@@ -101,13 +105,16 @@ fn measure(tag: &str, w: u32, h: u32, with_aux: bool) {
     );
 }
 
-#[test]
-#[ignore]
-fn med_chain_or_aux() {
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: med_chain_or_aux__cpu, ignore: "2592x1940 MED on CPU is slow; run locally" },
+        { engine: mnn_vulkan, test: med_chain_or_aux__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let (w, h) = (2592u32, 1940u32);
 
-    let (w, h) = (2592u32, 1940u32);
-
-    measure("MED, no aux   @2592x1940", w, h, false);
-    measure("MED, +aux     @2592x1940", w, h, true);
+        measure("MED, no aux   @2592x1940", &mut *engine, w, h, false);
+        measure("MED, +aux     @2592x1940", &mut *engine, w, h, true);
+        Ok(())
+    });
 }

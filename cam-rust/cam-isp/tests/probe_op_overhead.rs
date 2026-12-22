@@ -3,7 +3,7 @@
 //! Individual stage timings drift more than the stage costs (the same probe run
 //! twice gave +146 ms and -12 ms for the same stage), so this measures one
 //! unambiguous quantity two ways:
-//!
+//
 //!   at 64x48    — 3 kPx of pixel work, i.e. none. Whatever a chain costs here
 //!                 is fixed overhead: command-buffer submission, descriptor
 //!                 updates and the GPU->CPU fence wait, once per op.
@@ -12,17 +12,25 @@
 //! Configurations are interleaved and repeated so thermal drift and scheduler
 //! noise cancel instead of being attributed to a stage.
 //!
+//! Engine-agnostic via `engine_probe!`: report-only (eprintln tables, no
+//! assertions). The cpu arm runs at 64x48/648x485 — fast enough for CI; the
+//! mnn_vulkan arm needs a device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_op_overhead -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_op_overhead --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_op_overhead --features mnn -- --ignored --nocapture
+
+#[macro_use]
+mod common;
 
 use std::time::Instant;
 
 use cam_isp::blocks::*;
-use cam_isp::engine::{OutputFormat, ProcessParams};
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::pipeline::{BlockOpsetMode, GraphComposer, IspBlock};
 
 /// Chain with `extras` blocks between demosaic and display.
-fn time_chain(w: u32, h: u32, extras: usize) -> Option<f64> {
+fn time_chain(engine: &mut dyn IspEngine, w: u32, h: u32, extras: usize) -> Option<f64> {
     let sample: u16 = 512;
 
     let mut blocks: Vec<Box<dyn IspBlock>> = vec![
@@ -49,7 +57,6 @@ fn time_chain(w: u32, h: u32, extras: usize) -> Option<f64> {
     GraphComposer::wire_blocks(&mut blocks);
 
     let head = blocks.remove(0);
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan")?;
     engine.build(head, blocks, None, 21).ok()?;
 
     let mut buf = vec![0u8; (w as usize) * (h as usize) * 2];
@@ -99,63 +106,66 @@ fn time_chain(w: u32, h: u32, extras: usize) -> Option<f64> {
     Some(samples[samples.len() / 2])
 }
 
-#[test]
-#[ignore]
-fn per_op_overhead() {
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: per_op_overhead__cpu },
+        { engine: mnn_vulkan, test: per_op_overhead__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        // (label, width, height, extra blocks)
+        let configs = [
+            ("64x48   0 extra", 64u32, 48u32, 0usize),
+            ("64x48   6 extra", 64, 48, 6),
+            ("64x48  12 extra", 64, 48, 12),
+            ("648x485 0 extra", 648, 485, 0),
+            ("648x485 12 extra", 648, 485, 12),
+        ];
 
-    // (label, width, height, extra blocks)
-    let configs = [
-        ("64x48   0 extra", 64u32, 48u32, 0usize),
-        ("64x48   6 extra", 64, 48, 6),
-        ("64x48  12 extra", 64, 48, 12),
-        ("648x485 0 extra", 648, 485, 0),
-        ("648x485 12 extra", 648, 485, 12),
-    ];
-
-    // Interleave two passes; keep both so drift is visible.
-    let mut pass1 = Vec::new();
-    let mut pass2 = Vec::new();
-    for round in 0..2 {
-        for (label, w, h, extras) in configs {
-            if let Some(ms) = time_chain(w, h, extras) {
-                if round == 0 {
-                    pass1.push((label, extras, w * h, ms));
-                } else {
-                    pass2.push((label, extras, w * h, ms));
+        // Interleave two passes; keep both so drift is visible.
+        let mut pass1 = Vec::new();
+        let mut pass2 = Vec::new();
+        for round in 0..2 {
+            for (label, w, h, extras) in configs {
+                if let Some(ms) = time_chain(&mut *engine, w, h, extras) {
+                    if round == 0 {
+                        pass1.push((label, extras, w * h, ms));
+                    } else {
+                        pass2.push((label, extras, w * h, ms));
+                    }
                 }
             }
         }
-    }
 
-    eprintln!(
-        "\n{:<18} {:>6} {:>10} {:>10}",
-        "chain", "extra", "pass1 ms", "pass2 ms"
-    );
-    for (a, b) in pass1.iter().zip(pass2.iter()) {
-        eprintln!("{:<18} {:>6} {:>10.1} {:>10.1}", a.0, a.1, a.3, b.3);
-    }
-
-    // Slope of ms against extra-block count at 64x48 — pure dispatch overhead,
-    // since 3 kPx of pixels cost nothing.
-    let tiny: Vec<(usize, f64)> = pass1
-        .iter()
-        .chain(pass2.iter())
-        .filter(|(_, _, pixels, _)| *pixels <= 64 * 48)
-        .map(|(_, extras, _, ms)| (*extras, *ms))
-        .collect();
-    if tiny.len() >= 2 {
-        let n = tiny.len() as f64;
-        let sx: f64 = tiny.iter().map(|(x, _)| *x as f64).sum();
-        let sy: f64 = tiny.iter().map(|(_, y)| *y).sum();
-        let sxx: f64 = tiny.iter().map(|(x, _)| (*x as f64) * (*x as f64)).sum();
-        let sxy: f64 = tiny.iter().map(|(x, y)| (*x as f64) * y).sum();
-        let slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
-        let intercept = (sy - slope * sx) / n;
         eprintln!(
-            "\nper-op overhead (64x48, least squares over {} points): \
-             {slope:.2} ms/op, fixed {intercept:.1} ms",
-            tiny.len()
+            "\n{:<18} {:>6} {:>10} {:>10}",
+            "chain", "extra", "pass1 ms", "pass2 ms"
         );
-    }
+        for (a, b) in pass1.iter().zip(pass2.iter()) {
+            eprintln!("{:<18} {:>6} {:>10.1} {:>10.1}", a.0, a.1, a.3, b.3);
+        }
+
+        // Slope of ms against extra-block count at 64x48 — pure dispatch overhead,
+        // since 3 kPx of pixels cost nothing.
+        let tiny: Vec<(usize, f64)> = pass1
+            .iter()
+            .chain(pass2.iter())
+            .filter(|(_, _, pixels, _)| *pixels <= 64 * 48)
+            .map(|(_, extras, _, ms)| (*extras, *ms))
+            .collect();
+        if tiny.len() >= 2 {
+            let n = tiny.len() as f64;
+            let sx: f64 = tiny.iter().map(|(x, _)| *x as f64).sum();
+            let sy: f64 = tiny.iter().map(|(_, y)| *y).sum();
+            let sxx: f64 = tiny.iter().map(|(x, _)| (*x as f64) * (*x as f64)).sum();
+            let sxy: f64 = tiny.iter().map(|(x, y)| (*x as f64) * y).sum();
+            let slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+            let intercept = (sy - slope * sx) / n;
+            eprintln!(
+                "\nper-op overhead (64x48, least squares over {} points): \
+                 {slope:.2} ms/op, fixed {intercept:.1} ms",
+                tiny.len()
+            );
+        }
+        Ok(())
+    });
 }
