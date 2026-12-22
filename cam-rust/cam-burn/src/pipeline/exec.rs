@@ -1069,6 +1069,11 @@ impl BurnPipeline {
                             len: extent.0 as usize * extent.1 as usize * 4,
                         });
                         self.gpu_ahb_written.store(true, Ordering::Relaxed);
+                        // The image path wrote the display tensor into the AHB on
+                        // the GPU with zero host readback, same as the stage path
+                        // (exec.rs:682): flag it so `gpu_display` is accurate for
+                        // both image-path variants.
+                        telemetry::note_gpu_display();
                     }
                     Some(Ok(None)) => {}
                     Some(Err(error)) => {

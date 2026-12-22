@@ -23,6 +23,8 @@ use burn_wgpu::wgpu::{self, hal};
 
 use cam_types::AhbBinding;
 
+use crate::telemetry;
+
 /// The AHB is an `R8G8B8A8_UNORM` image; the pack writes RGBA8 into it.
 const IMAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -390,11 +392,17 @@ impl DisplayPack {
         queue.submit(Some(encoder.finish()));
         // The caller hands the AHB to the presenter without a release fence:
         // waiting here is what makes that handoff safe (same precedent as the
-        // app-side pack).
+        // app-side pack). The poll wall is measured so `wait_ms` stops
+        // under-reporting the biggest drain (hot-path study §6 gap #1).
+        let started = telemetry::bracket();
         device
             .poll(wgpu::PollType::wait_indefinitely())
             .map(|_| ())
-            .map_err(|error| format!("waiting for the AHB pack: {error}"))
+            .map_err(|error| format!("waiting for the AHB pack: {error}"))?;
+        if let Some(start) = started {
+            telemetry::note_wait(start.elapsed().as_nanos() as u64);
+        }
+        Ok(())
     }
 }
 
