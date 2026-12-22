@@ -73,7 +73,7 @@ NormalizeBlock/max_val, EeBlock/kernel_ee, ... (~25 tensors)
 
 ## 5. Output buffer over-allocation
 
-**Status:** Addressed for zero-copy — no allocation at all (`zero_copy` path returns `Vec::new()` and uses `IspFrame::new_external`). For non-zero-copy, the `OutputBufferPool` in `mnn_buffer/mod.rs:103` pre-allocates recycled buffers but is currently `#[allow(dead_code)]` and not wired into `MnnEngine`. Connecting `buf_pool` to the output path would eliminate the per-frame `Vec` allocation for the fallback path too.
+**Status:** Addressed for zero-copy — no allocation at all (`zero_copy` path returns `Vec::new()` and uses `IspFrame::new_external`). For non-zero-copy, the `OutputBufferPool` in `cam-mnn/src/buffer/pool.rs:17` pre-allocates recycled buffers but is currently `#[allow(dead_code)]` and not wired into `MnnEngine`. Connecting `buf_pool` to the output path would eliminate the per-frame `Vec` allocation for the fallback path too.
 
 ---
 

@@ -86,7 +86,6 @@ From MNN source code analysis (`Pipeline.cpp`, `Tensor.cpp`, `CPUBackend.cpp`):
 cam-rust/cam-isp/src/mnn/
 ├── mod.rs              # Module exports + helper functions
 ├── memfd.rs            # memfd-based buffer management (PRIMARY)
-├── memfd_buffer.rs     # Alternative implementation
 ├── cma_buffer.rs       # CMA buffer management (Android/Linux)
 └── buffer.rs           # General buffer utilities
 
@@ -449,7 +448,6 @@ v4l2_reqbufs(device, V4L2_MEMORY_DMABUF, &[fd])?;
 ### Created
 - `cam-isp/src/mnn/mod.rs` - Module exports and helpers
 - `cam-isp/src/mnn/memfd.rs` - Primary memfd implementation
-- `cam-isp/src/mnn/memfd_buffer.rs` - Alternative buffer implementation
 - `cam-isp/src/mnn/cma_buffer.rs` - CMA buffer implementation
 - `cam-isp/src/mnn/buffer.rs` - General buffer utilities
 - `docs/mnn-inference-guide.md` - Detailed MNN analysis

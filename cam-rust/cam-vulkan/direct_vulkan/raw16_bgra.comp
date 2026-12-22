@@ -34,7 +34,7 @@ layout(std430, set = 0, binding = 2) readonly buffer WarpGrid {
 } warp_grid;
 
 // 128 bytes: the minimum maxPushConstantsSize every Vulkan device supports.
-// Mirrored by DvIspParams in cam-isp/src/direct_vulkan_sys.rs.
+// Mirrored by DvIspParams in cam-vulkan/src/sys.rs:286.
 layout(push_constant) uniform Params {
     uvec4 size;      // in width, in height, out width, out height
     uvec4 config;    // flags, config_y (bayer bits 0..1 + DV_Y_* stage selectors), input stride bytes, reserved
@@ -55,13 +55,13 @@ const uint FLAG_AVERAGE = 2u;
 const uint FLAG_EE = 8u;
 
 // Stage bits, mirrored by the DV_FLAG_* constants in
-// cam-isp/src/direct_vulkan_sys.rs.
+// cam-vulkan/src/sys.rs:286.
 const uint FLAG_LDCI = 16u;
 const uint FLAG_BILATERAL = 32u;
 const uint FLAG_WAVELET = 64u;
 const uint FLAG_AUTO_CONTRAST = 128u;
 // Pure flag tail stages, mirrored by the DV_FLAG_* constants in
-// cam-isp/src/direct_vulkan_sys.rs.
+// cam-vulkan/src/sys.rs:286.
 const uint FLAG_GRAYSCALE = 1u << 14;
 const uint FLAG_CROP = 1u << 15;
 const uint FLAG_CA = 1u << 16;
@@ -83,7 +83,7 @@ const uint FLAG_COLORSPACE_SHIFT = 11u;
 const uint FLAG_COLORSPACE_MASK = 7u;
 
 // config.y stage selectors, mirrored by the DV_Y_* constants in
-// cam-isp/src/direct_vulkan_sys.rs.
+// cam-vulkan/src/sys.rs:286.
 const uint Y_LDCI_SHIFT = 2u;
 const uint Y_BILATERAL_SIGMA_SHIFT = 10u;
 const uint Y_BILATERAL_KERNEL_SHIFT = 18u;

@@ -81,7 +81,7 @@ NormalizeBlock/max_val, EeBlock/kernel_ee, ... (~25 tensors)
 
 `cam-rust/cam-mnn/src/engine/staged.rs:109-112` — Non-zero-copy path acquires from the engine's `OutputBufferPool` (`needed_capacity = tw * h * 4`, lazy grow in `acquire()`); pre-split (`mnnengine.rs:1790-1793`) it allocated `vec![0u8; alloc_max_out * 4]` where `alloc_max_out = tw * h * 4` f32 elements = `H×W×16` bytes. For 4K (3840×2160) that's ~132 MB zero-filled per frame (well, per engine instance, reused via `Vec` capacity but still touched via `set_len`).
 
-**Fix:** Already addressed for zero-copy — no allocation at all. For non-zero-copy, the `OutputBufferPool` in `mnn_buffer/mod.rs:103` pre-allocates recycled buffers but is currently `#[allow(dead_code)]` and not wired into `MnnEngine`. Connecting `buf_pool` to the output path would eliminate the per-frame `Vec` allocation for the fallback path too.
+**Fix:** Already addressed for zero-copy — no allocation at all. For non-zero-copy, the `OutputBufferPool` in `cam-mnn/src/buffer/pool.rs:17` pre-allocates recycled buffers but is currently `#[allow(dead_code)]` and not wired into `MnnEngine`. Connecting `buf_pool` to the output path would eliminate the per-frame `Vec` allocation for the fallback path too.
 
 ---
 
@@ -159,7 +159,7 @@ The host pointer (`tensor->buffer().host = caller_buffer`) is still set as the f
 | `cam-rust/cam-isp/mnn_sys/mnn_wrapper.h` | Declare `mnn_import_ahb_as_device_memory` / `mnn_release_ahb_device_memory` (done) |
 | `cam-rust/cam-isp/mnn_sys.rs` | Rust FFI bindings for new wrapper functions (done) |
 | `cam-rust/cam-isp/src/mnnengine.rs` | Batch extra-input uploads; delta tracking; remove lane-split when shader supports it |
-| `cam-rust/cam-isp/src/mnn_buffer/cma_buffer.rs` | Already provides `CMABuffer` with `as_ptr()`, `as_fd()` — reusable for AHB fd import |
+| `cam-rust/cam-mnn/src/buffer/cma_buffer.rs` | Already provides `CMABuffer` with `as_ptr()`, `as_fd()` — reusable for AHB fd import |
 
 ---
 

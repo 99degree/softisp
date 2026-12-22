@@ -96,7 +96,6 @@ fn run_inference() -> Result<(), Box<dyn std::error::Error>> {
 ### Core Implementation
 - `cam-isp/src/mnn/mod.rs` - Module exports
 - `cam-isp/src/mnn/memfd.rs` - **Primary implementation** (recommended)
-- `cam-isp/src/mnn/memfd_buffer.rs` - Alternative implementation
 - `cam-isp/src/mnn/cma_buffer.rs` - CMA/DMA-BUF support
 - `cam-isp/src/mnn/buffer.rs` - General buffer utilities
 

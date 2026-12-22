@@ -42,7 +42,7 @@ struct NativeHandleLite {
 // Push-constant payload shared by every direct-Vulkan shader. 128 bytes is the
 // minimum maxPushConstantsSize a Vulkan device must support. The field order is
 // mirrored by the GLSL `Params` block in raw16_bgra*.comp and by DvIspParams in
-// cam-isp/src/direct_vulkan_sys.rs; change all three together.
+// cam-vulkan/src/sys.rs:286; change all three together.
 struct DvIspParams {
     uint32_t in_width;
     uint32_t in_height;
@@ -51,7 +51,7 @@ struct DvIspParams {
     uint32_t flags;
     // `config.y`: the Bayer pattern in bits 0..1 plus the per-stage selectors
     // that do not fit in `flags` (the DV_Y_* bit layout documented in
-    // cam-isp/src/direct_vulkan_sys.rs). The C++ side only ever writes the
+    // cam-vulkan/src/sys.rs:219-241). The C++ side only ever writes the
     // Bayer pattern; the Rust plan packs the rest.
     uint32_t config_y;
     uint32_t input_stride_bytes;
@@ -70,13 +70,13 @@ struct DvIspParams {
 
 static_assert(sizeof(DvIspParams) == 128, "DvIspParams must stay at 128 bytes");
 
-// Statistics readback shared with cam-isp/src/direct_vulkan_sys.rs. The shader
+// Statistics readback shared with cam-vulkan/src/sys.rs:508. The shader
 // writes per-workgroup plane sums, per-zone sums and calibration accumulators;
 // this is the folded result the host reads.
 //
 // LAYOUT CHANGE (device validation needed): the struct grew from 84 bytes
 // (histogram + plane sums + count) to carry the zone and calibration data the
-// aux contract needs. The Rust twin in direct_vulkan_sys.rs must assert the
+// aux contract needs. The Rust twin in cam-vulkan/src/sys.rs:534 must assert the
 // same size.
 struct DvStats {
     uint32_t histogram[16];
@@ -117,7 +117,7 @@ constexpr uint32_t DV_FLAG_INVERT = 4u;   // legacy strided preview: invert the 
 // Set by the Rust plan; only the shaders read them, so they are allowed to be
 // unused in this translation unit. The stage bits and the rotate/colorspace
 // sub-fields are mirrored by the DV_FLAG_* / DV_Y_* constants in
-// cam-isp/src/direct_vulkan_sys.rs.
+// cam-vulkan/src/sys.rs:131-241.
 [[maybe_unused]] constexpr uint32_t DV_FLAG_EE = 8u;
 [[maybe_unused]] constexpr uint32_t DV_FLAG_LDCI = 1u << 4;
 [[maybe_unused]] constexpr uint32_t DV_FLAG_BILATERAL = 1u << 5;
