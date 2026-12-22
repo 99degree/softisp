@@ -7,3 +7,4 @@
 //! [`ahb::Error::Unsupported`] instead of referencing NDK symbols.
 
 pub mod ahb;
+pub mod symbol;
