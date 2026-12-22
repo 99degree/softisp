@@ -112,14 +112,13 @@ impl SurfaceControlLoader {
         if opened.is_empty() {
             return Err("dlopen libnativewindow.so/libandroid.so failed".to_string());
         }
-        let sym = |s: &str| -> *const c_void {
-            let c = CString::new(s).unwrap();
-            opened
-                .iter()
-                .map(|&handle| libc::dlsym(handle, c.as_ptr()))
-                .find(|&pointer| !pointer.is_null())
-                .unwrap_or(std::ptr::null_mut())
-        };
+        // Resolve every symbol across the two libraries through
+        // cam-native-android's shared runtime resolver, so the dlsym logic
+        // lives in one place instead of being repeated per crate. `opened`
+        // is still tracked so the libraries can be dlclosed on drop/error.
+        let libs = ["libnativewindow.so", "libandroid.so"];
+        let sym =
+            |s: &str| -> *const c_void { cam_native_android::symbol::runtime_symbol(&libs, s) };
         let missing = missing_symbols(sym);
         if !missing.is_empty() {
             for handle in opened {

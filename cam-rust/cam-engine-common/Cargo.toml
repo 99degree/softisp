@@ -7,9 +7,9 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 cam-types = { path = "../cam-types" }
-# libc::dlopen / dlsym / dlclose / RTLD_NOW for the ASurfaceControl
-# entry-point resolver (android-only module; the crate links on Linux hosts
-# too because the stub is compiled there).
+cam-native-android = { path = "../cam-native-android" }
+# libc::dlopen / dlclose / RTLD_NOW for the ASurfaceControl loader; dlsym is
+# delegated to cam-native-android's runtime_symbol primitive.
 libc = { workspace = true }
 # Reserved for the later P2h steps (folding/stats use them); bayer and
 # display need neither — the display core surfaces std::io::Error as-is.
