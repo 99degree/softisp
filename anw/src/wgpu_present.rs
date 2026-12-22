@@ -571,7 +571,7 @@ impl SurfacePresenter {
     /// the staging buffer (or the worker) hostage.
     fn present(
         &mut self,
-        trace: Option<&PresentTrace>,
+        present_trace: Option<&PresentTrace>,
         view: &AhbView,
         lease: AhbLease,
         frame: PresentFrame,
@@ -588,8 +588,10 @@ impl SurfacePresenter {
         // (explicitly before `queue.present`, and by `PresentLease::Drop` on
         // every early return).
         let lease_t0 = Instant::now();
-        trace_stage(trace, "lease_taken");
-        trace.map(|t| t.watchdog("lease_taken", lease_t0.elapsed().as_millis(), false));
+        trace_stage(present_trace, "lease_taken");
+        if let Some(t) = present_trace {
+            t.watchdog("lease_taken", lease_t0.elapsed().as_millis(), false);
+        }
         if width == 0 || height == 0 {
             return Err("empty display frame".into());
         }
@@ -601,8 +603,10 @@ impl SurfacePresenter {
         }
         let size = width as u64 * height as u64 * 4;
         let src = self.import(view, rgba)?;
-        trace_stage(trace, "import");
-        trace.map(|t| t.watchdog("import", lease_t0.elapsed().as_millis(), false));
+        trace_stage(present_trace, "import");
+        if let Some(t) = present_trace {
+            t.watchdog("import", lease_t0.elapsed().as_millis(), false);
+        }
         // The imported image has the AHB's allocated extent; the frame must
         // fit inside it (the engine writes the final geometry there).
         let capacity = view.capacity() as u64;
@@ -811,8 +815,10 @@ impl SurfacePresenter {
         // ~0 ms once the GPU has finished the one-draw blit.
         let submission_index = self.queue.submit(Some(encoder.finish()));
         trace(16, "submit end");
-        trace_stage(trace, "submit");
-        trace.map(|t| t.watchdog("submit", lease_t0.elapsed().as_millis(), false));
+        trace_stage(present_trace, "submit");
+        if let Some(t) = present_trace {
+            t.watchdog("submit", lease_t0.elapsed().as_millis(), false);
+        }
         // The AHB was written on the inference device and the worker already
         // waited for that pack. Wait for this device's copy before releasing
         // the slot: afterwards the AHB may be overwritten without tearing the
@@ -830,15 +836,17 @@ impl SurfacePresenter {
             }
         }
         trace(28, "copy wait end");
-        trace_stage(trace, "copy_wait");
-        trace.map(|t| t.watchdog("copy_wait", lease_t0.elapsed().as_millis(), false));
+        trace_stage(present_trace, "copy_wait");
+        if let Some(t) = present_trace {
+            t.watchdog("copy_wait", lease_t0.elapsed().as_millis(), false);
+        }
         lease.release();
-        trace_stage(trace, "lease_released");
+        trace_stage(present_trace, "lease_released");
         log::debug!(
             "surface pack: copy waited {} ms",
             copy_t0.elapsed().as_millis()
         );
-        trace_stage(trace, "present_begin");
+        trace_stage(present_trace, "present_begin");
         trace(17, "present begin");
         self.queue.present(texture);
         // The swapchain now feeds the window's buffer queue: ANativeWindow
@@ -850,7 +858,7 @@ impl SurfacePresenter {
             WINDOW_OWNED.store(true, Ordering::Release);
         }
         trace(18, "present end");
-        trace_stage(trace, "present_end");
+        trace_stage(present_trace, "present_end");
         if let Some((buffer, padded)) = capture_target {
             write_surface_capture(
                 &self.device,
@@ -1505,8 +1513,8 @@ fn presenter_loop(rx: Receiver<PresentCommand>) {
         match command {
             PresentCommand::Frame(job) => {
                 let job_id = job.id;
-                let trace = PresentTrace::new(job_id, job.generation);
-                trace_stage(trace.as_ref(), "received");
+                let job_trace = PresentTrace::new(job_id, job.generation);
+                trace_stage(job_trace.as_ref(), "received");
                 trace(19, "presenter job start");
                 if !job_is_current(job.generation, WINDOW_GENERATION.load(Ordering::Acquire)) {
                     log::debug!(
@@ -1518,7 +1526,7 @@ fn presenter_loop(rx: Receiver<PresentCommand>) {
                     if state.generation != job.generation {
                         state.reset(job.generation);
                     }
-                    if let Err(error) = present_job(&mut state, trace.as_ref(), job) {
+                    if let Err(error) = present_job(&mut state, job_trace.as_ref(), job) {
                         log::warn!("surface present failed: {error}");
                         // A stale job's failure must not retire the next
                         // window's fresh surface path.
@@ -1552,7 +1560,7 @@ fn presenter_loop(rx: Receiver<PresentCommand>) {
 
 fn present_job(
     state: &mut PresentState,
-    trace: Option<&PresentTrace>,
+    present_trace: Option<&PresentTrace>,
     job: PresentJob,
 ) -> Result<bool, String> {
     let PresentJob {
@@ -1626,7 +1634,7 @@ fn present_job(
         }
     }
     presenter.present(
-        trace,
+        present_trace,
         &view,
         lease,
         PresentFrame {
