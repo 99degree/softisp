@@ -136,6 +136,10 @@ mod api {
     pub(super) type AcquireFn = unsafe extern "C" fn(*mut AHardwareBuffer);
     pub(super) type DescribeFn = unsafe extern "C" fn(*const AHardwareBuffer, *mut Desc);
     pub(super) type GetNativeHandleFn = unsafe extern "C" fn(*const AHardwareBuffer) -> *mut c_void;
+    /// Optional entry points (API 26+): resolved when present, null otherwise.
+    pub(super) type LockFn =
+        unsafe extern "C" fn(*mut c_void, u64, i32, *const c_void, *mut *mut c_void) -> i32;
+    pub(super) type UnlockFn = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
 
     pub(super) struct AhbApi {
         pub allocate: AllocateFn,
@@ -144,6 +148,10 @@ mod api {
         pub acquire: Option<AcquireFn>,
         pub describe: Option<DescribeFn>,
         pub get_native_handle: Option<GetNativeHandleFn>,
+        /// Optional: absent on devices predating the symbol.
+        pub lock: Option<LockFn>,
+        /// Optional: absent on devices predating the symbol.
+        pub unlock: Option<UnlockFn>,
     }
 
     /// Transmute a resolved symbol into its fn pointer, or None when absent.
@@ -214,6 +222,8 @@ mod api {
             acquire: unsafe { optional(resolve("AHardwareBuffer_acquire")) },
             describe: unsafe { optional(resolve("AHardwareBuffer_describe")) },
             get_native_handle: unsafe { optional(resolve("AHardwareBuffer_getNativeHandle")) },
+            lock: unsafe { optional(resolve("AHardwareBuffer_lock")) },
+            unlock: unsafe { optional(resolve("AHardwareBuffer_unlock")) },
         })
     }
 }
@@ -348,6 +358,85 @@ pub unsafe fn ahb_get_native_handle(handle: AhbHandle) -> *mut c_void {
         }
     }
     std::ptr::null_mut()
+}
+
+/// Allocate an `AHardwareBuffer` via `AHardwareBuffer_allocate`, resolved at
+/// runtime from the device's `libandroid.so`. Returns the NDK status code
+/// (0 on success); on success `*out` receives the buffer handle. The caller
+/// owns the returned handle and must pair it with [`ahb_release`].
+///
+/// Returns a negative error code when `AHardwareBuffer_allocate` is absent
+/// from the device's libraries or on non-Android hosts.
+///
+/// # Safety
+///
+/// `desc` must point to a valid NDK-layout [`Desc`]; `out` must be a valid
+/// out-parameter.
+pub unsafe fn ahb_allocate(desc: *const Desc, out: *mut *mut AHardwareBuffer) -> i32 {
+    if desc.is_null() || out.is_null() {
+        return -1;
+    }
+    #[cfg(target_os = "android")]
+    if let Ok(api) = api::get() {
+        return unsafe { (api.allocate)(desc, out) };
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (desc, out);
+    -1
+}
+
+/// Lock an `AHardwareBuffer` for CPU access via `AHardwareBuffer_lock`,
+/// resolved at runtime from the device's `libandroid.so`. Returns the NDK
+/// status code (0 on success). Degrades to `-1` on hosts and on devices
+/// predating `AHardwareBuffer_lock` (API 26).
+///
+/// # Safety
+///
+/// `handle` must be a live `AHardwareBuffer*` (or null). `out` must be a
+/// valid out-parameter when the lock succeeds.
+pub unsafe fn ahb_lock(
+    handle: AhbHandle,
+    usage: u64,
+    fence: i32,
+    rect: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    #[cfg(target_os = "android")]
+    if let Ok(api) = api::get() {
+        if let Some(lock) = api.lock {
+            return unsafe { lock(handle.as_ptr(), usage, fence, rect, out) };
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (handle, usage, fence, rect, out);
+    -1
+}
+
+/// Unlock an `AHardwareBuffer` via `AHardwareBuffer_unlock`, resolved at
+/// runtime from the device's `libandroid.so`. Returns the NDK status code
+/// (0 on success). Degrades to `-1` on hosts and on devices predating
+/// `AHardwareBuffer_unlock` (API 26).
+///
+/// # Safety
+///
+/// `handle` must be a live `AHardwareBuffer*` (or null). `fence` must be a
+/// valid out-parameter.
+pub unsafe fn ahb_unlock(handle: AhbHandle, fence: *mut i32) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    #[cfg(target_os = "android")]
+    if let Ok(api) = api::get() {
+        if let Some(unlock) = api.unlock {
+            return unsafe { unlock(handle.as_ptr(), fence) };
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (handle, fence);
+    -1
 }
 
 #[cfg(test)]
