@@ -12,10 +12,18 @@
 //! reference. Once one fails, the sweep stops: later steps would be measured
 //! against a broken baseline.
 //!
+//! Engine-agnostic via `engine_probe!`: the cpu arm is ignored at 1296x970 —
+//! slow on the fixed 16-stage pipeline; the mnn_vulkan arm needs a Vulkan
+//! device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_enable_fused_stages -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_enable_fused_stages --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_enable_fused_stages --features mnn -- --ignored --nocapture
 
-use cam_isp::engine::{OutputFormat, ProcessParams};
+#[macro_use]
+mod common;
+
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::{FuseStages, PipelineProfile};
 
 const W: u32 = 1296;
@@ -26,7 +34,7 @@ struct Frame {
     infer_ms: f64,
 }
 
-fn render(stages: FuseStages) -> Result<Frame, String> {
+fn render(engine: &mut dyn IspEngine, stages: FuseStages) -> Result<Frame, String> {
     let mut profile = PipelineProfile::MED;
     profile.output_format = OutputFormat::FloatRgb;
     // MnnIspMin is what makes `fuse_stages` meaningful; the allowlist decides
@@ -39,8 +47,6 @@ fn render(stages: FuseStages) -> Result<Frame, String> {
     let aux = profile.build_aux_blocks(H as i64, W as i64);
     blocks.extend(aux);
 
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan")
-        .ok_or_else(|| "mnn_vulkan engine not registered".to_string())?;
     engine
         .build(head, blocks, None, 21)
         .map_err(|e| format!("build: {e}"))?;
@@ -130,123 +136,122 @@ fn diff(a: &[u8], b: &[u8]) -> Option<(f64, f64)> {
     Some((sum / va.len() as f64, peak))
 }
 
-#[test]
-#[ignore]
-fn enable_fused_stages_one_by_one() {
-    let _ = env_logger::builder()
-        .filter_level(log::LevelFilter::Warn)
-        .is_test(false)
-        .try_init();
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: enable_fused_stages_one_by_one__cpu, ignore: "1296x970 on CPU is slow; run locally" },
+        { engine: mnn_vulkan, test: enable_fused_stages_one_by_one__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        // The steps accumulate: each row is the previous allowlist plus one stage.
+        let steps: [(&str, FuseStages); 5] = [
+            (
+                "ccm",
+                FuseStages {
+                    ccm: true,
+                    ..FuseStages::NONE
+                },
+            ),
+            (
+                "+ ee",
+                FuseStages {
+                    ccm: true,
+                    ee: true,
+                    ..FuseStages::NONE
+                },
+            ),
+            (
+                "+ ldci",
+                FuseStages {
+                    ccm: true,
+                    ee: true,
+                    ldci: true,
+                    ..FuseStages::NONE
+                },
+            ),
+            (
+                "+ display",
+                FuseStages {
+                    ccm: true,
+                    ee: true,
+                    ldci: true,
+                    display: true,
+                    ..FuseStages::NONE
+                },
+            ),
+            (
+                "demosaic_ccm",
+                FuseStages {
+                    demosaic_ccm: true,
+                    ..FuseStages::NONE
+                },
+            ),
+        ];
 
-    // The steps accumulate: each row is the previous allowlist plus one stage.
-    let steps: [(&str, FuseStages); 5] = [
-        (
-            "ccm",
-            FuseStages {
-                ccm: true,
-                ..FuseStages::NONE
-            },
-        ),
-        (
-            "+ ee",
-            FuseStages {
-                ccm: true,
-                ee: true,
-                ..FuseStages::NONE
-            },
-        ),
-        (
-            "+ ldci",
-            FuseStages {
-                ccm: true,
-                ee: true,
-                ldci: true,
-                ..FuseStages::NONE
-            },
-        ),
-        (
-            "+ display",
-            FuseStages {
-                ccm: true,
-                ee: true,
-                ldci: true,
-                display: true,
-                ..FuseStages::NONE
-            },
-        ),
-        (
-            "demosaic_ccm",
-            FuseStages {
-                demosaic_ccm: true,
-                ..FuseStages::NONE
-            },
-        ),
-    ];
+        eprintln!(
+            "\n{:<16} {:>9} {:>8} {:>8} {:>9} {:>9}  {}",
+            "stage added", "infer ms", "mean", "peak", "mean|Δ|", "peak|Δ|", "verdict"
+        );
 
-    eprintln!(
-        "\n{:<16} {:>9} {:>8} {:>8} {:>9} {:>9}  {}",
-        "stage added", "infer ms", "mean", "peak", "mean|Δ|", "peak|Δ|", "verdict"
-    );
+        // Reference: same profile with nothing fused. `opset_mode` is still 2 so the
+        // only difference between rows is the allowlist.
+        let base = match render(&mut *engine, FuseStages::NONE) {
+            Ok(f) => f,
+            Err(e) => panic!("baseline failed: {e}"),
+        };
+        let (bm, bp, _) = stats(&base.data);
+        eprintln!(
+            "{:<16} {:>9.1} {:>8.4} {:>8.3} {:>9} {:>9}  {}",
+            "none (ref)", base.infer_ms, bm, bp, "-", "-", "reference"
+        );
 
-    // Reference: same profile with nothing fused. `opset_mode` is still 2 so the
-    // only difference between rows is the allowlist.
-    let base = match render(FuseStages::NONE) {
-        Ok(f) => f,
-        Err(e) => panic!("baseline failed: {e}"),
-    };
-    let (bm, bp, _) = stats(&base.data);
-    eprintln!(
-        "{:<16} {:>9.1} {:>8.4} {:>8.3} {:>9} {:>9}  {}",
-        "none (ref)", base.infer_ms, bm, bp, "-", "-", "reference"
-    );
+        let mut reference = base;
 
-    let mut reference = base;
-
-    for (label, stages) in steps {
-        match render(stages) {
-            Ok(f) => {
-                let (m, p, nonf) = stats(&f.data);
-                match diff(&reference.data, &f.data) {
-                    Some((dm, dp)) => {
-                        let verdict = if nonf > 0 {
-                            "NON-FINITE"
-                        } else if p <= 0.2 || m <= 0.05 {
-                            "BLANK"
-                        } else if dm > 0.02 || dp > 0.25 {
-                            "DIFFERS"
-                        } else {
-                            "ok"
-                        };
-                        eprintln!(
-                            "{:<16} {:>9.1} {:>8.4} {:>8.3} {:>9.4} {:>9.4}  {}",
-                            label, f.infer_ms, m, p, dm, dp, verdict
-                        );
-                        if verdict != "ok" {
+        for (label, stages) in steps {
+            match render(&mut *engine, stages) {
+                Ok(f) => {
+                    let (m, p, nonf) = stats(&f.data);
+                    match diff(&reference.data, &f.data) {
+                        Some((dm, dp)) => {
+                            let verdict = if nonf > 0 {
+                                "NON-FINITE"
+                            } else if p <= 0.2 || m <= 0.05 {
+                                "BLANK"
+                            } else if dm > 0.02 || dp > 0.25 {
+                                "DIFFERS"
+                            } else {
+                                "ok"
+                            };
                             eprintln!(
-                                "\n{label} did not match — stopping here, later rows would be \
-                                 compared against a broken baseline."
+                                "{:<16} {:>9.1} {:>8.4} {:>8.3} {:>9.4} {:>9.4}  {}",
+                                label, f.infer_ms, m, p, dm, dp, verdict
                             );
+                            if verdict != "ok" {
+                                eprintln!(
+                                    "\n{label} did not match — stopping here, later rows would be \
+                                     compared against a broken baseline."
+                                );
+                                break;
+                            }
+                        }
+                        None => {
+                            eprintln!("{:<16} frame geometry changed", label);
                             break;
                         }
                     }
-                    None => {
-                        eprintln!("{:<16} frame geometry changed", label);
-                        break;
-                    }
+                    reference = f;
                 }
-                reference = f;
-            }
-            Err(e) => {
-                eprintln!("{:<16} FAILED: {e}", label);
-                break;
+                Err(e) => {
+                    eprintln!("{:<16} FAILED: {e}", label);
+                    break;
+                }
             }
         }
-    }
 
-    eprintln!(
-        "\nDIFFERS is not automatically a bug: a fused op and its primitive form\n\
-         are not required to be bit-identical, only close. The threshold is\n\
-         mean|Δ| <= 0.02 and peak|Δ| <= 0.25."
-    );
+        eprintln!(
+            "\nDIFFERS is not automatically a bug: a fused op and its primitive form\n\
+             are not required to be bit-identical, only close. The threshold is\n\
+             mean|Δ| <= 0.02 and peak|Δ| <= 0.25."
+        );
+        Ok(())
+    });
 }

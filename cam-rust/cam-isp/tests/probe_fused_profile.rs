@@ -5,10 +5,19 @@
 //! combination, which is a different question: the ops now share one graph, one
 //! session pool and one precision decision.
 //!
+//! Engine-agnostic via `engine_probe!`: the cpu arm is ignored at 1296x970 —
+//! slow on the fixed 16-stage pipeline — and its assertions assume f32 planar
+//! output while the CPU emits BGRA u8 display bytes; the mnn_vulkan arm needs a
+//! Vulkan device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_fused_profile -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_fused_profile --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_fused_profile --features mnn -- --ignored --nocapture
 
-use cam_isp::engine::{OutputFormat, ProcessParams};
+#[macro_use]
+mod common;
+
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::{FuseStages, PipelineProfile};
 
 const W: u32 = 1296;
@@ -22,7 +31,7 @@ struct Outcome {
     blocks: usize,
 }
 
-fn render(profile: PipelineProfile) -> Result<Outcome, String> {
+fn render(engine: &mut dyn IspEngine, profile: PipelineProfile) -> Result<Outcome, String> {
     let mut profile = profile;
     profile.output_format = OutputFormat::FloatRgb;
 
@@ -32,8 +41,6 @@ fn render(profile: PipelineProfile) -> Result<Outcome, String> {
     let aux = profile.build_aux_blocks(H as i64, W as i64);
     blocks.extend(aux);
 
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan")
-        .ok_or_else(|| "mnn_vulkan engine not registered".to_string())?;
     engine
         .build(head, blocks, None, 21)
         .map_err(|e| format!("build: {e}"))?;
@@ -97,53 +104,52 @@ fn render(profile: PipelineProfile) -> Result<Outcome, String> {
     })
 }
 
-#[test]
-#[ignore]
-fn fused_profile_renders() {
-    let _ = env_logger::builder()
-        .filter_level(log::LevelFilter::Info)
-        .is_test(false)
-        .try_init();
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: fused_profile_renders__cpu, ignore: "1296x970 FUSED/MED on CPU is slow; run locally" },
+        { engine: mnn_vulkan, test: fused_profile_renders__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        // A MED profile with the same allowlist, for a like-for-like comparison.
+        let mut med_all = PipelineProfile::MED;
+        med_all.opset_mode = 2;
+        med_all.fuse_stages = FuseStages::ALL;
 
-    // A MED profile with the same allowlist, for a like-for-like comparison.
-    let mut med_all = PipelineProfile::MED;
-    med_all.opset_mode = 2;
-    med_all.fuse_stages = FuseStages::ALL;
+        eprintln!(
+            "\n{:<12} {:>8} {:>7} {:>8} {:>8} {:>10}  {}",
+            "profile", "blocks", "ms", "mean", "peak", "non-finite", "state"
+        );
 
-    eprintln!(
-        "\n{:<12} {:>8} {:>7} {:>8} {:>8} {:>10}  {}",
-        "profile", "blocks", "ms", "mean", "peak", "non-finite", "state"
-    );
-
-    for (label, profile) in [
-        ("MED (prim)", PipelineProfile::MED),
-        ("FUSED", PipelineProfile::FUSED),
-        ("MED+ALL", med_all),
-    ] {
-        match render(profile) {
-            Ok(o) => {
-                let state = if o.nonfinite > 0 {
-                    "NON-FINITE"
-                } else if o.mean <= 0.05 || o.peak <= 0.2 {
-                    "BLANK"
-                } else {
-                    "picture"
-                };
-                eprintln!(
-                    "{label:<12} {:>8} {:>7.1} {:>8.4} {:>8.3} {:>10}  {state}",
-                    o.blocks, o.infer_ms, o.mean, o.peak, o.nonfinite
-                );
-                assert_eq!(state, "picture", "{label} did not render a picture");
-            }
-            Err(e) => {
-                eprintln!("{label:<12} FAILED: {e}");
-                panic!("{label} failed to run");
+        for (label, profile) in [
+            ("MED (prim)", PipelineProfile::MED),
+            ("FUSED", PipelineProfile::FUSED),
+            ("MED+ALL", med_all),
+        ] {
+            match render(&mut *engine, profile) {
+                Ok(o) => {
+                    let state = if o.nonfinite > 0 {
+                        "NON-FINITE"
+                    } else if o.mean <= 0.05 || o.peak <= 0.2 {
+                        "BLANK"
+                    } else {
+                        "picture"
+                    };
+                    eprintln!(
+                        "{label:<12} {:>8} {:>7.1} {:>8.4} {:>8.3} {:>10}  {state}",
+                        o.blocks, o.infer_ms, o.mean, o.peak, o.nonfinite
+                    );
+                    assert_eq!(state, "picture", "{label} did not render a picture");
+                }
+                Err(e) => {
+                    eprintln!("{label:<12} FAILED: {e}");
+                    panic!("{label} failed to run");
+                }
             }
         }
-    }
 
-    // FUSED and MED+ALL differ only in how the profile is spelled; if the
-    // allowlist plumbing works they must build the same chain.
-    eprintln!("\nFUSED is MED's stage set with every verified fused stage enabled.");
+        // FUSED and MED+ALL differ only in how the profile is spelled; if the
+        // allowlist plumbing works they must build the same chain.
+        eprintln!("\nFUSED is MED's stage set with every verified fused stage enabled.");
+        Ok(())
+    });
 }

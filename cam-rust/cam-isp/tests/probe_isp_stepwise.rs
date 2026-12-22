@@ -8,7 +8,7 @@
 //!
 //! So this walks the chain in order, enabling one fused op per step, and after
 //! each step checks that the stage is still doing its job before moving on:
-//!
+//
 //!   * the shader is implemented, not a stub (grep of the source)
 //!   * the frame is finite, bright, and its mean has not jumped
 //!   * the latency was recorded
@@ -17,8 +17,16 @@
 //! the whole point of checking, and it is why `isp.demosaic_ccm`, `isp.ee` and
 //! `isp.ldci` are not turned on despite having entries in the op table.
 //!
+//! Engine-agnostic via `engine_probe!`: the cpu arm is ignored at 2592x1940 —
+//! slow on the fixed 16-stage pipeline; the mnn_vulkan arm needs a Vulkan
+//! device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_isp_stepwise -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_isp_stepwise --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_isp_stepwise --features mnn -- --ignored --nocapture
+
+#[macro_use]
+mod common;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -70,7 +78,7 @@ struct Measurement {
     distinct: usize,
 }
 
-fn measure(enable: Enable) -> Option<Measurement> {
+fn measure(engine: &mut dyn IspEngine, enable: Enable) -> Option<Measurement> {
     let (w, h) = (2592u32, 1940u32);
     let sample: u16 = 512;
 
@@ -93,11 +101,7 @@ fn measure(enable: Enable) -> Option<Measurement> {
     GraphComposer::wire_blocks(&mut blocks);
 
     let head = blocks.remove(0);
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan")?;
-    if let Err(e) = engine.build(head, blocks, None, 21) {
-        eprintln!("  build failed: {e}");
-        return None;
-    }
+    engine.build(head, blocks, None, 21).ok()?;
 
     let mut buf = vec![0u8; (w as usize) * (h as usize) * 2];
     for c in buf.chunks_exact_mut(2) {
@@ -133,6 +137,7 @@ fn measure(enable: Enable) -> Option<Measurement> {
         output_ahb: None,
     };
 
+    // Warm up (first call allocates and resizes).
     if let Err(e) = engine.process(&params) {
         eprintln!("  process failed: {e}");
         return None;
@@ -194,148 +199,151 @@ struct Step {
     enable: Enable,
 }
 
-#[test]
-#[ignore]
-fn isp_ops_one_at_a_time() {
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: isp_ops_one_at_a_time__cpu, ignore: "2592x1940 on CPU is slow; run locally" },
+        { engine: mnn_vulkan, test: isp_ops_one_at_a_time__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        // Ordered as the chain runs. Only blocks that can emit a fused form appear
+        // here; the MED profile's other stages have no `MnnIspMin` emission path in
+        // the Rust builder yet, so there is nothing to switch on for them.
+        let steps = [Step {
+            label: "display",
+            shader: "isp_display",
+            enable: Enable { display: true },
+        }];
 
-    // Ordered as the chain runs. Only blocks that can emit a fused form appear
-    // here; the MED profile's other stages have no `MnnIspMin` emission path in
-    // the Rust builder yet, so there is nothing to switch on for them.
-    let steps = [Step {
-        label: "display",
-        shader: "isp_display",
-        enable: Enable { display: true },
-    }];
-
-    let Some(base) = measure(Enable::default()) else {
-        panic!("baseline (no fused ops) failed to run");
-    };
-    eprintln!(
-        "\n{:<10} {:<16} {:>9} {:>8} {:>8} {:>7} {:>9}  {}",
-        "stage", "shader", "infer ms", "mean", "peak", "Δ ms", "distinct", "verdict"
-    );
-    eprintln!(
-        "{:<10} {:<16} {:>9.1} {:>8.4} {:>8.3} {:>7} {:>9}  {}",
-        "none", "-", base.infer_ms, base.mean, base.peak, "-", base.distinct, "baseline"
-    );
-
-    let mut reference = base;
-    let mut enabled = 0;
-
-    for step in steps {
-        // Gate on the shader, not on the name: a stub passes every picture
-        // check because it hands its input through unchanged.
-        match shader_is_stub(step.shader) {
-            Some(true) => {
-                eprintln!(
-                    "{:<10} {:<16} {:>9} {:>8} {:>8} {:>7} {:>9}  STUB — not enabled",
-                    step.label, step.shader, "-", "-", "-", "-", "-"
-                );
-                continue;
-            }
-            Some(false) => {}
-            None => eprintln!(
-                "  (no MNN source tree; judging {} on output only)",
-                step.shader
-            ),
-        }
-
-        let Some(m) = measure(step.enable) else {
-            eprintln!("{:<10} BUILD/RUN FAILED — stopping", step.label);
-            panic!("{} failed to build or run", step.label);
+        let Some(base) = measure(&mut *engine, Enable::default()) else {
+            panic!("baseline (no fused ops) failed to run");
         };
-
-        let finite = m.nonfinite == 0;
-        let bright = m.mean > 0.05 && m.peak > 0.2;
-        let comparable = (m.mean - reference.mean).abs() <= 0.15 * reference.mean.max(0.05);
-        let still_textured = m.distinct >= reference.distinct / 2;
-        let verdict = if !finite {
-            "NON-FINITE"
-        } else if !bright {
-            "BLANK"
-        } else if !comparable {
-            "VALUE JUMP"
-        } else if !still_textured {
-            "FLATTENED"
-        } else {
-            "ok"
-        };
-
         eprintln!(
-            "{:<10} {:<16} {:>9.1} {:>8.4} {:>8.3} {:>+7.1} {:>9}  {}",
-            step.label,
-            step.shader,
-            m.infer_ms,
-            m.mean,
-            m.peak,
-            reference.infer_ms - m.infer_ms,
-            m.distinct,
-            verdict
+            "\n{:<10} {:<16} {:>9} {:>8} {:>8} {:>7} {:>9}  {}",
+            "stage", "shader", "infer ms", "mean", "peak", "Δ ms", "distinct", "verdict"
+        );
+        eprintln!(
+            "{:<10} {:<16} {:>9.1} {:>8.4} {:>8.3} {:>7} {:>9}  {}",
+            "none", "-", base.infer_ms, base.mean, base.peak, "-", base.distinct, "baseline"
         );
 
-        if verdict != "ok" {
-            panic!(
-                "enabling `{}` ({}) produced {verdict}: mean {:.4} (was {:.4}), peak {:.3}, \
-                 non-finite {}, distinct {} (was {})",
+        let mut reference = base;
+        let mut enabled = 0;
+
+        for step in steps {
+            // Gate on the shader, not on the name: a stub passes every picture
+            // check because it hands its input through unchanged.
+            match shader_is_stub(step.shader) {
+                Some(true) => {
+                    eprintln!(
+                        "{:<10} {:<16} {:>9} {:>8} {:>8} {:>7} {:>9}  STUB — not enabled",
+                        step.label, step.shader, "-", "-", "-", "-", "-"
+                    );
+                    continue;
+                }
+                Some(false) => {}
+                None => eprintln!(
+                    "  (no MNN source tree; judging {} on output only)",
+                    step.shader
+                ),
+            }
+
+            let Some(m) = measure(&mut *engine, step.enable) else {
+                eprintln!("{:<10} BUILD/RUN FAILED — stopping", step.label);
+                panic!("{} failed to build or run", step.label);
+            };
+
+            let finite = m.nonfinite == 0;
+            let bright = m.mean > 0.05 && m.peak > 0.2;
+            let comparable = (m.mean - reference.mean).abs() <= 0.15 * reference.mean.max(0.05);
+            let still_textured = m.distinct >= reference.distinct / 2;
+            let verdict = if !finite {
+                "NON-FINITE"
+            } else if !bright {
+                "BLANK"
+            } else if !comparable {
+                "VALUE JUMP"
+            } else if !still_textured {
+                "FLATTENED"
+            } else {
+                "ok"
+            };
+
+            eprintln!(
+                "{:<10} {:<16} {:>9.1} {:>8.4} {:>8.3} {:>+7.1} {:>9}  {}",
                 step.label,
                 step.shader,
+                m.infer_ms,
                 m.mean,
-                reference.mean,
                 m.peak,
-                m.nonfinite,
+                reference.infer_ms - m.infer_ms,
                 m.distinct,
-                reference.distinct
+                verdict
             );
+
+            if verdict != "ok" {
+                panic!(
+                    "enabling `{}` ({}) produced {verdict}: mean {:.4} (was {:.4}), peak {:.3}, \
+                     non-finite {}, distinct {} (was {})",
+                    step.label,
+                    step.shader,
+                    m.mean,
+                    reference.mean,
+                    m.peak,
+                    m.nonfinite,
+                    m.distinct,
+                    reference.distinct
+                );
+            }
+
+            reference = m;
+            enabled += 1;
         }
 
-        reference = m;
-        enabled += 1;
-    }
+        eprintln!("\n{enabled} fused op(s) verified and enabled.");
 
-    eprintln!("\n{enabled} fused op(s) verified and enabled.");
-
-    // The stages that could have been fused but cannot be, and why. This is the
-    // actionable part: these need a shader, not a flag.
-    eprintln!("\nblocked, with the reason:");
-    for (label, shader, reason) in [
-        (
-            "demosaic_ccm",
-            "isp_demosaic_ccm",
-            "shader is a placeholder",
-        ),
-        ("ee", "isp_ee", "shader is a placeholder"),
-        ("ldci", "isp_ldci", "shader is a placeholder"),
-        (
-            "normalize+blc+cfa",
-            "isp.unpack_blc",
-            "no shader in the op table at all",
-        ),
-        ("ccm", "isp_ccm", "block has no MnnIspMin emission path"),
-        ("tone", "isp_tone", "block has no MnnIspMin emission path"),
-        (
-            "saturation",
-            "isp_saturation",
-            "block has no MnnIspMin emission path",
-        ),
-        (
-            "bayer_wb",
-            "isp.bayer_wb",
-            "block has no MnnIspMin emission path",
-        ),
-        ("lsc", "isp_lsc", "block has no MnnIspMin emission path"),
-        (
-            "unsharp",
-            "isp_unsharp",
-            "block has no MnnIspMin emission path",
-        ),
-    ] {
-        let stub = shader_is_stub(shader);
-        let state = match stub {
-            Some(true) => "placeholder",
-            Some(false) => "implemented",
-            None => "unknown",
-        };
-        eprintln!("  {label:<18} {shader:<18} {state:<12} {reason}");
-    }
+        // The stages that could have been fused but cannot be, and why. This is the
+        // actionable part: these need a shader, not a flag.
+        eprintln!("\nblocked, with the reason:");
+        for (label, shader, reason) in [
+            (
+                "demosaic_ccm",
+                "isp_demosaic_ccm",
+                "shader is a placeholder",
+            ),
+            ("ee", "isp_ee", "shader is a placeholder"),
+            ("ldci", "isp_ldci", "shader is a placeholder"),
+            (
+                "normalize+blc+cfa",
+                "isp.unpack_blc",
+                "no shader in the op table at all",
+            ),
+            ("ccm", "isp_ccm", "block has no MnnIspMin emission path"),
+            ("tone", "isp_tone", "block has no MnnIspMin emission path"),
+            (
+                "saturation",
+                "isp_saturation",
+                "block has no MnnIspMin emission path",
+            ),
+            (
+                "bayer_wb",
+                "isp.bayer_wb",
+                "block has no MnnIspMin emission path",
+            ),
+            ("lsc", "isp_lsc", "block has no MnnIspMin emission path"),
+            (
+                "unsharp",
+                "isp_unsharp",
+                "block has no MnnIspMin emission path",
+            ),
+        ] {
+            let stub = shader_is_stub(shader);
+            let state = match stub {
+                Some(true) => "placeholder",
+                Some(false) => "implemented",
+                None => "unknown",
+            };
+            eprintln!("  {label:<18} {shader:<18} {state:<12} {reason}");
+        }
+        Ok(())
+    });
 }

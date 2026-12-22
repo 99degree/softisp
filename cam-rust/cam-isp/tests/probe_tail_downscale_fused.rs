@@ -9,8 +9,15 @@
 //! configuration is comparable. `crop` and the EIS margin stay primitive, and
 //! `with_aspect_mode` is what keeps them apart.
 //!
+//! Engine-agnostic via `engine_probe!`: the cpu arm is ignored — 2592x1940
+//! input on CPU is slow; the mnn_vulkan arm needs a Vulkan device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_tail_downscale_fused -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_tail_downscale_fused --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_tail_downscale_fused --features mnn -- --ignored --nocapture
+
+#[macro_use]
+mod common;
 
 use cam_isp::blocks::{AdaptiveDownscaleBlock, RgbDownscaleBlock};
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
@@ -23,7 +30,7 @@ const H: u32 = 970;
 const TW: i64 = 648;
 const TH: i64 = 485;
 
-fn render(fused: bool) -> Option<(Vec<f32>, f64, usize, usize)> {
+fn render(engine: &mut dyn IspEngine, fused: bool) -> Option<(Vec<f32>, f64, usize, usize)> {
     let mut blocks: Vec<Box<dyn IspBlock>> = vec![
         Box::new(
             cam_isp::blocks::RawInputPackedBlock::new()
@@ -55,7 +62,6 @@ fn render(fused: bool) -> Option<(Vec<f32>, f64, usize, usize)> {
 
     let head = blocks.remove(0);
     let n = blocks.len() + 1;
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan")?;
     engine.build(head, blocks, None, 21).ok()?;
 
     let sample: u16 = 600;
@@ -109,61 +115,60 @@ fn render(fused: bool) -> Option<(Vec<f32>, f64, usize, usize)> {
     ))
 }
 
-#[test]
-#[ignore]
-fn fused_tail_downscale_matches() {
-    let _ = env_logger::builder()
-        .filter_level(log::LevelFilter::Warn)
-        .is_test(false)
-        .try_init();
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: fused_tail_downscale_matches__cpu, ignore: "2592x1940 input on CPU is slow; run locally" },
+        { engine: mnn_vulkan, test: fused_tail_downscale_matches__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        let (prim, prim_ms, pw, ph) = render(&mut *engine, false).expect("primitive downscale failed");
+        let (fused, fused_ms, fw, fh) = render(&mut *engine, true).expect("fused downscale failed");
 
-    let (prim, prim_ms, pw, ph) = render(false).expect("primitive downscale failed");
-    let (fused, fused_ms, fw, fh) = render(true).expect("fused downscale failed");
+        eprintln!(
+            "primitive {:>7.1} ms  {}x{}  {} values\nfused     {:>7.1} ms  {}x{}  {} values",
+            prim_ms,
+            pw,
+            ph,
+            prim.len(),
+            fused_ms,
+            fw,
+            fh,
+            fused.len()
+        );
 
-    eprintln!(
-        "primitive {:>7.1} ms  {}x{}  {} values\nfused     {:>7.1} ms  {}x{}  {} values",
-        prim_ms,
-        pw,
-        ph,
-        prim.len(),
-        fused_ms,
-        fw,
-        fh,
-        fused.len()
-    );
+        assert_eq!(
+            (fw, fh),
+            (pw, ph),
+            "the two forms disagree about the output geometry"
+        );
+        assert_eq!(prim.len(), fused.len(), "value counts differ");
 
-    assert_eq!(
-        (fw, fh),
-        (pw, ph),
-        "the two forms disagree about the output geometry"
-    );
-    assert_eq!(prim.len(), fused.len(), "value counts differ");
+        let mean = |v: &[f32]| v.iter().map(|x| *x as f64).sum::<f64>() / v.len() as f64;
+        eprintln!(
+            "means: primitive {:.4}  fused {:.4}",
+            mean(&prim),
+            mean(&fused)
+        );
 
-    let mean = |v: &[f32]| v.iter().map(|x| *x as f64).sum::<f64>() / v.len() as f64;
-    eprintln!(
-        "means: primitive {:.4}  fused {:.4}",
-        mean(&prim),
-        mean(&fused)
-    );
-
-    let mut sum = 0.0f64;
-    let mut peak = 0.0f64;
-    for (a, b) in prim.iter().zip(fused.iter()) {
-        let d = (*a as f64 - *b as f64).abs();
-        sum += d;
-        if d > peak {
-            peak = d;
+        let mut sum = 0.0f64;
+        let mut peak = 0.0f64;
+        for (a, b) in prim.iter().zip(fused.iter()) {
+            let d = (*a as f64 - *b as f64).abs();
+            sum += d;
+            if d > peak {
+                peak = d;
+            }
         }
-    }
-    let dm = sum / prim.len() as f64;
-    eprintln!("difference mean|Δ| {dm:.5}  peak|Δ| {peak:.5}");
-    assert!(
-        mean(&fused) > 0.05,
-        "fused downscale produced a blank frame"
-    );
-    assert!(
-        dm < 0.02 && peak < 0.25,
-        "fused downscale differs from Resize (mean|Δ| {dm:.4}, peak|Δ| {peak:.4})"
-    );
+        let dm = sum / prim.len() as f64;
+        eprintln!("difference mean|Δ| {dm:.5}  peak|Δ| {peak:.5}");
+        assert!(
+            mean(&fused) > 0.05,
+            "fused downscale produced a blank frame"
+        );
+        assert!(
+            dm < 0.02 && peak < 0.25,
+            "fused downscale differs from Resize (mean|Δ| {dm:.4}, peak|Δ| {peak:.4})"
+        );
+        Ok(())
+    });
 }

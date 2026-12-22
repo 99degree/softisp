@@ -10,12 +10,21 @@
 //! picture, and how long it takes. The point is not to prove fusion is faster —
 //! it is to find out which stages survive it.
 //!
+//! Engine-agnostic via `engine_probe!`: report-only (deliberately not asserting
+//! — a fused chain that fails is a finding, not a test bug). The cpu arm is
+//! ignored at 2592x1940 — slow on the fixed 16-stage pipeline; the mnn_vulkan
+//! arm needs a Vulkan device.
+//!
 //! Run:
-//!   cargo test -p cam-isp --test probe_direct_opset -- --nocapture --ignored
+//!   cargo test -p cam-isp --test probe_direct_opset --features rectifier -- --ignored --nocapture
+//!   SOFTISP_TEST_ENGINES=mnn_vulkan cargo test -p cam-isp --test probe_direct_opset --features mnn -- --ignored --nocapture
+
+#[macro_use]
+mod common;
 
 use std::time::Instant;
 
-use cam_isp::engine::{OutputFormat, ProcessParams};
+use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
 use cam_isp::profile::PipelineProfile;
 
 struct Outcome {
@@ -26,7 +35,7 @@ struct Outcome {
     distinct: usize,
 }
 
-fn run(opset_mode: i32) -> Result<Outcome, String> {
+fn run(engine: &mut dyn IspEngine, opset_mode: i32) -> Result<Outcome, String> {
     let (w, h) = (2592u32, 1940u32);
     let sample: u16 = 600;
 
@@ -39,17 +48,6 @@ fn run(opset_mode: i32) -> Result<Outcome, String> {
     let aux = profile.build_aux_blocks(h as i64, w as i64);
     blocks.extend(aux);
 
-    let mut engine = cam_isp::engine::select_engine_by_name("mnn_vulkan")
-        .ok_or_else(|| "mnn_vulkan engine not registered".to_string())?;
-    // fp16 tensor storage stays ON, matching the live app. Forcing fp32 here
-    // was worth trying once — the fused shaders declare plain `float` buffers,
-    // so halves could be misread — but this device cannot hold two 2592x1940
-    // fp32 sessions and the attempt OOMs before the first frame. Even if it fit,
-    // a number taken from a configuration the app never runs is not evidence
-    // about the app.
-    //
-    // If the fused path ever needs fp32 to be correct, the fix belongs in the
-    // engine (choose precision per pipeline), not in a probe flag.
     engine
         .build(head, blocks, None, 21)
         .map_err(|e| format!("build: {e}"))?;
@@ -107,40 +105,43 @@ fn run(opset_mode: i32) -> Result<Outcome, String> {
     })
 }
 
-#[test]
-#[ignore]
-fn direct_opset_emission() {
-    cam_isp::init();
+engine_probe! {
+    engines: [
+        { engine: cpu, test: direct_opset_emission__cpu, ignore: "2592x1940 on CPU is slow; run locally" },
+        { engine: mnn_vulkan, test: direct_opset_emission__mnn_vulkan, ignore: "requires MNN Vulkan device" },
+    ],
+    run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
+        eprintln!(
+            "\n{:<22} {:>9} {:>8} {:>8} {:>9} {:>9}  {}",
+            "opset_mode", "infer ms", "mean", "peak", "non-finite", "distinct", "state"
+        );
 
-    eprintln!(
-        "\n{:<22} {:>9} {:>8} {:>8} {:>9} {:>9}  {}",
-        "opset_mode", "infer ms", "mean", "peak", "non-finite", "distinct", "state"
-    );
-
-    for (mode, label) in [(0, "0 Primitive"), (2, "2 MnnIspMin")] {
-        match run(mode) {
-            Ok(o) => {
-                let state = if o.nonfinite > 0 {
-                    "NON-FINITE"
-                } else if o.mean <= 0.05 || o.peak <= 0.2 {
-                    "BLANK"
-                } else {
-                    "picture"
-                };
-                eprintln!(
-                    "{label:<22} {:>9.1} {:>8.4} {:>8.3} {:>9} {:>9}  {}",
-                    o.infer_ms, o.mean, o.peak, o.nonfinite, o.distinct, state
-                );
+        for (mode, label) in [(0, "0 Primitive"), (2, "2 MnnIspMin")] {
+            match run(&mut *engine, mode) {
+                Ok(o) => {
+                    let state = if o.nonfinite > 0 {
+                        "NON-FINITE"
+                    } else if o.mean <= 0.05 || o.peak <= 0.2 {
+                        "BLANK"
+                    } else {
+                        "picture"
+                    };
+                    eprintln!(
+                        "{label:<22} {:>9.1} {:>8.4} {:>8.3} {:>9} {:>9}  {}",
+                        o.infer_ms, o.mean, o.peak, o.nonfinite, o.distinct, state
+                    );
+                }
+                Err(e) => eprintln!("{label:<22} FAILED: {e}"),
             }
-            Err(e) => eprintln!("{label:<22} FAILED: {e}"),
         }
-    }
 
-    // Deliberately not asserting: the point is to see which modes survive on
-    // this device, and a fused chain that fails is a finding, not a test bug.
-    eprintln!(
-        "\nNote: isp.demosaic_ccm / isp.ee / isp.ldci are placeholder shaders in the\n\
-         MNN build currently shipped, so MnnIspMin drops those stages even when the\n\
-         graph builds. Only isp.display is implemented."
-    );
+        // Deliberately not asserting: the point is to see which modes survive on
+        // this device, and a fused chain that fails is a finding, not a test bug.
+        eprintln!(
+            "\nNote: isp.demosaic_ccm / isp.ee / isp.ldci are placeholder shaders in the\n\
+             MNN build currently shipped, so MnnIspMin drops those stages even when the\n\
+             graph builds. Only isp.display is implemented."
+        );
+        Ok(())
+    });
 }
