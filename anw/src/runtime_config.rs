@@ -89,7 +89,7 @@ pub(crate) fn burn_warm_up() -> bool {
 
 /// [`burn_warm_up`] on a raw flag value: absent means on.
 fn burn_warm_up_from(value: Option<&str>) -> bool {
-    value.map_or(true, |value| Flag::is_enabled(Some(value)))
+    value.is_none_or(|value| Flag::is_enabled(Some(value)))
 }
 pub(crate) const VERBOSE: Flag = Flag::new(
     "SOFTISP_VERBOSE",
