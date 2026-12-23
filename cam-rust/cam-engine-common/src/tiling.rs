@@ -568,18 +568,18 @@ impl TileGrid {
     /// [`Self::step_width`] when the image width is an exact multiple and is
     /// shorter - ragged - otherwise.
     pub fn remainder_width(&self) -> usize {
-        match self.columns() {
-            0 => 0,
-            columns => self.width - (columns - 1) * self.step_width(),
+        if self.width == 0 || self.height == 0 {
+            return 0;
         }
+        self.width - (self.columns() - 1) * self.step_width()
     }
 
     /// Height of the last tile row (`0` for an empty image).
     pub fn remainder_height(&self) -> usize {
-        match self.rows() {
-            0 => 0,
-            rows => self.height - (rows - 1) * self.step_height(),
+        if self.width == 0 || self.height == 0 {
+            return 0;
         }
+        self.height - (self.rows() - 1) * self.step_height()
     }
 
     /// Whether the ragged remainder satisfies `remainder` on each axis, i.e.
@@ -973,7 +973,9 @@ mod tests {
 
         let tight = TileLayout::new(source, PlaneStride::tight(4, 2));
         assert_eq!(tight.source_stride().row_bytes(), 8);
-        assert_eq!(tight.source_row_offset(2), 2 * 8);
+        // Row 0 is the window's top, which sits at plane row `source.y == 1`,
+        // so local row 2 is plane row 3 - the offset uses the absolute row.
+        assert_eq!(tight.source_row_offset(2), (1 + 2) * 8);
         assert_eq!(tight.source_span(), 2 * 8 + 8);
     }
 
@@ -1017,6 +1019,19 @@ mod tests {
         assert_eq!(layout.row_bytes(), 4);
         assert_eq!(layout.total_span(), 0);
         assert_eq!(layout.source_span(), 0);
+
+        // A zero-width window has no row to copy either.
+        let empty = TileRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 3,
+        };
+        let layout = TileLayout::new(empty, PlaneStride::padded(8, 2));
+        assert_eq!(layout.row_bytes(), 0);
+        assert_eq!(layout.local_stride(), 0);
+        assert_eq!(layout.total_span(), 0);
+        assert_eq!(layout.tile_row_range(1), 0..0);
     }
 
     /// Read each tile's halo rows through its local layout, then stitch the
