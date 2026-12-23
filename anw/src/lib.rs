@@ -32,8 +32,6 @@ pub mod wgpu_ahb;
 pub mod wgpu_input;
 #[cfg(feature = "burn")]
 pub mod wgpu_pack;
-#[cfg(feature = "burn-wgpu")]
-pub mod wgpu_present;
 
 pub(crate) mod app;
 pub(crate) mod black_screen_trap;

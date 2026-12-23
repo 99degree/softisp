@@ -747,8 +747,8 @@ fn probe_texture_import(
 
 /// Read `size` bytes from `src` back to the host as u32 LE values.
 ///
-/// Mirrors `wgpu_present::write_surface_capture`: copy to a MAP_READ staging
-/// buffer, pump the device, wait for the map callback, then read.
+/// Copies to a MAP_READ staging buffer, pumps the device, waits for the map
+/// callback, then reads.
 fn readback_u32s(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -801,9 +801,8 @@ fn readback_u32s(
 
 /// Create an AHB-capable wgpu device for the probe.
 ///
-/// Mirrors `wgpu_present::SurfacePresenter::new`: a Vulkan instance, an
-/// adapter, then `create_device_with_ahb` which enables
-/// `VK_ANDROID_external_memory_android_hardware_buffer`. No surface is
+/// Creates a Vulkan instance, an adapter, then `create_device_with_ahb` which
+/// enables `VK_ANDROID_external_memory_android_hardware_buffer`. No surface is
 /// needed — this is a compute probe, not a present path.
 fn create_probe_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -824,8 +823,8 @@ fn create_probe_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
 /// Drive a wgpu future to completion on the current thread.
 ///
 /// wgpu 30's adapter request is async; the probe runs on the worker thread
-/// with no executor, so park until the future resolves (same recipe as
-/// `wgpu_present::block_on`).
+/// with no executor, so park until the future resolves (a standalone parker;
+/// the presenter had its own `block_on`).
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     use std::sync::Arc;
     use std::task::{Context, Poll, Wake, Waker};

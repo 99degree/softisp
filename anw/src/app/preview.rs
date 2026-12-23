@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// hidden so only one preview shows. The layer is shown again only once the
 /// surface path retires (`surface_failed`): re-showing while the swapchain
 /// still owns the window would put two producers on it (audit defect #7).
-fn ahb_sink_allowed(surface_owns_window: bool, surface_failed: bool) -> bool {
-    !surface_owns_window || surface_failed
+fn ahb_sink_allowed(surface_owns_window: bool) -> bool {
+    !surface_owns_window
 }
 
 /// Whether the preview should present this frame itself (CPU blit or Path B)
@@ -21,15 +21,11 @@ fn ahb_sink_allowed(surface_owns_window: bool, surface_failed: bool) -> bool {
 ///
 /// The preview presents only when the worker did not already submit the frame
 /// to the swapchain and the AHB sink is allowed: before the surface takes the
-/// window, or once the surface path has retired. When the surface owns the
-/// window and is healthy, `ANativeWindow_lock` would fail with `EINVAL`, so
-/// the preview skips and lets the swapchain show its buffer.
-fn preview_presents(
-    worker_presented: bool,
-    surface_owns_window: bool,
-    surface_failed: bool,
-) -> bool {
-    !worker_presented && ahb_sink_allowed(surface_owns_window, surface_failed)
+/// window, or once the surface path has retired. The wgpu swapchain is deleted,
+/// so the surface never owns the window and the AHB/SurfaceControl path always
+/// presents when the worker did not.
+fn preview_presents(worker_presented: bool, surface_owns_window: bool) -> bool {
+    !worker_presented && ahb_sink_allowed(surface_owns_window)
 }
 
 /// Whether the black-screen trap may log right now: at most once per second,
@@ -471,12 +467,6 @@ impl Preview {
             bayer_pattern,
             input_geometry: Some((pipeline_width, pipeline_height)),
         };
-        // Configure the swapchain at startup: it runs on the presenter's own
-        // device, so inference submissions can never block its configure.
-        #[cfg(feature = "burn-wgpu")]
-        if engine_a.as_gpu().is_some() {
-            crate::wgpu_present::prewarm();
-        }
         let engine_label = engine_a.backend_name();
         let runner =
             PipelineRunner::new(session, [engine_a, engine_b], config, Arc::clone(&show_raw));
@@ -715,12 +705,8 @@ impl Preview {
         // producers on it, so the re-show is gated on surface retirement, not
         // on the submit-based stall clock (audit defect #7).
         let surface_owns = window_owned_by_surface();
-        #[cfg(feature = "burn-wgpu")]
-        let surface_failed = crate::wgpu_present::failed();
-        #[cfg(not(feature = "burn-wgpu"))]
-        let surface_failed = false;
         let mut release_handed_off = false;
-        let presented = if !preview_presents(done.presented, surface_owns, surface_failed) {
+        let presented = if !preview_presents(done.presented, surface_owns) {
             // The worker already presented it through the swapchain, or the
             // swapchain owns the window and the surface path is healthy:
             // keep the AHB layer hidden.
@@ -731,15 +717,8 @@ impl Preview {
             }
             Ok(0)
         } else {
-            // The surface path is retired (failed) or never took the window:
-            // re-show the AHB layer and present through it. A failed `hide()`
-            // is logged but the AHB layer is never presented while the
-            // swapchain still owns the window (audit defect #6).
-            if surface_failed {
-                if let Some(display) = self.ahb_display.as_mut() {
-                    display.show();
-                }
-            }
+            // The surface path never took the window (no swapchain), so the
+            // preview presents through the AHB/SurfaceControl layer itself.
             match (source, self.ahb_display.as_mut()) {
                 // Path B: hand the GPU-written AHB straight to SurfaceFlinger,
                 // no CPU blit, no `ANativeWindow_lock`.
@@ -1087,31 +1066,22 @@ mod tests {
 
     #[test]
     fn ahb_sink_yields_to_the_surface_until_it_stalls() {
-        // Before the swapchain presents, the AHB layer is the only sink.
-        assert!(ahb_sink_allowed(false, false));
-        // A failed surface retires and hands the window back to the AHB path.
-        assert!(ahb_sink_allowed(false, true));
-        // Once the swapchain owns the window the AHB layer stays hidden:
-        // presenting both is the two-preview bug.
-        assert!(!ahb_sink_allowed(true, false));
-        // A retired (failed) surface hands the window back to the AHB path so
-        // the preview is not frozen; a merely stalled but healthy surface does
-        // not (re-showing would put two producers on the window).
-        assert!(ahb_sink_allowed(true, true));
+        // The wgpu swapchain is deleted: the surface never owns the window, so
+        // the AHB/SurfaceControl layer is the only sink whenever the surface
+        // does not own the window.
+        assert!(ahb_sink_allowed(false));
+        // `surface_owns_window == true` is now unreachable (no swapchain), but
+        // the sink correctly yields the window to it if it ever did.
+        assert!(!ahb_sink_allowed(true));
     }
 
     #[test]
     fn preview_presents_follows_the_window_ownership_table() {
-        // `preview_presents` decides whether the preview itself blits/hands off
-        // (true) or skips and lets the surface swapchain show its buffer (false).
-        // worker_presented, surface_owns_window, surface_failed => presents
-        assert_eq!(preview_presents(false, false, false), true); // cold start: preview blits
-        assert_eq!(preview_presents(false, false, true), true); // retired surface: preview takes over
-        assert_eq!(preview_presents(false, true, false), false); // surface owns, healthy: skip (fixes EINVAL)
-        assert_eq!(preview_presents(false, true, true), true); // surface retired: preview re-shows
-        assert_eq!(preview_presents(true, false, false), false); // worker submitted: skip
-        assert_eq!(preview_presents(true, true, false), false); // worker submitted: skip
-        assert_eq!(preview_presents(true, false, true), false); // worker submitted: skip
-        assert_eq!(preview_presents(true, true, true), false); // worker submitted: skip
+        // `preview_presents` decides whether the preview itself presents (true)
+        // or skips (false). worker_presented, surface_owns_window => presents.
+        assert_eq!(preview_presents(false, false), true); // cold start: preview presents
+        assert_eq!(preview_presents(false, true), false); // surface owns: skip
+        assert_eq!(preview_presents(true, false), false); // worker presented: skip
+        assert_eq!(preview_presents(true, true), false); // worker presented: skip
     }
 }

@@ -1,16 +1,13 @@
 //! Import an Android `AHardwareBuffer` as a wgpu buffer or texture.
 //!
-//! The presenter hands the output AHB to SurfaceFlinger, while Burn computes
-//! the display frame on the GPU. Importing the AHB as a Vulkan buffer lets the
-//! GPU write the frame straight into the buffer the presenter reads, instead
-//! of reading it back to the host first.
-//!
-//! The display AHB is allocated as an `R8G8B8A8_UNORM` *image* (see
-//! `crate::ahb_output`), so the surface presenter imports it with
-//! `import_ahb_texture` — a `VkImage` over the same external memory, sampled
-//! by the present shader. `import_ahb_buffer` remains for the camera input
-//! AHBs (RAW16 data buffers); the output storage-buffer pack path is gated off
-//! for image slots.
+//! Importing the AHB as a Vulkan buffer lets the GPU write straight into the
+//! buffer instead of reading it back to the host first. `import_ahb_buffer`
+//! is used for the camera input AHBs (RAW16 data buffers) and the output
+//! storage-buffer pack; `import_ahb_texture` wraps a display AHB as a
+//! `VkImage` over the same external memory (used by the output-zero-copy
+//! probe to verify GPU-written pixels are visible through a sampled texture).
+//! `create_device_with_ahb` builds a wgpu device with
+//! `VK_ANDROID_external_memory_android_hardware_buffer` enabled.
 //!
 //! Requires `VK_ANDROID_external_memory_android_hardware_buffer`, which the
 //! vendored `cubecl-wgpu` patch enables on devices that support it.
@@ -60,7 +57,6 @@ fn ahb_fd(ahb: *mut sys::AHardwareBuffer) -> Result<i32, String> {
 /// # Safety
 /// `ahb` must stay valid for as long as the returned buffer, and `device` must
 /// be the Vulkan device that owns it.
-#[allow(dead_code)] // consumed by the output handoff once the tensor handle is exposed
 pub(crate) unsafe fn import_ahb_buffer(
     device: &wgpu::Device,
     ahb: *mut sys::AHardwareBuffer,

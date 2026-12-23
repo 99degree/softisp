@@ -1374,17 +1374,15 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // The Burn engine rendered the display frame straight into the output
         // AHB image on its own GPU (no CPU window). The AHB holds native RGBA
         // and was left in COLOR_ATTACHMENT_OPTIMAL.
-        #[cfg(feature = "burn-wgpu")]
-        let mut gpu_rgba_written = false;
         // The worker presented the frame through the window surface.
         #[cfg(feature = "burn-wgpu")]
-        let mut surface_presented = false;
+        let surface_presented = false;
         #[cfg(not(feature = "burn-wgpu"))]
         let surface_presented = false;
         // The surface presenter took this frame's AHB (filled through the AHB
         // CPU window); the slot stays busy until the presenter releases it.
         #[cfg(feature = "burn-wgpu")]
-        let mut surface_handoff = false;
+        let surface_handoff = false;
         // The Burn engine wrote this frame into the caller's AHB (GPU pack, or
         // the CPU window fallback), so the presenter must consume the handle -
         // the same signal MNN raises through `external_data`.
@@ -1623,24 +1621,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             let mut gpu_image_used = false;
             #[cfg(not(feature = "burn-wgpu"))]
             let gpu_image_used = false;
-            // The surface presenter is taking this frame: the AHB is filled
-            // through its CPU window and imported by the presenter's own
-            // device, never by the inference device. The surface shader reads
-            // packed BGRA, so the float debug output stays on the AHB path.
-            #[cfg(feature = "burn-wgpu")]
-            let surface_frame = burn_wgpu_engine.is_some()
-                && crate::wgpu_present::ready()
-                && !config.float_output();
-            // A surface presenter job may be wedged below wgpu holding this
-            // slot: when one is outstanding, never block the worker behind it
-            // (a busy slot means this frame goes through the CPU present
-            // path). With no job outstanding the slot cannot belong to the
-            // surface, so the normal AHB backpressure wait is kept exactly as
-            // before.
-            #[cfg(feature = "burn-wgpu")]
-            let presenter_in_flight = crate::wgpu_present::in_flight();
-            #[cfg(not(feature = "burn-wgpu"))]
-            let presenter_in_flight = false;
+            // No swapchain presenter exists, so the surface never takes a
+            // frame; the output AHB path is the only sink.
+            let surface_frame = false;
             // Sub-brackets of the input-stage window: everything before the
             // slot pick is parameter build + input binding, the pick is the
             // presenter lease wait, and the window calls below are AHB
@@ -1660,7 +1643,6 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             let rotation = (s as usize) % busy.len().max(1);
             let mut slot_idx = pick_free_slot(&busy, rotation);
             if slot_idx.is_none()
-                && !presenter_in_flight
                 && !busy.is_empty()
                 && state.ahb_ring[rotation].wait_ready(&stop, true)
             {
@@ -2054,7 +2036,6 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                 // window): the presenter must consume the AHB
                                 // handle and the slot stays leased until it
                                 // does.
-                                gpu_rgba_written = gpu.take_gpu_ahb_written();
                                 // The engine filled this frame's AHB (CPU window
                                 // or GPU image pass): keep the slot busy until
                                 // the presenter consumed it.
@@ -2100,10 +2081,6 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                                         gpu.drop_gpu_display();
                                     }
                                 }
-                                surface_handoff = ahb_bound
-                                    && (gpu_rgba_written || (cpu_window.is_open() && ahb_written))
-                                    && !config.float_output()
-                                    && crate::wgpu_present::ready();
                                 // Only release here when the frame will
                                 // neither be packed on the GPU nor presented:
                                 // a written AHB still travels to the preview
@@ -2177,33 +2154,6 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 Ok(()) => {}
                 Err(e) => log::warn!("AHB unlock before present failed: {e}"),
             }
-        }
-        // The frame is in the AHB (CPU window or engine GPU render pass):
-        // hand it to the surface presenter, whose own device imports it and
-        // copies it into the swapchain image. The engine already applied the
-        // rotation, so the presenter gets the final geometry.
-        #[cfg(feature = "burn-wgpu")]
-        if surface_handoff {
-            match (state.ahb_ring.first(), ahb_lease.take()) {
-                (Some(slot), Some(lease)) => {
-                    surface_presented = crate::wgpu_present::submit(
-                        slot.view(),
-                        lease,
-                        width,
-                        height,
-                        0,
-                        gpu_rgba_written,
-                    );
-                }
-                (_, lease) => {
-                    drop(lease);
-                    log::warn!("surface handoff without an output lease; dropping the frame");
-                }
-            }
-        }
-        #[cfg(feature = "burn-wgpu")]
-        if surface_handoff && !surface_presented {
-            release_lease(&mut ahb_lease);
         }
 
         #[cfg(feature = "burn")]
