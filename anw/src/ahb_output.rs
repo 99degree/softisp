@@ -410,12 +410,12 @@ impl AhbView {
     pub(crate) fn release_context(
         &self,
         lease: AhbLease,
-        pending: *mut cam_engine_common::present::PendingRelease,
+        pending: Arc<cam_engine_common::present::PendingRelease>,
     ) -> (*mut std::ffi::c_void, cam_engine_common::present::ReleaseCb) {
         // The compositor may hold the buffer after the preview stopped
         // tracking it, so the callback context keeps the allocation alive
         // until the release callback actually runs. `pending` lets the
-        // trampoline unregister itself on first fire.
+        // completion be drained by the layer if the compositor never fires it.
         lease.into_release_context(Arc::clone(&self.allocation), pending)
     }
 }
@@ -553,25 +553,37 @@ impl AhbLease {
     }
 
     /// Move the lease into the compositor's buffer-release callback.
+    ///
+    /// Builds the refcounted release state, registers its completion with the
+    /// layer's `pending` list (so a hide/drop can finish it when the
+    /// compositor never fires), and returns the raw context plus the
+    /// trampoline. Two strong references exist from here on: one owned by the
+    /// list, one encoded in the returned context pointer.
     pub(crate) fn into_release_context(
         mut self,
         allocation: Arc<AhbAllocation>,
-        pending: *mut cam_engine_common::present::PendingRelease,
+        pending: Arc<cam_engine_common::present::PendingRelease>,
     ) -> (*mut std::ffi::c_void, cam_engine_common::present::ReleaseCb) {
         let token = self
             .token
             .take()
             .expect("release context needs an owned lease");
-        let context = Box::into_raw(Box::new(BufferRelease {
+        let release = Arc::new(BufferRelease {
             completed: AtomicBool::new(false),
-            pending,
+            pending: Arc::clone(&pending),
             lease: Arc::clone(&self.lease),
             token,
             // Kept until the callback runs: the compositor is still reading
             // the AHB after the preview may have dropped its view.
             _allocation: allocation,
-        }))
-        .cast::<std::ffi::c_void>();
+        });
+        // The compositor's reference: consumed by `buffer_released`.
+        let context = Arc::into_raw(Arc::clone(&release)) as *mut BufferRelease;
+        let context = context.cast::<std::ffi::c_void>();
+        // The list's reference: dropped when the entry is drained or
+        // unregistered. Both sides CAS `completed`, so exactly one does the
+        // release work whichever runs first.
+        pending.register(context, Box::new(move |fence| release.complete(fence)));
         (context, buffer_released)
     }
 }
@@ -592,24 +604,86 @@ pub(crate) struct AhbFrame {
     pub(crate) lease: AhbLease,
 }
 
-/// Heap context handed to the compositor's buffer-release callback.
+/// Release state shared by the compositor's callback and the layer's pending
+/// list.
+///
+/// Refcounted (`Arc`): the callback owns one strong reference (encoded in the
+/// raw context pointer handed to `setBufferWithRelease`) and the pending list
+/// owns another. Whichever side completes first, the other can still run
+/// safely because its own reference keeps this struct alive; `completed` CASes
+/// exactly one winner. This is what makes the free-before-check window
+/// impossible: the trampoline never dereferences memory that another thread
+/// may have freed.
 struct BufferRelease {
-    /// Set to `true` on the first release (compositor fire or manual
-    /// completion by the layer on `hide()`/`drop()`). Later invocations are
-    /// no-ops: they neither touch the lease nor consume the context, so the
-    /// trampoline runs exactly once even if the layer and the compositor race
-    /// to complete the same callback.
+    /// Set by the first completer. The winner owns the release work and the
+    /// fence fd it was handed; a loser still closes its own fd.
     completed: AtomicBool,
-    /// Back-pointer to the layer's pending-release list. The trampoline
-    /// unregisters itself on first fire so `PendingRelease::complete_all`
-    /// never invokes an already-freed context. Null when no layer list is
-    /// associated (e.g. tests).
-    pending: *mut cam_engine_common::present::PendingRelease,
+    /// The layer's pending-release list, kept alive after the layer is gone
+    /// so a late compositor callback never touches a freed list.
+    pending: Arc<cam_engine_common::present::PendingRelease>,
     lease: Arc<SlotLease>,
     token: u64,
     /// Outlives the preview's view: the compositor may still be reading the
     /// AHB when the next frame replaces the last presented one.
     _allocation: Arc<AhbAllocation>,
+}
+
+impl BufferRelease {
+    /// Complete the release exactly once.
+    ///
+    /// The winner (compositor callback or the layer's `complete_all`) does the
+    /// lease work and owns its fence fd. A loser touches nothing shared: it
+    /// only closes the fd it was handed (the NDK makes the recipient
+    /// responsible for closing it), so no fd leaks and no fd is closed twice.
+    fn complete(&self, release_fence_fd: c_int) {
+        if self.completed.swap(true, Ordering::AcqRel) {
+            if release_fence_fd >= 0 {
+                unsafe { libc::close(release_fence_fd) };
+            }
+            slot_debug(format!(
+                "late buffer release (fence fd={release_fence_fd}) after completion; fd closed"
+            ));
+            return;
+        }
+        let (lock, cv) = &self.lease.handoff;
+        let _guard = lock.lock().unwrap();
+        if self.lease.dropped.load(Ordering::Acquire) {
+            // The slot that owns this lease was already dropped: nothing will
+            // ever drain a fence stored here, so softisp closes the fd itself
+            // (the NDK makes the recipient responsible for closing it).
+            // Clearing the lease still wakes any waiter.
+            if release_fence_fd >= 0 {
+                unsafe { libc::close(release_fence_fd) };
+            }
+            self.lease.clear(self.token);
+            slot_debug(format!(
+                "buffer released after slot drop, fence fd={release_fence_fd} closed"
+            ));
+            cv.notify_all();
+            return;
+        }
+        let pending = self.lease.fence.swap(release_fence_fd, Ordering::AcqRel);
+        if pending != -1 {
+            // Two releases in flight without an intervening drain: a protocol
+            // violation (the worker reuses a slot it never freed). The stale
+            // fd is closed here rather than leaked; the wait for it is lost,
+            // so this one frame may tear. Never expected on a correctly paced
+            // pipeline.
+            log::warn!(
+                "ahb-output: buffer release overwrote a pending fence ({pending} -> \
+                 {release_fence_fd}); closing the undrained fd"
+            );
+            unsafe { libc::close(pending) };
+        }
+        slot_debug(format!("buffer released, fence_fd={release_fence_fd}"));
+        if !self.lease.clear(self.token) {
+            slot_debug(format!(
+                "release callback for lease {} ran after a newer owner took the slot",
+                self.token
+            ));
+        }
+        cv.notify_all();
+    }
 }
 
 /// Runs on any thread the compositor releases the buffer from.
@@ -619,61 +693,16 @@ struct BufferRelease {
 /// the worker waits on — and drained (bounded wait + close) by the worker
 /// in [`AhbOutputSlot::wait_free`] before the next GPU write. Waiting here
 /// instead would block a framework-controlled callback thread per frame.
+///
+/// The call consumes the strong reference encoded in `context`; the pending
+/// list holds another, so the release state stays alive for the whole call
+/// even if `complete_all` ran concurrently.
 extern "C" fn buffer_released(context: *mut std::ffi::c_void, release_fence_fd: c_int) {
-    // Peek at the completion flag before taking ownership of the context:
-    // this makes the trampoline safe to invoke more than once (the layer's
-    // hide()/drop() completes pending callbacks with fence -1 while the
-    // compositor may also fire it). Only the first caller proceeds to consume
-    // the context and run the release; later callers are no-ops.
-    let release = unsafe { &*(context.cast::<BufferRelease>()) };
-    if release.completed.swap(true, Ordering::AcqRel) {
-        return; // already completed by the compositor or the layer
-    }
-    // First completion: take ownership of the context.
-    let release = unsafe { Box::from_raw(context.cast::<BufferRelease>()) };
-    // Unregister from the layer's pending list so complete_all() never
-    // invokes this (now freed) context.
-    if !release.pending.is_null() {
-        let pending = unsafe { &*release.pending };
-        pending.unregister(context);
-    }
-    let (lock, cv) = &release.lease.handoff;
-    let _guard = lock.lock().unwrap();
-    if release.lease.dropped.load(Ordering::Acquire) {
-        // The slot that owns this lease was already dropped: nothing will ever
-        // drain a fence stored here, so softisp closes the fd itself (the NDK
-        // makes the recipient responsible for closing it). Clearing the lease
-        // still wakes any waiter, then return without storing the fd.
-        if release_fence_fd >= 0 {
-            unsafe { libc::close(release_fence_fd) };
-        }
-        release.lease.clear(release.token);
-        slot_debug(format!(
-            "buffer released after slot drop, fence fd={release_fence_fd} closed"
-        ));
-        cv.notify_all();
-        return;
-    }
-    let pending = release.lease.fence.swap(release_fence_fd, Ordering::AcqRel);
-    if pending != -1 {
-        // Two releases in flight without an intervening drain: a protocol
-        // violation (the worker reuses a slot it never freed). The stale fd
-        // is closed here rather than leaked; the wait for it is lost, so this
-        // one frame may tear. Never expected on a correctly paced pipeline.
-        log::warn!(
-            "ahb-output: buffer release overwrote a pending fence ({pending} -> {release_fence_fd}); \
-             closing the undrained fd"
-        );
-        unsafe { libc::close(pending) };
-    }
-    slot_debug(format!("buffer released, fence_fd={release_fence_fd}"));
-    if !release.lease.clear(release.token) {
-        slot_debug(format!(
-            "release callback for lease {} ran after a newer owner took the slot",
-            release.token
-        ));
-    }
-    cv.notify_all();
+    let release = unsafe { Arc::from_raw(context.cast::<BufferRelease>().cast_const()) };
+    release.complete(release_fence_fd);
+    // Drop the pending list's reference (if the list still holds it): a
+    // completed release is never run by `complete_all` afterwards.
+    release.pending.unregister(context);
 }
 
 /// One CPU-mapped AHB bound to a worker's output tensor.
@@ -1443,8 +1472,8 @@ mod tests {
         // instead of storing it for a drain that will never happen.
         let lease = Arc::new(SlotLease::new());
         let held = lease.acquire().expect("acquire");
-        let allocation = AhbAllocation::detached();
-        let (context, cb) = held.into_release_context(allocation, std::ptr::null_mut());
+        let pending = Arc::new(cam_engine_common::present::PendingRelease::new());
+        let (context, cb) = held.into_release_context(AhbAllocation::detached(), pending);
         lease.dropped.store(true, Ordering::Release);
 
         let mut fds = [0i32; 2];
@@ -1461,19 +1490,63 @@ mod tests {
     #[test]
     fn buffer_released_clears_lease_once_with_minus_one_fence() {
         // A single completion with fence -1 clears the slot lease and does
-        // not close any fd (there is none). The context is consumed exactly
-        // once; a second invocation would be a no-op via the `completed`
-        // flag but the context is already freed, so callers must not repeat
-        // it — `PendingRelease::complete_all` relies on self-unregistration
-        // to avoid that.
+        // not close any fd (there is none). The refcounted release state is
+        // shared with the pending list, so the callback can run even though
+        // the list still holds a reference.
         let lease = Arc::new(SlotLease::new());
         let held = lease.acquire().expect("acquire");
         assert!(!lease.is_free());
-        let allocation = AhbAllocation::detached();
-        let (context, cb) = held.into_release_context(allocation, std::ptr::null_mut());
+        let pending = Arc::new(cam_engine_common::present::PendingRelease::new());
+        let (context, cb) = held.into_release_context(AhbAllocation::detached(), pending);
         cb(context, -1);
         assert!(lease.is_free());
         assert_eq!(lease.fence.load(Ordering::Acquire), -1);
+    }
+
+    #[test]
+    fn a_completed_release_is_not_run_again_by_the_pending_drain() {
+        // The compositor fires first and unregisters itself; the later
+        // hide()/drop() drain finds nothing and leaves the lease alone.
+        let lease = Arc::new(SlotLease::new());
+        let held = lease.acquire().expect("acquire");
+        let pending = Arc::new(cam_engine_common::present::PendingRelease::new());
+        let (context, cb) =
+            held.into_release_context(AhbAllocation::detached(), Arc::clone(&pending));
+
+        cb(context, -1);
+        assert!(lease.is_free());
+        pending.complete_all(-1);
+        assert!(lease.is_free());
+        assert_eq!(lease.fence.load(Ordering::Acquire), -1);
+    }
+
+    #[test]
+    fn a_release_completes_once_when_the_drain_and_the_callback_race() {
+        // hide()/drop() drain the pending list and the compositor fires the
+        // same release afterwards. Both sides hold their own reference to the
+        // release state, so the late caller reads live memory, loses the
+        // completion CAS and only closes its own fence fd.
+        let lease = Arc::new(SlotLease::new());
+        let held = lease.acquire().expect("acquire");
+        let pending = Arc::new(cam_engine_common::present::PendingRelease::new());
+        let (context, cb) =
+            held.into_release_context(AhbAllocation::detached(), Arc::clone(&pending));
+
+        // The layer completes it first (hide/drop with no fence).
+        pending.complete_all(-1);
+        assert!(lease.is_free());
+
+        // The compositor fires later with a real fence fd.
+        let mut fds = [0i32; 2];
+        assert_eq(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        cb(context, fds[0]);
+
+        // The late fd was closed (not stored, not leaked) and the lease was
+        // not claimed again.
+        assert!(lease.is_free());
+        assert_eq!(lease.fence.load(Ordering::Acquire), -1);
+        assert_eq!(unsafe { libc::fcntl(fds[0], libc::F_GETFD) }, -1);
+        unsafe { libc::close(fds[1]) };
     }
 
     #[test]

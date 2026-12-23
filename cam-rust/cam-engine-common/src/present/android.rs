@@ -4,6 +4,7 @@
 use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use super::{missing_api_message, missing_symbols, LayerGate, PendingRelease};
 
@@ -206,7 +207,10 @@ pub struct AhbLayer {
     /// whose buffers the compositor has not released yet. Completed with
     /// fence `-1` by `hide()`/`drop()` so a never-consumed buffer on a hidden
     /// layer cannot strand a slot lease forever.
-    pending: PendingRelease,
+    ///
+    /// Shared: a release context keeps a handle after the layer is gone, so a
+    /// late compositor callback never touches a freed list.
+    pending: Arc<PendingRelease>,
 }
 
 unsafe impl Send for AhbLayer {}
@@ -234,16 +238,16 @@ impl AhbLayer {
             window_width: 0,
             window_height: 0,
             gate: LayerGate::default(),
-            pending: PendingRelease::new(),
+            pending: Arc::new(PendingRelease::new()),
         })
     }
 
-    /// Raw pointer to this layer's pending-release list, for the presenter to
-    /// stamp onto release contexts handed to SurfaceFlinger. The completion
-    /// trampoline unregisters itself on first fire so `complete_all` never
-    /// invokes an already-freed context.
-    pub fn pending_mut(&mut self) -> *mut PendingRelease {
-        &mut self.pending as *mut PendingRelease
+    /// Shared handle to this layer's pending-release list, for the release
+    /// context to register its completion with. The handle keeps the list
+    /// alive after the layer is gone, so a late compositor callback never
+    /// touches a freed list; the completion unregisters itself on first fire.
+    pub fn pending(&self) -> Arc<PendingRelease> {
+        Arc::clone(&self.pending)
     }
 
     /// Detach the layer's buffer and drop further presents until
@@ -353,7 +357,9 @@ pub unsafe fn create_layer(window: *mut c_void) -> Result<AhbLayer, String> {
 /// # Safety
 ///
 /// `ahb` must remain valid until SurfaceFlinger releases it; `release`'s
-/// context/callback must outlive the present call.
+/// context/callback must outlive the present call. The caller must have
+/// registered the release's completion with [`AhbLayer::pending`] first, so a
+/// hide/drop can complete it if the compositor never does.
 ///
 /// Ported from `anw/src/ahb_display.rs` (`AhbDisplay::present_ahb_raw`).
 pub unsafe fn present(
@@ -405,11 +411,12 @@ pub unsafe fn present(
     // without it the callback runs right away with fence -1, as before.
     match (layer.loader.txn_set_buffer_with_release, release) {
         (Some(set_buffer_with_release), Some((context, callback))) => {
-            // Track this callback so hide()/drop() can complete it with fence
-            // -1 if the layer is detached before the compositor fires it. A
-            // buffer never consumed on a hidden layer never generates a
-            // release, so the caller's slot would otherwise stay busy forever.
-            layer.pending.register(context, callback);
+            // The caller registered this release's completion with
+            // `AhbLayer::pending` when it built the context, so hide()/drop()
+            // can complete it with fence -1 if the layer is detached before
+            // the compositor fires it. A buffer never consumed on a hidden
+            // layer never generates a release, so the caller's slot would
+            // otherwise stay busy forever.
             set_buffer_with_release(txn, layer.control, ahb, -1, context, callback);
         }
         (_, release) => {

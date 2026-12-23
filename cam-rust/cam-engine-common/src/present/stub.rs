@@ -4,6 +4,7 @@
 //! layer-creating call returns an error.
 
 use std::os::raw::{c_int, c_void};
+use std::sync::Arc;
 
 use super::{LayerGate, PendingRelease};
 
@@ -13,10 +14,10 @@ pub struct AhbLayer {
     /// Hide/show intent, mirroring the Android layer so the interface and
     /// semantics stay identical.
     gate: LayerGate,
-    /// Pending release callbacks handed to SurfaceFlinger. The stub never
+    /// Pending release completions handed to SurfaceFlinger. The stub never
     /// presents successfully, so this stays empty; it exists to keep the
     /// `AhbLayer` interface identical to the Android build.
-    pending: PendingRelease,
+    pending: Arc<PendingRelease>,
 }
 
 /// Release callback type — defined for API parity with the Android build.
@@ -37,10 +38,10 @@ impl AhbLayer {
         self.gate.show();
     }
 
-    /// Pointer to the (always empty) pending-release list, for interface
-    /// symmetry with the Android build.
-    pub fn pending_mut(&mut self) -> *mut PendingRelease {
-        &mut self.pending as *mut PendingRelease
+    /// Shared handle to the (always empty) pending-release list, for
+    /// interface symmetry with the Android build.
+    pub fn pending(&self) -> Arc<PendingRelease> {
+        Arc::clone(&self.pending)
     }
 }
 

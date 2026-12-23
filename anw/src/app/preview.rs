@@ -738,11 +738,11 @@ impl Preview {
                     let ahb_ptr = ahb_view
                         .as_ref()
                         .map_or(std::ptr::null_mut(), |v| v.ahb_ptr());
-                    // Stamp the layer's pending-release list onto the release
+                    // Hand the layer's pending-release list to the release
                     // context so the compositor trampoline can unregister
                     // itself on first fire and hide()/drop() can complete any
                     // still-pending callback with fence -1.
-                    let pending = display.pending_mut();
+                    let pending = display.pending();
                     // The compositor callback becomes the lease owner; the
                     // callback clears it only if no newer frame took it.
                     let release = match (ahb_view.as_ref(), ahb_lease.take()) {

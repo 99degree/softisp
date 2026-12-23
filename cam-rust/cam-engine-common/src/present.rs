@@ -68,28 +68,36 @@ pub use stub::{available, create_layer, present, probe, AhbLayer, ReleaseCb};
 
 // ── Pending release-callback state machine ───────────────────────────────
 
+/// One pending compositor release: the completion closure registered under
+/// its opaque context key.
+pub type PendingCompletion = Box<dyn FnOnce(c_int) + Send>;
+
+/// A registered completion with the context key it can be unregistered by.
+type PendingEntry = (usize, PendingCompletion);
+
 /// Tracks `ASurfaceTransaction_setBufferWithRelease` callbacks handed to
 /// SurfaceFlinger whose buffers the compositor has not released yet.
 ///
-/// Each entry pairs the opaque `context` pointer passed to
-/// `setBufferWithRelease` with its release callback. The compositor invokes
-/// the callback when the buffer becomes reusable; until then the entry stays
-/// registered and the caller's slot lease remains busy.
+/// Each entry is a completion closure registered under the opaque `context`
+/// pointer passed to `setBufferWithRelease`. The closure owns a strong
+/// reference to the caller's release state, so draining the list
+/// ([`PendingRelease::complete_all`]) can race the compositor firing the
+/// callback without either side freeing the state the other is using: every
+/// participant holds its own reference and the release itself is CAS'd
+/// exactly once inside.
 ///
-/// [`complete_all`] drains the list and invokes every pending callback with
-/// a supplied fence. It is used by [`AhbLayer::hide`] and [`AhbLayer::drop`]:
-/// once the layer is detached by a null-buffer transaction the compositor
-/// will never consume the buffered buffer, so its release callback would
-/// never fire and the caller's slot lease would be stranded forever.
-/// Completing with fence `-1` reports the buffer as already released and
-/// frees the slot.
+/// [`PendingRelease::complete_all`] drains the list and runs every pending
+/// completion with a supplied fence. It is used by `AhbLayer::hide` and
+/// `AhbLayer::drop`: once the layer is detached by a null-buffer transaction
+/// the compositor will never consume the buffered buffer, so its release
+/// callback would never fire and the caller's slot lease would be stranded
+/// forever. Completing with fence `-1` reports the buffer as already
+/// released and frees the slot.
 ///
-/// Exactly-once: every registered callback is invoked at most once, because
-/// `complete_all` takes ownership of the list. A callback the compositor
-/// already fired unregisters itself (see `buffer_released` in `anw`) so
-/// `complete_all` never invokes an already-freed context.
+/// Exactly-once: `complete_all` drains the list, so each closure runs at most
+/// once; a callback the compositor already fired unregisters itself.
 pub struct PendingRelease {
-    inner: Mutex<Vec<(*mut c_void, ReleaseCb)>>,
+    inner: Mutex<Vec<PendingEntry>>,
 }
 
 impl PendingRelease {
@@ -99,32 +107,43 @@ impl PendingRelease {
         }
     }
 
-    /// Register a callback handed to SurfaceFlinger for `context`.
-    pub(crate) fn register(&self, context: *mut c_void, callback: ReleaseCb) {
-        self.inner.lock().unwrap().push((context, callback));
+    /// Register the completion closure for `context`.
+    ///
+    /// The closure owns whatever keeps the release state alive (for the app,
+    /// an `Arc` to the release context); the list drops it when the entry is
+    /// drained or unregistered.
+    pub fn register(&self, context: *mut c_void, complete: PendingCompletion) {
+        self.inner
+            .lock()
+            .unwrap()
+            .push((context as usize, complete));
     }
 
-    /// Unregister `context`: called by the release-completion trampoline on
-    /// its first fire so [`complete_all`] never invokes an already-freed
-    /// context.
+    /// Unregister `context`: called by the release trampoline on its first
+    /// fire so [`Self::complete_all`] never runs an already-completed
+    /// release.
     pub fn unregister(&self, context: *mut c_void) {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(pos) = guard.iter().position(|(c, _)| *c == context) {
+        if let Some(pos) = guard.iter().position(|(key, _)| *key == context as usize) {
             guard.remove(pos);
         }
     }
 
-    /// Invoke every pending callback with `fence` and drain the list. Each
-    /// callback runs at most once; after this the list is empty so a second
-    /// call is a no-op. The lock is released before invoking callbacks so the
-    /// trampoline can re-acquire it to unregister itself.
-    pub(crate) fn complete_all(&self, fence: c_int) {
+    /// Run every pending completion with `fence` and drain the list. Each
+    /// completion runs at most once; after this the list is empty so a second
+    /// call is a no-op. The lock is released before running them so a
+    /// completion can re-enter [`Self::unregister`].
+    ///
+    /// Used by the present layer when it hides or drops: the compositor will
+    /// not release buffers on a detached layer, so their completions are run
+    /// here with fence `-1`.
+    pub fn complete_all(&self, fence: c_int) {
         let entries = {
             let mut guard = self.inner.lock().unwrap();
             std::mem::take(&mut *guard)
         };
-        for (context, callback) in entries {
-            callback(context, fence);
+        for (_, complete) in entries {
+            complete(fence);
         }
     }
 }
@@ -200,7 +219,8 @@ impl LayerGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     fn dangling_ptr() -> *const c_void {
         std::ptr::NonNull::<c_void>::dangling().as_ptr()
@@ -284,71 +304,96 @@ mod tests {
         assert!(unsafe { create_layer(std::ptr::null_mut()) }.is_err());
     }
 
-    /// Mock release callback: counts invocations and records the fence it
-    /// was completed with.
-    struct MockRelease {
+    /// Records how many times a completion ran and the fence it saw.
+    #[derive(Default)]
+    struct CompletionLog {
         calls: AtomicUsize,
         last_fence: AtomicI32,
     }
 
-    extern "C" fn mock_release_cb(context: *mut c_void, fence: c_int) {
-        let mock = unsafe { &*(context.cast::<MockRelease>()) };
-        mock.calls.fetch_add(1, Ordering::SeqCst);
-        mock.last_fence.store(fence, Ordering::SeqCst);
+    impl CompletionLog {
+        fn count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn fence(&self) -> i32 {
+            self.last_fence.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A registered completion that logs its invocation into `log`.
+    fn logged_completion(log: &Arc<CompletionLog>) -> PendingCompletion {
+        let log = Arc::clone(log);
+        Box::new(move |fence| {
+            log.calls.fetch_add(1, Ordering::SeqCst);
+            log.last_fence.store(fence, Ordering::SeqCst);
+        })
     }
 
     #[test]
-    fn pending_release_invokes_each_callback_once_with_fence_minus_one() {
-        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    fn pending_release_runs_each_completion_once_with_the_fence() {
         let pending = PendingRelease::new();
-        let mut a = MockRelease {
-            calls: AtomicUsize::new(0),
-            last_fence: AtomicI32::new(-1),
-        };
-        let mut b = MockRelease {
-            calls: AtomicUsize::new(0),
-            last_fence: AtomicI32::new(-1),
-        };
-        pending.register(&mut a as *mut MockRelease as *mut c_void, mock_release_cb);
-        pending.register(&mut b as *mut MockRelease as *mut c_void, mock_release_cb);
+        let a = Arc::new(CompletionLog::default());
+        let b = Arc::new(CompletionLog::default());
+        pending.register(dangling_ptr() as *mut c_void, logged_completion(&a));
+        pending.register(dangling_ptr() as *mut c_void, logged_completion(&b));
         pending.complete_all(-1);
-        assert_eq!(a.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(a.last_fence.load(Ordering::SeqCst), -1);
-        assert_eq!(b.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(b.last_fence.load(Ordering::SeqCst), -1);
+        assert_eq!(a.count(), 1);
+        assert_eq!(a.fence(), -1);
+        assert_eq!(b.count(), 1);
+        assert_eq!(b.fence(), -1);
         // Draining is idempotent: a second complete_all is a no-op.
         pending.complete_all(-1);
-        assert_eq!(a.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(b.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(a.count(), 1);
+        assert_eq!(b.count(), 1);
     }
 
     #[test]
-    fn pending_release_unregistered_callback_is_not_invoked() {
-        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    fn pending_release_unregistered_completion_is_not_run() {
         let pending = PendingRelease::new();
-        let mut a = MockRelease {
-            calls: AtomicUsize::new(0),
-            last_fence: AtomicI32::new(-1),
-        };
-        pending.register(&mut a as *mut MockRelease as *mut c_void, mock_release_cb);
-        // Simulate the compositor having already fired (and freed) this one.
-        pending.unregister(&mut a as *mut MockRelease as *mut c_void);
+        let a = Arc::new(CompletionLog::default());
+        let context = dangling_ptr() as *mut c_void;
+        pending.register(context, logged_completion(&a));
+        // The compositor already fired (and the trampoline dropped its
+        // reference): the drained list must not run it again.
+        pending.unregister(context);
         pending.complete_all(-1);
-        assert_eq!(a.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(a.count(), 0);
     }
 
     #[test]
-    fn pending_release_invokes_callbacks_registered_after_drain() {
-        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    fn pending_release_runs_completions_registered_after_drain() {
         let pending = PendingRelease::new();
         pending.complete_all(-1); // drain while empty: no-op
-        let mut a = MockRelease {
-            calls: AtomicUsize::new(0),
-            last_fence: AtomicI32::new(-1),
-        };
-        pending.register(&mut a as *mut MockRelease as *mut c_void, mock_release_cb);
+        let a = Arc::new(CompletionLog::default());
+        pending.register(dangling_ptr() as *mut c_void, logged_completion(&a));
         pending.complete_all(-1);
-        assert_eq!(a.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(a.last_fence.load(Ordering::SeqCst), -1);
+        assert_eq!(a.count(), 1);
+        assert_eq!(a.fence(), -1);
+    }
+
+    #[test]
+    fn a_completion_taken_by_the_drain_still_keeps_its_state_alive() {
+        // The race the shared completion flag closes: complete_all takes the
+        // entry, then the compositor fires before the closure runs. Both hold
+        // their own reference to the state, so the late participant never
+        // touches freed memory; each drops its reference when done.
+        let state = Arc::new(AtomicBool::new(false));
+        let pending = PendingRelease::new();
+        let list_ref = Arc::clone(&state);
+        pending.register(
+            dangling_ptr() as *mut c_void,
+            Box::new(move |_| {
+                // The drain's participant: only the first CAS wins.
+                assert!(!list_ref.swap(true, Ordering::AcqRel));
+            }),
+        );
+        // The compositor's own reference, held outside the list (this is the
+        // refcounted pointer the trampoline consumes).
+        let callback_ref = Arc::clone(&state);
+        pending.complete_all(-1);
+        // The callback may run after the drain: the state is still alive here.
+        assert!(callback_ref.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&state), 2);
     }
 }
