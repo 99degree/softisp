@@ -133,7 +133,7 @@ bool tile_in_frame(int dx, int dy) {
 // the whole dispatch (config is per-frame), so the barrier it guards is
 // uniform too. Frames without any neighbourhood stage skip the load entirely.
 bool tile_needed() {
-    return ((params.config.x & (FLAG_LDCI | FLAG_WAVELET | FLAG_EE)) != 0u);
+    return ((params.config.x & (FLAG_LDCI | FLAG_WAVELET | FLAG_BILATERAL | FLAG_EE)) != 0u);
 }
 
 const uint FLAG_ROTATE_SHIFT = 8u;
@@ -426,23 +426,19 @@ vec3 bilateral_stage(vec3 color, uint ox, uint oy) {
     // sigma_spatial = kernel/2: 3 -> 1.5, 5 -> 2.5, 7 -> 3.5
     // (kernel = 2*radius+1, so kernel/2 = radius + 0.5).
     float sigma_s = float(radius) + 0.5;
-    int ow = int(params.size.z);
-    int oh = int(params.size.w);
-    int x = int(ox);
-    int y = int(oy);
+    // Bilateral shared tile: the (2r+1)^2 neighbour samples (9 / 25 / 49 for
+    // the 3x3 / 5x5 / 7x7 kernels) come from the haloed workgroup tile loaded
+    // once per workgroup instead of (2r+1)^2 isp_src_color() evaluations per
+    // pixel. Out-of-frame taps are skipped via in_frame and accumulate into
+    // num/den exactly as the scalar form, so the weighted mean is identical.
     vec3 num = vec3(0.0);
     vec3 den = vec3(0.0);
     for (int dy = -radius; dy <= radius; ++dy) {
-        int sy = y + dy;
-        if (sy < 0 || sy >= oh) {
-            continue;
-        }
         for (int dx = -radius; dx <= radius; ++dx) {
-            int sx = x + dx;
-            if (sx < 0 || sx >= ow) {
+            if (!tile_in_frame(dx, dy)) {
                 continue;
             }
-            vec3 cq = isp_src_color(uint(sx), uint(sy));
+            vec3 cq = tile_sample(dx, dy);
             vec3 d = cq - color;
             float spatial = exp(-float(dx * dx + dy * dy) / (2.0 * sigma_s * sigma_s));
             vec3 w = spatial * exp(-d * d / (2.0 * sigma_r * sigma_r));
