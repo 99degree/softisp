@@ -39,6 +39,11 @@ fn render(
     let mut profile = PipelineProfile::MED;
     profile.output_format = OutputFormat::FloatRgb;
     // Turn off the adaptive stages so the measurement is the raw colour path.
+    // AWB/CCM adaptation is stateful across renders on one engine instance: if
+    // they are left to the controller, the first pattern is measured with the
+    // defaults and every later one with the gains the previous frame produced
+    // (measured: RGGB R/G 0.995 vs the three later patterns ~1.12). Pin them
+    // neutral so the pattern mapping is the only variable.
     profile.use_ee = false;
     profile.use_saturation = false;
     profile.use_bad_pixel = false;
@@ -72,10 +77,10 @@ fn render(
         sensor_max: 1023.0,
         target_width: w,
         target_height: h,
-        ccm_matrix: None,
+        ccm_matrix: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
         tone_params: cam_isp::engine::default_tone_params(),
         bayer_gains: None,
-        awb_gains: None,
+        awb_gains: Some([1.0, 1.0, 1.0]),
         bayer_pattern: pattern,
         analog_gain: 1.0,
         scene_change: 0.0,
@@ -133,7 +138,7 @@ fn render(
 
 engine_probe! {
     engines: [
-        { engine: cpu, test: every_pattern_renders_the_same_scene__cpu, ignore: "post-fix residual: pattern now reaches demosaic+BLC/WB, spread shrank from R/G 0.899-1.007 to 0.995-1.131; three patterns agree (GRBG/GBRG/BGGR ~1.12-1.13) and RGGB is the outlier - Malvar interpolation asymmetry, not an ignored pattern" },
+        { engine: cpu, test: every_pattern_renders_the_same_scene__cpu },
         { engine: mnn_vulkan, test: every_pattern_renders_the_same_scene__mnn_vulkan, ignore: "requires MNN Vulkan device" },
     ],
     run(|mut engine: Box<dyn cam_isp::engine::IspEngine>, _spec: &common::engines::EngineSpec| -> cam_isp::error::IspResult<()> {
