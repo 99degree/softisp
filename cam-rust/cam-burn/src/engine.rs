@@ -236,7 +236,8 @@ pub struct BurnEngine {
     model: Option<Arc<IspRectifier>>,
     /// Background rectifier: feature vectors go out, predictions come back.
     /// The thread keeps the pipeline worker from waiting on the neural
-    /// controller's synchronous GPU readback.
+    /// controller's synchronous readback (the MLP runs on the CPU device, so
+    /// it never queues behind frame work on the wgpu device).
     rectifier_jobs: Option<std::sync::mpsc::Sender<RectifierFeatures>>,
     rectifier_results: Mutex<Option<std::sync::mpsc::Receiver<RectifierOutput>>>,
     rectifier_busy: Arc<std::sync::atomic::AtomicBool>,
@@ -247,7 +248,7 @@ pub struct BurnEngine {
     /// controller, the other consumes its state. Mirrors `MnnEngine`.
     stats_enabled: bool,
     /// Sub-phase timings of the last `predict()`: feature extraction (CPU)
-    /// and rectifier inference (GPU dispatch + synchronous readbacks).
+    /// and rectifier inference (CPU MLP + synchronous readback).
     predict_features_ns: AtomicU64,
     predict_infer_ns: AtomicU64,
     /// Run the full `features + infer` only every `rectifier_stride`-th
@@ -1197,12 +1198,18 @@ impl IspEngine for BurnEngine {
         if let Some((_, setup)) = self.wgpu.as_ref() {
             pipeline.set_wgpu_setup(setup.clone());
         }
-        let config = RectifierConfig { device };
+        // The controller MLP runs on the CPU device, never the frame
+        // pipeline's: its inference ends in a synchronous readback, which on
+        // the shared wgpu queue would serialize behind the frame's GPU work.
+        // Features come off the frame as host data and the 20 predicted
+        // params go back as host data, so no tensor crosses the boundary
+        // (A2a, docs/performance/20261224-realtime-redesign-plan.md).
+        let config = RectifierConfig::default();
         pipeline.set_stats_stride(stats_stride_from_env());
         pipeline.set_stats_enabled(self.stats_enabled);
         self.pipeline = Some(pipeline);
         // The neural controller runs on its own thread: `infer` ends in a
-        // synchronous GPU readback, which would otherwise stall this worker
+        // synchronous readback, which would otherwise stall this worker
         // between the frame's upload and forward.
         let model = Arc::new(IspRectifier::new(config));
         let (job_tx, job_rx) = std::sync::mpsc::channel::<RectifierFeatures>();
@@ -2541,6 +2548,35 @@ mod tests {
             .build(head, blocks, None, 21)
             .expect("app-shaped FUSED chain should build");
         assert!(engine.is_loaded());
+    }
+
+    #[test]
+    fn built_engine_runs_the_rectifier_on_the_cpu_device() {
+        let engine = build_engine();
+        let model = engine.model.as_ref().expect("rectifier model");
+        #[allow(deprecated)]
+        let cpu = Device::ndarray();
+        assert_eq!(model.device(), &cpu);
+    }
+
+    /// A2a: the controller MLP must not share the frame pipeline's wgpu
+    /// device. `BurnBackend::Wgpu::device()` is a lazy handle - constructing
+    /// it creates no wgpu runtime - so this stays hermetic.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn rectifier_device_is_not_the_wgpu_frame_device() {
+        let frame_device = BurnBackend::Wgpu.device();
+        let model = IspRectifier::new(RectifierConfig::default());
+        assert_ne!(model.device(), &frame_device);
+        // Both handles are alive at once and the CPU one still computes: the
+        // rectifier registers no wgpu service, so the frame runtime's single
+        // registration (WGPU_SETUP) is never duplicated.
+        let features = RectifierFeatures {
+            histogram: [10.0; 256],
+            metadata: [0.0; 52],
+        };
+        let output = model.infer(&features).expect("cpu rectifier inference");
+        assert!(output.wb.iter().all(|value| value.is_finite()));
     }
 
     #[test]

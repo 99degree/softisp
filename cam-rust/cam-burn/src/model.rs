@@ -24,6 +24,10 @@ pub const OUTPUT_ZOOM_LEN: usize = 1;
 
 #[derive(Debug, Clone)]
 pub struct RectifierConfig {
+    /// Device the MLP runs on. Keep this on the CPU (`Device::ndarray()`):
+    /// the controller's synchronous readback must not queue behind frame
+    /// work on the shared wgpu device (A2a in
+    /// docs/performance/20261224-realtime-redesign-plan.md).
     pub device: Device,
 }
 
@@ -43,8 +47,8 @@ pub struct IspRectifier {
     device: Device,
     /// Sub-phase timings of the last `infer()`: input tensor upload, lazy
     /// forward graph build/dispatch, the single batched synchronous readback
-    /// (which pays the GPU execution). `rest_read_ns` stays 0 — the outputs
-    /// are read in one round trip.
+    /// (which pays the model execution). `rest_read_ns` stays 0 — the
+    /// outputs are read in one round trip.
     upload_ns: AtomicU64,
     enqueue_ns: AtomicU64,
     first_read_ns: AtomicU64,
@@ -105,9 +109,9 @@ impl IspRectifier {
         );
 
         // One synchronous readback instead of four: the first `into_data()`
-        // is where the lazy graph actually executes on the GPU, and every
-        // extra readback costs another full wgpu queue round trip (~4.5 ms
-        // on device) for a 20-f32 payload.
+        // is where the lazy graph actually executes, and every extra
+        // readback costs another full round trip for a 20-f32 payload
+        // (~4.5 ms when it lands on the wgpu queue).
         let read_started = Instant::now();
         let expected = [
             OUTPUT_WB_LEN,
@@ -328,5 +332,51 @@ mod tests {
         let output = model.infer(&features).unwrap();
         assert!(output.wb.iter().all(|value| value.is_finite()));
         assert!(output.zoom.is_finite());
+    }
+
+    fn test_features() -> RectifierFeatures {
+        RectifierFeatures {
+            histogram: std::array::from_fn(|bin| bin as f32 / 255.0),
+            metadata: std::array::from_fn(|index| (index as f32 - 26.0) * 0.01),
+        }
+    }
+
+    #[test]
+    fn controller_runs_on_the_cpu_device() {
+        // A2a: the MLP must not share the frame pipeline's wgpu device,
+        // where its synchronous readback would queue behind frame work.
+        let config = RectifierConfig::default();
+        #[allow(deprecated)]
+        let cpu = Device::ndarray();
+        assert_eq!(config.device, cpu);
+        // The CPU device is a plain marker with no process-wide service to
+        // register, so a second model on it cannot hit "Service already
+        // initialized" (the wgpu device registers once, in engine.rs).
+        let first = IspRectifier::new(RectifierConfig::default());
+        let second = IspRectifier::new(RectifierConfig::default());
+        assert_eq!(first.device(), second.device());
+    }
+
+    #[test]
+    fn same_features_give_the_same_params() {
+        // The controller contract is unchanged by the device move: identical
+        // stats produce identical 20 params, with no state carried between
+        // calls or model instances.
+        let features = test_features();
+        let first = IspRectifier::new(RectifierConfig::default());
+        let second = IspRectifier::new(RectifierConfig::default());
+        let once = first.infer(&features).expect("first inference");
+        let again = first.infer(&features).expect("repeat inference");
+        let other = second.infer(&features).expect("second instance");
+        assert_eq!(once, again);
+        assert_eq!(once, other);
+
+        let base = IspParams::default();
+        let a = once.to_isp_params(&base);
+        let b = other.to_isp_params(&base);
+        assert_eq!([a.wb.r, a.wb.g, a.wb.b], [b.wb.r, b.wb.g, b.wb.b]);
+        assert_eq!(a.ccm.matrix, b.ccm.matrix);
+        assert_eq!(a.tone.curve_lut, b.tone.curve_lut);
+        assert_eq!(a.zoom, b.zoom);
     }
 }
