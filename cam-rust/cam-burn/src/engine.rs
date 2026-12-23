@@ -1270,7 +1270,7 @@ impl IspEngine for BurnEngine {
         // the mappings are owned here and dropped (munmap) after the frame
         // is processed.
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(params, io, &mut mappings)?;
+        let mapped = io_mapped_params(params, io, &mut mappings, None)?;
         self.process(&mapped)
     }
 
@@ -1364,6 +1364,16 @@ fn io_mapped_params<'a>(
     params: &ProcessParams<'a>,
     io: &IspIo,
     mappings: &mut IoFdMappings,
+    /// AHB-described row stride (bytes) from `AHardwareBuffer_describe`.
+    ///
+    /// cam-burn cannot resolve the AHB on host — fd-based describe is
+    /// Android-only and lives in `cam-native-android` (dev-dependency only) —
+    /// so the caller passes `None` there and the fold falls back to
+    /// `IoLayout.stride` exactly as before. On Android a caller that has
+    /// described the AHB passes `Some`, and the shared handle's precedence
+    /// (`IspIoBuffer::row_stride_or`) lets the AHB stride win over the layout
+    /// stride.
+    ahb_stride: Option<u32>,
 ) -> IspResult<ProcessParams<'a>> {
     let mut input_buffer = params.input_buffer;
     let mut output_buffer = params.output_buffer;
@@ -1392,7 +1402,13 @@ fn io_mapped_params<'a>(
         // left `input_row_stride` unset (an explicit value wins). Applies to
         // both backings - a `Device` CPU view reads rows exactly like a
         // `Host` memfd.
-        input_row_stride = fold_input_row_stride(input_row_stride, buffer.layout.stride);
+        // Row stride through the shared handle: the AHB-described stride
+        // (when the caller resolved it) wins over `layout.stride`; on host
+        // `ahb_stride` is `None` so the layout stride applies unchanged.
+        input_row_stride = fold_input_row_stride(
+            input_row_stride,
+            buffer.row_stride_or(ahb_stride, buffer.layout.stride),
+        );
         match buffer.backing {
             IoBacking::Host => input_buffer = Some((mapping.ptr, buffer.len)),
             IoBacking::Device => {
@@ -1406,7 +1422,7 @@ fn io_mapped_params<'a>(
                 // hand this binding to MNN's AHB import.
                 input_ahb = Some(
                     AhbBinding::new(mapping.ptr.cast(), buffer.len, fences)
-                        .with_row_stride(buffer.layout.stride),
+                        .with_row_stride(buffer.row_stride_or(ahb_stride, buffer.layout.stride)),
                 )
             }
         }
@@ -1437,7 +1453,7 @@ fn io_mapped_params<'a>(
                 let fences = ahb_fences(buffer);
                 output_ahb = Some(
                     AhbBinding::new(mapping.ptr.cast(), buffer.len, fences)
-                        .with_row_stride(buffer.layout.stride),
+                        .with_row_stride(buffer.row_stride_or(ahb_stride, buffer.layout.stride)),
                 )
             }
         }
@@ -1877,7 +1893,7 @@ mod tests {
         };
 
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("host io maps");
+        let mapped = io_mapped_params(&params, &io, &mut mappings, None).expect("host io maps");
 
         let (input_ptr, input_len) = mapped.input_buffer.expect("host input fills input_buffer");
         assert_eq!(input_len, 128);
@@ -1916,7 +1932,8 @@ mod tests {
         };
 
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("device input maps");
+        let mapped =
+            io_mapped_params(&params, &io, &mut mappings, None).expect("device input maps");
 
         assert!(
             mapped.input_buffer.is_none(),
@@ -1949,7 +1966,8 @@ mod tests {
         };
 
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("device input maps");
+        let mapped =
+            io_mapped_params(&params, &io, &mut mappings, None).expect("device input maps");
         let ahb = mapped.input_ahb.expect("device input fills input_ahb");
 
         assert_eq!(ahb.fences, AhbFenceTokens::default());
@@ -1974,7 +1992,8 @@ mod tests {
         };
 
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("device input maps");
+        let mapped =
+            io_mapped_params(&params, &io, &mut mappings, None).expect("device input maps");
         let ahb = mapped.input_ahb.expect("device input fills input_ahb");
 
         assert_eq!(ahb.fences.acquire, SyncFenceToken::NONE);
@@ -1996,8 +2015,8 @@ mod tests {
         ));
 
         let mut mappings = IoFdMappings::default();
-        let mapped =
-            io_mapped_params(&params, &IspIo::default(), &mut mappings).expect("empty io maps");
+        let mapped = io_mapped_params(&params, &IspIo::default(), &mut mappings, None)
+            .expect("empty io maps");
 
         assert_eq!(mapped.input_buffer, Some((ptr, 32)));
         assert_eq!(mapped.output_ahb.map(|ahb| ahb.generation()), Some(9));
@@ -2022,7 +2041,7 @@ mod tests {
 
         let mut mappings = IoFdMappings::default();
         // ProcessParams has no Debug impl, so match instead of expect_err.
-        let error = match io_mapped_params(&params, &io, &mut mappings) {
+        let error = match io_mapped_params(&params, &io, &mut mappings, None) {
             Ok(_) => panic!("an empty io buffer has no Burn consumer"),
             Err(error) => error,
         };
@@ -2046,7 +2065,7 @@ mod tests {
         };
 
         let mut mappings = IoFdMappings::default();
-        let error = match io_mapped_params(&params, &io, &mut mappings) {
+        let error = match io_mapped_params(&params, &io, &mut mappings, None) {
             Ok(_) => panic!("a default io handle has no Burn consumer"),
             Err(error) => error,
         };
@@ -2070,7 +2089,7 @@ mod tests {
         };
 
         let mut mappings = IoFdMappings::default();
-        let error = match io_mapped_params(&params, &io, &mut mappings) {
+        let error = match io_mapped_params(&params, &io, &mut mappings, None) {
             Ok(_) => panic!("a len past the fd's size has no Burn consumer"),
             Err(error) => error,
         };
@@ -2094,7 +2113,7 @@ mod tests {
         };
 
         let mut mappings = IoFdMappings::default();
-        let error = match io_mapped_params(&params, &io, &mut mappings) {
+        let error = match io_mapped_params(&params, &io, &mut mappings, None) {
             Ok(_) => panic!("an unmappable fd has no Burn consumer"),
             Err(error) => error,
         };
@@ -2127,7 +2146,7 @@ mod tests {
             output: Some(handle(small)),
         };
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("layout maps");
+        let mapped = io_mapped_params(&params, &io, &mut mappings, None).expect("layout maps");
         assert_eq!((mapped.width, mapped.height), (8, 8));
 
         // Zero params are unset: the input layout fills them, output is a
@@ -2140,7 +2159,7 @@ mod tests {
             output: Some(handle(small)),
         };
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("layout maps");
+        let mapped = io_mapped_params(&params, &io, &mut mappings, None).expect("layout maps");
         assert_eq!((mapped.width, mapped.height), (640, 480));
 
         let io = IspIo {
@@ -2148,7 +2167,7 @@ mod tests {
             output: Some(handle(small)),
         };
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("layout maps");
+        let mapped = io_mapped_params(&params, &io, &mut mappings, None).expect("layout maps");
         assert_eq!((mapped.width, mapped.height), (320, 240));
 
         // Each dimension fills independently: a set height stays.
@@ -2159,7 +2178,7 @@ mod tests {
             output: None,
         };
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("layout maps");
+        let mapped = io_mapped_params(&params, &io, &mut mappings, None).expect("layout maps");
         assert_eq!((mapped.width, mapped.height), (640, 8));
     }
 
@@ -2189,14 +2208,14 @@ mod tests {
         let mut params = ProcessParams::new(8, 8, &data);
         params.input_row_stride = 0;
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("stride maps");
+        let mapped = io_mapped_params(&params, &io, &mut mappings, None).expect("stride maps");
         assert_eq!(mapped.input_row_stride, 24);
 
         // Explicit: the caller's value wins.
         let mut params = ProcessParams::new(8, 8, &data);
         params.input_row_stride = 20;
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("stride maps");
+        let mapped = io_mapped_params(&params, &io, &mut mappings, None).expect("stride maps");
         assert_eq!(mapped.input_row_stride, 20);
 
         // No layout stride: nothing to adopt, the unset value stays 0.
@@ -2207,7 +2226,7 @@ mod tests {
         let mut params = ProcessParams::new(8, 8, &data);
         params.input_row_stride = 0;
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &io, &mut mappings).expect("stride maps");
+        let mapped = io_mapped_params(&params, &io, &mut mappings, None).expect("stride maps");
         assert_eq!(mapped.input_row_stride, 0);
     }
 
@@ -2233,20 +2252,35 @@ mod tests {
         };
 
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &output_io(FrameFormat::Rgba8888), &mut mappings)
-            .expect("maps");
+        let mapped = io_mapped_params(
+            &params,
+            &output_io(FrameFormat::Rgba8888),
+            &mut mappings,
+            None,
+        )
+        .expect("maps");
         assert_eq!(mapped.output_format, OutputFormat::Rgba);
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &output_io(FrameFormat::Rgb888), &mut mappings)
-            .expect("maps");
+        let mapped = io_mapped_params(
+            &params,
+            &output_io(FrameFormat::Rgb888),
+            &mut mappings,
+            None,
+        )
+        .expect("maps");
         assert_eq!(mapped.output_format, OutputFormat::Rgb);
 
         // A caller's non-default format wins over the layout hint.
         let mut params = ProcessParams::new(8, 8, &data);
         params.output_format = OutputFormat::Argb;
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &output_io(FrameFormat::Rgba8888), &mut mappings)
-            .expect("maps");
+        let mapped = io_mapped_params(
+            &params,
+            &output_io(FrameFormat::Rgba8888),
+            &mut mappings,
+            None,
+        )
+        .expect("maps");
         assert_eq!(mapped.output_format, OutputFormat::Argb);
 
         // A format with no exact counterpart leaves the default untouched.
@@ -2260,7 +2294,7 @@ mod tests {
         ] {
             let mut mappings = IoFdMappings::default();
             let mapped =
-                io_mapped_params(&params, &output_io(format), &mut mappings).expect("maps");
+                io_mapped_params(&params, &output_io(format), &mut mappings, None).expect("maps");
             assert_eq!(
                 mapped.output_format,
                 OutputFormat::default(),
@@ -2284,7 +2318,7 @@ mod tests {
             output: None,
         };
         let mut mappings = IoFdMappings::default();
-        let mapped = io_mapped_params(&params, &input_only, &mut mappings).expect("maps");
+        let mapped = io_mapped_params(&params, &input_only, &mut mappings, None).expect("maps");
         assert_eq!(mapped.output_format, OutputFormat::default());
     }
 
