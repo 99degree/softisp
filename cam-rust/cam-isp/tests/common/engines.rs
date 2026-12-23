@@ -128,10 +128,11 @@ pub fn register_test_engines() {
 
 /// Resolve a declared engine name to its exact registered factory name.
 ///
-/// The registry's own `select_engine_by_name` matches case-insensitively and
-/// *partially* (the query is a substring of the factory name: `"mnn_vulkan"`
-/// matches any factory name containing it — see the function's doc comment),
-/// so resolution here is exact-first:
+/// The registry's own `select_engine_by_name` matches case-insensitively:
+/// an exact name first, then a *family prefix* fallback (the query is a
+/// prefix of the factory name: `"mnn_vulkan"` matches `mnn_vulkan_a`/`_b`;
+/// a mid-string substring no longer matches), so resolution here is
+/// exact-first:
 /// 1. exact name;
 /// 2. case-insensitive exact name (`cpu` -> `CPU`);
 /// 3. case-insensitive prefix, first hit in priority order (`mnn_vulkan` ->
@@ -159,11 +160,10 @@ fn resolve_registered(name: &str, registered: &[&'static str]) -> Option<&'stati
 ///
 /// Resolution is exact (see [`resolve_registered`]); instantiation delegates
 /// to `select_engine_by_name` — the only public creation path — with the
-/// *resolved* registry name, never the caller's raw string, so its partial
-/// matching cannot pick a substring-colliding engine. Residual: if a resolved
-/// name were a proper substring of a higher-priority registered name,
-/// instantiation could still land elsewhere; impossible for the declared
-/// matrix (`CPU`, `mnn_vulkan_a`).
+/// *resolved* registry name, never the caller's raw string, so the registry's
+/// family-prefix fallback cannot pick a substring-colliding engine. The
+/// registry exact-matches first anyway; resolving here keeps the
+/// declared-name mapping in one place.
 pub fn make_engine(name: &str) -> Result<Box<dyn IspEngine>, EngineUnavailable> {
     register_test_engines();
     let registered = engine_names();

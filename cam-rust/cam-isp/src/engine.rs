@@ -3,7 +3,7 @@
 
 use cam_types::isp_io::IspIo;
 use cam_types::{AhbBinding, ToneParams};
-use log::info;
+use log::{info, warn};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Mutex;
@@ -836,6 +836,14 @@ impl EngineRegistry {
     fn len(&self) -> usize {
         self.factories.len()
     }
+
+    /// Comma-separated registered engine names, for diagnostics.
+    fn names_csv(&self) -> String {
+        self.all()
+            .map(|factory| factory.name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// Register an engine factory.
@@ -942,33 +950,40 @@ pub fn select_engine_with(caps: EngineCapabilities) -> Option<Box<dyn IspEngine>
 // LITE chain (use_gpu_split_head) before switching, since a failed build falls through to the next
 // priority. See docs/isp/20261219-engine-profile-matrix.md
 
-/// Select a specific engine by name, or ``"auto"`` for best available.
+/// Select a specific engine by name, or `"auto"` for best available.
 ///
-/// ``"auto"`` is matched exactly (case-sensitively) and delegates to
+/// `"auto"` is matched exactly (case-sensitively) and delegates to
 /// [`select_engine`]: the highest-priority registered engine whose runtime
 /// priority is positive and whose capabilities satisfy
 /// [`EngineCapabilities::image`].
 ///
-/// Any other name is matched case-insensitively as a *substring* of the
-/// registered factory name — the query must be contained in the name, never
-/// the reverse: ``"mnn_vul"`` resolves ``"mnn_vulkan"``, while a query longer
-/// than a name (or one the name does not contain) resolves to ``None``.
-/// Factories are scanned in registry order — highest factory priority first,
-/// insertion order breaking ties — and the *first* match wins, so when
-/// several names contain the query the highest-priority engine is selected.
-/// An empty query is a substring of every name and resolves to the
-/// highest-priority registered engine; callers must not pass an empty name.
+/// Any other name is matched case-insensitively against the registered
+/// factory names, exact match first:
+///
+/// 1. **Exact match** - the query equals a registered name. That engine is
+///    selected regardless of priority: an exact name never loses to a
+///    higher-priority engine whose name merely starts with it.
+/// 2. **Family-prefix fallback** - only when nothing matches exactly, the
+///    query is treated as a family name and the first registered name that
+///    *starts with* it wins (registry order: highest factory priority first,
+///    insertion order breaking ties). This keeps the dual-instance families
+///    (`mnn`, `mnn_vulkan`, `burn`, `direct_vulkan`) selectable by one name;
+///    a fallback selection is logged so it is visible, not accidental.
+///
+/// A mid-string substring does not match (`"vulkan"` resolves nothing), and
+/// neither does a query longer than every registered name. An empty query
+/// resolves nothing. An unmatched query logs a warning listing the available
+/// engine names and returns `None`.
 ///
 /// Name selection deliberately bypasses the automatic-selection gates
 /// ([`select_engine_with`]'s positive-priority and capability filters):
 /// asking for an engine by name is an explicit opt-in (this is how the
 /// opt-in-only direct Vulkan engines are selected).
 ///
-/// Test helpers that must pin one exact engine should resolve the registered
-/// name first (exact → case-insensitive exact → prefix) instead of passing
-/// the caller's raw string through — the engine-agnostic test helper in
-/// `tests/common/engines.rs` does exactly that, so a future engine whose
-/// name merely *contains* a declared name cannot hijack it.
+/// Test helpers that must pin one exact engine should still resolve the
+/// registered name first (exact → case-insensitive exact → prefix) and pass
+/// that resolved name: the family-prefix fallback is a convenience for
+/// callers, not a pin.
 pub fn select_engine_by_name(name: &str) -> Option<Box<dyn IspEngine>> {
     if name == "auto" {
         return select_engine();
@@ -976,20 +991,44 @@ pub fn select_engine_by_name(name: &str) -> Option<Box<dyn IspEngine>> {
     let registry = REGISTRY
         .lock()
         .expect("Engine registry mutex poisoned - previous thread panicked during init");
-    let lower = name.to_lowercase();
-    for factory in registry.all() {
-        if factory.name.to_lowercase().contains(&lower) {
-            let engine = (factory.create_fn)();
-            info!(
-                "Selected engine: {} (priority={})",
-                factory.name, factory.priority
-            );
-            // Named selection is an explicit opt-in and must not apply the
-            // auto-selection priority gate (direct Vulkan is opt-in only).
-            return Some(engine);
-        }
+    if name.is_empty() {
+        warn!("No engine named '' (available: {})", registry.names_csv());
+        return None;
     }
-    None
+    let matched = registry
+        .all()
+        .find(|factory| factory.name.eq_ignore_ascii_case(name))
+        .map(|factory| (factory, false))
+        .or_else(|| {
+            let lower = name.to_lowercase();
+            registry
+                .all()
+                .find(|factory| factory.name.to_lowercase().starts_with(&lower))
+                .map(|factory| (factory, true))
+        });
+    let Some((factory, family_fallback)) = matched else {
+        warn!(
+            "No engine named '{}' (available: {})",
+            name,
+            registry.names_csv()
+        );
+        return None;
+    };
+    let engine = (factory.create_fn)();
+    if family_fallback {
+        info!(
+            "Selected engine by family prefix: {} -> {} (priority={})",
+            name, factory.name, factory.priority
+        );
+    } else {
+        info!(
+            "Selected engine: {} (priority={})",
+            factory.name, factory.priority
+        );
+    }
+    // Named selection is an explicit opt-in and must not apply the
+    // auto-selection priority gate (direct Vulkan is opt-in only).
+    Some(engine)
 }
 
 #[cfg(test)]
@@ -1422,40 +1461,118 @@ mod tests {
     }
 
     /// Pins the documented matching semantics of [`select_engine_by_name`]:
-    /// case-insensitive substring (the query must be contained in the
-    /// registered name, never the reverse), unknown name → ``None``, and the
+    /// case-insensitive exact match first, family-prefix fallback second,
+    /// mid-string substrings never, unknown/empty name → ``None``, and the
     /// case-sensitive ``"auto"`` special case.
     #[test]
-    fn test_select_engine_by_name_partial_and_case() {
+    fn test_select_engine_by_name_exact_prefix_and_case() {
         register_named_probe("test_sel_probe_Partial_Target", 1);
 
-        // Substring query, any case, resolves the full registered name.
-        let engine = select_engine_by_name("partial_target").expect("substring query must match");
-        assert_eq!(engine.backend_name(), "test_sel_probe_Partial_Target");
-        let engine = select_engine_by_name("PARTIAL_TARGET").expect("upper-case query must match");
-        assert_eq!(engine.backend_name(), "test_sel_probe_Partial_Target");
-        let engine = select_engine_by_name("Test_Sel_Probe_Partial_Target")
-            .expect("case-insensitive query against a mixed-case name must match");
+        // Exact query, any case, resolves the registered name.
+        for query in [
+            "test_sel_probe_Partial_Target",
+            "TEST_SEL_PROBE_PARTIAL_TARGET",
+            "test_sel_probe_partial_target",
+        ] {
+            let engine = select_engine_by_name(query).expect("exact query must match");
+            assert_eq!(engine.backend_name(), "test_sel_probe_Partial_Target");
+        }
+
+        // Family-prefix fallback: no name equals the query, but a registered
+        // name starts with it.
+        let engine = select_engine_by_name("test_sel_probe").expect("family prefix must match");
         assert_eq!(engine.backend_name(), "test_sel_probe_Partial_Target");
 
-        // The reverse containment does NOT match: a query longer than the
-        // registered name (or one the name does not contain) resolves to None.
+        // Mid-string substrings do NOT match: the query must be a prefix.
+        assert!(
+            select_engine_by_name("partial_target").is_none(),
+            "a mid-string substring must not match"
+        );
+
+        // A query longer than the registered name does not match either.
         assert!(
             select_engine_by_name("test_sel_probe_Partial_Target_and_more").is_none(),
-            "a query must be a substring of the name, not merely share its prefix"
+            "a query must be a prefix of the name, not longer than it"
         );
 
         // Unknown name → None.
         assert!(select_engine_by_name("zz_no_such_engine_registered_zz").is_none());
 
-        // "auto" is matched exactly (case-sensitively): "AUTO" falls through
-        // to the substring scan, and no registered name contains "auto".
+        // Empty query → None (it is a prefix of every name, so it is
+        // rejected explicitly instead of matching everything).
+        assert!(select_engine_by_name("").is_none());
+
+        // "auto" is matched exactly (case-sensitively): "AUTO" is a plain
+        // query, and no registered name starts with "auto".
         assert!(
             select_engine_by_name("AUTO").is_none(),
             "\"auto\" is case-sensitive; \"AUTO\" is a plain (non-matching) query"
         );
 
         unregister_engine("test_sel_probe_Partial_Target");
+    }
+
+    /// Pins that an exact name beats a higher-priority family member: the
+    /// prefix fallback never hijacks an exact match.
+    #[test]
+    fn test_select_engine_by_name_exact_wins_over_higher_priority_prefix() {
+        register_named_probe("test_sel_exact_win", 1);
+        register_named_probe("test_sel_exact_win_extended", 100);
+
+        let engine = select_engine_by_name("test_sel_exact_win").expect("exact name");
+        assert_eq!(
+            engine.backend_name(),
+            "test_sel_exact_win",
+            "the exact name must win over a higher-priority name that merely starts with it"
+        );
+
+        // Case-insensitive exact match keeps the same precedence.
+        let engine = select_engine_by_name("TEST_SEL_EXACT_WIN").expect("exact name, any case");
+        assert_eq!(engine.backend_name(), "test_sel_exact_win");
+
+        // The longer name stays reachable exactly.
+        let engine =
+            select_engine_by_name("test_sel_exact_win_extended").expect("exact longer name");
+        assert_eq!(engine.backend_name(), "test_sel_exact_win_extended");
+
+        unregister_engine("test_sel_exact_win");
+        unregister_engine("test_sel_exact_win_extended");
+    }
+
+    /// Pins the family-prefix fallback: with no exact match, the first
+    /// registered name starting with the query wins in priority order.
+    #[test]
+    fn test_select_engine_by_name_family_prefix_fallback() {
+        register_named_probe("test_sel_family_a", 10);
+        register_named_probe("test_sel_family_b", 20);
+
+        let engine = select_engine_by_name("test_sel_family").expect("family prefix");
+        assert_eq!(engine.backend_name(), "test_sel_family_b");
+
+        // A mid-string substring of the same family does not resolve.
+        assert!(
+            select_engine_by_name("sel_family").is_none(),
+            "only a prefix, never a mid-string substring, is a family match"
+        );
+
+        unregister_engine("test_sel_family_a");
+        unregister_engine("test_sel_family_b");
+    }
+
+    /// Pins the diagnostic list attached to an unresolved name: every
+    /// registered engine is named so the caller can correct the query.
+    #[test]
+    fn test_registry_names_csv_lists_registered_engines() {
+        register_named_probe("test_sel_csv_probe", 1);
+        let names = {
+            let registry = REGISTRY.lock().expect("registry");
+            registry.names_csv()
+        };
+        assert!(
+            names.split(", ").any(|name| name == "test_sel_csv_probe"),
+            "the available-engine list must name every registered engine: {names}"
+        );
+        unregister_engine("test_sel_csv_probe");
     }
 
     /// Pins the registry-order tiebreak of [`select_engine_by_name`]: the
@@ -1466,8 +1583,8 @@ mod tests {
         register_named_probe("test_sel_order_low", 10);
         register_named_probe("test_sel_order_high", 20);
 
-        // Both names contain the query; the higher priority wins even though
-        // it was registered second.
+        // Both names start with the query; the higher priority wins even
+        // though it was registered second.
         let engine = select_engine_by_name("test_sel_order").expect("query matches two names");
         assert_eq!(engine.backend_name(), "test_sel_order_high");
 
