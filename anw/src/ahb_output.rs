@@ -192,6 +192,8 @@ pub(crate) struct AhbAllocation {
     /// Owner of the CPU mapping lock (`0` = unlocked). See [`MAP_OWNER_WORKER`]
     /// / [`MAP_OWNER_PREVIEW`].
     map_owner: AtomicU64,
+    // Read by the test-only id().
+    #[allow(dead_code)]
     id: u64,
 }
 
@@ -220,6 +222,8 @@ pub(crate) const MAP_OWNER_PREVIEW: u64 = 2;
 impl AhbAllocation {
     /// Unique id: the presenter keys its import cache on it, so a recycled
     /// AHB address can never hit an import of a different allocation.
+    // Test-only: the ahb_output tests assert distinct slot identities.
+    #[allow(dead_code)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -272,7 +276,6 @@ impl Drop for AhbAllocation {
 pub(crate) struct AhbView {
     allocation: Arc<AhbAllocation>,
     len: usize,
-    capacity: usize,
     width: u32,
     height: u32,
     /// Row stride of the mapping in bytes (`0` = unknown, rows are tight).
@@ -285,7 +288,6 @@ impl AhbView {
         Self {
             allocation: Arc::clone(&slot.allocation),
             len: slot.display_bytes(),
-            capacity: slot.capacity,
             width: slot.width,
             height: slot.height,
             row_stride: slot.row_stride,
@@ -298,39 +300,11 @@ impl AhbView {
         Self {
             allocation,
             len: 0,
-            capacity: 0,
             width: 0,
             height: 0,
             row_stride: 0,
             lease: Arc::new(SlotLease::new()),
         }
-    }
-
-    /// The allocation backing this view, for the presenter's import cache.
-    pub(crate) fn allocation(&self) -> Arc<AhbAllocation> {
-        Arc::clone(&self.allocation)
-    }
-
-    /// Bytes of frame content the AHB holds: the full image extent
-    /// (`width * height * 4`). Gralloc may pad rows, so the allocation itself
-    /// can be larger - [`Self::pixels`] exposes the padded span and stride. The
-    /// presenter imports the AHB as a `VkImage` of exactly this extent on its
-    /// own device.
-    pub(crate) fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    /// The AHB's logical width/height in pixels - the extent any image import
-    /// must use (it is the allocation shape, not the frame geometry the engine
-    /// happened to decode). Gralloc may pad the row stride beyond this width
-    /// (see [`Self::pixels`]); Vulkan allows an imported image narrower than
-    /// the allocation.
-    pub(crate) fn image_width(&self) -> u32 {
-        self.width
-    }
-
-    pub(crate) fn image_height(&self) -> u32 {
-        self.height
     }
 
     /// Bytes the presenter is allowed to read: one BGRA pixel per output pixel.
