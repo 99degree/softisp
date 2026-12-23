@@ -89,7 +89,9 @@ fn main() {
     // ── Select engine and build ────────────────────────────────
     let mut all = blocks;
     let head = all.remove(0);
-    let mut engine: Box<dyn IspEngine> = match cam_isp::engine::select_engine_by_name("vulkan") {
+    let vulkan = cam_isp::engine::select_engine_by_name("mnn_vulkan")
+        .or_else(|| cam_isp::engine::select_engine_by_name("direct_vulkan"));
+    let mut engine: Box<dyn IspEngine> = match vulkan {
         Some(e) => e,
         None => match cam_isp::engine::select_engine() {
             Some(e) => e,

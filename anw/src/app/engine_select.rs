@@ -9,8 +9,9 @@ use super::write_line;
 /// `libcam_mnn.so`), then `SOFTISP_ENGINE` (or
 /// `setprop debug.softisp.engine <name>`) picks one by name: `burn`, `tract`,
 /// `mnn`, `cpu`, or `auto` for the highest-priority registered engine.
-/// Matching is case-insensitive and accepts a substring, so one core image
-/// can run any backend the device has.
+/// Matching is case-insensitive: an exact engine name wins, then a family
+/// prefix (e.g. `mnn_vulkan`), so one core image can run any backend the
+/// device has.
 pub(super) fn engine_name() -> String {
     // A marker file cannot carry a value, so the name is read from a plain
     // file first: `echo tract > /sdcard/download/softisp-engine`.
