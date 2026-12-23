@@ -1006,34 +1006,47 @@ impl AhbOutputSlot {
     /// (force-released, the pending fence closed and the in-flight frame
     /// dropped) and this returns; the worker is never wedged forever.
     pub(crate) fn wait_free(&self, stop: &AtomicBool) {
+        self.wait_free_until(stop, WAIT_FREE_DEADLINE);
+    }
+
+    /// [`Self::wait_free`] with an explicit deadline.
+    ///
+    /// Split out so the deadline/retire path is hermetically testable without
+    /// waiting the production timeout.
+    fn wait_free_until(&self, stop: &AtomicBool, deadline: Duration) {
         let start = Instant::now();
         loop {
             if stop.load(Ordering::Acquire) {
                 return; // cancellation: abort the wait, do not retire
             }
-            if self.wait_free_timeout(Duration::from_millis(500)) {
+            let remaining = deadline.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                self.retire_wedged_lease(deadline);
+                return;
+            }
+            if self.wait_free_timeout(remaining.min(WAIT_FREE_POLL)) {
                 return; // the slot came free
             }
-            if start.elapsed() >= WAIT_FREE_DEADLINE {
-                // The presenter never released the slot: a lost release
-                // callback or a presenter wedged below wgpu. Reclaim the slot
-                // so the worker can continue; the frame the presenter was
-                // working on is retired. Logged once so a recurring wedge
-                // stays visible. The deadline only fires on a wedged present:
-                // normal operation renews the slot every frame.
-                if self.lease.retire() {
-                    static LOGGED: OnceLock<()> = OnceLock::new();
-                    if LOGGED.set(()).is_ok() {
-                        log::warn!(
-                            "ahb-output: wait_free deadline ({:?}) exceeded for \
-                             generation {} slot — the presenter never released it; \
-                             slot retired and the in-flight frame is dropped",
-                            WAIT_FREE_DEADLINE,
-                            self.generation
-                        );
-                    }
-                }
-                return;
+        }
+    }
+
+    /// Reclaim a slot whose presenter never released it before the deadline.
+    ///
+    /// The presenter is wedged (a lost release callback or a stall below the
+    /// compositor), so the frame it was working on is retired: the lease is
+    /// force-cleared and any pending release fence is closed instead of
+    /// leaking. Logged once so a recurring wedge stays visible. A healthy
+    /// pipeline renews the slot every frame and never gets here.
+    fn retire_wedged_lease(&self, deadline: Duration) {
+        if self.lease.retire() {
+            static LOGGED: OnceLock<()> = OnceLock::new();
+            if LOGGED.set(()).is_ok() {
+                log::warn!(
+                    "ahb-output: wait_free deadline ({deadline:?}) exceeded for \
+                     generation {} slot — the presenter never released it; \
+                     slot retired and the in-flight frame is dropped",
+                    self.generation
+                );
             }
         }
     }
@@ -1075,6 +1088,11 @@ impl AhbOutputSlot {
 /// presenter's `lease.release()` never runs: normal operation renews the slot
 /// every frame, so a healthy pipeline never gets here.
 const WAIT_FREE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Longest one wait round sleeps before re-checking the stop flag and the
+/// deadline. Bounds how late a cancellation is noticed, not how long the wait
+/// may take in total.
+const WAIT_FREE_POLL: Duration = Duration::from_millis(500);
 
 /// Longest the worker waits on a compositor release fence before reusing the
 /// slot anyway. Generous against a VSYNC-paced compositor; on timeout the
@@ -1250,6 +1268,37 @@ mod tests {
         }
         assert!(lease.is_free());
         assert!(lease.wait_timeout(Duration::from_millis(50), 0));
+    }
+
+    #[test]
+    fn a_wedged_presenter_lease_is_retired_at_the_deadline() {
+        // The presenter never releases the slot (lost compositor callback):
+        // the deadline path must reclaim it instead of wedging the worker, and
+        // close the pending release fence rather than leaking its fd.
+        let slot = AhbOutputSlot {
+            allocation: AhbAllocation::detached(),
+            capacity: 4,
+            width: 1,
+            height: 1,
+            row_stride: 4,
+            generation: 7,
+            lease: Arc::new(SlotLease::new()),
+        };
+        let held = slot.mark_busy();
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        slot.lease.fence.store(fds[0], Ordering::Release);
+
+        // A short deadline stands in for the 10 s production one.
+        let stop = AtomicBool::new(false);
+        slot.wait_free_until(&stop, Duration::from_millis(20));
+
+        assert!(!slot.is_busy(), "the wedged lease was retired");
+        assert!(!held.is_current(), "the in-flight frame lost its lease");
+        assert_eq!(slot.lease.fence.load(Ordering::Acquire), -1);
+        // retire() closed the pending fence fd: a second close fails.
+        assert_eq!(unsafe { libc::close(fds[0]) }, -1);
+        unsafe { libc::close(fds[1]) };
     }
 
     #[test]
