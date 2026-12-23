@@ -113,6 +113,15 @@ fn map_pointwise(tensor: Tensor<4>, segment: impl Fn(Tensor<4>) -> Tensor<4>) ->
     TilePlan::from_env(width, height).run(tensor, &segment)
 }
 
+/// Environment override that keeps the legacy shift/or pack chain:
+/// `SOFTISP_BURN_PACK_LEGACY=1`. An A/B knob like `SOFTISP_BURN_TILE`, read
+/// per call so a device run can toggle it without a rebuild.
+const PACK_LEGACY_ENV: &str = "SOFTISP_BURN_PACK_LEGACY";
+
+fn pack_legacy_enabled() -> bool {
+    std::env::var(PACK_LEGACY_ENV).is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
 /// Pack the 3-plane float display tensor into one BGRA word per pixel on the
 /// GPU, matching the fused `isp.display_uint32_bgra` layout MNN presents.
 ///
@@ -120,9 +129,20 @@ fn map_pointwise(tensor: Tensor<4>, segment: impl Fn(Tensor<4>) -> Tensor<4>) ->
 /// the readback is 4 bytes/pixel instead of 12 and the presenter consumes it
 /// unchanged.
 fn pack_display_words(rgb: Tensor<4>) -> Tensor<4, Int> {
-    let [_, _, height, width] = rgb.dims();
-    let quantized = map_pointwise(rgb, |tile| tile.mul_scalar(255.0).clamp(0.0, 255.0).floor())
-        .cast(IntDType::I32);
+    let quantized = map_pointwise(rgb, |tile| tile.mul_scalar(255.0).clamp(0.0, 255.0).floor());
+    if pack_legacy_enabled() {
+        pack_display_words_bitwise(quantized.cast(IntDType::I32))
+    } else {
+        pack_display_words_weighted(quantized)
+    }
+}
+
+/// The legacy shift/or chain: three channel slices + five bitwise ops.
+///
+/// Kept as the `SOFTISP_BURN_PACK_LEGACY=1` fallback and as the byte-identity
+/// reference of [`pack_display_words_weighted`].
+fn pack_display_words_bitwise(quantized: Tensor<4, Int>) -> Tensor<4, Int> {
+    let [_, _, height, width] = quantized.dims();
     let plane = |channel: usize| {
         quantized
             .clone()
@@ -136,6 +156,38 @@ fn pack_display_words(rgb: Tensor<4>) -> Tensor<4, Int> {
         .bitwise_or(red.bitwise_left_shift_scalar(DisplayBlock::PACKED_RGB_SHIFT_R as i32))
         .bitwise_or_scalar(DisplayBlock::PACKED_RGB_ALPHA)
         .reshape([1, 1, height, width])
+}
+
+/// The compact pack: one broadcast multiply by the channel place-values, one
+/// 3-wide channel reduction, one cast, one alpha or.
+///
+/// Every quantized channel is a whole float in `0..=255`, so
+/// `R*2^16 + G*2^8 + B` is an exact integer below `2^24` (f32 represents every
+/// such integer exactly and no field carries into the next): the sum has
+/// exactly the bits of the shift/or chain. The weighted sum stays in float
+/// because `Tensor::<Int>::from_data` resolves to the device's default int
+/// dtype (I64 on the CPU backend), which would mismatch the explicit I32 cast.
+/// The alpha byte is OR-ed in after the cast instead of added: the signed
+/// `0xFF000000` word would overflow the CPU backend's checked i32 add. No
+/// channel slice means no layout-materializing copy either.
+fn pack_display_words_weighted(quantized: Tensor<4>) -> Tensor<4, Int> {
+    let device = quantized.device();
+    let weights = Tensor::<4>::from_data(
+        TensorData::new(
+            vec![
+                (1u32 << DisplayBlock::PACKED_RGB_SHIFT_R) as f32,
+                (1u32 << DisplayBlock::PACKED_RGB_SHIFT_G) as f32,
+                1.0f32,
+            ],
+            [1, 3, 1, 1],
+        ),
+        &device,
+    );
+    quantized
+        .mul(weights)
+        .sum_dim(1)
+        .cast(IntDType::I32)
+        .bitwise_or_scalar(DisplayBlock::PACKED_RGB_ALPHA)
 }
 
 pub(super) fn decode_rgb(
@@ -160,7 +212,14 @@ pub(super) fn decode_rgb(
     // Pack it on the GPU so the readback is 4 bytes/pixel instead of the
     // 12 bytes/pixel of the three f32 planes.
     if format == OutputFormat::PackedRgb {
+        // The pack chain only *builds* the word tensor: with Burn fusion the
+        // launches are deferred to the readback's drain, so this bracket is
+        // the eager encode cost and `display_ms` below carries the wait.
+        let pack = telemetry::bracket();
         let packed = pack_display_words(tensor);
+        if let Some(start) = pack {
+            telemetry::note_pack(start.elapsed().as_nanos() as u64);
+        }
         let readback = telemetry::bracket();
         let words = packed.into_data();
         if let Some(start) = readback {
@@ -507,6 +566,37 @@ fn pack_u8_mapped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The compact weighted pack is byte-identical to the legacy shift/or
+    /// chain: the clamp ends (negative, > 1), exact 0/1 and fractional
+    /// truncation all land on the same BGRA word, including the alpha byte.
+    /// Finite inputs only: a NaN channel is garbage on both paths (the
+    /// legacy chain zeroes that channel, the weighted sum zeroes the word).
+    #[test]
+    fn weighted_pack_matches_the_bitwise_pack() {
+        #[allow(deprecated)]
+        let device = Device::ndarray();
+        let (height, width) = (5usize, 7usize);
+        let mut values = Vec::with_capacity(3 * height * width);
+        for index in 0..3 * height * width {
+            values.push((index as f32) / (3 * height * width) as f32 * 1.4 - 0.2);
+        }
+        // Values that exercise the clamp and the floor boundary.
+        values[0] = -1.0;
+        values[1] = 2.0;
+        values[2] = 0.0;
+        values[3] = 1.0;
+        values[4] = 0.999;
+        let tensor: Tensor<4> =
+            Tensor::from_data(TensorData::new(values, [1, 3, height, width]), &device);
+        let quantized = tensor.mul_scalar(255.0).clamp(0.0, 255.0).floor();
+        let legacy = pack_display_words_bitwise(quantized.clone().cast(IntDType::I32)).into_data();
+        let weighted = pack_display_words_weighted(quantized).into_data();
+        assert_eq!(
+            weighted, legacy,
+            "weighted pack differs from the bitwise one"
+        );
+    }
 
     #[test]
     fn packed_u8_len_matches_format_contract() {

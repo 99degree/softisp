@@ -41,6 +41,9 @@
 //!   submit proxy (cam-burn has no single submit call to time).
 //! - `wait_ns`: sum of the same-frame blocking waits (display + rect +
 //!   drain + unattributed), i.e. this frame's GPU-sync cost.
+//! - `pack_ns`: the display pack op-chain wall (building the packed word
+//!   tensor), kept apart from `display_ns`, the readback that drains it. A
+//!   large `display_ns` with a small `pack_ns` is a wait, not pixel math.
 //! - `stats_ns`: deliberately excluded from `wait_ns` — the deferred stats
 //!   readback belongs to the previous frame's tensors, so keeping it its own
 //!   column makes the frame skew visible (design §6 risk 5).
@@ -67,6 +70,9 @@ struct VkTiming {
     drain_ns: AtomicU64,
     /// Display readback wall (the `into_data` in decode).
     display_ns: AtomicU64,
+    /// Display pack op-chain wall (the tensor ops that build the readback
+    /// source, before the readback).
+    pack_ns: AtomicU64,
     /// Deferred stats readback wall (reader thread; previous frame's tensors).
     stats_ns: AtomicU64,
     /// Rectifier readback wall (rectifier worker thread).
@@ -98,6 +104,7 @@ impl VkTiming {
             wait_ns: AtomicU64::new(0),
             drain_ns: AtomicU64::new(0),
             display_ns: AtomicU64::new(0),
+            pack_ns: AtomicU64::new(0),
             stats_ns: AtomicU64::new(0),
             rect_ns: AtomicU64::new(0),
             gpu_ns: AtomicU64::new(0),
@@ -162,6 +169,13 @@ impl VkTiming {
         self.fwd_ns.fetch_add(ns, Ordering::Relaxed);
     }
 
+    /// The display pack op chain: feeds `pack_ns` only. The GPU launches it
+    /// defers to land in the readback (`display_ns`), so the two columns
+    /// separate encode from wait.
+    fn pack(&self, ns: u64) {
+        self.pack_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
     /// One display readback: feeds `display_ns`, `wait_ns` and `sync_points`,
     /// and counts the readback.
     fn display(&self, ns: u64, bytes: u64) {
@@ -217,6 +231,7 @@ impl VkTiming {
             wait_ns: self.wait_ns.swap(0, Ordering::Relaxed),
             drain_ns: self.drain_ns.swap(0, Ordering::Relaxed),
             display_ns: self.display_ns.swap(0, Ordering::Relaxed),
+            pack_ns: self.pack_ns.swap(0, Ordering::Relaxed),
             stats_ns: self.stats_ns.swap(0, Ordering::Relaxed),
             rect_ns: self.rect_ns.swap(0, Ordering::Relaxed),
             gpu_ns: self.gpu_ns.swap(0, Ordering::Relaxed),
@@ -466,6 +481,17 @@ pub fn note_gpu(ns: u64) {
     }
 }
 
+/// Attribute the display pack op chain: `ns` wall of building the packed word
+/// tensor. Feeds `pack_ms` only: the readback it defers to is `display_ms`, so
+/// comparing the two says whether the decode cost is packing or waiting.
+pub fn note_pack(ns: u64) {
+    if enabled() {
+        if let Some(slot) = slot() {
+            slot.pack(ns);
+        }
+    }
+}
+
 /// Attribute one display readback: `ns` wall + `bytes` payload. Feeds
 /// `display_ms`, `wait_ms` and `sync_points`, and counts the readback.
 pub fn note_display(ns: u64, bytes: u64) {
@@ -539,6 +565,8 @@ pub struct FrameSnapshot {
     pub wait_ns: u64,
     pub drain_ns: u64,
     pub display_ns: u64,
+    /// Display pack op-chain wall (the encode half of `display_ns`'s wait).
+    pub pack_ns: u64,
     pub stats_ns: u64,
     pub rect_ns: u64,
     /// Device-timestamp span of the forward replay (0 when unmeasured).
@@ -595,6 +623,7 @@ mod tests {
         timing.upload(50);
         timing.readback(80);
         timing.display(1_000, 400);
+        timing.pack(750);
         timing.stats(2_000, 200);
         timing.rect(500, 80);
         timing.drain(300);
@@ -613,6 +642,8 @@ mod tests {
         assert_eq!(snapshot.wait_ns, 1_000 + 500 + 300 + 100);
         assert_eq!(snapshot.drain_ns, 300);
         assert_eq!(snapshot.display_ns, 1_000);
+        // The pack chain is its own column: it never folds into the wait.
+        assert_eq!(snapshot.pack_ns, 750);
         assert_eq!(snapshot.stats_ns, 2_000);
         assert_eq!(snapshot.rect_ns, 500);
         assert_eq!(snapshot.gpu_ns, 4_000);
@@ -634,6 +665,7 @@ mod tests {
         assert_eq!(empty.wait_ns, 0);
         assert_eq!(empty.drain_ns, 0);
         assert_eq!(empty.display_ns, 0);
+        assert_eq!(empty.pack_ns, 0);
         assert_eq!(empty.stats_ns, 0);
         assert_eq!(empty.rect_ns, 0);
         assert_eq!(empty.gpu_ns, 0);
@@ -693,6 +725,7 @@ mod tests {
         note_flush(999);
         note_gpu(999);
         note_display(999, 999);
+        note_pack(999);
         note_stats(999, 999);
         note_rect(999, 999);
         note_drain(999);
@@ -705,6 +738,7 @@ mod tests {
         assert_eq!(snapshot.wait_ns, 0);
         assert_eq!(snapshot.drain_ns, 0);
         assert_eq!(snapshot.display_ns, 0);
+        assert_eq!(snapshot.pack_ns, 0);
         assert_eq!(snapshot.stats_ns, 0);
         assert_eq!(snapshot.rect_ns, 0);
         assert_eq!(snapshot.gpu_ns, 0);

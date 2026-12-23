@@ -1009,7 +1009,10 @@ impl BurnEngine {
         // `fwd_ms` (cubecl profile window over the forward replay): `gpu_ms ≈
         // fwd_ms` means the forward wall is GPU execution, `gpu_ms ≪ fwd_ms`
         // means it is CPU submission/queue latency. It reads 0 when the
-        // adapter has no `TIMESTAMP_QUERY`. The trailing `engine=<tag>` field
+        // adapter has no `TIMESTAMP_QUERY`. `pack_ms` is the display pack
+        // op-chain encode: the readback that drains it is `display_ms`, so
+        // pack_ms ≪ display_ms means the decode is waiting, not packing. The
+        // trailing `engine=<tag>` field
         // separates the two ping-pong engines' lines (per-engine accumulator
         // slots, keyed by construction order): appended last so the existing
         // column set and order stay stable for device-log parsing.
@@ -1020,7 +1023,7 @@ impl BurnEngine {
                 "{} timing: fwd_ms={:.3} gpu_ms={:.3} wait_ms={:.3} drain_ms={:.3} \
                  display_ms={:.3} stats_ms={:.3} rect_ms={:.3} dispatches≈{} \
                  upload_bytes={} readback_bytes={} sync_points={} gpu_input={} gpu_display={} \
-                 engine={}",
+                 pack_ms={:.3} engine={}",
                 self.backend.id(),
                 ms(snapshot.fwd_ns),
                 ms(snapshot.gpu_ns),
@@ -1035,6 +1038,7 @@ impl BurnEngine {
                 snapshot.sync_points,
                 snapshot.gpu_input as u8,
                 snapshot.gpu_display as u8,
+                ms(snapshot.pack_ns),
                 self.telemetry_tag,
             );
         }
