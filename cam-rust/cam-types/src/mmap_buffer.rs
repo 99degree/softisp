@@ -12,6 +12,7 @@
 use std::io;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use memmap2::MmapMut;
 
@@ -211,6 +212,112 @@ impl<T: Pod> AsRef<[u8]> for MmapVec<T> {
     }
 }
 
+/// A refcounted handle to a [`MmapVec`] mapping.
+///
+/// [`MmapVec::into_bytes`] transfers the mapping to its `Bytes` owner, so a
+/// producer that wants to keep writing the same mapping must share it
+/// instead. Clone a `SharedMmapVec` into `Bytes` while keeping one handle:
+/// the mapping is writable again only after every handed-out handle is
+/// dropped, proven by [`Self::try_as_mut_slice`] returning `None` until then.
+pub struct SharedMmapVec<T> {
+    inner: Arc<SharedInner<T>>,
+}
+
+struct SharedInner<T> {
+    map: Option<MmapMut>,
+    len: usize,
+    _marker: PhantomData<T>,
+}
+
+impl<T> Clone for SharedMmapVec<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> SharedMmapVec<T> {
+    /// Logical number of elements.
+    pub fn len(&self) -> usize {
+        self.inner.len
+    }
+
+    /// Whether the buffer holds no elements.
+    pub fn is_empty(&self) -> bool {
+        self.inner.len == 0
+    }
+
+    /// Bytes in the backing mapping (0 when there is no mapping).
+    pub fn capacity_bytes(&self) -> usize {
+        self.inner.map.as_ref().map_or(0, |map| map.len())
+    }
+}
+
+impl<T: Pod> SharedMmapVec<T> {
+    /// Read-only element slice.
+    pub fn as_slice(&self) -> &[T] {
+        match &self.inner.map {
+            Some(map) if self.inner.len > 0 => {
+                // SAFETY: the mapping is page-aligned, zero-initialised and
+                // kept alive by `inner`; `len` elements fit it.
+                unsafe { std::slice::from_raw_parts(map.as_ptr().cast::<T>(), self.inner.len) }
+            }
+            _ => &[],
+        }
+    }
+
+    /// Mutable element slice, or `None` while another handle still shares the
+    /// mapping (e.g. a `Bytes` owner handed to an in-flight upload).
+    pub fn try_as_mut_slice(&mut self) -> Option<&mut [T]> {
+        let inner = Arc::get_mut(&mut self.inner)?;
+        let len = inner.len;
+        match inner.map.as_mut() {
+            Some(map) if len > 0 => {
+                // SAFETY: sole ownership is proven by `get_mut`; the slice
+                // covers `len` elements inside the mapping.
+                Some(unsafe { std::slice::from_raw_parts_mut(map.as_mut_ptr().cast::<T>(), len) })
+            }
+            _ => Some(&mut []),
+        }
+    }
+
+    /// Consume the handle as shared `Bytes` without copying.
+    ///
+    /// The mapping stays alive as the byte owner until the last handle (this
+    /// `Bytes` and any [`SharedMmapVec`] clones) is dropped.
+    pub fn into_bytes(self) -> bytes::Bytes {
+        if self.inner.len == 0 || self.inner.map.is_none() {
+            return bytes::Bytes::new();
+        }
+        bytes::Bytes::from_owner(self)
+    }
+}
+
+impl<T: Pod> MmapVec<T> {
+    /// Convert into a refcounted handle that can be handed to `Bytes` while
+    /// retaining write access once it is the sole owner.
+    pub fn into_shared(self) -> SharedMmapVec<T> {
+        SharedMmapVec {
+            inner: Arc::new(SharedInner {
+                map: self.map,
+                len: self.len,
+                _marker: PhantomData,
+            }),
+        }
+    }
+}
+
+impl<T: Pod> AsRef<[u8]> for SharedMmapVec<T> {
+    fn as_ref(&self) -> &[u8] {
+        let slice = self.as_slice();
+        // SAFETY: plain-old-data elements form a contiguous byte range.
+        unsafe {
+            std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +345,36 @@ mod tests {
         assert_eq!(buffer.as_slice(), &[0x0102, 0xFF00]);
         let bytes = buffer.into_bytes();
         assert_eq!(bytes.as_ref(), &[0x02, 0x01, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn shared_mapping_is_writable_only_when_solely_owned() {
+        let mut shared = MmapVec::<i32>::zeroed(4).unwrap().into_shared();
+        shared
+            .try_as_mut_slice()
+            .unwrap()
+            .copy_from_slice(&[1, 2, 3, 4]);
+        let handed = shared.clone().into_bytes();
+        assert!(
+            shared.try_as_mut_slice().is_none(),
+            "a Bytes handle still references the mapping"
+        );
+        assert_eq!(handed[..4], 1i32.to_le_bytes()[..]);
+        drop(handed);
+        shared.try_as_mut_slice().unwrap()[0] = 9;
+        assert_eq!(shared.as_slice()[0], 9);
+    }
+
+    #[test]
+    fn shared_mapping_bytes_round_trip() {
+        let shared = MmapVec::<u16>::from_slice(&[0x0102, 0xFF00])
+            .unwrap()
+            .into_shared();
+        assert_eq!(shared.as_slice(), &[0x0102, 0xFF00]);
+        assert_eq!(
+            shared.clone().into_bytes().as_ref(),
+            &[0x02, 0x01, 0x00, 0xFF]
+        );
     }
 
     #[test]

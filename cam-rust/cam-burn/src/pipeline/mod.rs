@@ -24,7 +24,7 @@ use cam_isp::profile::PipelineProfile;
 use cam_types::frame::ExternalBuffer;
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::isp_params::IspParams;
-use cam_types::mmap_buffer::{MmapVec, Pod};
+use cam_types::mmap_buffer::{MmapVec, Pod, SharedMmapVec};
 use cam_types::tensor_names::{
     ccm_matrix_aliases, BAYER_PATTERN_ALIASES, BAYER_WB_GAINS_ALIASES, BLC_VALS_ALIASES,
     CLIP_ONE_ALIASES, CLIP_ZERO_ALIASES, DEMOSAIC_CCM_B_ALIASES, DEMOSAIC_CCM_W_ALIASES,
@@ -139,6 +139,9 @@ pub(crate) struct BurnPipeline {
     /// flags as a scene change is always measured.
     stats_stride: AtomicUsize,
     stats_frame: AtomicUsize,
+    /// Reusable host staging for the frame tensor: one mapping per frame
+    /// shape, refilled in place while no upload still reads it.
+    frame_staging: Mutex<Option<FrameStaging>>,
     /// Timing of the last `run()`, split for `FramePhaseTimings`:
     /// context/upload prep, forward (GPU dispatch + small tensor uploads),
     /// decode (display readback + pixel conversion), and the deferred
@@ -175,6 +178,12 @@ struct GpuInput {
     tensor: Tensor<4, Int>,
     width: u32,
     height: u32,
+}
+
+/// The reusable frame-input staging mapping and the shape it was sized for.
+struct FrameStaging {
+    mapping: SharedMmapVec<i32>,
+    shape: [usize; 4],
 }
 
 #[cfg(test)]

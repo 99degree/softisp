@@ -111,6 +111,48 @@ fn gpu_profile_start(device: &Device) -> Option<GpuProfile> {
     })
 }
 
+/// De-interleave a RAW16 frame into the Burn graph input staging planes.
+///
+/// `src` is the sensor bytes with `row_stride` bytes per row; `dst` is the
+/// staging buffer (`height * width / 2` i32 words for the verbatim packed
+/// input, twice that for the even/odd split). Returns the graph input shape.
+fn stage_frame_planes(
+    dst: &mut [i32],
+    src: &[u8],
+    row_stride: usize,
+    width: usize,
+    height: usize,
+    verbatim: bool,
+) -> [usize; 4] {
+    let half_width = width / 2;
+    let plane = height * half_width;
+    if verbatim {
+        for y in 0..height {
+            let row = &src[y * row_stride..y * row_stride + width * 2];
+            let index = y * half_width;
+            for (x, word) in row.as_chunks::<4>().0.iter().enumerate() {
+                dst[index + x] = i32::from_le_bytes(*word);
+            }
+        }
+        [1, 1, height, half_width]
+    } else {
+        let (even, odd) = dst.split_at_mut(plane);
+        for y in 0..height {
+            let row = &src[y * row_stride..y * row_stride + width * 2];
+            for (x, pixel) in row.as_chunks::<2>().0.iter().enumerate() {
+                let value = i32::from(u16::from_le_bytes(*pixel));
+                let index = y * half_width + x / 2;
+                if x % 2 == 0 {
+                    even[index] = value;
+                } else {
+                    odd[index] = value;
+                }
+            }
+        }
+        [1, 2, height, half_width]
+    }
+}
+
 impl BurnPipeline {
     pub(crate) fn new(
         head: &dyn IspBlock,
@@ -178,6 +220,7 @@ impl BurnPipeline {
                         gpu_ahb_written: AtomicBool::new(false),
                         stats_stride: AtomicUsize::new(1),
                         stats_frame: AtomicUsize::new(0),
+                        frame_staging: Mutex::new(None),
                         last_prep_ns: AtomicU64::new(0),
                         last_forward_ns: AtomicU64::new(0),
                         last_decode_ns: AtomicU64::new(0),
@@ -266,6 +309,7 @@ impl BurnPipeline {
             gpu_ahb_written: AtomicBool::new(false),
             stats_stride: AtomicUsize::new(1),
             stats_frame: AtomicUsize::new(0),
+            frame_staging: Mutex::new(None),
             last_prep_ns: AtomicU64::new(0),
             last_forward_ns: AtomicU64::new(0),
             last_decode_ns: AtomicU64::new(0),
@@ -947,46 +991,15 @@ impl BurnPipeline {
         // even/odd planes. The shape must agree with the persistent GPU-input
         // tensor staged by `begin_gpu_input` (same `frame_input_verbatim`
         // branch).
-        let (planes, shape) = if self.frame_input_verbatim() {
-            let mut planes = MmapVec::<i32>::zeroed(plane).map_err(|error| {
-                IspError::Memory(format!("Burn frame staging mmap failed: {error}"))
-            })?;
-            {
-                let dst = planes.as_mut_slice();
-                for y in 0..height {
-                    let row = &bytes[y * row_bytes..y * row_bytes + width * 2];
-                    let index = y * half_width;
-                    for (x, word) in row.as_chunks::<4>().0.iter().enumerate() {
-                        dst[index + x] = i32::from_le_bytes(*word);
-                    }
-                }
-            }
-            (planes, [1, 1, height, half_width])
+        let verbatim = self.frame_input_verbatim();
+        let (elements, shape) = if verbatim {
+            (plane, [1, 1, height, half_width])
         } else {
-            let mut planes = MmapVec::<i32>::zeroed(plane * 2).map_err(|error| {
-                IspError::Memory(format!("Burn frame staging mmap failed: {error}"))
-            })?;
-            {
-                let (even, odd) = planes.as_mut_slice().split_at_mut(plane);
-                for y in 0..height {
-                    let row = &bytes[y * row_bytes..y * row_bytes + width * 2];
-                    for (x, pixel) in row.as_chunks::<2>().0.iter().enumerate() {
-                        let value = i32::from(u16::from_le_bytes(*pixel));
-                        let index = y * half_width + x / 2;
-                        if x % 2 == 0 {
-                            even[index] = value;
-                        } else {
-                            odd[index] = value;
-                        }
-                    }
-                }
-            }
-            (planes, [1, 2, height, half_width])
+            (plane * 2, [1, 2, height, half_width])
         };
-        let shared = burn::tensor::Bytes::from_shared(
-            planes.into_bytes(),
-            burn::tensor::AllocationProperty::Other,
-        );
+        let shared = self.stage_frame(elements, shape, |dst| {
+            stage_frame_planes(dst, bytes, row_bytes, width, height, verbatim);
+        })?;
         let data = TensorData::try_from_bytes(shared, shape, burn::tensor::DType::I32).map_err(
             |error| {
                 IspError::Memory(format!(
@@ -997,6 +1010,54 @@ impl BurnPipeline {
         // The frame-tensor host upload: i32 staging planes, 4 B/element.
         telemetry::note_upload(data.num_elements() as u64 * 4);
         Ok(Tensor::from_data(data, &self.device))
+    }
+
+    /// Fill the reusable frame staging mapping and hand it to Burn.
+    ///
+    /// The mapping is kept across frames and refilled in place, but only when
+    /// no other handle references it: the previous frame's upload may still
+    /// read it, so [`SharedMmapVec::try_as_mut_slice`] is the guard. A shape
+    /// change (or an upload still in flight) allocates a fresh mapping and
+    /// replaces the slot; the in-flight owner keeps the old one alive.
+    fn stage_frame(
+        &self,
+        elements: usize,
+        shape: [usize; 4],
+        fill: impl FnOnce(&mut [i32]),
+    ) -> IspResult<burn::tensor::Bytes> {
+        let mut slot = self
+            .frame_staging
+            .lock()
+            .map_err(|_| IspError::Config("Burn frame staging mutex poisoned".into()))?;
+        let mut staged = slot.take().filter(|staged| staged.shape == shape);
+        let reusable = staged
+            .as_mut()
+            .and_then(|staged| staged.mapping.try_as_mut_slice())
+            .is_some();
+        if !reusable {
+            let mapping = MmapVec::<i32>::zeroed(elements)
+                .map_err(|error| {
+                    IspError::Memory(format!("Burn frame staging mmap failed: {error}"))
+                })?
+                .into_shared();
+            staged = Some(FrameStaging { mapping, shape });
+        }
+        let dst = staged
+            .as_mut()
+            .and_then(|staged| staged.mapping.try_as_mut_slice())
+            .expect("a fresh or reusable mapping is writable");
+        fill(dst);
+        let shared = staged
+            .as_ref()
+            .expect("staged above")
+            .mapping
+            .clone()
+            .into_bytes();
+        *slot = staged;
+        Ok(burn::tensor::Bytes::from_shared(
+            shared,
+            burn::tensor::AllocationProperty::Other,
+        ))
     }
 
     fn decode(
@@ -1272,5 +1333,58 @@ impl BurnPipeline {
             float_data,
             external,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stage_frame_planes;
+
+    /// RAW16 pixels with padded rows: only `width * 2` bytes per row are pixels.
+    fn padded_source(width: usize, height: usize, row_stride: usize) -> Vec<u8> {
+        let mut src = vec![0u8; row_stride * height];
+        for y in 0..height {
+            for x in 0..width {
+                let value = (y * 100 + x) as u16;
+                let offset = y * row_stride + x * 2;
+                src[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        src
+    }
+
+    #[test]
+    fn verbatim_staging_packs_u16_pairs_into_i32_words() {
+        let (width, height) = (4, 2);
+        let row_stride = width * 2 + 8;
+        let src = padded_source(width, height, row_stride);
+        let mut dst = vec![0i32; height * width / 2];
+        let shape = stage_frame_planes(&mut dst, &src, row_stride, width, height, true);
+        assert_eq!(shape, [1, 1, height, width / 2]);
+        for y in 0..height {
+            for x in (0..width).step_by(2) {
+                let lo = (y * 100 + x) as i32;
+                let hi = (y * 100 + x + 1) as i32;
+                assert_eq!(dst[y * width / 2 + x / 2], lo | (hi << 16));
+            }
+        }
+    }
+
+    #[test]
+    fn split_staging_writes_even_and_odd_planes() {
+        let (width, height) = (4, 2);
+        let row_stride = width * 2;
+        let src = padded_source(width, height, row_stride);
+        let half = width / 2;
+        let mut dst = vec![0i32; height * half * 2];
+        let shape = stage_frame_planes(&mut dst, &src, row_stride, width, height, false);
+        assert_eq!(shape, [1, 2, height, half]);
+        let (even, odd) = dst.split_at(height * half);
+        for y in 0..height {
+            for x in (0..width).step_by(2) {
+                assert_eq!(even[y * half + x / 2], (y * 100 + x) as i32);
+                assert_eq!(odd[y * half + x / 2], (y * 100 + x + 1) as i32);
+            }
+        }
     }
 }
