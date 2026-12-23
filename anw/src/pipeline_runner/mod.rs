@@ -115,6 +115,10 @@ pub(crate) struct PipelineRunner {
     rx: Receiver<Done>,
     workers: Vec<JoinHandle<()>>,
     pending: ReorderQueue,
+    /// Whether the first completed frame has been attributed. Per runner (not
+    /// process-global) so a foreground rebuild reports `first_infer#2` instead
+    /// of being suppressed by the previous pipeline's latch.
+    first_infer_reported: bool,
 }
 
 /// State shared by both workers. Bundled so `worker_loop` stays below the
@@ -235,6 +239,7 @@ impl PipelineRunner {
             rx,
             workers,
             pending: ReorderQueue::new(),
+            first_infer_reported: false,
         }
     }
 
@@ -311,10 +316,10 @@ impl PipelineRunner {
         if done.is_some() {
             self.queued.fetch_sub(1, Ordering::AcqRel);
             // The first frame out of the workers: capture and inference are
-            // complete for frame 1.
-            static FIRST_INFER: AtomicBool = AtomicBool::new(false);
-            if !FIRST_INFER.load(Ordering::Acquire) {
-                FIRST_INFER.store(true, Ordering::Release);
+            // complete for frame 1. Per runner, so a rebuilt pipeline reports
+            // its own first inference.
+            if !self.first_infer_reported {
+                self.first_infer_reported = true;
                 crate::startup::mark(crate::startup::Phase::FirstInfer);
             }
         }
