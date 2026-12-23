@@ -111,7 +111,9 @@ fn probe(width: u32, height: u32, gpu: Option<&dyn GpuEngine>) -> Result<(), Str
 
     // ---- (b) and (c) need the engine's GPU context -----------------------
     let result = match gpu {
-        Some(gpu) => gpu.probe_ahb_output(ahb as *mut std::ffi::c_void, width, height),
+        // SAFETY: the probe allocated `ahb` just above and keeps it alive
+        // for the call.
+        Some(gpu) => unsafe { gpu.probe_ahb_output(ahb as *mut std::ffi::c_void, width, height) },
         None => {
             log::info!("ahb-output-probe: (b) GPU write: SKIPPED (no GPU engine)");
             log::info!("ahb-output-probe: (c) texture import: SKIPPED (no GPU engine)");

@@ -1436,13 +1436,17 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             let row_stride = desc.stride.max(frame.width) as usize * 2;
                             let size = row_stride.saturating_mul(frame.height as usize);
                             if size > 0 {
-                                match gpu.fill_input_from_ahb(
-                                    ahb.cast(),
-                                    size,
-                                    frame.width,
-                                    frame.height,
-                                    row_stride as u32,
-                                ) {
+                                // SAFETY: this worker holds the camera AHB
+                                // for the whole staging call.
+                                match unsafe {
+                                    gpu.fill_input_from_ahb(
+                                        ahb.cast(),
+                                        size,
+                                        frame.width,
+                                        frame.height,
+                                        row_stride as u32,
+                                    )
+                                } {
                                     Ok(()) => gpu_input_used = true,
                                     Err(e) => {
                                         state.gpu_input_disabled = true;
@@ -1600,7 +1604,9 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         }
                     } else if !state.gpu_ahb_disabled && !surface_frame {
                         let (binding, _) = slot.buffers();
-                        match gpu.prepare_output_ahb(binding.ptr, binding.len) {
+                        // SAFETY: the output slot owns this AHB while its
+                        // lease is held by this worker.
+                        match unsafe { gpu.prepare_output_ahb(binding.ptr, binding.len) } {
                             Ok(()) => {
                                 let window_t0 = Instant::now();
                                 let window =

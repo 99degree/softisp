@@ -884,12 +884,15 @@ impl BurnPipeline {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        ahb: *mut std::ffi::c_void,
-        len: usize,
-        width: u32,
-        height: u32,
-        row_stride: u32,
+        input: crate::wgpu_input::AhbInput,
     ) -> Result<(), String> {
+        let crate::wgpu_input::AhbInput {
+            ahb,
+            len,
+            width,
+            height,
+            row_stride,
+        } = input;
         // SAFETY: the caller keeps the AHB alive for the whole call, and the
         // imported buffer is dropped before returning.
         let src = unsafe { crate::wgpu_ahb::import_ahb_buffer(device, ahb, len as u64) }?;

@@ -723,7 +723,11 @@ pub trait GpuEngine: Send + Sync {
     /// in bytes. Waits for the GPU before returning, so the caller may release
     /// the AHB as soon as this returns; the next frame the engine processes
     /// then reads the staged tensor instead of the host input.
-    fn fill_input_from_ahb(
+    ///
+    /// # Safety
+    /// `ahb` must be a live `AHardwareBuffer` of at least `len` bytes, kept
+    /// alive for the whole call.
+    unsafe fn fill_input_from_ahb(
         &self,
         _ahb: *mut std::ffi::c_void,
         _len: usize,
@@ -741,7 +745,15 @@ pub trait GpuEngine: Send + Sync {
     /// slot's `AHardwareBuffer` and `len` its byte size. An error means the
     /// AHB cannot be imported, so the caller falls back to its CPU window
     /// before running inference.
-    fn prepare_output_ahb(&self, _ahb: *mut std::ffi::c_void, _len: usize) -> Result<(), String> {
+    ///
+    /// # Safety
+    /// `ahb` must be a live `AHardwareBuffer` of at least `len` bytes, kept
+    /// alive until the pack of the next processed frame is done.
+    unsafe fn prepare_output_ahb(
+        &self,
+        _ahb: *mut std::ffi::c_void,
+        _len: usize,
+    ) -> Result<(), String> {
         Err("AHB GPU output is not supported by this engine".into())
     }
 
@@ -760,7 +772,11 @@ pub trait GpuEngine: Send + Sync {
     ///
     /// Debug-only; the caller gates it on the output-probe marker. Errors are
     /// reported, never fatal.
-    fn probe_ahb_output(
+    ///
+    /// # Safety
+    /// `ahb` must be a live `AHardwareBuffer` covering `width`x`height`
+    /// RGBA8 pixels, kept alive for the whole call.
+    unsafe fn probe_ahb_output(
         &self,
         _ahb: *mut std::ffi::c_void,
         _width: u32,

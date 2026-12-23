@@ -1647,7 +1647,7 @@ fn ahb_fences(buffer: &IspIoBuffer) -> AhbFenceTokens {
 /// device (its wgpu is the instance the buffers and tensors belong to).
 #[cfg(feature = "wgpu")]
 impl cam_isp::engine::GpuEngine for BurnEngine {
-    fn fill_input_from_ahb(
+    unsafe fn fill_input_from_ahb(
         &self,
         ahb: *mut std::ffi::c_void,
         len: usize,
@@ -1664,18 +1664,25 @@ impl cam_isp::engine::GpuEngine for BurnEngine {
             .pipeline
             .as_ref()
             .ok_or("Burn pixel pipeline is not built; cannot stage the AHB input")?;
+        // SAFETY: the caller upholds the trait contract for `ahb`.
         pipeline.fill_gpu_input(
             &setup.device,
             &setup.queue,
-            ahb,
-            len,
-            width,
-            height,
-            row_stride,
+            crate::wgpu_input::AhbInput {
+                ahb,
+                len,
+                width,
+                height,
+                row_stride,
+            },
         )
     }
 
-    fn prepare_output_ahb(&self, ahb: *mut std::ffi::c_void, len: usize) -> Result<(), String> {
+    unsafe fn prepare_output_ahb(
+        &self,
+        ahb: *mut std::ffi::c_void,
+        len: usize,
+    ) -> Result<(), String> {
         let (_, setup) = self
             .wgpu
             .as_ref()
@@ -1687,8 +1694,9 @@ impl cam_isp::engine::GpuEngine for BurnEngine {
         if slot.as_ref().is_some_and(|target| target.matches(ahb, len)) {
             return Ok(());
         }
-        // SAFETY: the caller's output slot owns the AHB for the whole run.
-        let target = unsafe { crate::wgpu_pack::OutputAhbTarget::import(&setup.device, ahb, len) }?;
+        // SAFETY: the caller's output slot owns the AHB until the pack is
+        // done, per the trait contract.
+        let target = crate::wgpu_pack::OutputAhbTarget::import(&setup.device, ahb, len)?;
         *slot = Some(target);
         Ok(())
     }
@@ -1725,7 +1733,7 @@ impl cam_isp::engine::GpuEngine for BurnEngine {
         Ok(Some((display.width, display.height)))
     }
 
-    fn probe_ahb_output(
+    unsafe fn probe_ahb_output(
         &self,
         ahb: *mut std::ffi::c_void,
         width: u32,

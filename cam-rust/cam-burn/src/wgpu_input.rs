@@ -9,6 +9,16 @@
 
 use burn_wgpu::wgpu;
 
+/// One camera AHB input staging request: the buffer, its byte size, the frame
+/// extent and the source row pitch.
+pub(crate) struct AhbInput {
+    pub ahb: *mut std::ffi::c_void,
+    pub len: usize,
+    pub width: u32,
+    pub height: u32,
+    pub row_stride: u32,
+}
+
 /// RAW16 is two little-endian u16 pixels per u32 word, so one word always
 /// carries one even and one odd column.
 const DEINTERLEAVE_SHADER: &str = r#"
