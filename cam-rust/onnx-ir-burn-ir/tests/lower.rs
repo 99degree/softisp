@@ -14,7 +14,6 @@ use onnx_ir::node::erf::ErfNode;
 use onnx_ir::node::flatten::{FlattenConfig, FlattenNode};
 use onnx_ir::node::floor::FloorNode;
 use onnx_ir::node::identity::IdentityNode;
-use onnx_ir::node::logic::GreaterNode;
 use onnx_ir::node::reduce::{ReduceAxes, ReduceConfig, ReduceMeanNode};
 use onnx_ir::node::softmax::{SoftmaxConfig, SoftmaxNode};
 use onnx_ir::{Node, OnnxGraph as Graph};
