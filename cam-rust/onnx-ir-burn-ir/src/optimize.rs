@@ -6,9 +6,12 @@
 //!
 //! - dead-code elimination (operations whose outputs feed no surviving
 //!   consumer, plus the initializers of removed `Init` operations);
-//! - redundant-view removal: identity `Reshape`, `Reshape` chains whose
-//!   intermediate is consumed only by other `Reshape`s, and duplicate
-//!   `Reshape`/`Cast` operations (common view elimination);
+//! - identity-operation elimination: an op that returns its input unchanged
+//!   (identity `Reshape`, identity `Permute`, a one-input `Cat`) is aliased
+//!   away;
+//! - redundant-view removal: `Reshape` chains whose intermediate is consumed
+//!   only by other `Reshape`s, and duplicate `Reshape`/`Cast` operations
+//!   (common view elimination);
 //! - `ClampMin`/`ClampMax` consolidation
 //!   (`ClampMin(ClampMin(x, a), b) == ClampMin(x, max(a, b))`, same for max);
 //! - constant folding of a `Reshape` applied to a single-use initializer
@@ -50,9 +53,9 @@ use std::ops::Range;
 
 use burn_backend::{DType, Shape};
 use burn_ir::{
-    BaseOperationIr, BinaryOpIr, BoolOperationIr, CastOpIr, IrVisitorMut, NumericOperationIr,
-    OperationIr, PermuteOpIr, ReduceOpIr, ScalarIr, ScalarOpIr, ShapeOpIr, TensorId, TensorIr,
-    TensorStatus, UnaryOpIr,
+    BaseOperationIr, BinaryOpIr, BoolOperationIr, CastOpIr, CatOpIr, IrVisitorMut,
+    NumericOperationIr, OperationIr, PermuteOpIr, ReduceOpIr, ScalarIr, ScalarOpIr, ShapeOpIr,
+    TensorId, TensorIr, TensorStatus, UnaryOpIr,
 };
 use onnx_ir::ir::TensorData;
 
@@ -69,7 +72,7 @@ pub struct OptimizationStats {
     pub dead_operations: usize,
     /// Initializers dropped together with their unused `Init`.
     pub dead_initializers: usize,
-    /// Identity reshape / reshape-chain / same-dtype cast removals.
+    /// Duplicate view sharing and `Reshape`-chain collapses.
     pub redundant_operations: usize,
     /// Reshapes of single-use initializers folded into the initializer shape.
     pub folded_constants: usize,
@@ -85,6 +88,10 @@ pub struct OptimizationStats {
     /// Element-wise identities with a constant operand removed
     /// (`Mul(x, 1)`, `Div(x, 1)`).
     pub folded_identities: usize,
+    /// Pure identity operations aliased to their input: identity
+    /// `Reshape`/`Permute` and a one-input `Cat` (same shape and dtype, no
+    /// layout change or rounding).
+    pub identity_operations: usize,
 }
 
 impl OptimizationStats {
@@ -99,7 +106,7 @@ impl core::fmt::Display for OptimizationStats {
         write!(
             f,
             "{} -> {} ops (dead={}, inits={}, redundant={}, folded={}, clamps={}, \
-             permutes={}, involutions={}, reductions={}, identities={})",
+             permutes={}, involutions={}, reductions={}, identities={}, identity_ops={})",
             self.before,
             self.after,
             self.dead_operations,
@@ -111,6 +118,7 @@ impl core::fmt::Display for OptimizationStats {
             self.fused_involutions,
             self.fused_reductions,
             self.folded_identities,
+            self.identity_operations,
         )
     }
 }
@@ -163,7 +171,8 @@ pub fn optimize_lowered(lowered: &mut LoweredGraph) -> OptimizationStats {
     let pinned = pinned_tensors(lowered);
     let mut budget = stats.before + 1;
     loop {
-        let mut changed = eliminate_one_redundant(lowered, &pinned, &mut stats);
+        let mut changed = eliminate_one_identity(lowered, &pinned, &mut stats);
+        changed |= eliminate_one_redundant(lowered, &pinned, &mut stats);
         changed |= consolidate_one_clamp(lowered, &pinned, &mut stats);
         changed |= fold_one_constant_reshape(lowered, &pinned, &mut stats);
         changed |= compose_one_permute(lowered, &pinned, &mut stats);
@@ -222,6 +231,15 @@ fn as_cast(op: &OperationIr) -> Option<&CastOpIr> {
         OperationIr::BaseFloat(BaseOperationIr::Cast(cast))
         | OperationIr::BaseInt(BaseOperationIr::Cast(cast))
         | OperationIr::BaseBool(BaseOperationIr::Cast(cast)) => Some(cast),
+        _ => None,
+    }
+}
+
+fn as_cat(op: &OperationIr) -> Option<&CatOpIr> {
+    match op {
+        OperationIr::BaseFloat(BaseOperationIr::Cat(cat))
+        | OperationIr::BaseInt(BaseOperationIr::Cat(cat))
+        | OperationIr::BaseBool(BaseOperationIr::Cat(cat)) => Some(cat),
         _ => None,
     }
 }
@@ -361,6 +379,89 @@ fn normalize_statuses(operations: &mut [OperationIr], pinned: &HashSet<TensorId>
     }
 }
 
+/// The input tensor when `op` is a provable identity: it returns exactly its
+/// input, with the same shape and dtype, so no layout change or rounding can
+/// hide in it.
+///
+/// Recognized forms:
+/// - an identity `Reshape` (same shape and dtype);
+/// - an identity `Permute` (axes `[0, 1, ...]`);
+/// - a `Cat` of a single tensor.
+///
+/// A same-dtype `Cast` is deliberately excluded: Burn IR tags a comparison
+/// output with its operand dtype while the runtime value is boolean, so equal
+/// IR dtypes do not prove the cast is a no-op (see the module docs).
+fn identity_source(op: &OperationIr) -> Option<TensorIr> {
+    if let Some(reshape) = as_reshape(op) {
+        if reshape.out.id != reshape.input.id
+            && reshape.out.dtype == reshape.input.dtype
+            && reshape.out.shape == reshape.input.shape
+        {
+            return Some(reshape.input.clone());
+        }
+        return None;
+    }
+    if let Some(permute) = as_permute(op) {
+        if permute.input.id != permute.out.id
+            && permute.out.dtype == permute.input.dtype
+            && permute.out.shape == permute.input.shape
+            && permute.axes.len() == permute.input.shape.rank()
+            && permute
+                .axes
+                .iter()
+                .enumerate()
+                .all(|(axis, &value)| axis == value)
+        {
+            return Some(permute.input.clone());
+        }
+        return None;
+    }
+    if let Some(cat) = as_cat(op) {
+        if let [only] = cat.tensors.as_slice() {
+            if only.id != cat.out.id && cat.out.dtype == only.dtype && cat.out.shape == only.shape {
+                return Some(only.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Alias a provable identity operation's output onto its input and drop it.
+///
+/// The input may have other readers (a tap): the output is remapped wherever it
+/// is consumed, and [`normalize_statuses`] restores the ownership contract
+/// afterwards from the real read counts.
+#[allow(clippy::needless_range_loop)] // the body mutates the graph in place
+fn eliminate_one_identity(
+    lowered: &mut LoweredGraph,
+    pinned: &HashSet<TensorId>,
+    stats: &mut OptimizationStats,
+) -> bool {
+    for index in 0..lowered.graph.operations.len() {
+        let Some(source) = identity_source(&lowered.graph.operations[index]) else {
+            continue;
+        };
+        let Some(from) = lowered.graph.operations[index]
+            .outputs()
+            .next()
+            .map(|tensor| tensor.id)
+        else {
+            continue;
+        };
+        if !can_alias(lowered, from, pinned) {
+            continue;
+        }
+        let to = TensorIr {
+            status: TensorStatus::ReadOnly,
+            ..source
+        };
+        alias(lowered, from, &to, index);
+        stats.identity_operations += 1;
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::needless_range_loop)] // the body mutates the graph in place
 fn eliminate_one_redundant(
     lowered: &mut LoweredGraph,
@@ -396,19 +497,6 @@ fn eliminate_one_redundant(
             if reshape.input.id == reshape.out.id {
                 continue;
             }
-            if reshape.out.dtype == reshape.input.dtype
-                && reshape.out.shape == reshape.input.shape
-                && can_alias(lowered, reshape.out.id, pinned)
-            {
-                let to = TensorIr {
-                    status: TensorStatus::ReadOnly,
-                    ..reshape.input.clone()
-                };
-                let from = reshape.out.id;
-                alias(lowered, from, &to, index);
-                stats.redundant_operations += 1;
-                return true;
-            }
 
             // reshape(reshape(x, s1), s2) == reshape(x, s2): collapse the
             // intermediate when only reshapes can observe its shape.
@@ -438,29 +526,6 @@ fn eliminate_one_redundant(
             alias(lowered, from, &to, producer);
             stats.redundant_operations += 1;
             return true;
-        }
-
-        // An identity permutation is a pure copy: alias it away like an
-        // identity reshape.
-        if let Some(permute) = as_permute(op) {
-            if permute.input.id != permute.out.id
-                && permute.axes.len() == permute.input.shape.rank()
-                && permute
-                    .axes
-                    .iter()
-                    .enumerate()
-                    .all(|(axis, &value)| axis == value)
-                && can_alias(lowered, permute.out.id, pinned)
-            {
-                let to = TensorIr {
-                    status: TensorStatus::ReadOnly,
-                    ..permute.input.clone()
-                };
-                let from = permute.out.id;
-                alias(lowered, from, &to, index);
-                stats.redundant_operations += 1;
-                return true;
-            }
         }
     }
     false

@@ -8,7 +8,7 @@
 
 use burn_backend::{DType, Shape};
 use burn_ir::{
-    BinaryOpIr, BoolOperationIr, CustomOpIr, GraphIr, InitOperationIr, NumericOperationIr,
+    BinaryOpIr, BoolOperationIr, CatOpIr, CustomOpIr, GraphIr, InitOperationIr, NumericOperationIr,
     OperationIr, PermuteOpIr, ReduceDimOpIr, ReduceOpIr, ScalarIr, ScalarOpIr, ShapeOpIr, TensorId,
     TensorIr, TensorStatus, UnaryOpIr,
 };
@@ -75,6 +75,14 @@ fn permute(input: TensorIr, axes: &[usize], out: TensorIr) -> OperationIr {
         input,
         out,
         axes: axes.to_vec(),
+    }))
+}
+
+fn cat(tensors: Vec<TensorIr>, axis: usize, out: TensorIr) -> OperationIr {
+    OperationIr::BaseFloat(burn_ir::BaseOperationIr::Cat(CatOpIr {
+        tensors,
+        dim: axis,
+        out,
     }))
 }
 
@@ -215,7 +223,7 @@ fn identity_reshape_is_aliased_with_final_read() {
 
     let stats = optimize_lowered(&mut graph);
 
-    assert_eq!(stats.redundant_operations, 1);
+    assert_eq!(stats.identity_operations, 1);
     assert_eq!(graph.graph.operations.len(), 1);
     let OperationIr::NumericFloat(_, NumericOperationIr::Add(op)) = &graph.graph.operations[0]
     else {
@@ -248,7 +256,7 @@ fn reduction_consumer_of_aliased_tensor_gets_the_final_read() {
 
     let stats = optimize_lowered(&mut graph);
 
-    assert_eq!(stats.redundant_operations, 1);
+    assert_eq!(stats.identity_operations, 1);
     assert_eq!(graph.graph.operations.len(), 1);
     let OperationIr::NumericFloat(_, NumericOperationIr::SumDim(op)) = &graph.graph.operations[0]
     else {
@@ -571,13 +579,146 @@ fn identity_permute_is_aliased() {
 
     let stats = optimize_lowered(&mut graph);
 
-    assert_eq!(stats.redundant_operations, 1);
+    assert_eq!(stats.identity_operations, 1);
     assert_eq!(graph.graph.operations.len(), 1);
     let OperationIr::NumericFloat(_, NumericOperationIr::Add(op)) = &graph.graph.operations[0]
     else {
         panic!("expected add");
     };
     assert_eq!(op.lhs.id, TensorId::new(0));
+}
+
+#[test]
+fn single_input_concat_tap_is_aliased() {
+    // A tap that only names its producer (a one-input Concat) must optimize to
+    // the same graph as if the tap had never been inserted.
+    let out = tensor(4, &[2, 3], TensorStatus::NotInit);
+    let tapped_operations = vec![
+        cat(
+            vec![tensor(0, &[2, 3], TensorStatus::ReadWrite)],
+            1,
+            tensor(1, &[2, 3], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(1, &[2, 3], TensorStatus::ReadWrite),
+            tensor(2, &[2, 3], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let direct_operations = vec![add(
+        tensor(0, &[2, 3], TensorStatus::ReadWrite),
+        tensor(2, &[2, 3], TensorStatus::ReadOnly),
+        out.clone(),
+    )];
+    let mut tapped = lowered(tapped_operations, vec![out.clone()]);
+    let mut direct = lowered(direct_operations, vec![out]);
+
+    let stats = optimize_lowered(&mut tapped);
+    optimize_lowered(&mut direct);
+
+    assert_eq!(stats.identity_operations, 1);
+    assert_eq!(tapped.graph.operations, direct.graph.operations);
+}
+
+#[test]
+fn multi_input_concat_is_not_an_identity() {
+    let out = tensor(4, &[1, 6], TensorStatus::NotInit);
+    let operations = vec![
+        cat(
+            vec![
+                tensor(0, &[1, 3], TensorStatus::ReadWrite),
+                tensor(1, &[1, 3], TensorStatus::ReadWrite),
+            ],
+            1,
+            tensor(2, &[1, 6], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(2, &[1, 6], TensorStatus::ReadWrite),
+            tensor(3, &[1, 6], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.identity_operations, 0);
+    assert_eq!(graph.graph.operations.len(), 2);
+}
+
+#[test]
+fn identity_tap_keeps_the_final_read_of_a_shared_input() {
+    // The aux-hook shape: the tapped tensor also feeds another consumer. After
+    // the tap is aliased away the shared input has two reads, so only the last
+    // one may be ReadWrite.
+    let out = tensor(4, &[2], TensorStatus::NotInit);
+    let operations = vec![
+        add(
+            tensor(0, &[2], TensorStatus::ReadWrite),
+            tensor(1, &[2], TensorStatus::ReadOnly),
+            tensor(2, &[2], TensorStatus::NotInit),
+        ),
+        cat(
+            vec![tensor(0, &[2], TensorStatus::ReadWrite)],
+            0,
+            tensor(3, &[2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(3, &[2], TensorStatus::ReadWrite),
+            tensor(5, &[2], TensorStatus::ReadOnly),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.identity_operations, 1);
+    assert_eq!(graph.graph.operations.len(), 2);
+    let OperationIr::NumericFloat(_, NumericOperationIr::Add(first)) = &graph.graph.operations[0]
+    else {
+        panic!("expected add");
+    };
+    assert_eq!(first.lhs.id, TensorId::new(0));
+    assert_eq!(first.lhs.status, TensorStatus::ReadOnly);
+    let OperationIr::NumericFloat(_, NumericOperationIr::Add(second)) = &graph.graph.operations[1]
+    else {
+        panic!("expected add");
+    };
+    assert_eq!(second.lhs.id, TensorId::new(0));
+    assert_eq!(second.lhs.status, TensorStatus::ReadWrite);
+}
+
+#[test]
+fn identity_tap_of_a_pinned_input_stays_read_only() {
+    // A tensor that is a graph output must survive: even its final read stays
+    // ReadOnly, so the alias cannot hand its storage to an in-place consumer.
+    let shared = tensor(0, &[2], TensorStatus::ReadWrite);
+    let out = tensor(4, &[2], TensorStatus::NotInit);
+    let operations = vec![
+        cat(
+            vec![shared.clone()],
+            0,
+            tensor(3, &[2], TensorStatus::NotInit),
+        ),
+        add(
+            tensor(3, &[2], TensorStatus::ReadWrite),
+            shared.clone(),
+            out.clone(),
+        ),
+    ];
+    let mut graph = lowered(operations, vec![out, shared]);
+
+    let stats = optimize_lowered(&mut graph);
+
+    assert_eq!(stats.identity_operations, 1);
+    assert_eq!(graph.graph.operations.len(), 1);
+    let OperationIr::NumericFloat(_, NumericOperationIr::Add(op)) = &graph.graph.operations[0]
+    else {
+        panic!("expected add");
+    };
+    assert_eq!(op.rhs.id, TensorId::new(0));
+    assert_eq!(op.rhs.status, TensorStatus::ReadOnly);
 }
 
 #[test]
