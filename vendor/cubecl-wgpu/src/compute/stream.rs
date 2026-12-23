@@ -92,6 +92,12 @@ pub struct WgpuStream {
     timings: Timings,
     tasks_count: usize,
     tasks_max: usize,
+    /// Tasks submitted since the last throttle wait; once it reaches this the
+    /// stream waits for the oldest submission (`SubmissionLoad::regulate`).
+    max_total_tasks: usize,
+    /// `write_buffer` calls that may wait on a submit before the stream forces
+    /// a flush-and-wait (`write_to_buffer`).
+    pending_writes_max: usize,
     queue: wgpu::Queue,
     encoder: wgpu::CommandEncoder,
     poll: WgpuPoll,
@@ -187,6 +193,8 @@ impl WgpuStream {
         timing_budget: Arc<TimestampQuerySetBudget>,
         timestamp_sampling: TimestampSampling,
         tasks_max: usize,
+        max_total_tasks: usize,
+        pending_writes_max: usize,
         logger: Arc<ServerLogger>,
         use_vulkan_compiler: bool,
         captures: &DeviceCaptures,
@@ -236,6 +244,8 @@ impl WgpuStream {
             queue,
             tasks_count: 0,
             tasks_max,
+            max_total_tasks,
+            pending_writes_max,
             poll,
             submission_load: SubmissionLoad::default(),
             pending_write_count,
@@ -821,9 +831,16 @@ impl WgpuStream {
         // and staging buffers get recycled before the GPU copy completes, silently
         // corrupting early tensors.
         // See: https://github.com/tracel-ai/cubecl/issues/1120
-        const MAX_PENDING_WRITES: usize = 64;
+        //
+        // The limit is `RuntimeOptions::pending_writes_max`
+        // (`CUBECL_WGPU_PENDING_WRITES`, default 64). The drain below submits an
+        // empty encoder and polls *inside* the device service lock until that
+        // submission completes, so on a busy queue it stalls every other stream
+        // too: raising the limit trades staging memory for fewer forced waits
+        // (a param-heavy frame uploads tens of small tensors back to back),
+        // lowering it bounds the staging pool instead.
 
-        if pending_write_count >= MAX_PENDING_WRITES {
+        if pending_write_count >= self.pending_writes_max {
             // Submit a fresh, empty command buffer to flush all pending write_buffer work.
             // wgpu flushes its internal staging-buffer copies on any queue.submit(),
             // so we don't need to touch the main compute encoder here.
@@ -908,7 +925,7 @@ impl WgpuStream {
         }
 
         self.submission_load
-            .regulate(&self.device, self.tasks_count, index);
+            .regulate(&self.device, self.tasks_count, index, self.max_total_tasks);
 
         // The main pool's pages are cleaned up by the server before it
         // reserves, and only while no stream records.
@@ -1186,6 +1203,7 @@ mod __submission_load {
             device: &wgpu::Device,
             tasks_count: usize,
             mut index: wgpu::SubmissionIndex,
+            max_total_tasks: usize,
         ) {
             match self {
                 SubmissionLoad::Init {
@@ -1199,10 +1217,16 @@ mod __submission_load {
                     // - Too much can hang the GPU and create slowdown.
                     // - Too little and GPU utilization is really bad.
                     //
+                    // The limit is `RuntimeOptions::max_total_tasks`
+                    // (`CUBECL_WGPU_MAX_TOTAL_TASKS`, default 512): the wait
+                    // below blocks the submitting thread until the queue is
+                    // ~`max_total_tasks` deep, so raising it buys CPU run-ahead
+                    // at the cost of latency, lowering it bounds queue depth.
+                    // The scoped wait only covers `index` (an in-order queue
+                    // then implies every earlier submission is done).
+                    //
                     // TODO: Could be smarter and dynamic based on stats.
-                    const MAX_TOTAL_TASKS: usize = 512;
-
-                    if *tasks_count_submitted >= MAX_TOTAL_TASKS {
+                    if *tasks_count_submitted >= max_total_tasks {
                         core::mem::swap(last_index, &mut index);
                         if let Err(e) = device.poll(wgpu::PollType::Wait {
                             submission_index: Some(index),
@@ -1237,6 +1261,7 @@ mod __submission_load_wasm {
             _device: &wgpu::Device,
             _tasks_count: usize,
             _index: wgpu::SubmissionIndex,
+            _max_total_tasks: usize,
         ) {
             // Nothing to do.
         }

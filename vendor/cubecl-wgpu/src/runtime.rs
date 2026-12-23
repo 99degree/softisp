@@ -336,6 +336,15 @@ pub enum WgpuInitError {
 pub struct RuntimeOptions {
     /// Control the amount of compute tasks to be aggregated into a single GPU command.
     pub tasks_max: usize,
+    /// Tasks that may be submitted before the stream waits for the oldest
+    /// submission (`CUBECL_WGPU_MAX_TOTAL_TASKS`, default 512). A deeper queue
+    /// buys CPU run-ahead at the cost of latency.
+    pub max_total_tasks: usize,
+    /// Pending `queue.write_buffer` calls before the stream forces a
+    /// flush-and-wait (`CUBECL_WGPU_PENDING_WRITES`, default 64). The wait runs
+    /// under the device service lock, so a larger limit means fewer forced
+    /// stalls at the cost of staging memory.
+    pub pending_writes_max: usize,
     /// Configures the memory management.
     pub memory_config: MemoryConfiguration,
 }
@@ -372,6 +381,8 @@ impl RuntimeOptions {
         };
         let options = Self {
             tasks_max,
+            max_total_tasks: env_limit("CUBECL_WGPU_MAX_TOTAL_TASKS", 512)?,
+            pending_writes_max: env_limit("CUBECL_WGPU_PENDING_WRITES", 64)?,
             memory_config: MemoryConfiguration::default(),
         };
         options.validate()?;
@@ -384,7 +395,32 @@ impl RuntimeOptions {
                 message: "tasks_max must be greater than zero".into(),
             });
         }
+        if self.max_total_tasks == 0 {
+            return Err(WgpuInitError::InvalidConfiguration {
+                message: "CUBECL_WGPU_MAX_TOTAL_TASKS must be a positive integer".into(),
+            });
+        }
+        if self.pending_writes_max == 0 {
+            return Err(WgpuInitError::InvalidConfiguration {
+                message: "CUBECL_WGPU_PENDING_WRITES must be a positive integer".into(),
+            });
+        }
         Ok(())
+    }
+}
+
+/// Read a positive-integer environment limit, falling back to `default`.
+fn env_limit(name: &str, default: usize) -> Result<usize, WgpuInitError> {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .map_err(|_| WgpuInitError::InvalidConfiguration {
+                message: format!("{name} must be a positive integer"),
+            }),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(err) => Err(WgpuInitError::InvalidConfiguration {
+            message: err.to_string(),
+        }),
     }
 }
 
@@ -767,6 +803,8 @@ fn try_create_server<C: WgpuCompiler>(
         setup.device.clone(),
         setup.queue,
         options.tasks_max,
+        options.max_total_tasks,
+        options.pending_writes_max,
         setup.backend,
         time_measurement,
         utilities,
