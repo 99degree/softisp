@@ -14,6 +14,9 @@
 use std::os::raw::{c_int, c_void};
 use std::sync::Mutex;
 
+/// AHB output slot, lease and release context (moved from `anw`).
+pub mod slot;
+
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(not(target_os = "android"))]
