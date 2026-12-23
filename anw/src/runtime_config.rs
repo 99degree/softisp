@@ -76,6 +76,21 @@ pub(crate) const BURN_WARM_UP: Flag = Flag::new(
     "debug.softisp.burn_warm_up",
     Some("/sdcard/download/softisp-burn-warm-up"),
 );
+
+/// Whether to compile the Burn graph's kernels at startup.
+///
+/// On by default: the warm-up frame runs during engine build instead of
+/// stalling the first camera frame (a 763 ms forward spike was measured
+/// without it). `SOFTISP_BURN_WARM_UP=0` (or the property/marker equivalent)
+/// opts out when the startup latency matters more than a smooth first frame.
+pub(crate) fn burn_warm_up() -> bool {
+    burn_warm_up_from(BURN_WARM_UP.value().as_deref())
+}
+
+/// [`burn_warm_up`] on a raw flag value: absent means on.
+fn burn_warm_up_from(value: Option<&str>) -> bool {
+    value.map_or(true, |value| Flag::is_enabled(Some(value)))
+}
 pub(crate) const VERBOSE: Flag = Flag::new(
     "SOFTISP_VERBOSE",
     "debug.softisp.verbose",
@@ -214,6 +229,15 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), ALL.len());
+    }
+
+    #[test]
+    fn burn_warm_up_defaults_on_and_can_be_disabled() {
+        assert!(burn_warm_up_from(None), "absent flag keeps warm-up on");
+        assert!(burn_warm_up_from(Some("1")));
+        assert!(!burn_warm_up_from(Some("0")));
+        assert!(!burn_warm_up_from(Some("off")));
+        assert!(!burn_warm_up_from(Some("false")));
     }
 
     #[test]

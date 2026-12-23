@@ -296,10 +296,12 @@ impl Preview {
             .build(head_a, blocks, None, 21)
             .map_err(|e| format!("engine.build failed: {e}"))?;
         log_build_resources("engine A build done");
-        // Compile the Burn graph's kernels now, during engine build, instead of
-        // stalling the first camera frame. Opt-in: it trades startup latency
-        // for a smooth first preview.
-        if crate::runtime_config::BURN_WARM_UP.enabled() {
+        // Compile the graph's kernels now, during engine build, instead of
+        // stalling the first camera frame. On by default; opt out with
+        // SOFTISP_BURN_WARM_UP=0 to trade a smooth first frame for a faster
+        // launch.
+        let warm_up = crate::runtime_config::burn_warm_up();
+        if warm_up {
             engine.warm_up(ctx.pipeline_width, ctx.pipeline_height);
         }
         let engine_a = engine;
@@ -315,6 +317,12 @@ impl Preview {
             .build(head_b, blocks_b, None, 21)
             .map_err(|e| format!("engine.build failed: {e}"))?;
         log_build_resources("engine B build done");
+        // Warm B too: its stream is separate, and a cold first B frame would
+        // stall the ping-pong right after A's warm frame. Warm-up telemetry is
+        // suppressed per engine, so neither frame pollutes the timing lines.
+        if warm_up {
+            engine_b.warm_up(ctx.pipeline_width, ctx.pipeline_height);
+        }
 
         Ok(((engine_a, engine_b), profile, shared_controller))
     }
