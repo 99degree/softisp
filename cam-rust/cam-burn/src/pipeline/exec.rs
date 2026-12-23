@@ -3,6 +3,8 @@
 //! `pipeline/mod.rs`.
 
 use super::*;
+#[cfg(feature = "wgpu")]
+use burn_wgpu::wgpu;
 
 /// Overlay runtime weights on a generated model.
 ///
@@ -277,9 +279,9 @@ impl BurnPipeline {
                         #[cfg(feature = "wgpu")]
                         gpu_input_pending: AtomicBool::new(false),
                         #[cfg(feature = "wgpu")]
-                        gpu_output: Mutex::new(None),
+                        gpu_input_fill: Mutex::new(None),
                         #[cfg(feature = "wgpu")]
-                        gpu_ahb_written: AtomicBool::new(false),
+                        gpu_output: Mutex::new(None),
                         stats_stride: AtomicUsize::new(1),
                         stats_frame: AtomicUsize::new(0),
                         stats_enabled: AtomicBool::new(true),
@@ -368,9 +370,9 @@ impl BurnPipeline {
             #[cfg(feature = "wgpu")]
             gpu_input_pending: AtomicBool::new(false),
             #[cfg(feature = "wgpu")]
-            gpu_output: Mutex::new(None),
+            gpu_input_fill: Mutex::new(None),
             #[cfg(feature = "wgpu")]
-            gpu_ahb_written: AtomicBool::new(false),
+            gpu_output: Mutex::new(None),
             stats_stride: AtomicUsize::new(1),
             stats_frame: AtomicUsize::new(0),
             stats_enabled: AtomicBool::new(true),
@@ -755,13 +757,6 @@ impl BurnPipeline {
         }
     }
 
-    /// Whether the last frame was written into the output AHB on the GPU.
-    /// Consumes the flag.
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn take_gpu_ahb_written(&self) -> bool {
-        self.gpu_ahb_written.swap(false, Ordering::Relaxed)
-    }
-
     /// Stage the display tensor for the AHB pack pass instead of reading it back.
     #[cfg(feature = "wgpu")]
     fn stage_gpu_display(&self, tensor: Tensor<4>) -> IspResult<DecodedDisplay> {
@@ -878,10 +873,70 @@ impl BurnPipeline {
         self.gpu_input_pending.store(false, Ordering::Relaxed);
     }
 
+    /// Import the camera AHB and fill the staged input tensor on the GPU.
+    ///
+    /// The import, the fill pass (verbatim or de-interleaved, decided by the
+    /// head) and the GPU wait all happen here; the next [`Self::run`] consumes
+    /// the staged tensor. On any failure the staged input is abandoned so the
+    /// next run falls back to the host input.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn fill_gpu_input(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ahb: *mut std::ffi::c_void,
+        len: usize,
+        width: u32,
+        height: u32,
+        row_stride: u32,
+    ) -> Result<(), String> {
+        // SAFETY: the caller keeps the AHB alive for the whole call, and the
+        // imported buffer is dropped before returning.
+        let src = unsafe { crate::wgpu_ahb::import_ahb_buffer(device, ahb, len as u64) }?;
+        let dst = self
+            .begin_gpu_input(width, height)
+            .map_err(|error| error.to_string())?;
+        let result = {
+            let verbatim = self.frame_input_verbatim();
+            let mut slot = self
+                .gpu_input_fill
+                .lock()
+                .map_err(|_| "Burn GPU input fill mutex poisoned")?;
+            if slot.as_ref().is_none_or(|(cached, _)| *cached != verbatim) {
+                *slot = Some((
+                    verbatim,
+                    crate::wgpu_input::GpuInputFill::new(device, verbatim),
+                ));
+            }
+            let (_, fill) = slot.as_ref().expect("fill set above");
+            // The tensor keeps the allocation; this clone is only the handle
+            // the pass binds, so reclaim and drop it after the pass.
+            // SAFETY: `wgpu_tensor_buffer_int` handed over exactly one boxed
+            // buffer clone.
+            let dst_buffer = unsafe { *Box::from_raw(dst.raw as usize as *mut wgpu::Buffer) };
+            fill.fill(
+                device,
+                queue,
+                &src,
+                len as u64,
+                &dst_buffer,
+                dst.offset,
+                dst.size,
+                width,
+                height,
+                row_stride,
+            )
+        };
+        if result.is_err() {
+            self.cancel_gpu_input();
+        }
+        result
+    }
+
     /// Whether this pipeline's frame input is the packed INT32 `[1,1,H,W/2]`
     /// verbatim boundary (LITE's gpu_split head) rather than the host-split
-    /// `[1,2,H,W/2]` even/odd planes. The anw worker uses it to pick the
-    /// GPU-input fill (verbatim row copy vs. de-interleave).
+    /// `[1,2,H,W/2]` even/odd planes. Drives the GPU-input fill choice
+    /// (verbatim row copy vs. de-interleave) and the frame-staging shape.
     pub fn frame_input_verbatim(&self) -> bool {
         self.frame_input_verbatim
     }
@@ -1231,7 +1286,6 @@ impl BurnPipeline {
                             ptr: binding.ptr.cast::<u8>(),
                             len: extent.0 as usize * extent.1 as usize * 4,
                         });
-                        self.gpu_ahb_written.store(true, Ordering::Relaxed);
                         // The image path wrote the display tensor into the AHB on
                         // the GPU with zero host readback, same as the stage path
                         // (exec.rs:682): flag it so `gpu_display` is accurate for

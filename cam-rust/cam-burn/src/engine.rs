@@ -293,14 +293,10 @@ pub struct BurnEngine {
     /// `wgpu::Device`/`Queue`/`Instance` handles the AHB output import needs.
     #[cfg(feature = "wgpu")]
     wgpu: Option<(Device, burn_wgpu::WgpuSetup)>,
-    /// Display tensor handed to the caller through
-    /// [`cam_isp::engine::GpuEngine`].
-    ///
-    /// Taking it unbinds it from the pipeline; keeping the guard here keeps the
-    /// wgpu allocation alive until the caller's pack pass is done
-    /// (`drop_gpu_display`).
+    /// The output AHB imported for the GPU storage-buffer pack, reused while
+    /// the same slot allocation is targeted.
     #[cfg(feature = "wgpu")]
-    gpu_display_out: Mutex<Option<crate::GpuDisplay>>,
+    output_ahb: Mutex<Option<crate::wgpu_pack::OutputAhbTarget>>,
     /// Decode contract derived from the assembled chain at `build()`.
     mode: PipelineMode,
 }
@@ -340,7 +336,7 @@ impl BurnEngine {
             #[cfg(feature = "wgpu")]
             wgpu: None,
             #[cfg(feature = "wgpu")]
-            gpu_display_out: Mutex::new(None),
+            output_ahb: Mutex::new(None),
             mode: PipelineMode::Full,
         }
     }
@@ -893,6 +889,19 @@ impl BurnEngine {
     }
 
     fn process_frame(&self, params: &ProcessParams<'_>) -> IspResult<IspFrame> {
+        let result = self.process_frame_inner(params);
+        #[cfg(feature = "wgpu")]
+        if result.is_err() {
+            // A failed run may leave the staged GPU input unconsumed; clear it
+            // so the next frame does not inherit a stale tensor.
+            if let Some(pipeline) = self.pipeline.as_ref() {
+                pipeline.cancel_gpu_input();
+            }
+        }
+        result
+    }
+
+    fn process_frame_inner(&self, params: &ProcessParams<'_>) -> IspResult<IspFrame> {
         // Route this frame's telemetry hooks to this engine's slot: the
         // pipeline run/decode, the inline rectifier inference and the drain
         // probe all fire below, and the stats reader thread spawned by the
@@ -1631,63 +1640,89 @@ fn ahb_fences(buffer: &IspIoBuffer) -> AhbFenceTokens {
     }
 }
 
-/// The wgpu-facing hooks `anw` reaches without downcasting.
+/// The GPU-facing hooks `anw` reaches without downcasting.
 ///
-/// Handle fields are exposed as raw pointers because `cam-isp` has no wgpu
-/// dependency; the caller casts them back with the same wgpu version.
+/// Everything wgpu-typed stays inside this crate: the caller hands over AHB
+/// pointers and byte ranges, and the staging passes run on this engine's own
+/// device (its wgpu is the instance the buffers and tensors belong to).
 #[cfg(feature = "wgpu")]
 impl cam_isp::engine::GpuEngine for BurnEngine {
-    fn gpu_handles(&self) -> Option<cam_isp::engine::GpuHandles> {
-        let (_, setup) = self.wgpu.as_ref()?;
-        Some(cam_isp::engine::GpuHandles {
-            instance: std::ptr::from_ref(&setup.instance).cast(),
-            adapter: std::ptr::from_ref(&setup.adapter).cast(),
-            device: std::ptr::from_ref(&setup.device).cast(),
-            queue: std::ptr::from_ref(&setup.queue).cast(),
-        })
-    }
-
-    fn begin_gpu_input(&self, width: u32, height: u32) -> Option<cam_isp::engine::GpuBuffer> {
-        let view = BurnEngine::begin_gpu_input(self, width, height).ok()?;
-        Some(cam_isp::engine::GpuBuffer {
-            buffer: view.raw as usize as *const std::ffi::c_void,
-            offset: view.offset,
-            size: view.size,
-        })
-    }
-
-    fn cancel_gpu_input(&self) {
-        BurnEngine::cancel_gpu_input(self);
-    }
-
-    fn take_gpu_display(&self) -> Option<cam_isp::engine::GpuDisplay> {
-        let display = BurnEngine::take_gpu_display(self)?;
-        let view = cam_isp::engine::GpuDisplay {
-            buffer: cam_isp::engine::GpuBuffer {
-                buffer: display.buffer.raw as usize as *const std::ffi::c_void,
-                offset: display.buffer.offset,
-                size: display.buffer.size,
-            },
-            width: display.width,
-            height: display.height,
-            rotate: display.rotate,
-        };
-        if let Ok(mut slot) = self.gpu_display_out.lock() {
-            *slot = Some(display);
-        }
-        Some(view)
-    }
-
-    fn drop_gpu_display(&self) {
-        if let Ok(mut slot) = self.gpu_display_out.lock() {
-            slot.take();
-        }
-    }
-
-    fn take_gpu_ahb_written(&self) -> bool {
-        self.pipeline
+    fn fill_input_from_ahb(
+        &self,
+        ahb: *mut std::ffi::c_void,
+        len: usize,
+        width: u32,
+        height: u32,
+        row_stride: u32,
+    ) -> Result<(), String> {
+        let _scope = telemetry::scoped(self.telemetry_tag);
+        let (_, setup) = self
+            .wgpu
             .as_ref()
-            .is_some_and(|pipeline| pipeline.take_gpu_ahb_written())
+            .ok_or("Burn engine has no wgpu runtime; cannot stage the AHB input")?;
+        let pipeline = self
+            .pipeline
+            .as_ref()
+            .ok_or("Burn pixel pipeline is not built; cannot stage the AHB input")?;
+        pipeline.fill_gpu_input(
+            &setup.device,
+            &setup.queue,
+            ahb,
+            len,
+            width,
+            height,
+            row_stride,
+        )
+    }
+
+    fn prepare_output_ahb(&self, ahb: *mut std::ffi::c_void, len: usize) -> Result<(), String> {
+        let (_, setup) = self
+            .wgpu
+            .as_ref()
+            .ok_or("Burn engine has no wgpu runtime; cannot import the output AHB")?;
+        let mut slot = self
+            .output_ahb
+            .lock()
+            .map_err(|_| "Burn output AHB mutex poisoned")?;
+        if slot.as_ref().is_some_and(|target| target.matches(ahb, len)) {
+            return Ok(());
+        }
+        // SAFETY: the caller's output slot owns the AHB for the whole run.
+        let target = unsafe { crate::wgpu_pack::OutputAhbTarget::import(&setup.device, ahb, len) }?;
+        *slot = Some(target);
+        Ok(())
+    }
+
+    fn pack_display_to_ahb(&self) -> Result<Option<(u32, u32)>, String> {
+        let (_, setup) = self
+            .wgpu
+            .as_ref()
+            .ok_or("Burn engine has no wgpu runtime; cannot pack the display")?;
+        let Some(display) = BurnEngine::take_gpu_display(self) else {
+            return Ok(None);
+        };
+        let slot = self
+            .output_ahb
+            .lock()
+            .map_err(|_| "Burn output AHB mutex poisoned")?;
+        let target = slot
+            .as_ref()
+            .ok_or("the output AHB was not prepared before packing")?;
+        // The tensor keeps the allocation; this clone is only the handle the
+        // pass binds.
+        // SAFETY: `wgpu_output` handed over exactly one boxed buffer clone.
+        let src =
+            unsafe { *Box::from_raw(display.buffer.raw as usize as *mut burn_wgpu::wgpu::Buffer) };
+        target.pack(
+            &setup.device,
+            &setup.queue,
+            &src,
+            display.buffer.offset,
+            display.buffer.size,
+            display.width,
+            display.height,
+        )?;
+        Ok(Some((display.width, display.height)))
     }
 }
 

@@ -124,15 +124,15 @@ pub(crate) struct BurnPipeline {
     /// Whether the caller staged [`Self::gpu_input`] for the next run.
     #[cfg(feature = "wgpu")]
     gpu_input_pending: std::sync::atomic::AtomicBool,
+    /// The cached input-fill pass (verbatim flag + pipeline) that writes the
+    /// camera AHB into [`Self::gpu_input`].
+    #[cfg(feature = "wgpu")]
+    gpu_input_fill: Mutex<Option<(bool, crate::wgpu_input::GpuInputFill)>>,
     /// The Burn device's wgpu runtime plus the imported display AHB images
     /// and their pack pipeline. Set once by the engine build; `None` keeps
     /// every output on the host path.
     #[cfg(feature = "wgpu")]
     gpu_output: Mutex<Option<GpuOutput>>,
-    /// Set when the decode wrote the display frame into the output AHB on the
-    /// GPU; consumed by the worker through [`cam_isp::engine::GpuEngine`].
-    #[cfg(feature = "wgpu")]
-    gpu_ahb_written: AtomicBool,
     /// Run the statistics readback only every `stats_stride`-th frame
     /// (1 = every frame, the default). The graph still computes the stats
     /// branch; only the host readback is skipped. A frame the 3A controller

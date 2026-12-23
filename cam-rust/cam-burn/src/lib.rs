@@ -17,7 +17,13 @@ mod pipeline;
 pub(crate) mod pipeline_support;
 pub mod telemetry;
 #[cfg(feature = "wgpu")]
+mod wgpu_ahb;
+#[cfg(feature = "wgpu")]
+mod wgpu_input;
+#[cfg(feature = "wgpu")]
 pub mod wgpu_output;
+#[cfg(feature = "wgpu")]
+mod wgpu_pack;
 
 #[cfg(feature = "wgpu")]
 pub use engine::shared_wgpu_setup;

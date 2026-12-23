@@ -207,7 +207,10 @@ pub type EngineHost = PluginHost<RegisterEngine>;
 /// more vtable slot, so every engine shared object must be rebuilt with it.
 /// Revision 6 added the defaulted `AhbEngine::output_extent` slot, which
 /// changes that trait's vtable layout across the shared-object boundary.
-pub const ENGINE_ABI_REVISION: u32 = 6;
+/// Revision 7 replaced `GpuEngine`'s raw-pointer handoff (wgpu handles,
+/// buffer views and display tensors) with data-only AHB staging calls, so
+/// every engine shared object must be rebuilt with it.
+pub const ENGINE_ABI_REVISION: u32 = 7;
 
 /// Forwards one log record from a loaded engine library to the host logger.
 ///

@@ -24,10 +24,6 @@ pub mod pipeline_runner;
 pub mod presentation;
 pub mod proximity;
 pub mod wgpu_ahb;
-#[cfg(feature = "burn")]
-pub mod wgpu_input;
-#[cfg(feature = "burn")]
-pub mod wgpu_pack;
 
 pub(crate) mod app;
 mod engine_loader;

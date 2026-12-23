@@ -7,6 +7,8 @@
 //! planes, instead of the CPU locking the AHB, walking every pixel and
 //! uploading the result.
 
+use burn_wgpu::wgpu;
+
 /// RAW16 is two little-endian u16 pixels per u32 word, so one word always
 /// carries one even and one odd column.
 const DEINTERLEAVE_SHADER: &str = r#"
@@ -403,6 +405,17 @@ pub(crate) enum GpuInputFill {
 }
 
 impl GpuInputFill {
+    /// Build the fill pass a head needs: the verbatim copy for the packed
+    /// INT32 `[1,1,H,W/2]` boundary, the even/odd de-interleave for the split
+    /// `[1,2,H,W/2]` one.
+    pub(crate) fn new(device: &wgpu::Device, verbatim: bool) -> Self {
+        if verbatim {
+            Self::Verbatim(VerbatimPipeline::new(device))
+        } else {
+            Self::Deinterleave(DeinterleavePipeline::new(device))
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fill(
         &self,

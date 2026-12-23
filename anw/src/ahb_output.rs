@@ -914,9 +914,9 @@ impl AhbOutputSlot {
     }
 
     /// Whether this slot is an `R8G8B8A8` image AHB — always true for the
-    /// display slot now. The GPU storage-buffer pack path
-    /// (`crate::wgpu_ahb::import_ahb_buffer`) needs a data-buffer/BLOB AHB
-    /// with `GPU_DATA_BUFFER` usage, which the display allocation no longer
+    /// display slot now. The GPU storage-buffer pack path (the engine's
+    /// `pack_display_to_ahb`) needs a data-buffer/BLOB AHB with
+    /// `GPU_DATA_BUFFER` usage, which the display allocation no longer
     /// carries; the worker gates that path on this flag and keeps the CPU
     /// output window.
     pub(crate) fn is_image(&self) -> bool {

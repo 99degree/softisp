@@ -8,8 +8,10 @@
 
 use std::num::NonZeroU64;
 
+use burn_wgpu::wgpu;
+
 /// One BGRA word per pixel: `B | G<<8 | R<<16 | 0xFF<<24`, matching the fused
-/// `isp.display_uint32_bgra` shader and [`crate::ahb_output`]'s consumer.
+/// `isp.display_uint32_bgra` shader and the output slot's consumer.
 const PACK_SHADER: &str = r#"
 @group(0) @binding(0) var<storage, read> rgb: array<f32>;
 @group(0) @binding(1) var<storage, read_write> out: array<u32>;
@@ -201,6 +203,68 @@ impl PackPipeline {
             pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
         }
         Ok(queue.submit(Some(encoder.finish())))
+    }
+}
+
+/// The output AHB imported on the Burn device, plus the pack pass that fills
+/// it. Reused while the AHB stays the same allocation.
+pub(crate) struct OutputAhbTarget {
+    /// Identity of the AHB this buffer was imported from (address + size): a
+    /// recycled address with a different allocation never hits a stale import.
+    key: (usize, usize),
+    buffer: wgpu::Buffer,
+    pack: PackPipeline,
+}
+
+impl OutputAhbTarget {
+    /// Import `ahb` (an `AHardwareBuffer` of `len` bytes) for the pack pass.
+    ///
+    /// # Safety
+    /// `ahb` must stay valid for as long as the target is used.
+    pub(crate) unsafe fn import(
+        device: &wgpu::Device,
+        ahb: *mut std::ffi::c_void,
+        len: usize,
+    ) -> Result<Self, String> {
+        if ahb.is_null() || len == 0 {
+            return Err("output AHB import needs a buffer and a non-zero size".into());
+        }
+        let buffer = unsafe { crate::wgpu_ahb::import_ahb_buffer(device, ahb, len as u64) }?;
+        Ok(Self {
+            key: (ahb as usize, len),
+            buffer,
+            pack: PackPipeline::new(device),
+        })
+    }
+
+    /// Whether this target was imported from the same AHB allocation.
+    pub(crate) fn matches(&self, ahb: *mut std::ffi::c_void, len: usize) -> bool {
+        self.key == (ahb as usize, len)
+    }
+
+    /// Pack the staged display tensor into the imported AHB and wait for the
+    /// GPU to finish.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pack(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src: &wgpu::Buffer,
+        src_offset: u64,
+        src_size: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.pack.pack(
+            device,
+            queue,
+            src,
+            src_offset,
+            src_size,
+            &self.buffer,
+            width,
+            height,
+        )
     }
 }
 

@@ -658,10 +658,10 @@ pub trait IspEngine: Send + Sync {
         false
     }
 
-    /// The GPU capability, when this engine owns a wgpu runtime.
+    /// The GPU capability, when this engine owns a GPU runtime.
     ///
     /// Downcasting to the concrete engine cannot cross a shared-library
-    /// boundary, so the wgpu-facing hooks live in [`GpuEngine`] and are
+    /// boundary, so the GPU-facing hooks live in [`GpuEngine`] and are
     /// reached through here. Non-GPU engines return `None`.
     fn as_gpu(&self) -> Option<&dyn GpuEngine> {
         None
@@ -702,79 +702,71 @@ pub trait AhbEngine: Send + Sync {
     }
 }
 
-/// Opaque handles to the wgpu runtime a GPU engine owns.
+/// The GPU-facing part of an engine: AHB staging on the engine's own GPU.
 ///
-/// The pointers are the `wgpu` objects the engine was created with. The caller
-/// depends on the same `wgpu` version (one workspace lockfile) and casts them
-/// back; `cam-isp` deliberately does not depend on `wgpu` itself.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct GpuHandles {
-    pub instance: *const std::ffi::c_void,
-    pub adapter: *const std::ffi::c_void,
-    pub device: *const std::ffi::c_void,
-    pub queue: *const std::ffi::c_void,
-}
-
-// SAFETY: the handles are immutable pointers to runtime objects that live for
-// the engine's lifetime and are safe to use from any thread (wgpu handles are).
-unsafe impl Send for GpuHandles {}
-unsafe impl Sync for GpuHandles {}
-
-/// A GPU buffer range, as the raw parts of a `wgpu::Buffer`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct GpuBuffer {
-    pub buffer: *const std::ffi::c_void,
-    pub offset: u64,
-    pub size: u64,
-}
-
-unsafe impl Send for GpuBuffer {}
-unsafe impl Sync for GpuBuffer {}
-
-/// The staged display tensor, ready for the caller's pack pass.
+/// The engine owns every `wgpu` type. Callers hand it plain data - an
+/// `AHardwareBuffer` pointer with its byte range and extent - and the engine
+/// does the AHB import, the compute pass and the GPU wait internally. That
+/// keeps the caller free of a `wgpu` dependency, and only the engine's own
+/// wgpu instance ever touches its device (sharing `wgpu` types across a
+/// shared-object boundary is unsound unless both sides link the same crate
+/// instance).
 ///
-/// The engine keeps the tensor's allocation bound until
-/// [`GpuEngine::drop_gpu_display`] is called, so the buffer stays valid while
-/// the caller reads it.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct GpuDisplay {
-    pub buffer: GpuBuffer,
-    pub width: u32,
-    pub height: u32,
-    pub rotate: i32,
-}
-
-/// The GPU-facing part of an engine: the wgpu runtime and the zero-copy
-/// handoffs that need it.
+/// All methods are optional: an engine without GPU staging keeps the
+/// defaults, and the caller falls back to its host paths.
 pub trait GpuEngine: Send + Sync {
-    /// The wgpu handles behind this engine's tensors.
-    fn gpu_handles(&self) -> Option<GpuHandles>;
-
-    /// Stage the next input tensor on the GPU and return the buffer to fill.
-    fn begin_gpu_input(&self, _width: u32, _height: u32) -> Option<GpuBuffer> {
-        None
+    /// Deinterleave (or verbatim-copy) the camera AHB into the staged input
+    /// tensor.
+    ///
+    /// `ahb` is the camera `AHardwareBuffer`, `len` its byte size,
+    /// `width`x`height` the frame extent and `row_stride` the source row pitch
+    /// in bytes. Waits for the GPU before returning, so the caller may release
+    /// the AHB as soon as this returns; the next frame the engine processes
+    /// then reads the staged tensor instead of the host input.
+    fn fill_input_from_ahb(
+        &self,
+        _ahb: *mut std::ffi::c_void,
+        _len: usize,
+        _width: u32,
+        _height: u32,
+        _row_stride: u32,
+    ) -> Result<(), String> {
+        Err("AHB GPU input staging is not supported by this engine".into())
     }
 
-    /// Abandon a staged GPU input because the fill pass failed.
-    fn cancel_gpu_input(&self) {}
-
-    /// Take the staged display tensor for the caller's pack pass.
-    fn take_gpu_display(&self) -> Option<GpuDisplay> {
-        None
+    /// Import the output AHB for the GPU display pack.
+    ///
+    /// After this succeeds, [`GpuEngine::pack_display_to_ahb`] can write the
+    /// display tensor of the next processed frame into it. `ahb` is the output
+    /// slot's `AHardwareBuffer` and `len` its byte size. An error means the
+    /// AHB cannot be imported, so the caller falls back to its CPU window
+    /// before running inference.
+    fn prepare_output_ahb(&self, _ahb: *mut std::ffi::c_void, _len: usize) -> Result<(), String> {
+        Err("AHB GPU output is not supported by this engine".into())
     }
 
-    /// Release the display tensor staged by [`GpuEngine::take_gpu_display`].
-    fn drop_gpu_display(&self) {}
+    /// Pack the staged display tensor into the AHB prepared by
+    /// [`GpuEngine::prepare_output_ahb`].
+    ///
+    /// Returns the written extent, or `None` when the last frame left no
+    /// display tensor to pack (e.g. the engine already wrote the AHB itself).
+    fn pack_display_to_ahb(&self) -> Result<Option<(u32, u32)>, String> {
+        Ok(None)
+    }
 
-    /// Whether the last frame was written into the output AHB on the GPU,
-    /// with no host mapping of it. Consumes the flag: a caller that gets
-    /// `true` owns the AHB contents and must hand the buffer to a GPU
-    /// consumer (or wait for one) before reusing the memory.
-    fn take_gpu_ahb_written(&self) -> bool {
-        false
+    /// Run the marker-gated output-capability probe on this engine's GPU:
+    /// import `ahb` as a storage buffer, GPU-write and verify it, then import
+    /// it as a sampled texture and verify the GPU-written pattern is visible.
+    ///
+    /// Debug-only; the caller gates it on the output-probe marker. Errors are
+    /// reported, never fatal.
+    fn probe_ahb_output(
+        &self,
+        _ahb: *mut std::ffi::c_void,
+        _width: u32,
+        _height: u32,
+    ) -> Result<(), String> {
+        Err("GPU output probe is not supported by this engine".into())
     }
 }
 
