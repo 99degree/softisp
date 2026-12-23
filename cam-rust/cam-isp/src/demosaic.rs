@@ -379,6 +379,23 @@ mod tests {
     }
 
     #[test]
+    fn test_bayer_to_quads_keeps_physical_plane_order() {
+        // Unique value per pixel: plane `quad` must collect exactly the sites
+        // of that physical quad (0=TL, 1=TR, 2=BL, 3=BR) in row-major order.
+        // RGGB is the identity case: plane 0 = red, 1 = Gr, 2 = Gb, 3 = blue.
+        let bayer: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let quads = bayer_to_quads(&bayer, 4, 4);
+        let (qh, qw) = (2usize, 2usize);
+        for y in 0..4 {
+            for x in 0..4 {
+                let quad = (y % 2) * 2 + (x % 2);
+                let got = quads[quad * qh * qw + (y / 2) * qw + (x / 2)];
+                assert_eq!(got, bayer[y * 4 + x], "quad {quad} at ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
     fn test_demosaic_malvar_basic() {
         // 4x4 uniform CFA → RGB should be approximately uniform
         let cfa = vec![0.5; 16];

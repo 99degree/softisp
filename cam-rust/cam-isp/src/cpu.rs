@@ -75,6 +75,18 @@ impl CpuEngine {
     }
 }
 
+/// `ProcessParams.bayer_pattern` as the typed enum: the i32 field carries
+/// `cam_types::BayerPattern`'s discriminants (0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR).
+/// Out-of-range values keep the historical RGGB default.
+fn bayer_pattern_from_i32(pattern: i32) -> cam_types::BayerPattern {
+    match pattern {
+        1 => cam_types::BayerPattern::Grbg,
+        2 => cam_types::BayerPattern::Gbrg,
+        3 => cam_types::BayerPattern::Bggr,
+        _ => cam_types::BayerPattern::Rggb,
+    }
+}
+
 impl IspEngine for CpuEngine {
     fn backend_name(&self) -> &'static str {
         "CPU"
@@ -259,7 +271,7 @@ impl IspEngine for CpuEngine {
                 4,
                 (height as usize).div_ceil(2),
                 (width as usize).div_ceil(2),
-                cam_types::BayerPattern::Rggb,
+                bayer_pattern_from_i32(bayer_pattern),
             ))
         } else {
             None
@@ -637,5 +649,84 @@ mod tests {
         register_cpu_engine();
         // Should not panic on double registration
         register_cpu_engine();
+    }
+
+    #[test]
+    fn bayer_pattern_from_i32_matches_the_plane_map() {
+        use cam_types::BayerPattern;
+        assert_eq!(bayer_pattern_from_i32(0), BayerPattern::Rggb);
+        assert_eq!(bayer_pattern_from_i32(1), BayerPattern::Grbg);
+        assert_eq!(bayer_pattern_from_i32(2), BayerPattern::Gbrg);
+        assert_eq!(bayer_pattern_from_i32(3), BayerPattern::Bggr);
+        // Out-of-range values keep the historical RGGB default.
+        assert_eq!(bayer_pattern_from_i32(-1), BayerPattern::Rggb);
+        assert_eq!(bayer_pattern_from_i32(7), BayerPattern::Rggb);
+        // The typed enum must describe the same quad layout the pixel stages
+        // consume as a bare i32.
+        for pattern in 0..4 {
+            assert_eq!(
+                crate::bayer_planes::plane_channels_of(bayer_pattern_from_i32(pattern)),
+                crate::bayer_planes::plane_channels(pattern),
+                "pattern {pattern}"
+            );
+        }
+    }
+
+    /// The same scene encoded as each of the four patterns must render to the
+    /// same colour. AWB/CCM are pinned neutral so every pattern is measured
+    /// through the same colour path: the controller adapts across frames, and
+    /// on one engine instance that adaptation would otherwise dominate the
+    /// pattern difference.
+    #[test]
+    fn test_cpu_engine_renders_every_bayer_pattern_the_same() {
+        let (w, h) = (32u32, 32u32);
+        let scene = [900u16, 450, 200]; // R-dominant: a swapped plane moves the means
+        let mut means: Vec<[f64; 3]> = Vec::new();
+
+        for pattern in 0..4 {
+            let planes = crate::bayer_planes::plane_channels(pattern);
+            let mut raw = Vec::with_capacity((w * h * 2) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let quad = ((y % 2) * 2 + (x % 2)) as usize;
+                    raw.extend_from_slice(&scene[planes[quad]].to_le_bytes());
+                }
+            }
+
+            let mut engine = CpuEngine::new();
+            assert!(engine
+                .build(Box::new(RawInputBlock::new()), vec![], None, 21)
+                .is_ok());
+            let params = ProcessParams {
+                bayer_pattern: pattern,
+                awb_gains: Some([1.0, 1.0, 1.0]),
+                ccm_matrix: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                ..ProcessParams::new(w, h, &raw)
+            };
+            let frame = engine.process(&params).expect("cpu process");
+            let n = (w * h) as f64;
+            let mut sum = [0.0f64; 3];
+            for px in frame.data.as_ref().as_chunks::<4>().0 {
+                // Display bytes are BGRA.
+                sum[0] += px[2] as f64;
+                sum[1] += px[1] as f64;
+                sum[2] += px[0] as f64;
+            }
+            means.push(sum.map(|s| s / n));
+        }
+
+        let rggb = means[0];
+        for (pattern, m) in means.iter().enumerate().skip(1) {
+            for (channel, name) in ["R", "G", "B"].iter().enumerate() {
+                let rel = (m[channel] - rggb[channel]).abs() / rggb[channel].max(1.0);
+                assert!(
+                    rel < 0.10,
+                    "pattern {pattern} {name} mean {:.4} differs from RGGB {:.4} by {:.1}%",
+                    m[channel],
+                    rggb[channel],
+                    rel * 100.0
+                );
+            }
+        }
     }
 }
