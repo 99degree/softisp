@@ -125,7 +125,10 @@ impl PendingRelease {
     pub fn unregister(&self, context: *mut c_void) {
         let mut guard = self.inner.lock().unwrap();
         if let Some(pos) = guard.iter().position(|(key, _)| *key == context as usize) {
-            guard.remove(pos);
+            // Dropping the removed closure is the point: this callback is
+            // completing itself and already holds its own reference, so the
+            // registered completion must never run again.
+            let _ = guard.remove(pos);
         }
     }
 
