@@ -1309,6 +1309,46 @@ fn is_wgpu_device(_device: &Device) -> bool {
     false
 }
 
+/// Whether the FP16 interpreter path runs: the `fp16` feature is compiled in,
+/// the session device is wgpu, and the device itself supports f16 storage and
+/// arithmetic. Any missing piece falls back to the f32 path automatically.
+fn fp16_enabled(feature_on: bool, wgpu: bool, supports_f16: bool) -> bool {
+    feature_on && wgpu && supports_f16
+}
+
+/// Whether the device advertises f16 support in cubecl's type table: f16 must
+/// be usable for conversions, arithmetic and buffer storage. The table is
+/// filled from the adapter's real capabilities (shader-f16 plus 16-bit buffer
+/// access), so this is the automatic f32-fallback trigger: a driver that
+/// cannot compile f16 kernels (e.g. the Adreno 618's Vulkan 1.1) never sees
+/// the fp16 path at all.
+#[cfg(feature = "wgpu")]
+fn device_supports_f16(device: &Device) -> bool {
+    use cubecl::ir::features::TypeUsage;
+    use cubecl::ir::{ElemType, FloatKind};
+
+    let DispatchDevice::Cube(cube) = device.as_dispatch() else {
+        return false;
+    };
+    let client = cube.client();
+    let Some(usage) = client
+        .features()
+        .types
+        .elem
+        .get(&ElemType::Float(FloatKind::F16))
+        .copied()
+    else {
+        return false;
+    };
+    usage.contains(TypeUsage::Conversion)
+        && usage.contains(TypeUsage::Arithmetic)
+        && usage.contains(TypeUsage::Buffer)
+}
+#[cfg(not(feature = "wgpu"))]
+fn device_supports_f16(_device: &Device) -> bool {
+    false
+}
+
 fn cache_key(bytes: &[u8], optimize: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1356,12 +1396,19 @@ impl RuntimeSession {
         // `fp16` feature the session stays f32 and the reference path is
         // unchanged. The lowered graph itself is dtype-agnostic, so sharing the
         // lowered cache between f32 and f16 sessions is safe.
-        let fp16 = cfg!(feature = "fp16") && is_wgpu_device(&device);
-
-        // DEVICE CAPABILITY: the f16 path needs the GPU's shader-f16 support. The
-        // Adreno 618 (Vulkan 1.1, 2021 driver) rejects the generated f16 WGSL
-        // (`cast_element_i_f16_o_f32`, `slice_assign f16` fail to compile), so on
-        // that device `fp16` must stay off; the feature is opt-in and device-gated.
+        //
+        // The device's own f16 capability gates it too, so a GPU that cannot
+        // run f16 kernels (no shader-f16 / no 16-bit buffer storage) rolls
+        // back to f32 automatically instead of failing at the first kernel.
+        let wgpu = is_wgpu_device(&device);
+        let supports_f16 = device_supports_f16(&device);
+        let fp16 = fp16_enabled(cfg!(feature = "fp16"), wgpu, supports_f16);
+        if cfg!(feature = "fp16") && wgpu && !supports_f16 {
+            log::warn!(
+                "runtime graph: the `fp16` feature is on but this device does not support \
+                 f16 storage and arithmetic; using f32"
+            );
+        }
         if let Ok(cache) = lowered_cache().lock() {
             if let Some(lowered) = cache.get(&key) {
                 log::info!(
@@ -2263,5 +2310,19 @@ mod tests {
         let int_dtype = dtype(&Value::Int1(int_t.clone()));
         let passthrough_i = restore_dtype(true, Value::Int1(int_t)).expect("int passthrough");
         assert_eq!(dtype(&passthrough_i), int_dtype);
+    }
+
+    /// The fp16 decision: every condition is required, so a device without
+    /// f16 support rolls back to f32 even when the feature is compiled in.
+    #[test]
+    fn fp16_runs_only_with_the_feature_on_wgpu_and_f16_support() {
+        assert!(fp16_enabled(true, true, true));
+        // A device that cannot run f16 kernels (no shader-f16 or no 16-bit
+        // buffer storage) falls back to f32 automatically.
+        assert!(!fp16_enabled(true, true, false));
+        // The NdArray backend never runs fp16, even if the type table lists f16.
+        assert!(!fp16_enabled(true, false, true));
+        // The feature must be compiled in.
+        assert!(!fp16_enabled(false, true, true));
     }
 }
