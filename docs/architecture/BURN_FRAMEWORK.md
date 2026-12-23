@@ -159,7 +159,7 @@ through `ASurfaceControl` and then marks the slot free.
 
 | Feature | Effect |
 |---------|--------|
-| `cam-burn/wgpu` | `burn/wgpu` + `burn/extension` + direct `burn-wgpu`, `burn-dispatch`, `cubecl` deps |
+| `cam-burn/wgpu` | `burn/wgpu` + `burn/extension` + direct `burn-wgpu` (with `fusion`), `burn-dispatch`, `cubecl` deps |
 | `cam-burn/vulkan` | `burn/vulkan` |
 | `anw/burn-wgpu` (default) | `burn` + `cam-burn/wgpu` |
 | `anw/burn-vulkan` | `burn` + `cam-burn/vulkan` |
@@ -175,10 +175,14 @@ supports it (Adreno does; Mesa Turnip does not, it has dma_buf instead).
   `stage_gpu_display`; the frame is dropped and the slot is released.
 - Pack failure → the frame is dropped with a warning and the slot is marked
   free (never left busy, which would stall the next frame).
-- Fusion: `burn-wgpu` is used with `default-features = false` in cam-burn.
-  With its default features, `burn-cubecl/fusion` makes the `Cube` dispatch
-  variant `Fusion<CubeBackend>`, whose `FusionTensor` hides the materialized
-  tensor and blocks buffer access.
+- Fusion: the `cam-burn/wgpu` feature enables `burn/fusion` and
+  `burn-wgpu/fusion`, so the `Cube` dispatch variant is
+  `Fusion<CubeBackend>` and tensors are deferred `FusionTensor`s. The AHB
+  buffer bridge (`wgpu_output.rs`) drains a tensor's stream through the
+  fusion client's resolver (`resolve_tensor_float`/`_int`), which executes
+  the fused operations and materializes the inner `CubeTensor` before its
+  `wgpu::Buffer` is read. Holding the `FusionTensor` keeps the allocation
+  bound.
 
 ## 9. Key files
 

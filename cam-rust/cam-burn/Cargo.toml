@@ -20,7 +20,7 @@ thiserror = { workspace = true }
 burn = { version = "0.22.1", default-features = false, features = ["std", "ndarray"] }
 burn-store = "0.22.1"
 bytes = { workspace = true }
-burn-wgpu = { version = "0.22.1", optional = true, default-features = false, features = ["vulkan"] }
+burn-wgpu = { version = "0.22.1", optional = true, default-features = false, features = ["vulkan", "fusion"] }
 burn-dispatch = { version = "0.22.1", optional = true, default-features = false }
 cubecl = { version = "0.11.4", optional = true, default-features = false }
 cubecl-environment = { version = "0.11.4", optional = true }
@@ -76,6 +76,16 @@ vulkan = ["burn/vulkan"]
 # and it turns on the SPIR-V compiler: `burn-wgpu/vulkan` -> `cubecl/vulkan`
 # -> `cubecl-wgpu/spirv`, so kernels are assembled to SPIR-V and handed to
 # the driver instead of being translated from WGSL by naga first.
+#
+# `burn-wgpu/fusion` turns the cube backend into
+# `burn_fusion::Fusion<CubeBackend>`: the lowered Burn IR graph is optimized
+# and elementwise chains compile into fewer kernels (the tiling study
+# `docs/performance/20261223-burn-tiled-execution-design.md` §0.2: tiling
+# only pays as tile+fuse). Kept inside `wgpu` so the default NdArray path is
+# unchanged. Only burn-wgpu's feature is enabled: burn's `fusion` feature also
+# turns on burn-dispatch/fusion, whose weak `burn-remote?/fusion` reference
+# drags the remote backend into the resolve graph, and the dispatch-level
+# fusion the runtime graph uses comes from burn-cubecl/fusion.
 wgpu = ["burn/wgpu", "burn/vulkan", "burn/extension", "dep:burn-wgpu", "dep:burn-dispatch", "dep:cubecl", "dep:cubecl-environment", "dep:ash"]
 
 [dev-dependencies]

@@ -4,6 +4,12 @@
 //! `DispatchTensor`). The `extension` feature exposes that bridge, and this
 //! module walks it down to the `CubeTensor` so a caller can reach the real
 //! `wgpu::Buffer` without this crate leaking wgpu types.
+//!
+//! The `wgpu` feature enables `burn-wgpu/fusion`, so the cube backend is
+//! `burn_fusion::Fusion<CubeBackend>` and the bridge yields a deferred
+//! `FusionTensor`. Its stream is drained through the fusion client's resolver
+//! before the buffer is read: that is what executes the fused operations and
+//! materializes the inner `CubeTensor`.
 
 use burn::prelude::{Int, Tensor};
 use burn_dispatch::DispatchKindConversion;
@@ -52,7 +58,14 @@ pub fn wgpu_tensor_buffer(tensor: Tensor<4>) -> Option<WgpuTensorBuffer> {
         burn_dispatch::backends::Cube,
     >>::try_into_backend(dispatch)
     .ok()?;
-    cube_buffer(backend.float())
+    let fused = backend.float();
+    // Clone the client handle first: `resolve_tensor_float` takes the tensor by
+    // value, and reading `fused.client` at the call site would keep a borrow of
+    // `fused` alive across that move (E0505). The client is an Arc-like handle,
+    // so the clone is cheap.
+    let client = fused.client.clone();
+    let cube = client.resolve_tensor_float::<burn_wgpu::CubeBackend>(fused);
+    cube_buffer(cube)
 }
 
 /// The wgpu buffer backing an integer `tensor`, if it runs on the wgpu backend.
@@ -62,5 +75,10 @@ pub fn wgpu_tensor_buffer_int(tensor: Tensor<4, Int>) -> Option<WgpuTensorBuffer
         burn_dispatch::backends::Cube,
     >>::try_into_backend(dispatch)
     .ok()?;
-    cube_buffer(backend.int())
+    let fused = backend.int();
+    // See `wgpu_tensor_buffer`: clone the client handle so the resolve's
+    // by-value tensor move does not overlap a borrow of `fused`.
+    let client = fused.client.clone();
+    let cube = client.resolve_tensor_int::<burn_wgpu::CubeBackend>(fused);
+    cube_buffer(cube)
 }
