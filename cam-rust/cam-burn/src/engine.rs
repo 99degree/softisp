@@ -421,8 +421,15 @@ impl BurnEngine {
     }
 
     /// Whether this engine updates the shared controller from its stats.
+    ///
+    /// Also stops the pipeline's host stats readback when disabled: the graph
+    /// still computes the stats outputs, but `cat` + the reader thread are
+    /// skipped, since this engine's controller update is a no-op anyway.
     pub fn set_stats_enabled(&mut self, enabled: bool) {
         self.stats_enabled = enabled;
+        if let Some(pipeline) = self.pipeline.as_ref() {
+            pipeline.set_stats_enabled(enabled);
+        }
     }
 
     /// Compile the pipeline's kernels for `width`x`height` before the first
@@ -1192,6 +1199,7 @@ impl IspEngine for BurnEngine {
         }
         let config = RectifierConfig { device };
         pipeline.set_stats_stride(stats_stride_from_env());
+        pipeline.set_stats_enabled(self.stats_enabled);
         self.pipeline = Some(pipeline);
         // The neural controller runs on its own thread: `infer` ends in a
         // synchronous GPU readback, which would otherwise stall this worker

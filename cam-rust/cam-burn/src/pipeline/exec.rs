@@ -220,6 +220,7 @@ impl BurnPipeline {
                         gpu_ahb_written: AtomicBool::new(false),
                         stats_stride: AtomicUsize::new(1),
                         stats_frame: AtomicUsize::new(0),
+                        stats_enabled: AtomicBool::new(true),
                         frame_staging: Mutex::new(None),
                         last_prep_ns: AtomicU64::new(0),
                         last_forward_ns: AtomicU64::new(0),
@@ -309,6 +310,7 @@ impl BurnPipeline {
             gpu_ahb_written: AtomicBool::new(false),
             stats_stride: AtomicUsize::new(1),
             stats_frame: AtomicUsize::new(0),
+            stats_enabled: AtomicBool::new(true),
             frame_staging: Mutex::new(None),
             last_prep_ns: AtomicU64::new(0),
             last_forward_ns: AtomicU64::new(0),
@@ -633,6 +635,16 @@ impl BurnPipeline {
     /// Set the statistics readback cadence (`1` = every frame).
     pub(crate) fn set_stats_stride(&self, stride: usize) {
         self.stats_stride.store(stride.max(1), Ordering::Relaxed);
+    }
+
+    /// Whether to read the statistics back to the host at all.
+    ///
+    /// Engine B of the ping-pong pair consumes the shared controller's state
+    /// instead of feeding it, so its stats readback is pure overhead: the
+    /// graph still computes the stats outputs, only the `cat` + reader thread
+    /// are skipped. The display path is unaffected.
+    pub(crate) fn set_stats_enabled(&self, enabled: bool) {
+        self.stats_enabled.store(enabled, Ordering::Relaxed);
     }
 
     /// Drain the statistics parsed by background reader threads.
@@ -1231,7 +1243,8 @@ impl BurnPipeline {
         // measure every frame while it is above the noise floor so a rapid
         // change is followed, and let the cadence skip steady frames.
         let forced = params.scene_change > SCENE_CHANGE_THRESHOLD;
-        let want_stats = self.mode != cam_isp::contracts::PipelineMode::FrameOnly;
+        let want_stats = self.mode != cam_isp::contracts::PipelineMode::FrameOnly
+            && self.stats_enabled.load(Ordering::Relaxed);
         if want_stats && (forced || stride == 1 || frame_idx.is_multiple_of(stride)) {
             let OutputTensors {
                 calibration,

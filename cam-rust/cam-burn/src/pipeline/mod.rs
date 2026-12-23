@@ -6,9 +6,7 @@
 //! maintenance/reference fallback only (`onnx-import` regenerates them).
 
 use std::collections::HashMap;
-#[cfg(feature = "wgpu")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -139,6 +137,11 @@ pub(crate) struct BurnPipeline {
     /// flags as a scene change is always measured.
     stats_stride: AtomicUsize,
     stats_frame: AtomicUsize,
+    /// Whether this engine's statistics are consumed. When false the graph
+    /// still computes them but the host readback (`cat` + reader thread) is
+    /// skipped: the display path is unchanged. Engine B of the ping-pong pair
+    /// sets it false (its controller update is a no-op).
+    stats_enabled: AtomicBool,
     /// Reusable host staging for the frame tensor: one mapping per frame
     /// shape, refilled in place while no upload still reads it.
     frame_staging: Mutex<Option<FrameStaging>>,
@@ -959,6 +962,28 @@ mod tests {
             .run(&params, &IspParams::identity(), &controller)
             .expect("third run");
         assert!(wait_stats(&pipeline).is_some());
+    }
+
+    #[test]
+    fn disabled_stats_skip_the_readback_entirely() {
+        let pipeline = build_pipeline(PipelineKind::Lite);
+        pipeline.set_stats_enabled(false);
+        let raw = raw_frame();
+        let mut params = ProcessParams::new(WIDTH, HEIGHT, &raw);
+        params.sensor_max = 4095.0;
+        // A scene change forces a measurement on an enabled pipeline; the
+        // disabled one must still drop it.
+        params.scene_change = 0.5;
+        let controller = Mutex::new(IspController::new());
+
+        pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("run");
+        assert!(
+            !pipeline.stats_inflight.load(Ordering::Acquire),
+            "a disabled stats readback must not spawn a reader thread"
+        );
+        assert!(pipeline.take_pending_stats().expect("readback").is_none());
     }
 
     #[test]
