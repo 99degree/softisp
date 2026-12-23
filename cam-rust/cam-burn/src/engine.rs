@@ -1724,6 +1724,19 @@ impl cam_isp::engine::GpuEngine for BurnEngine {
         )?;
         Ok(Some((display.width, display.height)))
     }
+
+    fn probe_ahb_output(
+        &self,
+        ahb: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let (_, setup) = self
+            .wgpu
+            .as_ref()
+            .ok_or("Burn engine has no wgpu runtime; cannot run the output probe")?;
+        crate::ahb_probe::probe_gpu(&setup.device, &setup.queue, ahb, width, height)
+    }
 }
 
 fn to_isp_error(error: BurnEngineError) -> IspError {

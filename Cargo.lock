@@ -6902,7 +6902,6 @@ name = "softisp-anw"
 version = "0.1.0"
 dependencies = [
  "android-activity",
- "ash",
  "cam-build-support",
  "cam-engine-common",
  "cam-ipa",
@@ -6915,7 +6914,6 @@ dependencies = [
  "log",
  "ndk-sys",
  "softisp-app-support",
- "wgpu",
 ]
 
 [[package]]

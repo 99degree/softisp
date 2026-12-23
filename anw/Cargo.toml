@@ -29,18 +29,6 @@ log = { workspace = true }
 # Build-script-only: the NDK/ABI/rpath helpers consumed by build.rs below.
 cam-build-support = { path = "../cam-rust/cam-build-support" }
 
-[target.'cfg(target_os = "android")'.dependencies]
-# AHardwareBuffer → Vulkan buffer import. The swapchain presenter (Path A) that
-# previously owned these is deleted (C3); wgpu/ash are retained because the
-# engine-side GPU compute passes (`wgpu_input` deinterleave, `wgpu_pack`
-# storage-buffer pack, cfg `burn`) and the always-compiled output-zero-copy
-# probe (`ahb_output_probe`) use `wgpu` directly, and `wgpu_ahb` uses `ash`.
-ash = "0.38"
-# Vulkan is the only wgpu backend the AHB import uses (`as_hal::<Vulkan>`),
-# and it is what the device runs on; pin it explicitly so a build without the
-# Burn dependency graph still gets it.
-wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"] }
-
 [lib]
 name = "softisp"
 path = "src/lib.rs"
@@ -49,7 +37,7 @@ crate-type = ["rlib", "cdylib"]
 [features]
 # The Burn engine is the primary inference path: it executes the full ISP
 # graph as standard ONNX primitive ops, so the pipeline no longer depends on
-# MNN's fused isp.* ops. The wgpu backend is the default because it runs the
+# MNN's fused isp.* ops. The GPU backend is the default because it runs the
 # graph on the device GPU; `--no-default-features --features burn` gives the
 # CPU-only fallback. MNN stays available as an opt-in backend.
 default = ["burn-dynamic"]
@@ -71,26 +59,9 @@ direct_vulkan = ["dep:cam-vulkan"]
 # so the core links nothing from it.
 burn = []
 
-# Burn Vulkan backend (cubecl/wgpu over the device's libvulkan). Kept separate
-# from `burn-wgpu` because it needs the native Vulkan storage-buffer
-# extensions; used by the on-device backend benchmark
-# (`tests/bench_engine_backends.rs`).
-#
-# The backend is compiled into `libcam_burn.so` (build-test-libs.sh), not into
-# the core: these features only gate the core's backend-agnostic helper code.
-burn-vulkan = ["burn"]
-
-# Burn wgpu/WGSL backend. Unlike `burn-vulkan` it does not need the native
-# Vulkan storage-buffer extensions, so it works on the Adreno 618. After the
-# swapchain presenter is deleted (C3), `burn-wgpu` no longer gates any
-# present code; it gates the worker's engine-side GPU input
-# (`wgpu_input` deinterleave/verbatim) and output storage-buffer pack
-# (`wgpu_pack`) arms. The presenter itself is gone.
-burn-wgpu = ["burn"]
-
 # Load the Burn engine from libcam_burn.so (see src/engine_loader.rs).
 # This is the default: the core links no Burn code.
-burn-dynamic = ["burn-wgpu"]
+burn-dynamic = ["burn"]
 
 
 # ── APK packaging (cargo-apk2) ───────────────────────────────────────────

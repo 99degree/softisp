@@ -6,6 +6,8 @@
 
 #[cfg(feature = "wgpu")]
 mod ahb_image;
+#[cfg(feature = "wgpu")]
+mod ahb_probe;
 pub mod engine;
 pub mod error;
 pub mod features;

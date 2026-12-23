@@ -21,7 +21,7 @@ fn ahb_sink_allowed(surface_owns_window: bool) -> bool {
 ///
 /// The preview presents only when the worker did not already submit the frame
 /// to the swapchain and the AHB sink is allowed: before the surface takes the
-/// window, or once the surface path has retired. The wgpu swapchain is deleted,
+/// window, or once the surface path has retired. The GPU swapchain is deleted,
 /// so the surface never owns the window and the AHB/SurfaceControl path always
 /// presents when the worker did not.
 fn preview_presents(worker_presented: bool, surface_owns_window: bool) -> bool {
@@ -71,8 +71,6 @@ pub(super) struct Preview {
     /// Path B (AHB + ASurfaceControl) presenter — avoids the per-pixel CPU
     /// BGRA→RGBA blit in `WindowTarget::present()`. Owned once per window
     /// lifetime; falls back to `WindowTarget::present()` if it fails to open.
-    /// Hidden once the wgpu swapchain owns the window; shown again only once
-    /// the surface path retires.
     pub(super) ahb_display: Option<cam_engine_common::present::AhbLayer>,
 }
 
@@ -1108,9 +1106,9 @@ mod tests {
 
     #[test]
     fn ahb_sink_yields_to_the_surface_until_it_stalls() {
-        // The wgpu swapchain is deleted: the surface never owns the window, so
-        // the AHB/SurfaceControl layer is the only sink whenever the surface
-        // does not own the window.
+        // The swapchain presenter is deleted: the surface never owns the
+        // window, so the AHB/SurfaceControl layer is the only sink whenever
+        // the surface does not own the window.
         assert!(ahb_sink_allowed(false));
         // `surface_owns_window == true` is now unreachable (no swapchain), but
         // the sink correctly yields the window to it if it ever did.

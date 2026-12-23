@@ -87,8 +87,8 @@ pub(crate) struct Done {
     /// is consumed so later frames are not held behind a failed one.
     pub(crate) error: Option<String>,
     pub(crate) data: FrameBytes,
-    /// The worker already presented this frame (wgpu surface); the app must
-    /// not present it again.
+    /// The worker already presented this frame; the app must not present it
+    /// again.
     pub(crate) presented: bool,
     /// Presenter-facing view of an AHB-backed output, together with the slot
     /// lease that owns it. When `Some`, `data` is empty and the pixels live in
@@ -171,12 +171,16 @@ impl PipelineRunner {
         // Marker-gated one-shot capability probe for the output-side
         // zero-copy gate. Default OFF: when the marker is unset this is a
         // no-op and pipeline start is unchanged. When enabled it runs once
-        // per session for every engine (tract included — tract does not
-        // allocate a production display output slot today) and logs PASS/FAIL
-        // for the dual-purpose usage, engine-context import + GPU write, and
-        // texture-import visibility questions. Probe failure is never fatal.
+        // per session and logs PASS/FAIL for the dual-purpose usage, the
+        // engine-context import + GPU write, and texture-import visibility
+        // questions. The GPU checks run in the engine's own context; probe
+        // failure is never fatal.
         let (probe_w, probe_h) = crate::ahb_output_probe::probe_geometry();
-        crate::ahb_output_probe::run_probe(probe_w, probe_h);
+        crate::ahb_output_probe::run_probe(
+            probe_w,
+            probe_h,
+            engines.iter().find_map(|engine| engine.as_gpu()),
+        );
         // A rebuilt pipeline starts unfrozen even if the previous one was.
         crate::debug_capture::reset();
         // Debug loop: arm the paired capture a fixed delay after the pipeline
