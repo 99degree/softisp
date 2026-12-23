@@ -286,7 +286,10 @@ impl<T: Pod> SharedMmapVec<T> {
     ///
     /// The mapping stays alive as the byte owner until the last handle (this
     /// `Bytes` and any [`SharedMmapVec`] clones) is dropped.
-    pub fn into_bytes(self) -> bytes::Bytes {
+    pub fn into_bytes(self) -> bytes::Bytes
+    where
+        T: Send + Sync + 'static,
+    {
         if self.inner.len == 0 || self.inner.map.is_none() {
             return bytes::Bytes::new();
         }
