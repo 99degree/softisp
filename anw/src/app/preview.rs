@@ -676,6 +676,9 @@ impl Preview {
         let ahb_view = done.ahb.as_ref().map(|frame| frame.view.clone());
         // The AHB mapping's rows are gralloc-padded, so an AHB source travels
         // with its row stride; every other source is tightly packed.
+        // `read_window` records that the preview locked the mapping, so it
+        // closes exactly the window it opened (audit defect #10).
+        let mut read_window = false;
         let (bytes, src_stride) = match (source, ahb_view.as_ref()) {
             (PresentSource::Ahb, Some(_)) if self.ahb_display.is_some() => {
                 (cpu_bytes_for_presentation(true, &[]), None)
@@ -683,6 +686,7 @@ impl Preview {
             (PresentSource::Ahb, Some(view)) => {
                 match view.begin_cpu_read(crate::ahb_output::MAP_OWNER_PREVIEW) {
                     Ok(()) => {
+                        read_window = true;
                         let (pixels, stride) = view.pixels();
                         (cpu_bytes_for_presentation(false, pixels), Some(stride))
                     }
@@ -782,7 +786,7 @@ impl Preview {
         // `Ok(0)` means the frame was not shown (AHB layer hidden, or the
         // surface dropped it): `Ok(false)`/`Ok(0)` is not "presented"
         // (audit defect #13).
-        let presented_ok = presented.as_ref().is_ok_and(|&n| n > 0);
+        let shown = presented_ok(&presented);
         match presented {
             Ok(_) => {
                 self.last_present_error = None;
@@ -800,12 +804,14 @@ impl Preview {
 
         self.frames += 1;
         crate::camera::mark_frame_presented();
-        if is_first_frame && presented_ok {
+        if is_first_frame && shown {
             startup::mark(Phase::FirstFrameShown);
             startup::report_once();
         }
         let stored_ahb = if source == PresentSource::Ahb {
-            ahb_view
+            // The stored view outlives the read window closed below; repaint
+            // opens its own window before reading.
+            ahb_view.clone()
         } else {
             None
         };
@@ -995,6 +1001,25 @@ impl Preview {
                 ),
             );
         }
+
+        // The preview's read window ends with the frame, after the stats that
+        // also read the mapping. Closing it means the worker's next relock is
+        // an ordinary handoff instead of a forced takeover of a window the
+        // preview still claims to own (audit defect #10).
+        let read_close = if read_window {
+            ahb_view
+                .as_ref()
+                .map(|view| view.end_cpu_read(crate::ahb_output::MAP_OWNER_PREVIEW))
+        } else {
+            None
+        };
+        if let Some(Err(e)) = read_close {
+            write_line(
+                "WARN",
+                "display",
+                &format!("AHB read window close failed: {e}"),
+            );
+        }
     }
 
     /// Repaint the last good frame when no new result is ready.
@@ -1027,8 +1052,17 @@ impl Preview {
                 };
                 return;
             }
+            // The repaint reads the mapping like any other consumer: own the
+            // read window for exactly the blit (audit defect #10).
+            if view
+                .begin_cpu_read(crate::ahb_output::MAP_OWNER_PREVIEW)
+                .is_err()
+            {
+                return;
+            }
             let (pixels, stride) = view.pixels();
             let _ = present_frame_strided(target, pixels, Some(stride), w, h, kind);
+            let _ = view.end_cpu_read(crate::ahb_output::MAP_OWNER_PREVIEW);
         } else {
             // Present in place: `data` borrows only `self.last_frame`, which is
             // disjoint from the `ahb_display` borrow above, and nothing mutates

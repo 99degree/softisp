@@ -381,6 +381,15 @@ impl AhbView {
         )
     }
 
+    /// Close a read window opened with [`Self::begin_cpu_read`].
+    ///
+    /// The read-side counterpart of [`Self::end_cpu_write`]: only the context
+    /// that locked the mapping may unlock it, so a reader never releases
+    /// another context's window (audit defect #10).
+    pub(crate) fn end_cpu_read(&self, owner: u64) -> Result<(), String> {
+        self.end_cpu_write(owner)
+    }
+
     /// Raw `AHardwareBuffer*` backing this view, for `ASurfaceTransaction_setBuffer`
     /// (Path B presentation — no CPU blit).
     pub(crate) fn ahb_ptr(&self) -> *mut std::ffi::c_void {
@@ -1296,8 +1305,9 @@ mod tests {
         assert!(!slot.is_busy(), "the wedged lease was retired");
         assert!(!held.is_current(), "the in-flight frame lost its lease");
         assert_eq!(slot.lease.fence.load(Ordering::Acquire), -1);
-        // retire() closed the pending fence fd: a second close fails.
-        assert_eq!(unsafe { libc::close(fds[0]) }, -1);
+        // retire() closed the pending fence fd (fcntl probes without closing
+        // a possibly-reused descriptor number).
+        assert_eq!(unsafe { libc::fcntl(fds[0], libc::F_GETFD) }, -1);
         unsafe { libc::close(fds[1]) };
     }
 
@@ -1381,6 +1391,32 @@ mod tests {
     }
 
     #[test]
+    fn a_context_cannot_close_another_contexts_read_window() {
+        // The worker owns the mapping: the preview's end_cpu_read must refuse
+        // instead of unlocking the worker's window (audit defect #10). The
+        // pointer is never dereferenced: the ownership check refuses first.
+        let allocation = AhbAllocation::detached();
+        let view = AhbView::detached(Arc::clone(&allocation));
+        allocation.map().store(
+            std::ptr::NonNull::<u8>::dangling().as_ptr(),
+            Ordering::Release,
+        );
+        allocation
+            .map_owner()
+            .store(MAP_OWNER_WORKER, Ordering::Release);
+
+        assert!(view.end_cpu_read(MAP_OWNER_PREVIEW).is_err());
+        assert_eq!(
+            allocation.map_owner().load(Ordering::Acquire),
+            MAP_OWNER_WORKER
+        );
+
+        // With no open window the close is a no-op for any context.
+        allocation.map().store(null_mut(), Ordering::Release);
+        assert!(view.end_cpu_read(MAP_OWNER_PREVIEW).is_ok());
+    }
+
+    #[test]
     fn dropping_the_slot_tells_a_late_release_callback() {
         // The compositor may release the buffer after the preview dropped its
         // slot: the callback must then close its fence itself instead of
@@ -1398,6 +1434,28 @@ mod tests {
         assert!(!lease.dropped.load(Ordering::Acquire));
         drop(slot);
         assert!(lease.dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_late_release_fence_is_closed_when_the_slot_is_gone() {
+        // The compositor can release the buffer after the slot dropped. The
+        // callback then owns the fence fd and must close it (audit defect #9)
+        // instead of storing it for a drain that will never happen.
+        let lease = Arc::new(SlotLease::new());
+        let held = lease.acquire().expect("acquire");
+        let allocation = AhbAllocation::detached();
+        let (context, cb) = held.into_release_context(allocation, std::ptr::null_mut());
+        lease.dropped.store(true, Ordering::Release);
+
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        cb(context, fds[0]);
+
+        assert!(lease.is_free());
+        // The fence was closed by the callback, not stored.
+        assert_eq!(lease.fence.load(Ordering::Acquire), -1);
+        assert_eq!(unsafe { libc::fcntl(fds[0], libc::F_GETFD) }, -1);
+        unsafe { libc::close(fds[1]) };
     }
 
     #[test]
