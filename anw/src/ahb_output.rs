@@ -1368,4 +1368,84 @@ mod tests {
         assert!(lease.is_free());
         assert_eq!(lease.fence.load(Ordering::Acquire), -1);
     }
+
+    #[test]
+    fn releasing_a_lease_twice_only_succeeds_once() {
+        // The owner token can clear the slot exactly once. A second clear
+        // with the same (now-stale) token finds no matching owner and is a
+        // no-op, so a double release cannot corrupt a newer owner's lease.
+        let lease = Arc::new(SlotLease::new());
+        let held = lease.acquire().expect("acquire");
+        let token = held.token.expect("owned lease has a token");
+        assert!(!lease.is_free());
+        assert!(lease.clear(token));
+        assert!(lease.is_free());
+        assert!(!lease.clear(token));
+        assert!(lease.is_free());
+        // Dropping the lease after its token was already consumed is a no-op.
+        drop(held);
+        assert!(lease.is_free());
+    }
+
+    #[test]
+    fn a_stale_owner_cannot_clear_a_newer_owners_lease() {
+        // Two successive owners: the first owner's token is dead once the
+        // second owner took the slot, so it cannot clear the second lease.
+        let lease = Arc::new(SlotLease::new());
+        let first = lease.acquire().expect("first owner");
+        let first_token = first.token.expect("owned lease has a token");
+        drop(first); // release the first owner
+        let second = lease.acquire().expect("second owner");
+        let second_token = second.token.expect("owned lease has a token");
+        assert_ne!(first_token, second_token);
+        assert!(!lease.clear(first_token));
+        assert!(!lease.is_free());
+        assert!(second.is_current());
+        assert!(lease.clear(second_token));
+        assert!(lease.is_free());
+        drop(second);
+        assert!(lease.is_free());
+    }
+
+    #[test]
+    fn mark_busy_and_drop_release_makes_slot_free_again() {
+        // The worker's `mark_busy` / `AhbLease::Drop` round trip: marking
+        // busy makes the slot busy, and releasing the lease (via Drop) makes
+        // it free again for the next frame.
+        let slot = AhbOutputSlot {
+            allocation: AhbAllocation::detached(),
+            capacity: 4,
+            width: 1,
+            height: 1,
+            row_stride: 4,
+            generation: 1,
+            lease: Arc::new(SlotLease::new()),
+        };
+        assert!(!slot.is_busy());
+        let held = slot.mark_busy();
+        assert!(slot.is_busy());
+        drop(held);
+        assert!(!slot.is_busy());
+    }
+
+    #[test]
+    fn wait_ready_reports_busy_until_the_slot_is_released() {
+        // `wait_ready(block=false)` reports the slot's real state without
+        // waiting: busy while the lease is held, ready once it is released.
+        let slot = AhbOutputSlot {
+            allocation: AhbAllocation::detached(),
+            capacity: 4,
+            width: 1,
+            height: 1,
+            row_stride: 4,
+            generation: 1,
+            lease: Arc::new(SlotLease::new()),
+        };
+        let stop = AtomicBool::new(false);
+        let held = slot.mark_busy();
+        assert!(slot.is_busy());
+        assert!(!slot.wait_ready(&stop, false));
+        drop(held);
+        assert!(slot.wait_ready(&stop, false));
+    }
 }
