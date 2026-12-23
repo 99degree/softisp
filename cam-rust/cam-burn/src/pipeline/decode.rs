@@ -99,6 +99,22 @@ fn extend_le_bytes_u16(out: &mut Vec<u8>, values: &[u16]) {
     }
 }
 
+/// Apply the pointwise float `segment` to `tensor`, tiled when
+/// `SOFTISP_BURN_TILE` requests a tile extent.
+///
+/// Every parameter the segment reads is resolved at call time, so a tiled run
+/// re-reads the current frame's coefficients for each tile exactly like the
+/// full-frame run - there is no per-tile cache to go stale. The tiled and
+/// full-frame results are bit-identical because the segment has no cross-pixel
+/// dependency (see `tiling::map_tiles`).
+fn map_pointwise(tensor: Tensor<4>, segment: impl Fn(Tensor<4>) -> Tensor<4>) -> Tensor<4> {
+    let [_, _, height, width] = tensor.dims();
+    match configured_tile_grid(width, height) {
+        Some(grid) => map_tiles(tensor, &grid, &segment),
+        None => segment(tensor),
+    }
+}
+
 /// Pack the 3-plane float display tensor into one BGRA word per pixel on the
 /// GPU, matching the fused `isp.display_uint32_bgra` layout MNN presents.
 ///
@@ -107,10 +123,7 @@ fn extend_le_bytes_u16(out: &mut Vec<u8>, values: &[u16]) {
 /// unchanged.
 fn pack_display_words(rgb: Tensor<4>) -> Tensor<4, Int> {
     let [_, _, height, width] = rgb.dims();
-    let quantized = rgb
-        .mul_scalar(255.0)
-        .clamp(0.0, 255.0)
-        .floor()
+    let quantized = map_pointwise(rgb, |tile| tile.mul_scalar(255.0).clamp(0.0, 255.0).floor())
         .cast(IntDType::I32);
     let plane = |channel: usize| {
         quantized

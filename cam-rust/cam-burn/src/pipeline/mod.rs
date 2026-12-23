@@ -47,6 +47,7 @@ mod runtime_graph;
 use runtime_graph::RuntimeSession;
 mod spec;
 mod stats;
+mod tiling;
 use chain::*;
 use decode::*;
 use kind::*;
@@ -55,6 +56,7 @@ pub(crate) use runtime::PipelineStats;
 use runtime::*;
 use spec::*;
 use stats::*;
+use tiling::*;
 #[allow(clippy::too_many_arguments)]
 #[path = "../generated/pipeline_fused.rs"]
 mod pipeline_fused;
