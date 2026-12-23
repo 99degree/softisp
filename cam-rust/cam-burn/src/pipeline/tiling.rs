@@ -1,136 +1,21 @@
-//! Tile geometry and the tile/stitch contract for a tiled Burn execution.
+//! Burn execution of a tiled segment: the exact tile/stitch contract and the
+//! tile-vs-full-frame plan.
 //!
 //! The runtime graph replays one full-frame dispatch per lowered op, so every
 //! intermediate is a multi-MB DRAM round trip. Tiling splits a spatially
 //! uniform op run into regions small enough to stay cache-resident, at the
 //! cost of halo overlap for neighborhood ops and cross-tile accumulation for
-//! reductions. This module owns the geometry ([`TileGrid`]) and the exact
-//! assemble contract ([`map_tiles`]); the tileability classification, the
+//! reductions. The back-end-neutral geometry ([`TileGrid`], [`TileRect`],
+//! [`TileConfig`]) lives in `cam-engine-common::tiling` so every engine can
+//! share it; this module owns what needs Burn tensors: the assemble contract
+//! ([`map_tiles`]), the execution choice ([`TilePlan`]) and the staging
+//! address layout ([`PlaneLayout`]). The tileability classification, the
 //! traffic estimate and the architecture live in
 //! `docs/performance/20261223-burn-tiled-execution-design.md`.
 
 use super::*;
 
-/// A rectangular region of an image plane, in pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TileRect {
-    pub(crate) x: usize,
-    pub(crate) y: usize,
-    pub(crate) width: usize,
-    pub(crate) height: usize,
-}
-
-impl TileRect {
-    pub(crate) fn right(&self) -> usize {
-        self.x + self.width
-    }
-
-    pub(crate) fn bottom(&self) -> usize {
-        self.y + self.height
-    }
-}
-
-/// One scheduled tile.
-///
-/// `output` is the region this tile owns and writes exactly once (output
-/// regions partition the image); `input` is the region it reads, grown by the
-/// grid's halo and clamped to the image. For pointwise work `input == output`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Tile {
-    pub(crate) output: TileRect,
-    pub(crate) input: TileRect,
-}
-
-/// The tile grid of a `width` x `height` image.
-///
-/// Tiles are laid out row-major from the top-left; the last column/row of the
-/// grid is a partial tile whenever the extent does not divide evenly.
-/// `halo` is the number of context pixels a neighborhood op needs on every
-/// side of its output region; a pointwise op uses `halo == 0`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TileGrid {
-    width: usize,
-    height: usize,
-    tile_width: usize,
-    tile_height: usize,
-    halo: usize,
-}
-
-impl TileGrid {
-    /// Build a grid; a zero tile extent is clamped to 1 so the grid always
-    /// terminates, and a zero image extent yields an empty grid.
-    pub(crate) fn new(
-        width: usize,
-        height: usize,
-        tile_width: usize,
-        tile_height: usize,
-        halo: usize,
-    ) -> Self {
-        Self {
-            width,
-            height,
-            tile_width: tile_width.max(1),
-            tile_height: tile_height.max(1),
-            halo,
-        }
-    }
-
-    pub(crate) fn columns(&self) -> usize {
-        self.width.div_ceil(self.tile_width)
-    }
-
-    pub(crate) fn rows(&self) -> usize {
-        self.height.div_ceil(self.tile_height)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.columns() * self.rows()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// The tile at row-major `index`, or `None` out of range.
-    pub(crate) fn tile(&self, index: usize) -> Option<Tile> {
-        if index >= self.len() {
-            return None;
-        }
-        let columns = self.columns();
-        let (column, row) = (index % columns, index / columns);
-        let x = column * self.tile_width;
-        let y = row * self.tile_height;
-        let output = TileRect {
-            x,
-            y,
-            width: self.tile_width.min(self.width - x),
-            height: self.tile_height.min(self.height - y),
-        };
-        let input_x = x.saturating_sub(self.halo);
-        let input_y = y.saturating_sub(self.halo);
-        let input = TileRect {
-            x: input_x,
-            y: input_y,
-            width: (output.right() + self.halo).min(self.width) - input_x,
-            height: (output.bottom() + self.halo).min(self.height) - input_y,
-        };
-        Some(Tile { output, input })
-    }
-
-    pub(crate) fn tiles(&self) -> impl Iterator<Item = Tile> + '_ {
-        (0..self.len()).filter_map(|index| self.tile(index))
-    }
-
-    /// Index of the tile whose output region contains `(x, y)`, or `None`
-    /// outside the image. This is the mapping an output-space pass (the rotate
-    /// tail) uses to decide which tile owns a destination pixel.
-    pub(crate) fn tile_at(&self, x: usize, y: usize) -> Option<usize> {
-        if x >= self.width || y >= self.height {
-            return None;
-        }
-        Some((y / self.tile_height) * self.columns() + x / self.tile_width)
-    }
-}
+pub(crate) use cam_engine_common::tiling::{Tile, TileConfig, TileGrid, TileRect};
 
 /// Apply a shape-preserving, spatially local `segment` to `tensor` one tile at
 /// a time and stitch the results back into a full frame.
@@ -154,7 +39,7 @@ pub(crate) fn map_tiles(
     segment: &impl Fn(Tensor<4>) -> Tensor<4>,
 ) -> Tensor<4> {
     let [batch, channels, height, width] = tensor.dims();
-    debug_assert_eq!((width, height), (grid.width, grid.height));
+    debug_assert_eq!((width, height), (grid.width(), grid.height()));
     if grid.is_empty() {
         return segment(tensor);
     }
@@ -187,6 +72,117 @@ pub(crate) fn map_tiles(
 /// Environment override for the tile extent: `SOFTISP_BURN_TILE=WxH`.
 pub(crate) const TILE_ENV: &str = "SOFTISP_BURN_TILE";
 
+/// The configured tiling request, or `None` for the full-frame path.
+///
+/// Read per call (once per frame) rather than cached: the override is a debug
+/// knob and a cached value would outlive a test that toggles it.
+pub(crate) fn configured_tile_config() -> Option<TileConfig> {
+    TileConfig::parse(&std::env::var(TILE_ENV).ok()?)
+}
+
+/// A chosen execution shape for one spatially local segment.
+///
+/// This is the reusable tile-vs-non-tile decision: the caller builds a plan
+/// from an optional [`TileConfig`] and runs its segment through it. No config
+/// runs the segment once over the whole tensor; a config runs it per tile with
+/// the segment's halo and an exact stitch. Both arms take the same closure, so
+/// opting in or out never duplicates the ops.
+///
+/// Per-frame parameters are passed by reference into every call
+/// ([`Self::run_with`]), never captured into the plan or cached per tile, so a
+/// tile always reads the current frame's coefficients. The plan itself holds
+/// only geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TilePlan {
+    grid: Option<TileGrid>,
+}
+
+impl TilePlan {
+    /// Start a plan for a `width` x `height` tensor.
+    pub(crate) fn builder(width: usize, height: usize) -> TilePlanBuilder {
+        TilePlanBuilder {
+            width,
+            height,
+            config: None,
+        }
+    }
+
+    /// The plan from the `SOFTISP_BURN_TILE` override, defaulting off.
+    pub(crate) fn from_env(width: usize, height: usize) -> Self {
+        match configured_tile_config() {
+            Some(config) => Self::builder(width, height).config(Some(config)).build(),
+            None => Self::full(),
+        }
+    }
+
+    /// The plan that always runs the segment over the whole tensor.
+    pub(crate) fn full() -> Self {
+        Self { grid: None }
+    }
+
+    /// The grid this plan runs, or `None` for the full-frame path.
+    pub(crate) fn grid(&self) -> Option<&TileGrid> {
+        self.grid.as_ref()
+    }
+
+    /// Whether this plan executes per tile.
+    ///
+    /// Prototype API: the display pack picks the plan directly, so only the
+    /// tests ask the plan what it chose until a fused segment consumes it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_tiled(&self) -> bool {
+        self.grid.is_some()
+    }
+
+    /// Run `segment` under this plan.
+    pub(crate) fn run(
+        &self,
+        tensor: Tensor<4>,
+        segment: &impl Fn(Tensor<4>) -> Tensor<4>,
+    ) -> Tensor<4> {
+        self.run_with(tensor, &(), &|tile, _| segment(tile))
+    }
+
+    /// Run `segment` under this plan with the frame's `params` passed to every
+    /// call. The reference is forwarded into each tile, so the segment always
+    /// sees the current frame's values; nothing is captured or cached.
+    pub(crate) fn run_with<P>(
+        &self,
+        tensor: Tensor<4>,
+        params: &P,
+        segment: &impl Fn(Tensor<4>, &P) -> Tensor<4>,
+    ) -> Tensor<4> {
+        match self.grid() {
+            Some(grid) => map_tiles(tensor, grid, &|tile| segment(tile, params)),
+            None => segment(tensor, params),
+        }
+    }
+}
+
+/// Builder for a [`TilePlan`]: set the optional tiling request, then build.
+pub(crate) struct TilePlanBuilder {
+    width: usize,
+    height: usize,
+    config: Option<TileConfig>,
+}
+
+impl TilePlanBuilder {
+    /// Take the caller's tiling request; `None` selects the full-frame path.
+    pub(crate) fn config(mut self, config: Option<TileConfig>) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Freeze the choice into a plan.
+    pub(crate) fn build(self) -> TilePlan {
+        TilePlan {
+            grid: self
+                .config
+                .map(|config| config.grid(self.width, self.height)),
+        }
+    }
+}
+
 /// Byte layout of one image plane: `width` pixels of `pixel_bytes` each,
 /// stored once every `stride` bytes.
 ///
@@ -196,7 +192,8 @@ pub(crate) const TILE_ENV: &str = "SOFTISP_BURN_TILE";
 /// strips it once per frame (a row-by-row copy into a tight buffer, or the
 /// GPU de-interleave shader), so tiles read a tight pitch today. This type
 /// keeps the padded case addressable for the direct-AHB path and quantifies
-/// the waste.
+/// the waste. It stays in this crate (not the neutral geometry module)
+/// because it describes the Burn input staging buffer's address span.
 ///
 /// Prototype API: the tiled executor addresses planes through this once the
 /// runtime-graph integration lands; the geometry tests pin it now.
@@ -281,176 +278,10 @@ impl PlaneLayout {
     }
 }
 
-/// Parse a `WxH` tile extent. Both edges must be positive; anything else is
-/// rejected rather than silently clamped, so a typo falls back to full frame.
-pub(crate) fn parse_tile_size(value: &str) -> Option<(usize, usize)> {
-    let (width, height) = value.trim().split_once(['x', 'X'])?;
-    let width = width.trim().parse::<usize>().ok()?;
-    let height = height.trim().parse::<usize>().ok()?;
-    (width > 0 && height > 0).then_some((width, height))
-}
-
-/// The configured tile grid for a frame, or `None` for the full-frame path.
-///
-/// Read per call (once per frame) rather than cached: the override is a debug
-/// knob and a cached value would outlive a test that toggles it.
-pub(crate) fn configured_tile_grid(width: usize, height: usize) -> Option<TileGrid> {
-    let value = std::env::var(TILE_ENV).ok()?;
-    let (tile_width, tile_height) = parse_tile_size(&value)?;
-    Some(TileGrid::new(width, height, tile_width, tile_height, 0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every pixel belongs to exactly one output tile, and the input region of
-    /// that tile contains it and stays inside the image.
-    #[test]
-    fn output_tiles_partition_the_image() {
-        for (width, height) in [(1, 1), (7, 5), (16, 9), (13, 17)] {
-            for (tile_width, tile_height) in [(1, 1), (2, 3), (4, 4), (64, 64)] {
-                for halo in [0, 1, 5] {
-                    let grid = TileGrid::new(width, height, tile_width, tile_height, halo);
-                    assert_eq!(grid.len(), grid.tiles().count());
-                    let mut coverage = vec![0u8; width * height];
-                    for tile in grid.tiles() {
-                        assert!(tile.output.width > 0 && tile.output.height > 0);
-                        assert!(tile.input.width > 0 && tile.input.height > 0);
-                        assert!(
-                            tile.input.x <= tile.output.x
-                                && tile.input.y <= tile.output.y
-                                && tile.input.right() >= tile.output.right()
-                                && tile.input.bottom() >= tile.output.bottom(),
-                            "input {:?} must contain output {:?}",
-                            tile.input,
-                            tile.output
-                        );
-                        assert!(tile.input.right() <= width && tile.input.bottom() <= height);
-                        for y in tile.output.y..tile.output.bottom() {
-                            for x in tile.output.x..tile.output.right() {
-                                coverage[y * width + x] += 1;
-                            }
-                        }
-                    }
-                    assert!(
-                        coverage.iter().all(|count| *count == 1),
-                        "{width}x{height} tile {tile_width}x{tile_height} halo {halo} \
-                         does not partition the image"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn halo_grows_the_read_region_only_inside_the_image() {
-        let grid = TileGrid::new(10, 10, 4, 4, 1);
-        // Interior tile (column 1, row 1): 1-pixel halo on every side.
-        let interior = grid.tile(grid.columns() + 1).unwrap();
-        assert_eq!(
-            interior,
-            Tile {
-                output: TileRect {
-                    x: 4,
-                    y: 4,
-                    width: 4,
-                    height: 4
-                },
-                input: TileRect {
-                    x: 3,
-                    y: 3,
-                    width: 6,
-                    height: 6
-                },
-            }
-        );
-        // Corner tile: the halo is clamped at the image border.
-        let corner = grid.tile(0).unwrap();
-        assert_eq!(
-            corner,
-            Tile {
-                output: TileRect {
-                    x: 0,
-                    y: 0,
-                    width: 4,
-                    height: 4
-                },
-                input: TileRect {
-                    x: 0,
-                    y: 0,
-                    width: 5,
-                    height: 5
-                },
-            }
-        );
-    }
-
-    #[test]
-    fn tile_at_maps_every_pixel_to_its_owner() {
-        let grid = TileGrid::new(9, 7, 3, 2, 1);
-        for y in 0..7 {
-            for x in 0..9 {
-                let index = grid.tile_at(x, y).expect("inside the image");
-                let output = grid.tile(index).unwrap().output;
-                assert!(
-                    x >= output.x && x < output.right() && y >= output.y && y < output.bottom(),
-                    "({x},{y}) not in {:?}",
-                    output
-                );
-            }
-        }
-        assert_eq!(grid.tile_at(9, 0), None);
-        assert_eq!(grid.tile_at(0, 7), None);
-    }
-
-    #[test]
-    fn a_tile_larger_than_the_image_is_one_tile() {
-        let grid = TileGrid::new(5, 3, 64, 64, 0);
-        assert_eq!(grid.len(), 1);
-        assert_eq!(
-            grid.tile(0).unwrap(),
-            Tile {
-                output: TileRect {
-                    x: 0,
-                    y: 0,
-                    width: 5,
-                    height: 3
-                },
-                input: TileRect {
-                    x: 0,
-                    y: 0,
-                    width: 5,
-                    height: 3
-                },
-            }
-        );
-        assert_eq!(grid.tile(1), None);
-    }
-
-    #[test]
-    fn a_zero_image_extent_has_no_tiles() {
-        for (width, height) in [(0, 5), (5, 0), (0, 0)] {
-            let grid = TileGrid::new(width, height, 4, 4, 0);
-            assert!(grid.is_empty());
-            assert_eq!(grid.tiles().count(), 0);
-            assert_eq!(grid.tile_at(0, 0), None);
-        }
-    }
-
-    #[test]
-    fn parse_tile_size_accepts_positive_extents_only() {
-        assert_eq!(parse_tile_size("512x256"), Some((512, 256)));
-        assert_eq!(parse_tile_size(" 128 X 64 "), Some((128, 64)));
-        assert_eq!(parse_tile_size("8x8"), Some((8, 8)));
-        assert_eq!(parse_tile_size(""), None);
-        assert_eq!(parse_tile_size("512"), None);
-        assert_eq!(parse_tile_size("512x"), None);
-        assert_eq!(parse_tile_size("0x64"), None);
-        assert_eq!(parse_tile_size("64x0"), None);
-        assert_eq!(parse_tile_size("-4x8"), None);
-        assert_eq!(parse_tile_size("a x b"), None);
-    }
+    use std::cell::{Cell, RefCell};
 
     /// Tight vs padded: padding is address span, never live bytes, and the
     /// last row carries no trailing padding.
@@ -566,7 +397,7 @@ mod tests {
     fn tiled_segment_reads_the_current_parameters() {
         let device = Device::ndarray();
         let input = frame(&device, 6, 5);
-        let gain = std::cell::Cell::new(2.0f32);
+        let gain = Cell::new(2.0f32);
         let segment = |tile: Tensor<4>| tile.mul_scalar(gain.get());
         let grid = TileGrid::new(5, 6, 2, 2, 0);
         for value in [2.0f32, 0.5, -1.0] {
@@ -574,6 +405,99 @@ mod tests {
             let tiled = map_tiles(input.clone(), &grid, &segment).into_data();
             let full = input.clone().mul_scalar(value).into_data();
             assert_eq!(tiled, full, "gain {value}");
+        }
+    }
+
+    /// No config means the full-frame path: the segment runs exactly once over
+    /// the whole tensor, and the plan reports no grid.
+    #[test]
+    fn a_plan_without_config_runs_the_segment_once() {
+        let device = Device::ndarray();
+        let input = frame(&device, 5, 7);
+        let calls = Cell::new(0usize);
+        let seen = RefCell::new(Vec::new());
+        let segment = |tile: Tensor<4>| {
+            calls.set(calls.get() + 1);
+            seen.borrow_mut().push(tile.dims());
+            tile.mul_scalar(2.0)
+        };
+        let plan = TilePlan::builder(7, 5).build();
+        assert!(!plan.is_tiled());
+        assert_eq!(plan.grid(), None);
+        let output = plan.run(input.clone(), &segment);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(seen.borrow().clone(), vec![[1, 3, 5, 7]]);
+        assert_eq!(output.into_data(), input.mul_scalar(2.0).into_data());
+    }
+
+    /// With a config the same closure runs per tile and stitches back to the
+    /// full-frame bytes: choosing tiled vs non-tiled never changes the ops.
+    #[test]
+    fn a_tiled_plan_matches_the_full_frame_bytes() {
+        let device = Device::ndarray();
+        for (height, width) in [(4, 4), (7, 5), (13, 6)] {
+            let input = frame(&device, height, width);
+            let segment = |tile: Tensor<4>| tile.mul_scalar(255.0).clamp(0.0, 255.0).floor();
+            let full = TilePlan::full().run(input.clone(), &segment).into_data();
+            for (tile_width, tile_height) in [(1, 1), (2, 3), (4, 4), (5, 7), (64, 64)] {
+                let plan = TilePlan::builder(width, height)
+                    .config(Some(TileConfig::new(tile_width, tile_height)))
+                    .build();
+                assert!(plan.is_tiled());
+                assert_eq!(
+                    plan.grid().map(TileGrid::len),
+                    Some(plan.grid().unwrap().tiles().count())
+                );
+                let tiled = plan.run(input.clone(), &segment).into_data();
+                assert_eq!(
+                    tiled, full,
+                    "{height}x{width} tiled {tile_width}x{tile_height}"
+                );
+            }
+        }
+    }
+
+    /// The halo of the request reaches the plan's grid, and a neighborhood
+    /// segment reads context outside its owned region.
+    #[test]
+    fn a_plan_carries_the_segment_halo_into_the_grid() {
+        let plan = TilePlan::builder(10, 10)
+            .config(Some(TileConfig::new(4, 4).with_halo(1)))
+            .build();
+        let grid = plan.grid().expect("tiled");
+        assert_eq!(grid.halo(), 1);
+        let interior = grid.tile(grid.columns() + 1).unwrap();
+        assert!(interior.input.right() > interior.output.right());
+        assert!(interior.input.bottom() > interior.output.bottom());
+    }
+
+    /// Every tile call sees the current frame's parameters, passed by
+    /// reference rather than captured: changing the params between runs
+    /// changes every tile of the next run, with no stale cache.
+    #[test]
+    fn a_tiled_plan_passes_the_current_parameters_to_every_tile() {
+        let device = Device::ndarray();
+        let input = frame(&device, 6, 5);
+        let plan = TilePlan::builder(5, 6)
+            .config(Some(TileConfig::new(2, 2)))
+            .build();
+        let tile_count = plan.grid().unwrap().len();
+        let seen = RefCell::new(Vec::new());
+        let segment = |tile: Tensor<4>, gain: &f32| {
+            seen.borrow_mut().push(*gain);
+            tile.mul_scalar(*gain)
+        };
+        for gain in [2.0f32, 0.5, -1.0] {
+            seen.borrow_mut().clear();
+            let tiled = plan.run_with(input.clone(), &gain, &segment).into_data();
+            let full = input.clone().mul_scalar(gain).into_data();
+            assert_eq!(tiled, full, "gain {gain}");
+            assert_eq!(seen.borrow().len(), tile_count, "one call per tile");
+            assert!(
+                seen.borrow().iter().all(|value| *value == gain),
+                "a tile saw a stale parameter: {:?}",
+                seen.borrow()
+            );
         }
     }
 }

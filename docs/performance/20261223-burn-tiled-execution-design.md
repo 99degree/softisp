@@ -6,12 +6,15 @@
 - **User directive (2026-12-23):** tile-based design is the current first target,
   with stride stripping, and the pipeline must stay parameter-driven for the
   per-frame 3A/rectifier coefficients.
-- **Prototype landed:** `cam-rust/cam-burn/src/pipeline/tiling.rs` - tile
-  geometry (halo-aware), a stride-aware plane layout, an exact tile/stitch
-  executor for pointwise segments, and the `SOFTISP_BURN_TILE=WxH` seam in the
-  display pack (default off = the existing full-frame path). Hermetic tests
-  cover extents, halos, last partial tiles, padded vs tight stride and the
-  parameter-freshness contract.
+- **Prototype landed:** `cam-rust/cam-burn/src/pipeline/tiling.rs` - a
+  stride-aware plane layout, an exact tile/stitch executor for pointwise
+  segments, and the `SOFTISP_BURN_TILE=WxH` seam in the display pack (default
+  off = the existing full-frame path). The halo-aware tile geometry and the
+  `TileConfig` request moved to `cam-rust/cam-engine-common/src/tiling.rs`
+  (back-end-neutral, shared by every engine), and `TilePlan` now owns the
+  reusable tile-vs-non-tile decision so a caller opts in without duplicating
+  its segment. Hermetic tests cover extents, halos, last partial tiles, padded
+  vs tight stride, plan selection and the parameter-freshness contract.
 - **No build was run in this lane** (per the task): the code is written and
   formatted (`cargo fmt --all`); compilation and the test suite are the main
   agent's gate.
@@ -314,27 +317,58 @@ non-divisible extents.
 
 ## 6. Prototype
 
-`cam-rust/cam-burn/src/pipeline/tiling.rs`:
+The tile support is split by dependency: geometry and the tiling request are
+back-end-neutral, execution needs Burn tensors.
 
-- `TileRect`, `Tile`, `TileGrid` (columns/rows/len, `tile`, `tiles`, `tile_at`);
+`cam-rust/cam-engine-common/src/tiling.rs` (no burn/wgpu dependency - the crate
+is shared by every engine):
+
+- `TileRect`, `Tile`, `TileGrid` (columns/rows/len, `tile`, `tiles`, `tile_at`,
+  `config`);
+- `TileConfig` (`new`, `with_halo`, `parse` for `WxH`, `grid`) - the caller's
+  request: tile extent plus the segment's halo. Halo is a segment property
+  (§4.1), so it travels with the request instead of being hardcoded in an
+  engine.
+
+`cam-rust/cam-burn/src/pipeline/tiling.rs` (needs `Tensor<4>`):
+
 - `PlaneLayout` (tight/padded, `padding_bytes`, `span_bytes`, `live_bytes`,
-  `tile_span`, `tile_live_bytes`, `tile_rows_aligned`);
-- `parse_tile_size` / `configured_tile_grid` (`SOFTISP_BURN_TILE=WxH`);
+  `tile_span`, `tile_live_bytes`, `tile_rows_aligned`) - it describes the Burn
+  input staging buffer's address span;
+- `configured_tile_config` (`SOFTISP_BURN_TILE=WxH`, read per frame);
 - `map_tiles(tensor, grid, &segment)` - exact tile/stitch for a shape-preserving,
   halo-local segment;
+- `TilePlan` + `TilePlanBuilder` - the reusable tile-vs-non-tile decision:
+  `TilePlan::from_env(w, h)` (or `builder(w, h).config(Some(cfg)).build()`)
+  yields either the single full-frame call or per-tile calls with halos and an
+  exact stitch. `run(tensor, &segment)` and `run_with(tensor, &params,
+  &segment)` take the same closure in both arms, so a caller never duplicates
+  the ops; `run_with` forwards the frame's parameter reference into every tile,
+  so each tile reads the current coefficients with no per-tile cache;
 - wired into `pack_display_words` via `map_pointwise` (`pipeline/decode.rs`), so
   the display tail can be tiled with the env var, default off.
 
-Tests (hermetic, ndarray backend): output tiles partition the image for a matrix
-of extents/tile sizes/halos; halo clamping at borders; `tile_at` ownership; a
-tile larger than the image; zero extents; tile-size parsing; plane span vs live
-bytes for tight and padded pitches; partial/last-row tile spans; cache-line
-alignment; tiled vs full-frame byte equality for pointwise segments over
-non-divisible extents; a multi-op chain; and parameter freshness.
+A future fused segment (or another engine) reuses the split as-is: the neutral
+module gives the same grid/halo/partial-tile geometry to any backend, and each
+engine keeps only its tensor slice/execute/stitch adapter. MNN and tract already
+depend on `cam-engine-common`, so adopting the helper there means writing the
+equivalent of `TilePlan::run`, not re-deriving the geometry.
+
+Tests (hermetic): the neutral geometry suite covers output tiles partitioning
+the image for a matrix of extents/tile sizes/halos, halo clamping at borders,
+`tile_at` ownership, a tile larger than the image, zero extents, `WxH` parsing
+and the `TileConfig` -> grid round trip. The Burn suite (ndarray backend) covers
+plane span vs live bytes for tight and padded pitches, partial/last-row tile
+spans, cache-line alignment, tiled vs full-frame byte equality for pointwise
+segments over non-divisible extents, a multi-op chain, a plan with no config
+running the segment exactly once, a tiled plan matching the full-frame bytes,
+the halo reaching the grid, and parameter freshness (every tile call sees the
+current frame's value, once per tile).
 
 Run:
 
 ```
+cargo test -p cam-engine-common --lib tiling
 cargo test -p cam-burn --lib tiling
 SOFTISP_BURN_TILE=256x128 cargo test -p cam-burn --features wgpu \
     --test bench_4k_to_fhd -- --ignored --nocapture
