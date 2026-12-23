@@ -528,8 +528,11 @@ pub fn note_rect(ns: u64, bytes: u64) {
 }
 
 /// Attribute the end-of-frame drain poll: `ns` wall. Feeds `drain_ms`,
-/// `wait_ms` and `sync_points`. `drain_ms` reads as "cost if fully drained",
-/// not production latency (observer effect — design §6 risk 1).
+/// `wait_ms` and `sync_points`. The probe is a separate opt-in on top of the
+/// telemetry gate (`SOFTISP_BURN_DRAIN_PROBE`, gated in `engine.rs`), so
+/// `drain_ms` reads as "cost if fully drained", not production latency
+/// (observer effect — design §6 risk 1), and 0 without the probe is the
+/// probe's absence, not a free drain.
 pub fn note_drain(ns: u64) {
     if enabled() {
         if let Some(slot) = slot() {

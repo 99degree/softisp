@@ -176,6 +176,26 @@ fn burn_vk_timing() -> bool {
     VK_TIMING.enabled()
 }
 
+/// The end-of-frame drain probe, an opt-in on top of the telemetry switch.
+///
+/// The probe is a full `poll(wait_indefinitely)` after every frame: it forces
+/// the CPU to wait for the whole queue, so it is a measurement
+/// (`drain_ms` = "cost if fully drained"), not production latency, and a run
+/// that reports fps must not have it on. Keeping it behind its own flag lets
+/// `SOFTISP_VK_TIMING` produce the timing line without it; `drain_ms` then
+/// reads 0 for its absence, not for a free drain.
+#[cfg(feature = "wgpu")]
+const DRAIN_PROBE: Flag = Flag::new(
+    "SOFTISP_BURN_DRAIN_PROBE",
+    "debug.softisp.burn_drain_probe",
+    Some("/sdcard/download/softisp-burn-drain-probe"),
+);
+
+#[cfg(feature = "wgpu")]
+fn drain_probe_enabled() -> bool {
+    DRAIN_PROBE.enabled()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BurnBackend {
     Cpu,
@@ -940,11 +960,13 @@ impl BurnEngine {
         // CPU to wait for work the production path may overlap with the next
         // frame's upload (the stats worker is deliberately off the critical
         // path), so `drain_ms` reads as "cost if fully drained", not production
-        // latency. Gated OFF by default; needs a device A/B (fps + `burn phases`
-        // with/without the marker) before any default-on discussion (design §6
-        // risk 1).
+        // latency. Requires the telemetry switch AND its own opt-in
+        // (`SOFTISP_BURN_DRAIN_PROBE`): a timing run without the probe keeps
+        // the line but pays no per-frame wait. Needs a device A/B (fps + `burn
+        // phases` with/without the probe) before any default-on discussion
+        // (design §6 risk 1).
         #[cfg(feature = "wgpu")]
-        if telemetry::enabled() {
+        if telemetry::enabled() && drain_probe_enabled() {
             if let Some((_, setup)) = self.wgpu.as_ref() {
                 let drain_started = Instant::now();
                 if let Err(error) = setup
@@ -1186,6 +1208,13 @@ impl IspEngine for BurnEngine {
         // already records the telemetry dispatch bound.
         if burn_vk_timing() {
             telemetry::set_enabled(true);
+        }
+        #[cfg(feature = "wgpu")]
+        if drain_probe_enabled() {
+            log::info!(
+                "burn drain probe ON: the per-frame device poll(wait) is a measurement \
+                 (drain_ms), not production latency - do not compare fps from this run"
+            );
         }
         let pipeline = BurnPipeline::new(
             pipeline_head.as_ref(),
@@ -1872,6 +1901,26 @@ mod tests {
         match prior {
             Some(value) => std::env::set_var("SOFTISP_VK_TIMING", value),
             None => std::env::remove_var("SOFTISP_VK_TIMING"),
+        }
+    }
+
+    /// The drain probe is its own opt-in on top of the telemetry switch: a
+    /// timing run must be able to keep the per-frame line without the full
+    /// device wait it measures. Driven by `SOFTISP_BURN_DRAIN_PROBE` (the
+    /// marker file is device-only), under the telemetry test lock because it
+    /// mutates process env.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn drain_probe_is_its_own_opt_in() {
+        let _lock = telemetry::test_lock();
+        let prior = std::env::var_os("SOFTISP_BURN_DRAIN_PROBE");
+        std::env::set_var("SOFTISP_BURN_DRAIN_PROBE", "1");
+        assert!(drain_probe_enabled());
+        std::env::set_var("SOFTISP_BURN_DRAIN_PROBE", "off");
+        assert!(!drain_probe_enabled());
+        match prior {
+            Some(value) => std::env::set_var("SOFTISP_BURN_DRAIN_PROBE", value),
+            None => std::env::remove_var("SOFTISP_BURN_DRAIN_PROBE"),
         }
     }
 
