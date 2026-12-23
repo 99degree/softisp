@@ -81,6 +81,17 @@ pub(crate) const VERBOSE: Flag = Flag::new(
     "debug.softisp.verbose",
     Some("/sdcard/download/softisp-verbose"),
 );
+/// cubecl kernel-cache location. Unset (auto): the app points `XDG_CACHE_HOME`
+/// at a directory under its internal data path so JIT-compiled cubecl kernels
+/// persist across launches. `HOME` is also set when absent, because etcetera's
+/// Xdg strategy calls `std::env::home_dir()` unconditionally and errors on
+/// Android where HOME is unset — that error is exactly the
+/// "could not locate home directory" warning that falls back to the temp dir.
+/// Set to a path: that path is used as `XDG_CACHE_HOME` instead. Set to
+/// `0`/`off`/`false`/`no`: leave the environment untouched (cubecl uses its
+/// default, non-persistent location).
+pub(crate) const CUBECL_CACHE: Flag =
+    Flag::new("SOFTISP_CUBECL_CACHE", "debug.softisp.cubecl_cache", None);
 /// ISP backend name (`burn`, `tract`, `mnn`, `cpu`, `auto`, ...).
 pub(crate) const ENGINE: Flag = Flag::new("SOFTISP_ENGINE", "debug.softisp.engine", None);
 /// ISP pipeline profile name (`FUSED`, `LITE`, `HEAVY`, `MED`, `PRO`,
@@ -172,6 +183,7 @@ pub(crate) const ALL: &[(&str, &Flag)] = &[
     ("black_output_floor", &BLACK_OUTPUT_FLOOR),
     ("input_nontrivial_mean", &INPUT_NONTRIVIAL_MEAN),
     ("verbose", &VERBOSE),
+    ("cubecl_cache", &CUBECL_CACHE),
 ];
 
 /// Log the resolved value of every flag once at startup.

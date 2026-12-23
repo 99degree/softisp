@@ -3,6 +3,104 @@
 use super::*;
 use crate::startup::{self as startup, Phase};
 
+/// Give cubecl a persistent kernel-cache root before any Burn/cubecl
+/// initialisation.
+///
+/// cubecl-environment resolves its cache dir via etcetera:
+///     user_cache_dir = choose_base_strategy().cache_dir().join("cubecl")
+/// etcetera's Xdg strategy calls `std::env::home_dir()` unconditionally in
+/// `Xdg::new()`, so on Android — where HOME is unset —
+/// `choose_base_strategy()` errors with "could not locate home directory" and
+/// falls back to the temp dir, which is neither writable nor persistent for
+/// the app: kernels are re-JIT-compiled on every launch (measured:
+/// plan_build ~2.9s).
+///
+/// Precedence (highest first):
+///   1. `SOFTISP_CUBECL_CACHE` (env / `debug.softisp.cubecl_cache`):
+///      - unset            -> auto-detect below
+///      - "0"/"off"/..."   -> leave the environment untouched (disabled)
+///      - any other value  -> used as `XDG_CACHE_HOME` (HOME is set if absent,
+///                            because etcetera requires it)
+///   2. HOME already set (Termux/shim context) -> respected, nothing changed
+///   3. Android app, HOME absent -> set HOME to the app's internal data dir
+///      (required by etcetera) and `XDG_CACHE_HOME` to
+///      `<internal_data>/cubecl-cache`, both under storage the app owns.
+///
+/// The chosen directory is created with `create_dir_all` and write-probed
+/// (a probe file is created and removed); on failure the old behavior is kept
+/// and a warning is logged once.
+fn init_cubecl_cache(app: &AndroidApp) {
+    let override_dir = crate::runtime_config::CUBECL_CACHE.value();
+    let disabled = override_dir.as_deref().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    });
+    if disabled {
+        log::info!("cubecl cache root: disabled (SOFTISP_CUBECL_CACHE=off)");
+        return;
+    }
+
+    let cache_home = match override_dir.as_deref().filter(|path| !path.is_empty()) {
+        Some(path) => std::path::PathBuf::from(path),
+        None => {
+            // Auto mode.
+            if std::env::var("HOME").is_ok() {
+                // HOME already set (e.g. Termux/shim): etcetera can locate a
+                // cache dir, so leave the environment unchanged.
+                log::info!("cubecl cache root: HOME already set, environment unchanged");
+                return;
+            }
+            match app.internal_data_path() {
+                Some(internal) => internal.join("cubecl-cache"),
+                None => {
+                    log::warn!(
+                        "cubecl cache: no internal data directory; keeping default cache location"
+                    );
+                    return;
+                }
+            }
+        }
+    };
+
+    let cubecl_root = cache_home.join("cubecl");
+
+    // Create and write-probe the directory before advertising it: on failure
+    // keep the old behavior and warn once (nothing in the environment changes).
+    if let Err(error) = std::fs::create_dir_all(&cubecl_root) {
+        log::warn!(
+            "cubecl cache: could not create {}: {error}; keeping default cache location",
+            cubecl_root.display()
+        );
+        return;
+    }
+    let probe = cubecl_root.join(".cubecl-cache-write-probe");
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+        }
+        Err(error) => {
+            log::warn!(
+                "cubecl cache: {} not writable: {error}; keeping default cache location",
+                cubecl_root.display()
+            );
+            return;
+        }
+    }
+
+    // etcetera needs HOME for `Xdg::new()` to succeed at all; only set it when
+    // absent (Termux/shim already provide one). `XDG_CACHE_HOME` is the actual
+    // cache root cubecl-environment uses (it appends "cubecl").
+    if std::env::var("HOME").is_err() {
+        if let Some(internal) = app.internal_data_path() {
+            std::env::set_var("HOME", internal);
+        }
+    }
+    std::env::set_var("XDG_CACHE_HOME", cache_home);
+    log::info!("cubecl cache root: {}", cubecl_root.display());
+}
+
 /// Entry point the `NativeActivity` glue spawns on its own thread.
 ///
 /// This symbol has the Rust ABI, not the C one, and may be called again if the
@@ -38,6 +136,12 @@ pub(super) fn android_main(app: AndroidApp) {
         }
         std::env::set_var("SOFTISP_PIPELINE_CACHE_DIR", cache_dir);
     }
+
+    // Give cubecl a persistent kernel-cache root before any Burn/cubecl
+    // initialisation (cubecl-environment's etcetera-based cache dir errors on
+    // Android where HOME is unset and falls back to the non-persistent temp
+    // dir, so kernels are re-JIT'd every launch). See init_cubecl_cache.
+    init_cubecl_cache(&app);
 
     // Register the ISP engines and builtin blocks before anything selects one.
     // The registry starts empty: without this call `select_engine_by_name`
