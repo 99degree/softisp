@@ -48,6 +48,17 @@ pub struct DisplayBlock {
     /// pixel instead, and that one-word-per-pixel layout is the canonical
     /// `OutputFormat::PackedRgb` (4 bytes/pixel), so it is off by default.
     pub pack_two_pixels: bool,
+    /// Row pitch in pixels of the packed word output (`0` = the output width,
+    /// i.e. tight rows).
+    ///
+    /// This is an Android-display workaround, not geometry: gralloc pads image
+    /// rows (e.g. 970 px of content in 1280 px / 5120 B rows), so a consumer
+    /// that writes the display allocation must advance by the real pitch. The
+    /// visible extent stays the output width everywhere it is reported
+    /// (statistics, presenter size, declared frame geometry); only the address
+    /// span uses this stride. One pixel is one packed 32-bit word, so the AHB's
+    /// byte pitch is `output_stride * 4`. The normal ISP case leaves this `0`.
+    pub output_stride: u32,
     /// Optional float output tensor name for post-processing pipeline.
     /// When set, the block produces an additional `[1,3,H,W]` float32 tensor
     /// in `[0,1]` range that can be consumed by PostProcessPipeline.
@@ -79,6 +90,7 @@ impl DisplayBlock {
             in_w: None,
             output_format: OutputFormat::default(),
             pack_two_pixels: false,
+            output_stride: 0,
             postprocess_output: None,
             workgroup_size: (0, 0), // auto-tune
             opset_mode_override: None,
@@ -130,6 +142,28 @@ impl DisplayBlock {
     pub fn with_packed_two_pixels(mut self, enable: bool) -> Self {
         self.pack_two_pixels = enable;
         self
+    }
+
+    /// Set the packed display row pitch in pixels (`0` keeps tight rows, the
+    /// normal ISP case). See [`Self::output_stride`].
+    pub fn with_output_stride(mut self, stride: u32) -> Self {
+        self.output_stride = stride;
+        self
+    }
+
+    /// Effective row pitch in pixels for a `width`-wide packed output.
+    ///
+    /// `0` (unset) is the tight pitch, so the normal path is byte-identical
+    /// to having no stride at all. A stride narrower than the output is
+    /// rejected: rows would overlap and the right edge would be lost.
+    pub fn row_stride(&self, width: u32) -> Result<u32, String> {
+        match self.output_stride {
+            0 => Ok(width),
+            stride if stride < width => Err(format!(
+                "display output stride {stride} px is narrower than the {width} px output"
+            )),
+            stride => Ok(stride),
+        }
     }
     /// Enable BGRA float `[0,255]` output via Conv(1×1) (FloatBgra format).
     /// Equivalent to `.with_output_format(OutputFormat::FloatBgra)`.
@@ -362,6 +396,9 @@ impl IspBlock for DisplayBlock {
     }
     fn set_input_source(&mut self, name: &str) {
         self.input_source = name.to_string();
+    }
+    fn display_output_stride(&self) -> Option<u32> {
+        (self.output_stride != 0).then_some(self.output_stride)
     }
     fn prev(&self) -> Option<&Box<dyn IspBlock>> {
         self.prev.as_ref()
@@ -1018,6 +1055,31 @@ mod tests {
             shift += 7;
         }
         std::str::from_utf8(&node[i..i + len]).unwrap()
+    }
+
+    /// The output stride is an address-span property: unset means the output
+    /// width (byte-identical to no stride), a padded pitch is reported as-is,
+    /// a narrower one is rejected, and the visible extent never moves.
+    #[test]
+    fn output_stride_defaults_to_the_width_and_rejects_a_narrower_one() {
+        let tight = DisplayBlock::new(640).with_output_format(OutputFormat::PackedRgb);
+        assert_eq!(tight.row_stride(640).unwrap(), 640);
+        assert_eq!(tight.display_output_stride(), None);
+
+        let padded = DisplayBlock::new(640)
+            .with_output_format(OutputFormat::PackedRgb)
+            .with_output_stride(768)
+            .with_concrete_dims(480, 640);
+        assert_eq!(padded.row_stride(640).unwrap(), 768);
+        assert_eq!(padded.display_output_stride(), Some(768));
+        // Geometry is the visible extent, not the pitch.
+        assert_eq!(padded.declared_extents(), Some(((480, 640), (480, 640))));
+        assert_eq!(padded.output_format.channel_count(), 1);
+
+        let narrow = DisplayBlock::new(640)
+            .with_output_format(OutputFormat::PackedRgb)
+            .with_output_stride(600);
+        assert!(narrow.row_stride(640).is_err());
     }
 
     #[test]

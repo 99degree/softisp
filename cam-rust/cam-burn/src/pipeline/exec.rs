@@ -176,6 +176,13 @@ impl BurnPipeline {
         }
         chain.extend(aux.iter().map(|block| block.as_ref()));
         let mode = cam_isp::contracts::derive_pipeline_mode(&chain);
+        // The display block may declare a row pitch for its packed output
+        // (an Android-display workaround); the per-frame AHB binding still
+        // wins when it carries one.
+        let display_stride = chain
+            .iter()
+            .find_map(|block| block.display_output_stride())
+            .unwrap_or(0) as usize;
         if chain.iter().any(|block| {
             block.custom_op_types().is_some() && block.opset_mode() != BlockOpsetMode::Primitive
         }) {
@@ -227,6 +234,7 @@ impl BurnPipeline {
                         last_decode_ns: AtomicU64::new(0),
                         last_stats_ns: AtomicU64::new(0),
                         mode,
+                        display_stride,
                     });
                 }
                 Err(error) => {
@@ -317,6 +325,7 @@ impl BurnPipeline {
             last_decode_ns: AtomicU64::new(0),
             last_stats_ns: AtomicU64::new(0),
             mode,
+            display_stride,
         })
     }
 
@@ -1122,11 +1131,20 @@ impl BurnPipeline {
         let mut gpu_image: Option<(u32, u32)> = None;
         #[cfg(feature = "wgpu")]
         let mut gpu_image_external: Option<ExternalBuffer> = None;
+        // An already packed display word ([1,1,H,W] int) needs no conversion:
+        // the AHB image render pass and the staged pack both read 3 f32
+        // planes, so they must not consume it. It goes straight to the word
+        // writer in `decode_rgb`.
+        #[cfg(feature = "wgpu")]
+        let packed_display = want_display
+            && params.output_format == OutputFormat::PackedRgb
+            && rgb.as_ref().is_some_and(is_packed_display);
         #[cfg(feature = "wgpu")]
         if want_display
             && params.output_buffer.is_none()
             && params.output_format == OutputFormat::PackedRgb
             && params.output_ahb.is_some()
+            && !packed_display
         {
             // The image pass orients the gather itself: the graph output is
             // pre-rotate and the AHB is allocated at the presented extent.
@@ -1187,6 +1205,7 @@ impl BurnPipeline {
             && params.output_ahb.is_some()
             && params.output_buffer.is_none()
             && params.output_format == OutputFormat::PackedRgb
+            && !packed_display
         {
             match rgb.clone() {
                 Some(rgb) => Some(self.stage_gpu_display(rgb)?),
@@ -1215,16 +1234,27 @@ impl BurnPipeline {
                     None,
                 ),
                 (None, Some(output)) => output,
-                (None, None) => decode_rgb(
-                    rgb.ok_or_else(|| {
-                        IspError::Config("Burn display decode has no display tensor".into())
-                    })?,
-                    params.output_format,
-                    self.rotate_mode,
-                    self.quantize_on_gpu,
-                    output_slice,
-                    params.output_ahb.map_or(0, |ahb| ahb.row_stride as usize),
-                )?,
+                (None, None) => {
+                    // The AHB mapping's pitch is authoritative; the display
+                    // block's declared stride is the fallback for callers
+                    // that have no binding (host path).
+                    let ahb_stride = params.output_ahb.map_or(0, |ahb| ahb.row_stride as usize);
+                    let row_stride = if ahb_stride == 0 {
+                        self.display_stride
+                    } else {
+                        ahb_stride
+                    };
+                    decode_rgb(
+                        rgb.ok_or_else(|| {
+                            IspError::Config("Burn display decode has no display tensor".into())
+                        })?,
+                        params.output_format,
+                        self.rotate_mode,
+                        self.quantize_on_gpu,
+                        output_slice,
+                        row_stride,
+                    )?
+                }
             }
         };
 

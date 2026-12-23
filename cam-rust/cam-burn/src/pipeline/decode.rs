@@ -190,6 +190,85 @@ fn pack_display_words_weighted(quantized: Tensor<4>) -> Tensor<4, Int> {
         .bitwise_or_scalar(DisplayBlock::PACKED_RGB_ALPHA)
 }
 
+/// Whether `tensor` is already the packed Android display word: an integer
+/// `[1,1,H,W]` tensor holding one BGRA word per pixel, exactly what the fused
+/// `isp.display_uint32_bgra` op and the primitive `PackedRgb` display emit.
+///
+/// The legacy two-pixel word pack (`[1,1,H,W/2]`, `pack_two_pixels`) is not
+/// accepted: its words interleave two pixels' R|G and B|A fields, which is not
+/// the presenter's byte layout.
+pub(super) fn is_packed_display(tensor: &Tensor<4>) -> bool {
+    let dims = tensor.dims();
+    let dtype = tensor.dtype();
+    dims[0] == 1
+        && dims[1] == 1
+        && dims[2] > 0
+        && dims[3] > 0
+        && (dtype.is_int() || dtype.is_uint())
+}
+
+/// Write packed BGRA words into the caller's output window (row-strided) or
+/// into an owned mapping, replaying a rotation first.
+///
+/// `width`/`height` are the visible extent; `row_stride` is the destination
+/// allocation's byte pitch (`0`, or anything below the tight row length,
+/// keeps tight rows). Only the address span follows the stride: the returned
+/// geometry stays the visible extent.
+fn write_bgra_words(
+    values: &[i32],
+    width: usize,
+    height: usize,
+    rotate_mode: Option<i32>,
+    out: Option<&mut [u8]>,
+    row_stride: usize,
+) -> IspResult<DecodedRgb> {
+    let rotated = match rotate_mode {
+        Some(mode) if mode != 0 => Some(rotate_frame(values, height, width, mode)?),
+        _ => None,
+    };
+    let (height, width) = rotated
+        .as_ref()
+        .map_or((height, width), |(_, h, w)| (*h, *w));
+    let values: &[i32] = rotated
+        .as_ref()
+        .map_or(values, |(data, ..)| data.as_slice());
+    let row_bytes = width * 4;
+    // A rotation swaps width/height and cannot fit the unrotated allocation,
+    // so a stride narrower than the (possibly rotated) row stays tight.
+    let stride = row_stride.max(row_bytes);
+    let span = stride
+        .saturating_mul(height.saturating_sub(1))
+        .saturating_add(row_bytes);
+    if let Some(out) = out {
+        if out.len() >= span {
+            write_bgra_rows(values, out, width, height, stride);
+            return Ok((FrameBytes::default(), None, width, height, Some(span)));
+        }
+    }
+    // Pack the words into one pre-sized mapping instead of a heap Vec: the
+    // pages return to the kernel when the frame drops. The mapping carries the
+    // full address span (padded rows included), so a caller can hand it to a
+    // strided display allocation unchanged.
+    let mut map = MmapVec::<u8>::zeroed(span)
+        .map_err(|error| IspError::Memory(format!("decode output mmap failed: {error}")))?;
+    write_bgra_rows(values, map.as_mut_slice(), width, height, stride);
+    Ok((FrameBytes::from_mmap(map), None, width, height, None))
+}
+
+/// Copy `values` row by row into `out` at `stride` bytes per row: one
+/// contiguous memcpy for tight rows, one per row when gralloc pads the pitch.
+fn write_bgra_rows(values: &[i32], out: &mut [u8], width: usize, height: usize, stride: usize) {
+    let row_bytes = width * 4;
+    if stride == row_bytes {
+        copy_i32_words_as_bgra_bytes(values, &mut out[..row_bytes * height]);
+        return;
+    }
+    for (row, words_row) in values.chunks_exact(width).enumerate() {
+        let start = row * stride;
+        copy_i32_words_as_bgra_bytes(words_row, &mut out[start..start + row_bytes]);
+    }
+}
+
 pub(super) fn decode_rgb(
     tensor: Tensor<4>,
     format: OutputFormat,
@@ -198,10 +277,38 @@ pub(super) fn decode_rgb(
     out: Option<&mut [u8]>,
     row_stride: usize,
 ) -> IspResult<DecodedRgb> {
+    // A packed-word display tensor is already the Android display layout:
+    // one BGRA word per pixel (the fused `isp.display_uint32_bgra` op and the
+    // primitive `PackedRgb` display emit exactly this). Re-packing it would
+    // be a no-op at best, so hand it to the word writer directly. The shape
+    // check below only applies to the 3-plane float tensor.
+    if format == OutputFormat::PackedRgb && is_packed_display(&tensor) {
+        let dims = tensor.dims();
+        let (height, width) = (dims[2], dims[3]);
+        let readback = telemetry::bracket();
+        let words = tensor.into_data();
+        if let Some(start) = readback {
+            // One BGRA word per pixel: 4 B/px readback.
+            telemetry::note_display(
+                start.elapsed().as_nanos() as u64,
+                (height * width * 4) as u64,
+            );
+        }
+        // The word dtype is i32 by contract; the CPU backend may hand it back
+        // as its default int width, so convert only when it differs.
+        let words = words.try_cast_as::<i32>().map_err(|error| {
+            IspError::Unsupported(format!("Burn packed display output is not a word: {error}"))
+        })?;
+        let values = words.as_slice::<i32>().map_err(|error| {
+            IspError::Unsupported(format!("Burn packed display output is not i32: {error}"))
+        })?;
+        return write_bgra_words(values, width, height, rotate_mode, out, row_stride);
+    }
+
     let dims = tensor.dims().to_vec();
     if dims.len() != 4 || dims[0] != 1 || dims[1] != 3 {
         return Err(IspError::Unsupported(format!(
-            "Burn RGB pipeline output has unexpected shape {dims:?}; expected [1,3,H,W]"
+            "Burn RGB pipeline output has unexpected shape {dims:?}; expected [1,3,H,W] or a packed display word"
         )));
     }
     let (height, width) = (dims[2], dims[3]);
@@ -229,53 +336,7 @@ pub(super) fn decode_rgb(
         let values = words.as_slice::<i32>().map_err(|error| {
             IspError::Unsupported(format!("Burn packed display output is not i32: {error}"))
         })?;
-        let rotated = match rotate_mode {
-            Some(mode) if mode != 0 => Some(rotate_frame(values, height, width, mode)?),
-            _ => None,
-        };
-        let (height, width) = rotated
-            .as_ref()
-            .map_or((height, width), |(_, h, w)| (*h, *w));
-        let values: &[i32] = rotated
-            .as_ref()
-            .map_or(values, |(data, ..)| data.as_slice());
-        if let Some(out) = out {
-            // The AHB mapping is row-strided (gralloc pads image rows); a
-            // tight write shears the picture whenever row_stride > width*4.
-            // A rotation swaps width/height and cannot fit the unrotated
-            // allocation, so it falls through to the owned mmap path below.
-            // Output format/stride is a pipeline/display concern supplied by
-            // the caller; this decode only packs into that layout.
-            let row_bytes = width * 4;
-            let stride = if row_stride >= row_bytes {
-                row_stride
-            } else {
-                row_bytes
-            };
-            let span = stride
-                .saturating_mul(height.saturating_sub(1))
-                .saturating_add(row_bytes);
-            if out.len() >= span {
-                // Copy packed BGRA words in bulk: one contiguous memcpy for
-                // tight rows, one per row when gralloc pads the stride.
-                let byte_len = row_bytes * height;
-                if stride == row_bytes {
-                    copy_i32_words_as_bgra_bytes(values, &mut out[..byte_len]);
-                } else {
-                    for (row, words_row) in values.chunks_exact(width).enumerate() {
-                        let start = row * stride;
-                        copy_i32_words_as_bgra_bytes(words_row, &mut out[start..start + row_bytes]);
-                    }
-                }
-                return Ok((FrameBytes::default(), None, width, height, Some(span)));
-            }
-        }
-        // Pack the words into one pre-sized mapping instead of a heap Vec:
-        // the pages return to the kernel when the frame drops.
-        let mut map = MmapVec::<u8>::zeroed(values.len() * 4)
-            .map_err(|error| IspError::Memory(format!("decode output mmap failed: {error}")))?;
-        copy_i32_words_as_bgra_bytes(values, map.as_mut_slice());
-        return Ok((FrameBytes::from_mmap(map), None, width, height, None));
+        return write_bgra_words(values, width, height, rotate_mode, out, row_stride);
     }
 
     // u8 handoff on the GPU: quantize (mul -> clamp -> floor -> cast) so the
@@ -596,6 +657,90 @@ mod tests {
             weighted, legacy,
             "weighted pack differs from the bitwise one"
         );
+    }
+
+    /// A packed-word display tensor skips the Burn pack entirely: the words it
+    /// carries are exactly the bytes the 3-plane pack produces.
+    #[test]
+    fn packed_word_tensor_skips_the_pack() {
+        #[allow(deprecated)]
+        let device = Device::ndarray();
+        let (height, width) = (4usize, 6usize);
+        let values: Vec<f32> = (0..3 * height * width)
+            .map(|index| (index as f32) / (3 * height * width) as f32)
+            .collect();
+        let rgb: Tensor<4> =
+            Tensor::from_data(TensorData::new(values, [1, 3, height, width]), &device);
+        let (expected, ..) = decode_rgb(rgb.clone(), OutputFormat::PackedRgb, None, false, None, 0)
+            .expect("plane pack");
+        // The same words as a packed display tensor ([1,1,H,W] int). The CPU
+        // backend hands Int back as its default width, so this also exercises
+        // the skip's word-dtype conversion.
+        let words = pack_display_words(rgb).into_data();
+        let packed: Tensor<4, Int> = Tensor::from_data(words, &device);
+        let (bytes, floats, w, h, written) =
+            decode_rgb(packed, OutputFormat::PackedRgb, None, false, None, 0).expect("word skip");
+        assert_eq!((w, h, written), (width, height, None));
+        assert!(floats.is_none());
+        assert_eq!(bytes, expected);
+    }
+
+    /// The skip path writes rows at the destination pitch: the last row is not
+    /// clipped and the padding between rows is untouched.
+    #[test]
+    fn packed_word_skip_writes_rows_at_the_stride() {
+        #[allow(deprecated)]
+        let device = Device::ndarray();
+        let (height, width) = (3usize, 5usize);
+        let values: Vec<f32> = (0..3 * height * width)
+            .map(|index| (index as f32) / (3 * height * width) as f32)
+            .collect();
+        let rgb: Tensor<4> =
+            Tensor::from_data(TensorData::new(values, [1, 3, height, width]), &device);
+        let words = pack_display_words(rgb).into_data();
+        let packed: Tensor<4, Int> = Tensor::from_data(words, &device);
+        let (tight, ..) = decode_rgb(
+            packed.clone(),
+            OutputFormat::PackedRgb,
+            None,
+            false,
+            None,
+            0,
+        )
+        .expect("tight");
+        let tight = tight.as_ref().to_vec();
+
+        let row_bytes = width * 4;
+        let stride = row_bytes + 12;
+        let span = stride * (height - 1) + row_bytes;
+        let mut out = vec![0xAAu8; span];
+        let (bytes, _, w, h, written) = decode_rgb(
+            packed,
+            OutputFormat::PackedRgb,
+            None,
+            false,
+            Some(&mut out),
+            stride,
+        )
+        .expect("strided");
+        assert!(bytes.is_empty());
+        assert_eq!((w, h), (width, height));
+        assert_eq!(written, Some(span));
+        for row in 0..height {
+            assert_eq!(
+                &out[row * stride..row * stride + row_bytes],
+                &tight[row * row_bytes..(row + 1) * row_bytes],
+                "row {row} shifted"
+            );
+        }
+        for row in 0..height - 1 {
+            assert!(
+                out[row * stride + row_bytes..(row + 1) * stride]
+                    .iter()
+                    .all(|byte| *byte == 0xAA),
+                "row {row} padding was overwritten"
+            );
+        }
     }
 
     #[test]

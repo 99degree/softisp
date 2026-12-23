@@ -2,8 +2,10 @@
 
 Date: 2026-12-24
 Branch: `agent-burn-decode`
-Scope: `cam-rust/cam-burn/src/pipeline/decode.rs`,
-`cam-rust/cam-burn/src/pipeline/exec.rs`, `cam-rust/cam-burn/src/telemetry.rs`
+Scope: `cam-rust/cam-burn/src/pipeline/{decode,exec,mod}.rs`,
+`cam-rust/cam-burn/src/telemetry.rs`, `cam-rust/cam-burn/src/engine.rs`,
+`cam-rust/cam-isp/src/blocks/display.rs`,
+`cam-rust/cam-isp/src/pipeline/types/block.rs`
 
 ## 1. Symptom and evidence
 
@@ -83,6 +85,37 @@ The legacy chain stays reachable with `SOFTISP_BURN_PACK_LEGACY=1` (the
 rebuild), and `weighted_pack_matches_the_bitwise_pack` pins the two byte for
 byte on ndarray across the clamp ends, exact 0/1 and fractional truncation.
 
+## 2b. What the display tensor actually is per path
+
+The DisplayBlock *can* emit the Android display word, but the Burn graph
+never exposes it as the tensor the decode receives:
+
+| configuration | display tensor Burn decodes | evidence |
+| --- | --- | --- |
+| LITE | `aux_hook_out/out` (3-plane f32) | `pipeline_meta::PIPELINE_LITE_OUTPUTS[1]` |
+| MED | `saturation/output` | `PIPELINE_MED_OUTPUTS[1]` |
+| HEAVY | `SharpenBlock/frame` | `PIPELINE_HEAVY_OUTPUTS[1]` |
+| FUSED / FUSED_NO_STATS | `saturation/output` | `PIPELINE_FUSED_OUTPUTS[1]`, `kind.rs:14` |
+| STATS | none (no display output) | `STATS_ONLY_OUTPUTS` |
+
+None of these is `DisplayBlock/frame`. The primitive DisplayBlock *does*
+build the word tensor (`OutputFormat::PackedRgb`, `pack_two_pixels == false`:
+`Mul(255) -> Floor -> Clip -> Mul(weights) -> ReduceSum -> Cast(INT32) ->
+Add(0xFF000000)`, declared `[1,1,H,W] INT32`, display.rs:596-666), but it is
+the last block of the chain and its output is not in `kind.outputs()`, so
+`select_graph_outputs` prunes it as dead (onnx_compat.rs:467-473: "removes
+the display branch"). The committed generated models have no display block
+at all (`generated/pipeline_fused.rs` ends at the saturation `mul`). The
+FUSED profile also asks for `OutputFormat::Bgra` (profile/mod.rs:506), a
+4-plane f32 conversion, not the packed word.
+
+So today the decode always receives 3-plane f32 (`[1,3,H,W]`, the shape
+check in `decode_rgb`), and the pack is real work - it is not re-packing an
+already-formatted buffer. The skip path below is wired and tested, but no
+current configuration feeds it; exposing `DisplayBlock/frame` as the RGB
+output is the follow-up that would (it needs `kind.outputs()` and the
+generated-model contract to change together).
+
 ## 3. Why the wait is most of the wall
 
 `exec.rs` opens a cubecl device-timestamp window before the forward replay
@@ -144,19 +177,82 @@ launches are deferred to the readback's drain, so on the wgpu backend
 `pack_ms` is the eager encode and `display_ms` carries the drain; a large
 `display_ms` with a small `pack_ms` is a wait, not pixel math.
 
+## 5b. Packed-word skip and the display output stride
+
+**Skip condition** (`decode_rgb`, cam-burn): `output_format == PackedRgb`
+and the tensor is an integer `[1,1,H,W]` (`is_packed_display`) - one BGRA
+word per pixel, the `isp.display_uint32_bgra` / primitive `PackedRgb`
+layout. The legacy two-pixel word pack (`[1,1,H,W/2]`, `pack_two_pixels`)
+does not qualify: its words interleave two pixels' R|G and B|A fields, which
+is not the presenter's byte layout. On the skip the decode does the readback
+and then reuses `write_bgra_words` (rotate on the host if requested, copy
+rows at the destination pitch); `pack_ms` stays 0 while `display_ms` carries
+the readback, which is what makes the skip visible in telemetry. In
+`exec.rs` the AHB image render pass and the staged pack are gated on
+`!packed_display` because both shaders read 3 f32 planes.
+
+**Display stride** (`DisplayBlock::output_stride`, cam-isp): row pitch in
+pixels of the packed word output, `0` = tight (the output width), so the
+normal ISP case is byte-identical. One pixel is one 32-bit word, so the
+allocation's byte pitch is `output_stride * 4`. `DisplayBlock::row_stride`
+returns the effective pitch and rejects a stride narrower than the output;
+the value is exposed to consumers through
+`IspBlock::display_output_stride()`. The visible geometry is untouched:
+`declared_extents`, `output_value_info`, statistics and the presenter keep
+the output width - only address spans use the stride.
+
+**Where it is applied.** The AHB binding's `row_stride` (bytes) is
+authoritative and is already threaded from `ahb_output.rs` (`info.stride *
+4`) through `ProcessParams::output_ahb` into every consumer, MNN, Burn and
+DirectVulkan included. Burn's `BurnPipeline` captures the display block's
+declared stride and uses it only as the decode fallback when the binding
+carries none; `write_bgra_words` then writes rows at that pitch for both the
+caller window and the owned mapping (span `stride*(H-1) + row_bytes`). On
+the AHB image path the GPU render pass writes the imported AHB image at the
+allocation's native pitch already - no CPU row loop - which is the GPU-side
+stride handling.
+
+**Not done, and why.** No `Pad`/`Concat` is added to the display subgraph to
+emit rows physically at the stride: Burn's lowering of a padded word output
+is unverified, it would inflate the tensor by the padding, and it would make
+the tensor's last dim the pitch, losing the visible width from the shape
+(the opposite of the geometry rule). The stride stays a consumer-side
+address property. `PipelineProfile` deliberately has no stride field: the
+profile is built before the output allocation exists, so the runtime binding
+is the only correct source. ANW's `build_chain` therefore has nothing new to
+pass; a caller without an AHB binding can set the stride on the
+`DisplayBlock` with `with_output_stride`.
+
+Tests: `weighted_pack_matches_the_bitwise_pack`,
+`packed_word_tensor_skips_the_pack` (word tensor bytes == the 3-plane pack,
+including the CPU backend's int-width conversion),
+`packed_word_skip_writes_rows_at_the_stride` (padded rows, last row not
+clipped, padding untouched), `packed_display_word_is_bgra` /
+`decodes_every_output_format` (3-plane f32 still packs),
+`strided_window_writes_rows_at_the_real_stride`,
+`output_stride_defaults_to_the_width_and_rejects_a_narrower_one`
+(cam-isp).
+
 ## 6. Expected effect and verification
 
 The pack change replaces 12 post-quantize graph ops (3 slices, 4 reshapes,
 5 bitwise) with 4 (1 mul, 1 sum_dim, 1 cast, 1 or): 16 -> 8 for the whole
-pack, 8 fewer, plus up to 25 MB less per-frame copy on a permuted layout. It cannot reduce the section-3 wait; the
-expected decode reduction is bounded by the pack's share of decode, which
-`pack_ms`/`display_ms` will now report.
+pack, 8 fewer, plus up to 25 MB less per-frame copy on a permuted layout. It
+cannot reduce the section-3 wait; the expected decode reduction is bounded
+by the pack's share of decode, which `pack_ms`/`display_ms` will now report.
+The packed-word skip removes the pack entirely when a display-ready tensor
+arrives, but no current configuration produces one (section 2b), so its
+measured effect is zero until the display output is exposed. The output
+stride is a no-op unless a padded pitch is supplied, so the normal path is
+byte-identical.
 
 Verification (main agent owns builds):
 
 ```bash
 cargo fmt --all -- --check
+cargo test -p cam-isp --lib --no-fail-fast
 cargo test -p cam-burn --lib --no-fail-fast
+cargo clippy -p cam-isp --lib -- -D warnings
 cargo clippy -p cam-burn --lib -- -D warnings
 cargo test -p cam-burn --features wgpu --test bench_4k_to_fhd -- --ignored --nocapture
 # A/B on device: SOFTISP_BURN_PACK_LEGACY=1 vs unset, compare pack_ms/display_ms.

@@ -147,6 +147,18 @@ pub trait IspBlock: Send + std::fmt::Debug {
         None
     }
 
+    /// Row pitch in pixels of this block's packed display output, or `None`
+    /// for the tight default (the output width).
+    ///
+    /// Only [`DisplayBlock`](crate::blocks::DisplayBlock) reports one. It is
+    /// an address-span property, not geometry: the visible extent stays the
+    /// output width, and only a consumer writing a padded (gralloc) display
+    /// allocation uses it. A consumer that already has the allocation's pitch
+    /// (the AHB binding's `row_stride`) treats that as authoritative.
+    fn display_output_stride(&self) -> Option<u32> {
+        None
+    }
+
     /// Constructor values a fused single-pass engine needs from this block.
     ///
     /// A block's behaviour normally lives in its `nodes()` ONNX fragment,

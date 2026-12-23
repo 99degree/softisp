@@ -158,6 +158,10 @@ pub(crate) struct BurnPipeline {
     last_stats_ns: AtomicU64,
     /// Decode contract derived from the assembled chain at `build()`.
     mode: cam_isp::contracts::PipelineMode,
+    /// Row pitch in pixels the chain's display block declares for its packed
+    /// output (`0` = tight). Used as the decode's row stride only when the
+    /// caller's AHB binding carries none.
+    display_stride: usize,
 }
 
 /// A display tensor kept on the GPU until the caller's AHB pack pass reads it.
