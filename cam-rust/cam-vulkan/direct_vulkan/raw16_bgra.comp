@@ -759,7 +759,14 @@ vec3 warp_stage(uint ox, uint oy) {
 // documented approximation of the stacked chain, each stage individually
 // exact against its own block reference.
 vec3 isp_pixel(uint ox, uint oy) {
-    vec3 color = isp_src_color(ox, oy);
+    vec3 color = vec3(0.0);
+    // WARP and CA replace the base sample entirely, so skip the centre
+    // isp_src_color() (a full demosaic window) when either is active — it
+    // would be dead work.
+    bool geometric = ((params.config.x & (FLAG_WARP | FLAG_CA)) != 0u);
+    if (!geometric) {
+        color = isp_src_color(ox, oy);
+    }
     if ((params.config.x & FLAG_WARP) != 0u) {
         color = warp_stage(ox, oy);
     } else if ((params.config.x & FLAG_CA) != 0u) {
