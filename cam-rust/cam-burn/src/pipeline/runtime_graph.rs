@@ -331,7 +331,6 @@ macro_rules! equal_elem_rank {
                 let $s: bool = $scalar.elem();
                 Value::Bool4($body)
             }
-            _ => return Err(mismatch("equality operand")),
         }
     };
 }
