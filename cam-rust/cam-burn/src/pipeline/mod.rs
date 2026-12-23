@@ -547,6 +547,9 @@ mod tests {
         assert_eq!(kind.outputs().len(), 1);
         assert_eq!(kind.outputs()[0], "saturation/output");
         assert_eq!(kind.rgb_output_index(), Some(0));
+        // The runtime graph exports the display stage's own tensor (the packed
+        // word); the generated model predates it.
+        assert_eq!(kind.runtime_outputs()[0], "DisplayBlock/frame");
         assert!(!kind.has_stats_outputs());
     }
 
@@ -630,6 +633,8 @@ mod tests {
             .as_slice()
         );
         assert_eq!(kind.rgb_output_index(), None);
+        // No display output, so the runtime contract is the generated one.
+        assert_eq!(kind.runtime_outputs(), kind.outputs());
         assert!(kind.has_stats_outputs());
         assert_eq!(kind.frame_input(), "raw_frame");
         assert!(kind.frame_input_verbatim());

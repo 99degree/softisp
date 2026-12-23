@@ -233,6 +233,32 @@ clipped, padding untouched), `packed_display_word_is_bgra` /
 `output_stride_defaults_to_the_width_and_rejects_a_narrower_one`
 (cam-isp).
 
+## 5c. Display-last and the runtime output contract
+
+The display stage must be the last block of the main chain, and the runtime
+graph now exports its tensor:
+
+- `PipelineProfile::build_blocks` calls `ensure_display_last` after
+  `push_display`: a display that is not last is moved to the end, and a chain
+  that lost it gets one appended at the tail geometry. The aux/stats branch
+  is built separately (`build_aux_blocks`), so statistics survive the display
+  being last. `build_stats_only_blocks` has no display by design, and the
+  `WHOLE` profile runs the whole RAW->display chain as one fused op, so
+  neither can end with a `DisplayBlock`; both are documented exceptions in
+  `every_profile_ends_its_main_chain_with_the_display_stage`.
+- `PipelineKind::runtime_outputs()` is `outputs()` with the display slot
+  pointing at `DisplayBlock/frame` (the generated models keep their old
+  contract in `outputs()`). `RuntimeSession::from_blocks` substitutes the
+  chain's display block with a primitive `PackedRgb` one (same position,
+  geometry, `input_source` and declared pitch), so the exported tensor is
+  the Android word, `[1,1,H,W]` INT32. `OutputFormat::onnx_elem_type` now
+  declares INT32 for `PackedRgb` instead of FLOAT.
+- `RuntimeSession::run` returns `Option<DisplayOutput>` (`Planes(Tensor<4>)`
+  or `Words(Tensor<4, Int>)`), classified from the output `Value`;
+  `BurnPipeline::decode` sends `Words` to `decode_packed_words` and keeps the
+  AHB image / staged pack for `Planes`. The Int packed tensor therefore flows
+  through the real exec path, not just tests.
+
 ## 6. Expected effect and verification
 
 The pack change replaces 12 post-quantize graph ops (3 slices, 4 reshapes,

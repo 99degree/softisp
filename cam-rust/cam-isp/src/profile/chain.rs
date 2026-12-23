@@ -112,6 +112,7 @@ impl PipelineProfile {
 
         self.push_post_ops(&mut blocks, tail_w, tail_h);
         self.push_display(&mut blocks, tail_w, tail_h);
+        self.ensure_display_last(&mut blocks, tail_w, tail_h);
 
         info!("  blocks: {} total", blocks.len());
         for (i, b) in blocks.iter().enumerate() {
@@ -399,6 +400,45 @@ mod tests {
             .expect("tone stage must exist");
         let dbg = format!("{:?}", tone);
         assert!(dbg.contains("2.2"), "tone must receive gamma: {}", dbg);
+    }
+
+    /// Every profile's main chain ends with the display stage: it is the
+    /// frame's final format conversion, and an output selection that exports
+    /// the display tensor must find it last.
+    ///
+    /// Two documented exceptions: `WHOLE` runs the whole RAW→display chain as
+    /// one fused op (its display is inside that op, not a block), and
+    /// `STATS::build_stats_only_blocks` has no display by design (its output
+    /// is statistics only).
+    #[test]
+    fn every_profile_ends_its_main_chain_with_the_display_stage() {
+        use crate::pipeline::BlockKind;
+        for profile in [
+            PipelineProfile::LITE,
+            PipelineProfile::MED,
+            PipelineProfile::HEAVY,
+            PipelineProfile::FUSED,
+            PipelineProfile::FUSED.with_stats(false),
+            PipelineProfile::YUV,
+        ] {
+            let blocks = profile.build_blocks(128, 72, 0);
+            let last = blocks
+                .last()
+                .unwrap_or_else(|| panic!("{}: empty chain", profile.label));
+            assert!(
+                last.kinds().contains(&BlockKind::Display),
+                "{}: main chain ends with {} instead of the display stage",
+                profile.label,
+                last.id()
+            );
+        }
+        let stats = PipelineProfile::STATS.build_stats_only_blocks(128, 72, 0);
+        assert!(
+            stats
+                .iter()
+                .all(|block| !block.kinds().contains(&BlockKind::Display)),
+            "the stats-only chain has no display by design"
+        );
     }
 
     #[test]

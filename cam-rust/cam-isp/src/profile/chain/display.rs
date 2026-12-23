@@ -34,4 +34,44 @@ impl PipelineProfile {
                 .with_concrete_dims(display_h, display_w),
         ));
     }
+
+    /// Guarantee the display stage is the last block of the main chain.
+    ///
+    /// The display stage is the frame's final format conversion: a block after
+    /// it would be applied to already-displayed bytes, and an output selection
+    /// that exports the display tensor would silently drop it. A profile that
+    /// ever appends past the display gets the display moved back to the end
+    /// (the later block cannot have been meant to consume displayed bytes); a
+    /// chain that lost its display gets one appended at the tail geometry.
+    ///
+    /// The aux/stats branch is not part of this list - it is a side branch
+    /// built by [`Self::build_aux_blocks`], so statistics still exist with the
+    /// display last. `build_stats_only_blocks` is the deliberate exception: its
+    /// chain has no display by design (its output is statistics only).
+    pub(super) fn ensure_display_last(
+        &self,
+        blocks: &mut Vec<Box<dyn IspBlock>>,
+        tail_w: u32,
+        tail_h: u32,
+    ) {
+        let display = blocks
+            .iter()
+            .rposition(|block| block.kinds().contains(&crate::pipeline::BlockKind::Display));
+        match display {
+            Some(index) if index + 1 == blocks.len() => {}
+            Some(index) => {
+                log::warn!(
+                    "{} profile: {} block(s) followed the display stage; moving it last",
+                    self.label,
+                    blocks.len() - 1 - index
+                );
+                let display = blocks.remove(index);
+                blocks.push(display);
+            }
+            None => {
+                log::warn!("{} profile: no display stage; appending one", self.label);
+                self.push_display(blocks, tail_w, tail_h);
+            }
+        }
+    }
 }

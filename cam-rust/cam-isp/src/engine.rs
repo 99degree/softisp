@@ -107,10 +107,16 @@ impl OutputFormat {
                 | Self::PackedRgb
         )
     }
-    /// ONNX elem_type for the output tensor: 10=FLOAT16, 1=FLOAT.
+    /// ONNX elem_type for the output tensor: 10=FLOAT16, 6=INT32, 1=FLOAT.
+    ///
+    /// `PackedRgb` is the one integer output: one BGRA word per pixel (or the
+    /// legacy two-pixel word), declared INT32 so a runtime's type inference
+    /// sees the type the pack nodes actually produce.
     pub fn onnx_elem_type(self) -> i32 {
         if self.is_fp16() {
             10
+        } else if self == Self::PackedRgb {
+            6
         } else {
             1
         }

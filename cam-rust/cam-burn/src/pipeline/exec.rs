@@ -435,7 +435,7 @@ impl BurnPipeline {
                         tone: None,
                         histogram: None,
                     },
-                    Some(rgb),
+                    Some(DisplayOutput::Planes(rgb)),
                 )
             }
             PipelineModel::Med(model) => {
@@ -479,7 +479,7 @@ impl BurnPipeline {
                         tone: Some(tone_stats),
                         histogram: None,
                     },
-                    Some(rgb),
+                    Some(DisplayOutput::Planes(rgb)),
                 )
             }
             PipelineModel::Heavy(model) => {
@@ -544,7 +544,7 @@ impl BurnPipeline {
                         tone: Some(tone_stats),
                         histogram: Some(histogram),
                     },
-                    Some(rgb),
+                    Some(DisplayOutput::Planes(rgb)),
                 )
             }
             #[cfg(feature = "burn-runtime-graph")]
@@ -601,7 +601,7 @@ impl BurnPipeline {
                         tone: Some(tone_stats),
                         histogram: Some(histogram),
                     },
-                    Some(rgb),
+                    Some(DisplayOutput::Planes(rgb)),
                 )
             }
         };
@@ -1084,7 +1084,7 @@ impl BurnPipeline {
     fn decode(
         &self,
         tensors: OutputTensors,
-        rgb: Option<Tensor<4>>,
+        rgb: Option<DisplayOutput>,
         params: &ProcessParams<'_>,
     ) -> IspResult<PipelineOutput> {
         // Decode the display tensor first: it is the frame the presenter
@@ -1119,6 +1119,14 @@ impl BurnPipeline {
             }
             (false, _) => None,
         };
+        // Split the display tensor by layout: only 3-plane float RGB can go
+        // through the AHB image render pass or the staged pack (both shaders
+        // read three f32 planes); the packed word goes straight to its writer.
+        let (planes, words) = match rgb {
+            Some(DisplayOutput::Planes(tensor)) => (Some(tensor), None),
+            Some(DisplayOutput::Words(words)) => (None, Some(words)),
+            None => (None, None),
+        };
         //
         // Image-shaped AHBs take the engine's own render pass below instead:
         // the storage-buffer pack path needs a data-buffer AHB, while a
@@ -1131,29 +1139,21 @@ impl BurnPipeline {
         let mut gpu_image: Option<(u32, u32)> = None;
         #[cfg(feature = "wgpu")]
         let mut gpu_image_external: Option<ExternalBuffer> = None;
-        // An already packed display word ([1,1,H,W] int) needs no conversion:
-        // the AHB image render pass and the staged pack both read 3 f32
-        // planes, so they must not consume it. It goes straight to the word
-        // writer in `decode_rgb`.
-        #[cfg(feature = "wgpu")]
-        let packed_display = want_display
-            && params.output_format == OutputFormat::PackedRgb
-            && rgb.as_ref().is_some_and(is_packed_display);
         #[cfg(feature = "wgpu")]
         if want_display
             && params.output_buffer.is_none()
             && params.output_format == OutputFormat::PackedRgb
             && params.output_ahb.is_some()
-            && !packed_display
+            && words.is_none()
         {
             // The image pass orients the gather itself: the graph output is
             // pre-rotate and the AHB is allocated at the presented extent.
             let rotate = self.rotate_mode.unwrap_or(0);
             if let Some(binding) = params.output_ahb {
                 let written = match self.gpu_output.lock() {
-                    Ok(output) => match (output.as_ref(), rgb.clone()) {
-                        (Some(output), Some(rgb)) => {
-                            Some(output.write_display(rgb, binding, rotate))
+                    Ok(output) => match (output.as_ref(), planes.clone()) {
+                        (Some(output), Some(planes)) => {
+                            Some(output.write_display(planes, binding, rotate))
                         }
                         (Some(_), None) => None,
                         (None, _) => {
@@ -1205,10 +1205,10 @@ impl BurnPipeline {
             && params.output_ahb.is_some()
             && params.output_buffer.is_none()
             && params.output_format == OutputFormat::PackedRgb
-            && !packed_display
+            && words.is_none()
         {
-            match rgb.clone() {
-                Some(rgb) => Some(self.stage_gpu_display(rgb)?),
+            match planes.clone() {
+                Some(planes) => Some(self.stage_gpu_display(planes)?),
                 None => None,
             }
         } else {
@@ -1244,16 +1244,24 @@ impl BurnPipeline {
                     } else {
                         ahb_stride
                     };
-                    decode_rgb(
-                        rgb.ok_or_else(|| {
-                            IspError::Config("Burn display decode has no display tensor".into())
-                        })?,
-                        params.output_format,
-                        self.rotate_mode,
-                        self.quantize_on_gpu,
-                        output_slice,
-                        row_stride,
-                    )?
+                    match (planes, words) {
+                        (_, Some(words)) => {
+                            decode_packed_words(words, self.rotate_mode, output_slice, row_stride)?
+                        }
+                        (Some(planes), None) => decode_rgb(
+                            planes,
+                            params.output_format,
+                            self.rotate_mode,
+                            self.quantize_on_gpu,
+                            output_slice,
+                            row_stride,
+                        )?,
+                        (None, None) => {
+                            return Err(IspError::Config(
+                                "Burn display decode has no display tensor".into(),
+                            ))
+                        }
+                    }
                 }
             }
         };

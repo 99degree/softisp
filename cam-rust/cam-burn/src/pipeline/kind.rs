@@ -132,6 +132,26 @@ impl PipelineKind {
         self != Self::FusedNoStats
     }
 
+    /// The display stage's tensor: the last block of the main chain.
+    #[cfg(any(test, feature = "burn-runtime-graph"))]
+    const DISPLAY_OUTPUT: &'static str = "DisplayBlock/frame";
+
+    /// The graph outputs the runtime graph exports: [`Self::outputs`] with the
+    /// display slot pointing at the display block's own tensor.
+    ///
+    /// The display stage is the last block of the main chain, so its tensor is
+    /// the frame the presenter consumes. [`Self::outputs`] stays the generated
+    /// models' contract (they predate the display output); only the runtime
+    /// graph composes from the chain and can export it.
+    #[cfg(any(test, feature = "burn-runtime-graph"))]
+    pub(crate) fn runtime_outputs(self) -> Vec<&'static str> {
+        let mut outputs = self.outputs().to_vec();
+        if let Some(index) = self.rgb_output_index() {
+            outputs[index] = Self::DISPLAY_OUTPUT;
+        }
+        outputs
+    }
+
     /// Position of the display RGB tensor in [`Self::outputs`], or `None`
     /// when the chain has no display output at all.
     ///

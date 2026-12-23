@@ -190,21 +190,26 @@ fn pack_display_words_weighted(quantized: Tensor<4>) -> Tensor<4, Int> {
         .bitwise_or_scalar(DisplayBlock::PACKED_RGB_ALPHA)
 }
 
-/// Whether `tensor` is already the packed Android display word: an integer
-/// `[1,1,H,W]` tensor holding one BGRA word per pixel, exactly what the fused
-/// `isp.display_uint32_bgra` op and the primitive `PackedRgb` display emit.
+/// The display tensor the pipeline hands to decode.
+///
+/// `Planes` is the `[1,3,H,W]` float RGB the pack family converts; `Words` is
+/// the already packed Android display word (`[1,1,H,W]` int, one BGRA word per
+/// pixel) the fused `isp.display_uint32_bgra` op and the primitive
+/// `PackedRgb` display emit - it needs no conversion, only the write to the
+/// output allocation.
+pub(super) enum DisplayOutput {
+    Planes(Tensor<4>),
+    Words(Tensor<4, Int>),
+}
+
+/// Whether `tensor` is the one-word-per-pixel display layout.
 ///
 /// The legacy two-pixel word pack (`[1,1,H,W/2]`, `pack_two_pixels`) is not
 /// accepted: its words interleave two pixels' R|G and B|A fields, which is not
 /// the presenter's byte layout.
-pub(super) fn is_packed_display(tensor: &Tensor<4>) -> bool {
+fn is_packed_display(tensor: &Tensor<4, Int>) -> bool {
     let dims = tensor.dims();
-    let dtype = tensor.dtype();
-    dims[0] == 1
-        && dims[1] == 1
-        && dims[2] > 0
-        && dims[3] > 0
-        && (dtype.is_int() || dtype.is_uint())
+    dims[0] == 1 && dims[1] == 1 && dims[2] > 0 && dims[3] > 0
 }
 
 /// Write packed BGRA words into the caller's output window (row-strided) or
@@ -269,6 +274,46 @@ fn write_bgra_rows(values: &[i32], out: &mut [u8], width: usize, height: usize, 
     }
 }
 
+/// Decode an already packed display word: read the words back and write them
+/// into the caller's output window (row-strided) or an owned mapping.
+///
+/// This is the no-conversion path: the tensor is already the Android display
+/// layout the presenter consumes, so there is no Burn pack - `pack_ms` stays
+/// 0 while `display_ms` carries the readback.
+pub(super) fn decode_packed_words(
+    tensor: Tensor<4, Int>,
+    rotate_mode: Option<i32>,
+    out: Option<&mut [u8]>,
+    row_stride: usize,
+) -> IspResult<DecodedDisplay> {
+    if !is_packed_display(&tensor) {
+        return Err(IspError::Unsupported(format!(
+            "Burn packed display output has unexpected shape {:?}; expected [1,1,H,W]",
+            tensor.dims()
+        )));
+    }
+    let dims = tensor.dims();
+    let (height, width) = (dims[2], dims[3]);
+    let readback = telemetry::bracket();
+    let words = tensor.into_data();
+    if let Some(start) = readback {
+        // One BGRA word per pixel: 4 B/px readback.
+        telemetry::note_display(
+            start.elapsed().as_nanos() as u64,
+            (height * width * 4) as u64,
+        );
+    }
+    // The word dtype is i32 by contract; the CPU backend may hand it back as
+    // its default int width, so convert only when it differs.
+    let words = words.try_cast_as::<i32>().map_err(|error| {
+        IspError::Unsupported(format!("Burn packed display output is not a word: {error}"))
+    })?;
+    let values = words.as_slice::<i32>().map_err(|error| {
+        IspError::Unsupported(format!("Burn packed display output is not i32: {error}"))
+    })?;
+    write_bgra_words(values, width, height, rotate_mode, out, row_stride)
+}
+
 pub(super) fn decode_rgb(
     tensor: Tensor<4>,
     format: OutputFormat,
@@ -277,38 +322,10 @@ pub(super) fn decode_rgb(
     out: Option<&mut [u8]>,
     row_stride: usize,
 ) -> IspResult<DecodedRgb> {
-    // A packed-word display tensor is already the Android display layout:
-    // one BGRA word per pixel (the fused `isp.display_uint32_bgra` op and the
-    // primitive `PackedRgb` display emit exactly this). Re-packing it would
-    // be a no-op at best, so hand it to the word writer directly. The shape
-    // check below only applies to the 3-plane float tensor.
-    if format == OutputFormat::PackedRgb && is_packed_display(&tensor) {
-        let dims = tensor.dims();
-        let (height, width) = (dims[2], dims[3]);
-        let readback = telemetry::bracket();
-        let words = tensor.into_data();
-        if let Some(start) = readback {
-            // One BGRA word per pixel: 4 B/px readback.
-            telemetry::note_display(
-                start.elapsed().as_nanos() as u64,
-                (height * width * 4) as u64,
-            );
-        }
-        // The word dtype is i32 by contract; the CPU backend may hand it back
-        // as its default int width, so convert only when it differs.
-        let words = words.try_cast_as::<i32>().map_err(|error| {
-            IspError::Unsupported(format!("Burn packed display output is not a word: {error}"))
-        })?;
-        let values = words.as_slice::<i32>().map_err(|error| {
-            IspError::Unsupported(format!("Burn packed display output is not i32: {error}"))
-        })?;
-        return write_bgra_words(values, width, height, rotate_mode, out, row_stride);
-    }
-
     let dims = tensor.dims().to_vec();
     if dims.len() != 4 || dims[0] != 1 || dims[1] != 3 {
         return Err(IspError::Unsupported(format!(
-            "Burn RGB pipeline output has unexpected shape {dims:?}; expected [1,3,H,W] or a packed display word"
+            "Burn RGB pipeline output has unexpected shape {dims:?}; expected [1,3,H,W]"
         )));
     }
     let (height, width) = (dims[2], dims[3]);
@@ -679,7 +696,7 @@ mod tests {
         let words = pack_display_words(rgb).into_data();
         let packed: Tensor<4, Int> = Tensor::from_data(words, &device);
         let (bytes, floats, w, h, written) =
-            decode_rgb(packed, OutputFormat::PackedRgb, None, false, None, 0).expect("word skip");
+            decode_packed_words(packed, None, None, 0).expect("word skip");
         assert_eq!((w, h, written), (width, height, None));
         assert!(floats.is_none());
         assert_eq!(bytes, expected);
@@ -699,30 +716,15 @@ mod tests {
             Tensor::from_data(TensorData::new(values, [1, 3, height, width]), &device);
         let words = pack_display_words(rgb).into_data();
         let packed: Tensor<4, Int> = Tensor::from_data(words, &device);
-        let (tight, ..) = decode_rgb(
-            packed.clone(),
-            OutputFormat::PackedRgb,
-            None,
-            false,
-            None,
-            0,
-        )
-        .expect("tight");
+        let (tight, ..) = decode_packed_words(packed.clone(), None, None, 0).expect("tight");
         let tight = tight.as_ref().to_vec();
 
         let row_bytes = width * 4;
         let stride = row_bytes + 12;
         let span = stride * (height - 1) + row_bytes;
         let mut out = vec![0xAAu8; span];
-        let (bytes, _, w, h, written) = decode_rgb(
-            packed,
-            OutputFormat::PackedRgb,
-            None,
-            false,
-            Some(&mut out),
-            stride,
-        )
-        .expect("strided");
+        let (bytes, _, w, h, written) =
+            decode_packed_words(packed, None, Some(&mut out), stride).expect("strided");
         assert!(bytes.is_empty());
         assert_eq!((w, h), (width, height));
         assert_eq!(written, Some(span));

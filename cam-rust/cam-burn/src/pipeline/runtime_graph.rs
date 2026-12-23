@@ -16,10 +16,12 @@ use burn_ir::{
     ActivationOperationIr, BaseOperationIr, BoolOperationIr, FloatOperationIr, IntOperationIr,
     ModuleOperationIr, NumericOperationIr, OperationIr, TensorId, TensorIr, TensorStatus,
 };
-use cam_isp::contracts::{IspError, IspResult};
+use cam_isp::blocks::DisplayBlock;
+use cam_isp::contracts::{IspError, IspResult, OutputFormat};
 use cam_types::runtime_config::Flag;
 use onnx_ir_burn_ir::{lower, optimize_lowered, LoweredGraph};
 
+use super::decode::DisplayOutput;
 use super::kind::PipelineKind;
 use super::runtime::OutputTensors;
 use super::spec::{Inputs, TensorSpec};
@@ -471,6 +473,35 @@ fn restore_dtype(interpreter_fp16: bool, value: Value) -> IspResult<Value> {
 /// the fp16 interpreter (the output boundary restores them).
 fn restores_to_f32(interpreter_fp16: bool, dt: DType) -> bool {
     interpreter_fp16 && dt.is_float()
+}
+
+/// The display stage re-expressed as the packed-word output the presenter
+/// consumes, or `None` for every other block.
+///
+/// The runtime graph exports the display block's tensor as the RGB output, so
+/// its format decides what decode receives: the packed word needs no CPU
+/// conversion, while any other format would have to be unpacked first.
+/// Primitive mode keeps it lowerable, and `PackedRgb` without
+/// `pack_two_pixels` is the one-word-per-pixel layout the AHB and presenter
+/// use. Geometry and the declared row pitch are carried over unchanged.
+fn packed_display_block(block: &dyn cam_isp::contracts::IspBlock) -> Option<DisplayBlock> {
+    if block.id() != "display" {
+        return None;
+    }
+    let ((_, _), (out_h, out_w)) = block.declared_extents()?;
+    let mut display = DisplayBlock::new(out_w.max(1) as u32)
+        .with_output_format(OutputFormat::PackedRgb)
+        .with_opset_mode(0)
+        .with_concrete_dims(out_h.max(1), out_w.max(1));
+    // The upstream edge is wired by the composer from `input_source`; the
+    // replacement must read the same tensor as the block it stands in for.
+    if let Some(source) = block.input_source() {
+        display.input_source = source.to_string();
+    }
+    if let Some(stride) = block.display_output_stride() {
+        display = display.with_output_stride(stride);
+    }
+    Some(display)
 }
 
 /// Largest finite f16 value. A graph input above this rounds to +Inf when
@@ -1376,8 +1407,27 @@ impl RuntimeSession {
         opset: i64,
         device: Device,
     ) -> IspResult<Self> {
+        // The display stage is the last block of the main chain, and the
+        // presenter consumes its output, so the runtime graph asks it for the
+        // packed Android word (one BGRA word per pixel) instead of the
+        // profile's own format. The replacement keeps the block's position,
+        // geometry and declared row pitch; the profile's block stays untouched
+        // for the other engines.
+        let mut replacements: Vec<Option<Box<dyn cam_isp::contracts::IspBlock>>> =
+            Vec::with_capacity(blocks.len());
+        for block in blocks {
+            replacements.push(
+                packed_display_block(*block)
+                    .map(|display| Box::new(display) as Box<dyn cam_isp::contracts::IspBlock>),
+            );
+        }
+        let packed: Vec<&dyn cam_isp::contracts::IspBlock> = blocks
+            .iter()
+            .zip(&replacements)
+            .map(|(original, replacement)| replacement.as_deref().unwrap_or(*original))
+            .collect();
         let composed = cam_isp::contracts::GraphComposer::compose_from_vec_with_mode(
-            blocks,
+            &packed,
             &[],
             opset,
             Some(cam_isp::contracts::BlockOpsetMode::Primitive),
@@ -1488,7 +1538,7 @@ impl RuntimeSession {
         &self,
         frame: Tensor<4, Int>,
         inputs: &Inputs,
-    ) -> IspResult<(OutputTensors, Option<Tensor<4>>)> {
+    ) -> IspResult<(OutputTensors, Option<DisplayOutput>)> {
         let mut interpreter = Interpreter::new(&self.initializers, self.fp16);
         let mut input_cache = self
             .input_cache
@@ -1580,8 +1630,9 @@ impl RuntimeSession {
         }
 
         // `select_graph_outputs` kept exactly the engine's outputs in order,
-        // so the position is the contract (`kind.outputs()` documents it).
-        let names = self.kind.outputs();
+        // so the position is the contract (`kind.runtime_outputs()` documents
+        // it).
+        let names = self.kind.runtime_outputs();
         let mut take = |index: usize| -> IspResult<Value> {
             names.get(index).ok_or_else(|| {
                 IspError::Config(format!("runtime graph: missing output {index}"))
@@ -1595,16 +1646,30 @@ impl RuntimeSession {
         // `IspFrame.data` must never be decoded as pixels. The stats-bearing
         // kinds put calibration first, so the display rides behind it; the
         // no-stats chain has the display alone at index 0.
-        let rgb = self
-            .kind
-            .rgb_output_index()
-            .map(|index| {
-                // Output boundary: the display tensor leaves the graph in f32
-                // (narrowed f16 -> f32 here) so the AHB pack keeps its contract.
-                let value = take(index)?;
-                restore_dtype(self.fp16, value).and_then(as_float4)
-            })
-            .transpose()?;
+        //
+        // The display stage is the last block of the main chain, so its output
+        // is whatever format it was configured for: the packed Android word
+        // (an INT32 tensor, handed to decode with no conversion) or three
+        // float planes.
+        let rgb = match self.kind.rgb_output_index() {
+            Some(index) => {
+                // Output boundary: a float display leaves the graph in f32
+                // (narrowed f16 -> f32 here) so the AHB pack keeps its
+                // contract; an int word passes through unchanged.
+                let value = restore_dtype(self.fp16, take(index)?)?;
+                Some(match value {
+                    Value::Float4(tensor) => DisplayOutput::Planes(tensor),
+                    Value::Int4(words) => DisplayOutput::Words(words),
+                    other => {
+                        return Err(IspError::Unsupported(format!(
+                            "runtime graph: display output has unexpected type {:?}",
+                            dtype(&other)
+                        )))
+                    }
+                })
+            }
+            None => None,
+        };
         let has_stats = self.kind.has_stats_outputs();
         // Locate each stats tensor by name in the selected output contract
         // instead of hard-coding positions: the STATS-only chain has no display
