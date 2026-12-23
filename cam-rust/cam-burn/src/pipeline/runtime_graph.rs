@@ -295,11 +295,17 @@ fn float_target(interpreter_fp16: bool, dtype: DType) -> DType {
 /// path; a no-op otherwise. The caller's contract is f32: the display RGB
 /// tensor feeds the AHB pack (f32/u8/i32) and the stats feed the controller.
 fn restore_dtype(interpreter_fp16: bool, value: Value) -> IspResult<Value> {
-    if interpreter_fp16 && dtype(&value).is_float() {
+    if restores_to_f32(interpreter_fp16, dtype(&value)) {
         cast(value, DType::F32)
     } else {
         Ok(value)
     }
+}
+
+/// Whether [`restore_dtype`] converts `dt` back to f32: only float values under
+/// the fp16 interpreter (the output boundary restores them).
+fn restores_to_f32(interpreter_fp16: bool, dt: DType) -> bool {
+    interpreter_fp16 && dt.is_float()
 }
 
 /// Largest finite f16 value. A graph input above this rounds to +Inf when
@@ -1108,6 +1114,11 @@ impl RuntimeSession {
         // unchanged. The lowered graph itself is dtype-agnostic, so sharing the
         // lowered cache between f32 and f16 sessions is safe.
         let fp16 = cfg!(feature = "fp16") && is_wgpu_device(&device);
+
+        // DEVICE CAPABILITY: the f16 path needs the GPU's shader-f16 support. The
+        // Adreno 618 (Vulkan 1.1, 2021 driver) rejects the generated f16 WGSL
+        // (`cast_element_i_f16_o_f32`, `slice_assign f16` fail to compile), so on
+        // that device `fp16` must stay off; the feature is opt-in and device-gated.
         if let Ok(cache) = lowered_cache().lock() {
             if let Some(lowered) = cache.get(&key) {
                 log::info!(
@@ -1994,17 +2005,20 @@ mod tests {
     /// otherwise. Runs on the hermetic ndarray device.
     #[test]
     fn restore_dtype_restores_f16_to_f32_under_fp16() {
+        // The dtype DECISION is pure (the ndarray test backend cannot hold f16
+        // data, so the tensor-level conversion is device-only).
+        assert!(restores_to_f32(true, DType::F16));
+        assert!(restores_to_f32(true, DType::F32));
+        assert!(!restores_to_f32(false, DType::F16));
+        assert!(!restores_to_f32(true, DType::I32));
+        // Non-fp16 passthrough is observable on the CPU backend.
         let device = ndarray();
-        let f16 = Tensor::<1>::from_floats([1.0, 2.0], &device).cast(DType::F16);
-        // Under fp16, an f16 float value is restored to f32.
-        let restored = restore_dtype(true, Value::Float1(f16.clone())).expect("restore f16");
-        assert_eq!(dtype(&restored), DType::F32);
-        // Without fp16, the value is passed through unchanged.
-        let passthrough = restore_dtype(false, Value::Float1(f16)).expect("restore passthrough");
-        assert_eq!(dtype(&passthrough), DType::F16);
-        // Non-float values pass through regardless of fp16.
-        let i32 = Tensor::<1>::from_ints([1i32, 2], &device);
-        let passthrough_i = restore_dtype(true, Value::Int1(i32)).expect("restore int");
-        assert_eq!(dtype(&passthrough_i), DType::I32);
+        let f32_t = Tensor::<1>::from_floats([1.0, 2.0], &device);
+        let passthrough = restore_dtype(false, Value::Float1(f32_t)).expect("passthrough");
+        assert_eq!(dtype(&passthrough), DType::F32);
+        let int_t = Tensor::<1, burn::tensor::Int>::from_ints([1i32, 2], &device);
+        let int_dtype = dtype(&Value::Int1(int_t.clone()));
+        let passthrough_i = restore_dtype(true, Value::Int1(int_t)).expect("int passthrough");
+        assert_eq!(dtype(&passthrough_i), int_dtype);
     }
 }
