@@ -665,7 +665,7 @@ fn identity_tap_keeps_the_final_read_of_a_shared_input() {
         ),
         add(
             tensor(3, &[2], TensorStatus::ReadWrite),
-            tensor(5, &[2], TensorStatus::ReadOnly),
+            tensor(2, &[2], TensorStatus::ReadWrite),
             out.clone(),
         ),
     ];
