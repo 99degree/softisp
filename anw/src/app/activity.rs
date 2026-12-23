@@ -20,7 +20,7 @@ use crate::startup::{self as startup, Phase};
 ///      - unset            -> auto-detect below
 ///      - "0"/"off"/..."   -> leave the environment untouched (disabled)
 ///      - any other value  -> used as `XDG_CACHE_HOME` (HOME is set if absent,
-///                            because etcetera requires it)
+///        because etcetera requires it)
 ///   2. HOME already set (Termux/shim context) -> respected, nothing changed
 ///   3. Android app, HOME absent -> set HOME to the app's internal data dir
 ///      (required by etcetera) and `XDG_CACHE_HOME` to
