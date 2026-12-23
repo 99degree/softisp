@@ -1364,15 +1364,15 @@ fn io_mapped_params<'a>(
     params: &ProcessParams<'a>,
     io: &IspIo,
     mappings: &mut IoFdMappings,
-    /// AHB-described row stride (bytes) from `AHardwareBuffer_describe`.
-    ///
-    /// cam-burn cannot resolve the AHB on host — fd-based describe is
-    /// Android-only and lives in `cam-native-android` (dev-dependency only) —
-    /// so the caller passes `None` there and the fold falls back to
-    /// `IoLayout.stride` exactly as before. On Android a caller that has
-    /// described the AHB passes `Some`, and the shared handle's precedence
-    /// (`IspIoBuffer::row_stride_or`) lets the AHB stride win over the layout
-    /// stride.
+    // AHB-described row stride (bytes) from `AHardwareBuffer_describe`.
+    //
+    // cam-burn cannot resolve the AHB on host — fd-based describe is
+    // Android-only and lives in `cam-native-android` (dev-dependency only) —
+    // so the caller passes `None` there and the fold falls back to
+    // `IoLayout.stride` exactly as before. On Android a caller that has
+    // described the AHB passes `Some`, and the shared handle's precedence
+    // (`IspIoBuffer::row_stride_or`) lets the AHB stride win over the layout
+    // stride.
     ahb_stride: Option<u32>,
 ) -> IspResult<ProcessParams<'a>> {
     let mut input_buffer = params.input_buffer;
