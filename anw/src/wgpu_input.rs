@@ -187,9 +187,14 @@ impl DeinterleavePipeline {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(half.div_ceil(16), height.div_ceil(16), 1);
         }
-        queue.submit(Some(encoder.finish()));
+        let submission = queue.submit(Some(encoder.finish()));
+        // Scope the wait to the fill's own submission so it cannot drain the
+        // peer worker's queued forward on the shared device.
         device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
             .map_err(|error| format!("waiting for the AHB de-interleave: {error}"))?;
         Ok(())
     }
@@ -377,9 +382,13 @@ impl VerbatimPipeline {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(half.div_ceil(16), height.div_ceil(16), 1);
         }
-        queue.submit(Some(encoder.finish()));
+        let submission = queue.submit(Some(encoder.finish()));
+        // Scoped like the de-interleave fill: wait for this copy only.
         device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
             .map_err(|error| format!("waiting for the packed32 verbatim copy: {error}"))?;
         Ok(())
     }

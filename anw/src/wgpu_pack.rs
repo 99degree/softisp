@@ -122,9 +122,16 @@ impl PackPipeline {
         width: u32,
         height: u32,
     ) -> Result<(), String> {
-        self.submit(device, queue, src, src_offset, src_size, dst, width, height)?;
+        let submission =
+            self.submit(device, queue, src, src_offset, src_size, dst, width, height)?;
+        // Scope the wait to this pack's submission: the presenter needs this
+        // frame's image written, not the peer worker's later forward on the
+        // shared queue.
         device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
             .map(|_| ())
             .map_err(|error| format!("waiting for the AHB pack: {error}"))
     }

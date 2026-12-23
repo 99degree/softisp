@@ -841,13 +841,18 @@ fn diagnose_pack(
             state: wgpu::TextureUses::COLOR_TARGET,
         }),
     );
-    queue.submit(Some(encoder.finish()));
+    let submission = queue.submit(Some(encoder.finish()));
     let slice = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    // Scope the wait to the readback submission: the map callback only needs
+    // this copy done, not the peer worker's later forward on the shared queue.
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: None,
+    });
     if !matches!(rx.recv(), Ok(Ok(()))) {
         log::warn!("burn AHB image: readback probe map failed");
         return;
