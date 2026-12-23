@@ -509,18 +509,52 @@ vec3 ca_stage(uint ox, uint oy) {
     // of the block's grid cancels the +1 of the align_corners=0
     // inverse), so the pixel position is that times extent/2 minus
     // 0.5.
-    vec3 sr = ca_bilinear(
-        (x + dx * shift * nf_w) * nf_w * frame_w * 0.5 - 0.5,
-        (y + dy * shift * nf_w) * nf_h * frame_h * 0.5 - 0.5,
-        frame_w, frame_h);
-    vec3 sg = ca_bilinear(
-        x * nf_w * frame_w * 0.5 - 0.5,
-        y * nf_h * frame_h * 0.5 - 0.5,
-        frame_w, frame_h);
-    vec3 sb = ca_bilinear(
-        (x - dx * shift * nf_w) * nf_w * frame_w * 0.5 - 0.5,
-        (y - dy * shift * nf_w) * nf_h * frame_h * 0.5 - 0.5,
-        frame_w, frame_h);
+    //
+    // Reuse a single base sample set: compute the G (nominal) bilinear's
+    // four taps once, and when R and B stay inside G's 2x2 cell and inside
+    // the frame (the common sub-pixel case) resample them from the same
+    // four taps with shifted fractions — 4 isp_src_color() evaluations
+    // instead of 12. Otherwise fall back to three independent bilinears,
+    // which is the exact original form, so parity is preserved either way.
+    float gx = clamp(x * nf_w * frame_w * 0.5 - 0.5, 0.0, frame_w - 1.0);
+    float gy = clamp(y * nf_h * frame_h * 0.5 - 0.5, 0.0, frame_h - 1.0);
+    int gx0 = int(floor(gx));
+    int gy0 = int(floor(gy));
+    int gx1 = min(gx0 + 1, int(frame_w) - 1);
+    int gy1 = min(gy0 + 1, int(frame_h) - 1);
+    vec2 gfrac = vec2(gx - float(gx0), gy - float(gy0));
+    vec3 c00 = isp_src_color(uint(gx0), uint(gy0));
+    vec3 c10 = isp_src_color(uint(gx1), uint(gy0));
+    vec3 c01 = isp_src_color(uint(gx0), uint(gy1));
+    vec3 c11 = isp_src_color(uint(gx1), uint(gy1));
+    vec3 sg = mix(mix(c00, c10, gfrac.x), mix(c01, c11, gfrac.x), gfrac.y);
+
+    float delta_x = dx * shift * nf_w * frame_w * 0.5;
+    float delta_y = dy * shift * nf_h * frame_h * 0.5;
+    float rx = gx + delta_x;
+    float ry = gy + delta_y;
+    float bx = gx - delta_x;
+    float by = gy - delta_y;
+    bool in_frame = (rx >= 0.0 && rx <= frame_w - 1.0 && ry >= 0.0 && ry <= frame_h - 1.0
+                     && bx >= 0.0 && bx <= frame_w - 1.0 && by >= 0.0 && by <= frame_h - 1.0);
+    bool same_cell = (int(floor(rx)) == gx0 && int(floor(ry)) == gy0
+                      && int(floor(bx)) == gx0 && int(floor(by)) == gy0);
+    vec3 sr, sb;
+    if (in_frame && same_cell) {
+        vec2 rfrac = vec2(rx - float(gx0), ry - float(gy0));
+        vec2 bfrac = vec2(bx - float(gx0), by - float(gy0));
+        sr = mix(mix(c00, c10, rfrac.x), mix(c01, c11, rfrac.x), rfrac.y);
+        sb = mix(mix(c00, c10, bfrac.x), mix(c01, c11, bfrac.x), bfrac.y);
+    } else {
+        sr = ca_bilinear(
+            (x + dx * shift * nf_w) * nf_w * frame_w * 0.5 - 0.5,
+            (y + dy * shift * nf_w) * nf_h * frame_h * 0.5 - 0.5,
+            frame_w, frame_h);
+        sb = ca_bilinear(
+            (x - dx * shift * nf_w) * nf_w * frame_w * 0.5 - 0.5,
+            (y - dy * shift * nf_w) * nf_h * frame_h * 0.5 - 0.5,
+            frame_w, frame_h);
+    }
     return vec3(sr.r, sg.g, sb.b);
 }
 
