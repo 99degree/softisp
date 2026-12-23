@@ -153,6 +153,61 @@ fn stage_frame_planes(
     }
 }
 
+/// Batch one frame's statistics into the single tensor the reader thread
+/// reads back, with the layout that describes it.
+///
+/// Every section is scoped to the values the host decodes (the fixed
+/// `PipelineStats` field widths) before it is concatenated, so a block output
+/// wider than the field it fills (padding, extra histogram bins) costs no
+/// readback bytes for the excess. The layout is built from the scoped tensors,
+/// so the offsets `parse_stats` decodes are exactly the batched bytes. Zone and
+/// channel means are decoded in full: every zone and plane feeds the 3A update.
+fn batch_stats(tensors: OutputTensors, bayer_pattern: i32) -> IspResult<(Tensor<2>, StatsLayout)> {
+    let OutputTensors {
+        calibration,
+        zone,
+        channel,
+        tone,
+        histogram,
+    } = tensors;
+    let (Some(calibration), Some(zone), Some(channel)) = (calibration, zone, channel) else {
+        return Err(IspError::Config(
+            "Burn pipeline mode requested statistics but the graph produced none".into(),
+        ));
+    };
+    let calibration = scope_section(calibration, CALIBRATION_VALUES);
+    let tone = tone.map(|tensor| scope_section(tensor, TONE_VALUES));
+    let histogram = histogram.map(|tensor| scope_section(tensor, HISTOGRAM_BINS));
+    let layout = StatsLayout::new(
+        &calibration,
+        &zone,
+        &channel,
+        tone.as_ref(),
+        histogram.as_ref(),
+        bayer_pattern,
+    );
+    let mut parts = vec![
+        calibration.reshape([1, layout.cal_n]),
+        channel.reshape([1, layout.channel_n]),
+        zone.reshape([1, layout.zone_n]),
+    ];
+    if let Some(tensor) = tone {
+        parts.push(tensor.reshape([1, layout.tone_n.unwrap_or(0)]));
+    }
+    if let Some(tensor) = histogram {
+        parts.push(tensor.reshape([1, layout.histogram_n.unwrap_or(0)]));
+    }
+    Ok((Tensor::cat(parts, 1), layout))
+}
+
+/// Truncate a section tensor's last dimension to at most `len` elements.
+fn scope_section<const D: usize>(tensor: Tensor<D>, len: usize) -> Tensor<D> {
+    let dims = tensor.dims();
+    let mut ranges: [std::ops::Range<usize>; D] = std::array::from_fn(|index| 0..dims[index]);
+    ranges[D - 1] = 0..dims[D - 1].min(len);
+    tensor.slice(ranges)
+}
+
 impl BurnPipeline {
     pub(crate) fn new(
         head: &dyn IspBlock,
@@ -1284,46 +1339,20 @@ impl BurnPipeline {
         let want_stats = self.mode != cam_isp::contracts::PipelineMode::FrameOnly
             && self.stats_enabled.load(Ordering::Relaxed);
         if want_stats && (forced || stride == 1 || frame_idx.is_multiple_of(stride)) {
-            let OutputTensors {
-                calibration,
-                zone,
-                channel,
-                tone,
-                histogram,
-            } = tensors;
-            let (Some(calibration), Some(zone), Some(channel)) = (calibration, zone, channel)
-            else {
-                return Err(IspError::Config(
-                    "Burn pipeline mode requested statistics but the graph produced none".into(),
-                ));
-            };
-            let layout = StatsLayout::new(
-                &calibration,
-                &zone,
-                &channel,
-                tone.as_ref(),
-                histogram.as_ref(),
-                params.bayer_pattern,
-            );
-            let mut parts = vec![
-                calibration.reshape([1, layout.cal_n]),
-                channel.reshape([1, layout.channel_n]),
-                zone.reshape([1, layout.zone_n]),
-            ];
-            if let Some(tensor) = tone {
-                parts.push(tensor.reshape([1, layout.tone_n.unwrap_or(0)]));
-            }
-            if let Some(tensor) = histogram {
-                parts.push(tensor.reshape([1, layout.histogram_n.unwrap_or(0)]));
-            }
-            let batched = Tensor::cat(parts, 1);
-            // Parse off the worker thread: `into_data()` synchronises the GPU
-            // queue, and the worker must stay free to submit the next frame.
-            // At most one readback is in flight; a frame that arrives while
-            // the previous one is still running is skipped.
+            // At most one readback is in flight: a frame that arrives while
+            // the previous one runs is dropped *before* its sections are
+            // batched, so a skipped frame queues no concat on the shared queue
+            // (the batch is a GPU op whose result would be discarded).
             if self.stats_inflight.swap(true, Ordering::AcqRel) {
                 log::debug!("Burn stats readback still in flight; skipping this frame");
             } else {
+                let (batched, layout) = match batch_stats(tensors, params.bayer_pattern) {
+                    Ok(batched) => batched,
+                    Err(error) => {
+                        self.stats_inflight.store(false, Ordering::Release);
+                        return Err(error);
+                    }
+                };
                 let tx = self.stats_tx.clone();
                 let inflight = std::sync::Arc::clone(&self.stats_inflight);
                 let pending = PendingStats {
@@ -1331,6 +1360,8 @@ impl BurnPipeline {
                     layout,
                     input: input_estimate(params),
                 };
+                // Parse off the worker thread: `into_data()` synchronises the GPU
+                // queue, and the worker must stay free to submit the next frame.
                 // The reader thread runs off the frame worker: carry the
                 // worker's engine tag into the thread's TLS so its
                 // `note_stats` hook lands in the same engine's slot (`None`
@@ -1389,7 +1420,7 @@ impl BurnPipeline {
 
 #[cfg(test)]
 mod tests {
-    use super::stage_frame_planes;
+    use super::*;
 
     /// RAW16 pixels with padded rows: only `width * 2` bytes per row are pixels.
     fn padded_source(width: usize, height: usize, row_stride: usize) -> Vec<u8> {
@@ -1437,5 +1468,94 @@ mod tests {
                 assert_eq!(odd[y * half + x / 2], (y * 100 + x + 1) as i32);
             }
         }
+    }
+
+    /// The scoped stats batch decodes to the same `PipelineStats` as the
+    /// pre-scoping full read, while reading back only the host-consumed
+    /// prefixes: 32 calibration values (24 kept), 8 tone values (6 kept) and
+    /// a 32-bin histogram (16 kept) are read as 24/6/16, and the fully
+    /// decoded channel means and zone grid are unchanged.
+    #[test]
+    fn scoped_stats_read_matches_the_full_read() {
+        #[allow(deprecated)]
+        let device = Device::ndarray();
+        let calibration = Tensor::from_data(
+            TensorData::new((0..32).map(|index| index as f32 * 0.25).collect(), [1, 32]),
+            &device,
+        );
+        let channel = Tensor::from_data(
+            TensorData::new(vec![0.1f32, 0.2, 0.3, 0.4], [1, 4]),
+            &device,
+        );
+        let zone = Tensor::from_data(
+            TensorData::new(
+                (0..4 * 6 * 8).map(|index| index as f32 / 100.0).collect(),
+                [1, 4, 6, 8],
+            ),
+            &device,
+        );
+        let tone = Tensor::from_data(
+            TensorData::new((0..8).map(|index| 10.0 + index as f32).collect(), [8]),
+            &device,
+        );
+        let histogram = Tensor::from_data(
+            TensorData::new((0..32).map(|index| index as f32).collect(), [32]),
+            &device,
+        );
+
+        // The pre-scoping readback: every section concatenated whole.
+        let full_layout = StatsLayout::new(
+            &calibration,
+            &zone,
+            &channel,
+            Some(&tone),
+            Some(&histogram),
+            2,
+        );
+        let full = Tensor::cat(
+            vec![
+                calibration.clone().reshape([1, full_layout.cal_n]),
+                channel.clone().reshape([1, full_layout.channel_n]),
+                zone.clone().reshape([1, full_layout.zone_n]),
+                tone.clone().reshape([1, full_layout.tone_n.unwrap()]),
+                histogram
+                    .clone()
+                    .reshape([1, full_layout.histogram_n.unwrap()]),
+            ],
+            1,
+        );
+        let full = parse_stats(PendingStats {
+            tensor: full,
+            layout: full_layout,
+            input: 0.5,
+        })
+        .expect("full read");
+
+        let (scoped, scoped_layout) = batch_stats(
+            OutputTensors {
+                calibration: Some(calibration),
+                zone: Some(zone),
+                channel: Some(channel),
+                tone: Some(tone),
+                histogram: Some(histogram),
+            },
+            2,
+        )
+        .expect("scoped batch");
+        assert_eq!(scoped.dims(), [1, 24 + 4 + 4 * 6 * 8 + 6 + 16]);
+        let scoped = parse_stats(PendingStats {
+            tensor: scoped,
+            layout: scoped_layout,
+            input: 0.5,
+        })
+        .expect("scoped read");
+
+        assert_eq!(full.calibration, scoped.calibration);
+        assert_eq!(full.channel_means, scoped.channel_means);
+        assert_eq!(full.tone_stats, scoped.tone_stats);
+        assert_eq!(full.histogram, scoped.histogram);
+        assert_eq!(full.zone_stats, scoped.zone_stats);
+        assert_eq!(full.zone_dims, scoped.zone_dims);
+        assert_eq!(full.input, scoped.input);
     }
 }

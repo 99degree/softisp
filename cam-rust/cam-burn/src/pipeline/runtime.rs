@@ -77,16 +77,26 @@ pub(crate) struct PipelineOutput {
     pub external: Option<ExternalBuffer>,
 }
 
+/// Widths of the fixed host-side statistics fields.
+///
+/// The batched readback is scoped to these before it is queued (`batch_stats`
+/// in `exec.rs`): a block output wider than the field it fills (padding,
+/// extra histogram bins) then costs no readback bytes for the excess.
+/// `parse_stats` (`stats.rs`) decodes exactly these prefixes.
+pub(super) const CALIBRATION_VALUES: usize = 24;
+pub(super) const TONE_VALUES: usize = 6;
+pub(super) const HISTOGRAM_BINS: usize = 16;
+
 /// Statistics parsed from the batched readback produced by one frame.
 ///
 /// They are resolved at the start of the *next* frame so the GPU sync stays
 /// off the display critical path. `zone_dims` is the grid behind `zone_stats`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PipelineStats {
-    pub calibration: Option<[f32; 24]>,
+    pub calibration: Option<[f32; CALIBRATION_VALUES]>,
     pub channel_means: Option<[f32; 3]>,
-    pub tone_stats: Option<[f32; 6]>,
-    pub histogram: Option<[f32; 16]>,
+    pub tone_stats: Option<[f32; TONE_VALUES]>,
+    pub histogram: Option<[f32; HISTOGRAM_BINS]>,
     pub zone_stats: Option<Vec<f32>>,
     pub zone_dims: Option<(usize, usize)>,
     /// Normalized raw input estimate of the frame that produced these stats:
