@@ -334,6 +334,17 @@ pub unsafe fn create_layer(window: *mut c_void) -> Result<AhbLayer, String> {
 ///
 /// Returns a bytes-touched hint (`width * height * 4`) for bookkeeping.
 ///
+/// # Source of truth
+///
+/// This layer has no `IspIoBuffer` parameter, so it cannot reach into the
+/// shared AHB sidecar (`IspIoBuffer.ahb`). `ahb` is the sole source of truth
+/// for the buffer to present: the caller resolves it (for example from
+/// `IspIoBuffer.ahb` via `AhbHandle::as_ptr()` on Android) and passes it in
+/// here. When `ahb` is null the call explicitly fails with `"null
+/// AHardwareBuffer"` rather than silently falling back to a stale or
+/// sidecar-derived buffer — there is only one source of truth and it is this
+/// argument.
+///
 /// # Safety
 ///
 /// `ahb` must remain valid until SurfaceFlinger releases it; `release`'s

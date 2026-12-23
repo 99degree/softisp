@@ -14,9 +14,12 @@
 //! `cam-mnn/mnn_sys/mnn_wrapper.cpp:1274` — the dma-buf fd it reads from the
 //! AHB is diagnostic only and is closed immediately), and the fd-only
 //! [`IspIoBuffer`](cam_types::isp_io::IspIoBuffer) carries no AHB pointer. So
-//! phase A routes `Host` handles to the fallback and rejects `Device` handles
-//! with `Unsupported` — never a silent host copy that would let the caller
-//! believe zero-copy happened.
+//! phase A routes `Host` handles to the fallback. A `Device` handle is rejected
+//! with `Unsupported` only when it carries no AHB sidecar — `fd -> AHB` is
+//! one-way, so a bare dma-buf fd cannot reach MNN's GPU import. When the
+//! shared `ahb` sidecar is present, the pointer is threaded through from
+//! `IspIoBuffer.ahb` instead of being re-derived from the fd — never a silent
+//! host copy that would let the caller believe zero-copy happened.
 
 use crate::engine::{OutputFormat, ProcessParams};
 use crate::error::{IspError, IspResult};
@@ -177,17 +180,22 @@ pub fn plan_io_mapping(p: &ProcessParams<'_>, io: &IspIo) -> IspResult<IoMapping
     })
 }
 
-/// A `Device` (dma-buf) handle cannot reach MNN's GPU import: the FFI takes an
-/// `AHardwareBuffer*` and the fd-only handle carries no AHB pointer. Reject
-/// instead of a hidden host copy (the caller asked for zero copy).
+/// A `Device` (dma-buf) handle can reach MNN's GPU import only when it carries
+/// an `AHardwareBuffer*` in the shared sidecar (`IspIoBuffer.ahb`): MNN's
+/// device-memory import (`mnn_import_ahb_as_device_memory`) takes an
+/// `AHardwareBuffer*` and `fd -> AHB` is one-way, so a Device handle with no
+/// sidecar cannot reach it and must be rejected instead of a silent host copy
+/// (the caller asked for zero copy). When the sidecar is present the pointer is
+/// threaded through from `IspIoBuffer.ahb` (`AhbHandle::as_ptr()`) rather than
+/// re-derived from the fd.
 fn reject_device_side(side: &str, buffer: &IspIoBuffer) -> IspResult<()> {
-    if buffer.backing == IoBacking::Device {
+    if buffer.backing == IoBacking::Device && buffer.ahb.is_none() {
         return Err(IspError::Unsupported(format!(
-            "mnn: io {side} is Device-backed (dma-buf) but MNN's device-memory import \
-             (mnn_import_ahb_as_device_memory) takes an AHardwareBuffer* and the fd-only \
-             handle carries no AHB pointer; MNN's FFI surface has no dma-buf fd import. \
-             The zero-copy path stays on the legacy input_ahb/output_ahb fields until the \
-             handle carries the AHB pointer (the AHB handle gap)"
+            "mnn: io {side} is Device-backed (dma-buf) but carries no AHardwareBuffer \
+             sidecar; MNN's device-memory import (mnn_import_ahb_as_device_memory) \
+             takes an AHardwareBuffer* and the fd-only handle carries no AHB pointer \
+             (fd -> AHB is one-way). The zero-copy path stays on the legacy \
+             input_ahb/output_ahb fields until the handle carries the AHB pointer."
         )));
     }
     Ok(())
