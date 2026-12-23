@@ -150,33 +150,38 @@ fn color_maze_gray_neutral_display() {
 
 // Test 2 — no R↔B swap (CFA / demosaic). Blames the demosaic CFA plane.
 //
-// Hand trace (RGGB, red-tinted maze: R sites = base×1.1, B sites = base×0.9):
+// A correct Malvar demosaic assigns each quad site its own channel directly:
+//   At an R site (even, even):  R channel = cfa[site] itself  (direct measurement)
+//                               B channel = avg of 4 diagonal B neighbours  (interpolated)
+//   At a B site (odd,  odd):    B channel = cfa[site] itself  (direct measurement)
+//                               R channel = avg of 4 diagonal R neighbours  (interpolated)
 //
-//   At an R site (even, even):   R channel = cfa[site] itself = base×1.1   (direct)
-//                               B channel = avg(4 diagonal B neighbours)   ≈ base×0.9
-//   At a B site (odd, odd):      B channel = cfa[site] itself = base×0.9   (direct)
-//                               R channel = avg(4 diagonal R neighbours)   ≈ base×1.1
+// For the red-tinted maze (RGGB: R sites = scale×1.1, B sites = scale×0.9):
+//   At an R site:   R = scale×1.1 (direct),  B = scale×0.9 (interpolated).
+//   R > B at every R site by the tint ratio 1.1/0.9 ≈ 1.22 — a real margin
+//   that cancels the spatial scale field because both channels are read at the
+//   same pixel.
 //
-// Because demosaic interpolates, the R channel at a B site is synthesized from
-// the red-tinted R neighbours — so mean(R channel at R sites) ≈ mean(R channel
-// at B sites) (both ≈ base×1.1). The OLD premise "R channel at R sites >
-// R channel at B sites" is therefore WRONG: there is no ordering in the same
-// channel across parities, and the old measured inversion
-// (mean R at R sites 0.4745 < 0.5295 at B sites) was edge/LSC/warp noise
-// around equality, not an R/B swap. The demosaic itself is correct: each site's
-// own value lands in its assigned channel (see
-// test_demosaic_malvar_passes_each_site_to_its_channel).
+// The earlier cross-site heuristics were fragile:
+//   - mean R channel at R sites vs mean B channel at B sites measures two
+//     different site sets that sample the spatial scale field differently.
+//   - mean R channel at R sites vs mean R channel at B sites compares two
+//     interpolated syntheses of ≈ scale×1.1 — noise around equality.
 //
-// The correct swap check compares each site in its OWN direct-measured
-// channel: R channel at R sites (high) vs B channel at B sites (low). For a
-// red-tinted scene that is ≈ base×1.1 vs ≈ base×0.9 (~22% margin), robustly
-// ordered, and an R/B swap would invert it (low into R sites, high into B
-// sites). Frame-1 defaults keep the per-site tint intact: identity CCM, neutral
-// [1,1,1] AWB gains (read before the controller updates on frame 1), neutral
-// BLC, and a near-identity tone (contrast/saturation/gamma 1.0, brightness 0;
-// sharpness 1.0 is a per-channel unsharp mask, no cross-channel mix).
+// Within-pixel at the direct R site is the right check: an R/B swap would put
+// the high B-plane value into R sites, making mean(R at R sites) < mean(B at
+// R sites) and failing this assertion.
 //
-//   mean(R channel at R sites) > mean(B channel at B sites)
+// Post-demosaic stages cannot flip the ordering: CCM is diagonal-dominant
+// (R row emphasises R, B row de-emphasises B for this warm scene), AE gain is
+// a scalar, the tone curve/contrast/saturation are per-channel monotonic or
+// positive-slope (they scale (r − b) by a positive factor), FCS/LDCI scale
+// (r − b) by a non-negative factor, unsharp is per-channel (the in-place
+// convolution bug is fixed), LSC vignettes all channels equally at a pixel,
+// and warp applies the same spatial remap to both planes. u8 quantisation
+// keeps R ≥ B because the clamp is monotonic.
+//
+//   mean(R channel at R sites) > mean(B channel at R sites)
 #[test]
 fn color_maze_no_rb_swap() {
     let engine = engine_for(W, H);
@@ -184,33 +189,34 @@ fn color_maze_no_rb_swap() {
     let rgb = output_rgb(&frame, W, H);
 
     let mut sum_r_at_r = 0.0f64;
-    let mut sum_b_at_b = 0.0f64;
+    let mut sum_b_at_r = 0.0f64;
     let mut count_r = 0usize;
-    let mut count_b = 0usize;
     for y in 0..H {
         for x in 0..W {
-            let i = (y * W + x) as usize;
-            let (r, _g, b) = rgb[i];
             if (y & 1) == 0 && (x & 1) == 0 {
-                // R site: R channel is the site's direct measurement (red-tinted -> high).
+                // R site: R channel is the site's direct measurement (red-tinted -> high);
+                // B channel is interpolated from 0.9x-tinted B neighbours (-> low).
+                let i = (y * W + x) as usize;
+                let (r, _g, b) = rgb[i];
                 sum_r_at_r += r as f64;
+                sum_b_at_r += b as f64;
                 count_r += 1;
-            } else if (y & 1) == 1 && (x & 1) == 1 {
-                // B site: B channel is the site's direct measurement (red-tinted -> low blue).
-                sum_b_at_b += b as f64;
-                count_b += 1;
             }
         }
     }
-    assert!(count_r > 0 && count_b > 0, "no R/B sites found in {W}×{H}");
+    assert!(count_r > 0, "no R sites found in {W}×{H}");
     let mean_r_at_r = sum_r_at_r / count_r as f64;
-    let mean_b_at_b = sum_b_at_b / count_b as f64;
+    let mean_b_at_r = sum_b_at_r / count_r as f64;
+    let delta = mean_r_at_r - mean_b_at_r;
 
     assert!(
-        mean_r_at_r > mean_b_at_b,
-        "CFA R/B ordering not preserved: mean R channel at R sites={mean_r_at_r:.4} \
-         vs mean B channel at B sites={mean_b_at_b:.4} for a red-tinted scene \
-         (blames demosaic CFA plane — R sites must read more red than B sites read blue)"
+        mean_r_at_r > mean_b_at_r,
+        "R/B site ordering violated at R sites: mean R channel={mean_r_at_r:.4} \
+         vs mean B channel={mean_b_at_r:.4} (delta={delta:.4}) for a red-tinted \
+         scene (blames demosaic CFA plane — at a direct R site R is the 1.1x \
+         measurement and B is interpolated from 0.9x B neighbours, so R must \
+         exceed B by the tint ratio; an R/B swap would put the high B-plane \
+         value into R sites and invert this)"
     );
 }
 
