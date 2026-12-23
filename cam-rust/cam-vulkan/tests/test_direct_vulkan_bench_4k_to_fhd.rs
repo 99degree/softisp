@@ -11,6 +11,11 @@
 //! host upload and no device-to-host copy - so the measured wall time is the
 //! GPU dispatch itself.
 //!
+//! The AHB entry points are resolved at runtime from the device's
+//! `libandroid.so` (the `cam-native-android` wrapper, the same resolver the
+//! burn bench uses): the NDK stub is API-24 and predates AHardwareBuffer, so
+//! the bench links no `libandroid` and needs no shim APK.
+//!
 //! Offscreen: no window, presenter or camera. Two variants, mirroring burn:
 //! - `bench_4k_to_fhd_short` - ~5 s budget, runs under `cargo test`.
 //! - `bench_4k_to_fhd_long` - ~30 s budget, `#[ignore]`d (GPU-only, AGENTS.md).
@@ -27,10 +32,13 @@
 
 use cam_isp::engine::{AhbEngine, IspEngine, ProcessParams};
 use cam_isp::profile::PipelineProfile;
+use cam_native_android::ahb::{
+    ahb_allocate, ahb_describe, ahb_lock, ahb_release, ahb_unlock, Desc,
+};
+use cam_types::isp_io::AhbHandle;
 use cam_types::{AhbBinding, AhbFenceTokens, ToneParams};
 use cam_vulkan::engine::DirectVulkanEngine;
 use std::ffi::c_void;
-use std::os::raw::{c_int, c_uint};
 use std::ptr::null_mut;
 use std::slice;
 use std::time::{Duration, Instant};
@@ -42,8 +50,8 @@ const POST_W: u32 = 1920;
 const POST_H: u32 = 1080;
 const SENSOR_MAX: f32 = 1023.0;
 
-const FORMAT_RAW16: c_uint = 0x20;
-const FORMAT_RGBA8888: c_uint = 1;
+const FORMAT_RAW16: u32 = 0x20;
+const FORMAT_RGBA8888: u32 = 1;
 const USAGE_CPU_RW: u64 = 3 | (3 << 4);
 const USAGE_CPU_READ_WRITE: u64 = 1 | (1 << 2);
 const USAGE_GPU_SAMPLED_IMAGE: u64 = 1 << 8;
@@ -267,74 +275,52 @@ fn bench_tone() -> ToneParams {
     }
 }
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct AhbDesc {
-    width: u32,
-    height: u32,
-    layers: u32,
-    format: u32,
-    usage: u64,
-    stride: u32,
-    rfu0: u32,
-    rfu1: u64,
-}
-
-#[link(name = "android")]
-extern "C" {
-    fn AHardwareBuffer_allocate(desc: *const AhbDesc, out: *mut *mut c_void) -> c_int;
-    fn AHardwareBuffer_describe(buffer: *const c_void, out: *mut AhbDesc);
-    fn AHardwareBuffer_release(buffer: *mut c_void);
-    fn AHardwareBuffer_lock(
-        buffer: *mut c_void,
-        usage: u64,
-        fence: i32,
-        rect: *const c_void,
-        out: *mut *mut c_void,
-    ) -> c_int;
-    fn AHardwareBuffer_unlock(buffer: *mut c_void, fence: *mut i32) -> c_int;
-}
-
 struct TestAhb(*mut c_void);
 
 impl TestAhb {
-    fn allocate_buffer(width: u32, height: u32, format: c_uint, usage: u64) -> Self {
-        let mut ptr = null_mut();
-        let rc = unsafe {
-            AHardwareBuffer_allocate(
-                &AhbDesc {
-                    width,
-                    height,
-                    layers: 1,
-                    format,
-                    usage,
-                    ..Default::default()
-                },
-                &mut ptr,
-            )
+    fn allocate_buffer(width: u32, height: u32, format: u32, usage: u64) -> Self {
+        let desc = Desc {
+            width,
+            height,
+            layers: 1,
+            format,
+            usage,
+            ..Desc::default()
         };
-        assert_eq!(rc, 0, "AHardwareBuffer_allocate failed");
+        let mut ptr: *mut cam_native_android::ahb::AHardwareBuffer = null_mut();
+        let rc = unsafe { ahb_allocate(&desc, &mut ptr) };
+        assert_eq!(rc, 0, "AHardwareBuffer_allocate failed (rc {rc})");
         assert!(!ptr.is_null());
-        Self(ptr)
+        Self(ptr as *mut c_void)
     }
 
-    fn describe(&self) -> AhbDesc {
-        let mut desc = AhbDesc::default();
-        unsafe { AHardwareBuffer_describe(self.0, &mut desc) };
-        desc
+    fn describe(&self) -> Desc {
+        // SAFETY: `self.0` is the live handle returned by `ahb_allocate`.
+        unsafe { ahb_describe(AhbHandle::from_raw(self.0)) }
+            .expect("AHardwareBuffer_describe should succeed for a fresh allocation")
     }
 
     fn map(&self, usage: u64) -> *mut u8 {
-        let mut ptr = null_mut();
-        let rc = unsafe { AHardwareBuffer_lock(self.0, usage, -1, null_mut(), &mut ptr) };
-        assert_eq!(rc, 0, "AHardwareBuffer_lock failed");
+        let mut ptr: *mut c_void = null_mut();
+        // SAFETY: `self.0` is a live handle; `ptr` is a valid out-parameter.
+        let rc = unsafe {
+            ahb_lock(
+                AhbHandle::from_raw(self.0),
+                usage,
+                -1,
+                std::ptr::null(),
+                &mut ptr,
+            )
+        };
+        assert_eq!(rc, 0, "AHardwareBuffer_lock failed (rc {rc})");
         assert!(!ptr.is_null());
         ptr as *mut u8
     }
 
     fn unmap(&self) {
-        let rc = unsafe { AHardwareBuffer_unlock(self.0, null_mut()) };
-        assert_eq!(rc, 0, "AHardwareBuffer_unlock failed");
+        // SAFETY: the buffer was locked by `map` above; no fence is wanted.
+        let rc = unsafe { ahb_unlock(AhbHandle::from_raw(self.0), null_mut()) };
+        assert_eq!(rc, 0, "AHardwareBuffer_unlock failed (rc {rc})");
     }
 
     /// Fill a RAW16 AHB with the burn bench's deterministic 10-bit LCG pattern,
@@ -360,6 +346,7 @@ impl TestAhb {
 
 impl Drop for TestAhb {
     fn drop(&mut self) {
-        unsafe { AHardwareBuffer_release(self.0) };
+        // SAFETY: `self.0` came from `ahb_allocate` and is released once here.
+        unsafe { ahb_release(AhbHandle::from_raw(self.0)) };
     }
 }
