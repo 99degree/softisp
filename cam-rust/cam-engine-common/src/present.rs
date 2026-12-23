@@ -135,6 +135,66 @@ impl Default for PendingRelease {
     }
 }
 
+// ── Hide/show gate ──────────────────────────────────────────────────────
+
+/// Present gate for one AHB layer: the app's hide intent and the applied
+/// transaction state, kept separate.
+///
+/// Audit defect #6: `hide()` used to flip the layer's `hidden` flag only after
+/// the null-buffer transaction applied. When the transaction failed the layer
+/// kept presenting while another presenter owned the window, leaving two
+/// producers. The intent is now recorded first: presents stop immediately,
+/// and a retry keeps trying to detach the layer until one succeeds (or the
+/// layer is dropped).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LayerGate {
+    /// The null-buffer transaction applied: the layer holds no buffer.
+    hidden: bool,
+    /// The app asked to hide: no buffer may be attached, applied or not.
+    hide_requested: bool,
+}
+
+impl LayerGate {
+    /// Record a hide request before running the transaction.
+    pub(crate) fn request_hide(&mut self) {
+        self.hide_requested = true;
+    }
+
+    /// The null-buffer transaction applied.
+    pub(crate) fn hide_applied(&mut self) {
+        debug_assert!(self.hide_requested, "hide applied without a request");
+        self.hidden = true;
+    }
+
+    /// The transaction failed: the intent stays, so presents stay gated and
+    /// [`Self::hide_pending`] keeps asking for a retry.
+    pub(crate) fn hide_failed(&mut self) {
+        debug_assert!(self.hide_requested, "hide failed without a request");
+        self.hidden = false;
+    }
+
+    /// The other presenter retired: re-enable presents.
+    pub(crate) fn show(&mut self) {
+        self.hidden = false;
+        self.hide_requested = false;
+    }
+
+    /// Whether a present may attach a buffer.
+    pub(crate) fn may_present(&self) -> bool {
+        !self.hide_requested
+    }
+
+    /// Whether a requested hide has not applied yet (a retry is needed).
+    pub(crate) fn hide_pending(&self) -> bool {
+        self.hide_requested && !self.hidden
+    }
+
+    /// Whether the hide transaction applied.
+    pub(crate) fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+}
+
 // ── Hermetic unit tests (pure helpers only; no libnativewindow.so needed) ─
 
 #[cfg(test)]
@@ -171,6 +231,42 @@ mod tests {
     #[test]
     fn a_complete_device_reports_no_missing_symbols() {
         assert!(missing_symbols(|_| dangling_ptr()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_hide_still_gates_presents() {
+        let mut gate = LayerGate::default();
+        assert!(gate.may_present());
+        // The app asked to hide: presents stop before the transaction runs.
+        gate.request_hide();
+        assert!(!gate.may_present());
+        assert!(gate.hide_pending());
+        // The transaction failed: the intent stays and a retry is pending, so
+        // no buffer can re-attach while the layer is supposed to be detached
+        // (audit defect #6).
+        gate.hide_failed();
+        assert!(!gate.may_present());
+        assert!(gate.hide_pending());
+        // A retry applied: nothing more to do, presents stay gated.
+        gate.hide_applied();
+        assert!(!gate.may_present());
+        assert!(!gate.hide_pending());
+        assert!(gate.is_hidden());
+    }
+
+    #[test]
+    fn show_reopens_the_gate_after_a_failed_hide() {
+        let mut gate = LayerGate::default();
+        gate.request_hide();
+        gate.hide_failed();
+        assert!(!gate.may_present());
+        gate.show();
+        assert!(gate.may_present());
+        assert!(!gate.hide_pending());
+        assert!(!gate.is_hidden());
+        // Showing an already-visible gate is a no-op.
+        gate.show();
+        assert!(gate.may_present());
     }
 
     #[test]

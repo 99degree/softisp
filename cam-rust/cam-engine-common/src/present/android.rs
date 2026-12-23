@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{missing_api_message, missing_symbols, PendingRelease};
+use super::{missing_api_message, missing_symbols, LayerGate, PendingRelease};
 
 // ── Function pointer types ──────────────────────────────────────────────
 
@@ -199,9 +199,9 @@ pub struct AhbLayer {
     control: *mut ASurfaceControl,
     window_width: u32,
     window_height: u32,
-    /// The layer's buffer was cleared and further presents are dropped until
-    /// [`AhbLayer::show`].
-    hidden: bool,
+    /// Hide/show intent and applied state. Presents are gated on the intent,
+    /// not on the transaction succeeding (audit defect #6).
+    gate: LayerGate,
     /// Release callbacks handed to SurfaceFlinger via `setBufferWithRelease`
     /// whose buffers the compositor has not released yet. Completed with
     /// fence `-1` by `hide()`/`drop()` so a never-consumed buffer on a hidden
@@ -233,7 +233,7 @@ impl AhbLayer {
             control,
             window_width: 0,
             window_height: 0,
-            hidden: false,
+            gate: LayerGate::default(),
             pending: PendingRelease::new(),
         })
     }
@@ -257,11 +257,16 @@ impl AhbLayer {
     ///
     /// Idempotent: a second call is a no-op.
     pub fn hide(&mut self) -> Result<(), String> {
-        if self.hidden {
+        if self.gate.is_hidden() {
             return Ok(());
         }
+        // Record the intent before the transaction: presents stop even if it
+        // fails, so a hide error cannot leave two producers on the window
+        // (audit defect #6).
+        self.gate.request_hide();
         let txn = (self.loader.txn_create)();
         if txn.is_null() {
+            self.gate.hide_failed();
             return Err("ASurfaceTransaction_create returned null".into());
         }
         // Null AHB: the documented way to clear a layer's buffer. The acquire
@@ -269,7 +274,7 @@ impl AhbLayer {
         (self.loader.txn_set_buffer)(txn, self.control, std::ptr::null_mut(), -1);
         (self.loader.txn_apply)(txn);
         (self.loader.txn_delete)(txn);
-        self.hidden = true;
+        self.gate.hide_applied();
         // The null-buffer transaction detaches any buffer the compositor has
         // not yet released. Complete the pending release callbacks with fence
         // -1: the compositor will not consume a buffer on a hidden layer, so
@@ -286,10 +291,10 @@ impl AhbLayer {
     /// Used when the other presenter path retires so the AHB preview can take
     /// over instead of leaving a frozen image.
     pub fn show(&mut self) {
-        if !self.hidden {
+        if self.gate.may_present() && !self.gate.is_hidden() {
             return;
         }
-        self.hidden = false;
+        self.gate.show();
         log::info!("ahb-present: showing the AHB layer again (other presenter retired)");
     }
 }
@@ -358,11 +363,19 @@ pub unsafe fn present(
     height: u32,
     release: Option<(*mut c_void, ReleaseCb)>,
 ) -> Result<usize, String> {
-    if layer.hidden {
-        // The other presenter owns the window and this layer is hidden:
-        // dropping the buffer keeps the single-presenter contract. The
-        // release callback still runs (fence -1, never reached the
-        // compositor), so the caller's slot is not left busy.
+    if layer.gate.hide_pending() {
+        // A previous hide transaction failed: retry before touching the
+        // buffer. Attaching a buffer while the layer is meant to be detached
+        // would leave two producers on the window (audit defect #6).
+        if let Err(e) = layer.hide() {
+            log::debug!("ahb-present: hide retry failed: {e}");
+        }
+    }
+    if !layer.gate.may_present() {
+        // Another presenter owns the window and this layer is hidden (or its
+        // hide was requested): dropping the buffer keeps the single-presenter
+        // contract. The release callback still runs (fence -1, never reached
+        // the compositor), so the caller's slot is not left busy.
         if let Some((context, callback)) = release {
             callback(context, -1);
         }

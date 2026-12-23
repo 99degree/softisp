@@ -5,11 +5,14 @@
 
 use std::os::raw::{c_int, c_void};
 
-use super::PendingRelease;
+use super::{LayerGate, PendingRelease};
 
 /// Opaque handle to one present layer — a stub on non-Android hosts; no
 /// layer can be created without `ASurfaceControl`.
 pub struct AhbLayer {
+    /// Hide/show intent, mirroring the Android layer so the interface and
+    /// semantics stay identical.
+    gate: LayerGate,
     /// Pending release callbacks handed to SurfaceFlinger. The stub never
     /// presents successfully, so this stays empty; it exists to keep the
     /// `AhbLayer` interface identical to the Android build.
@@ -23,17 +26,15 @@ impl AhbLayer {
     /// No-op: there is no SurfaceFlinger layer to detach on non-Android
     /// hosts.
     pub fn hide(&mut self) -> Result<(), String> {
-        // `self` is not used: no layer exists on this host to detach, and
-        // there is no buffer-release callback to run.
-        let _ = self;
+        self.gate.request_hide();
+        self.gate.hide_applied();
         Ok(())
     }
 
     /// No-op: there is no SurfaceFlinger layer to re-attach on non-Android
     /// hosts.
     pub fn show(&mut self) {
-        // `self` is not used: no layer exists on this host to re-attach.
-        let _ = self;
+        self.gate.show();
     }
 
     /// Pointer to the (always empty) pending-release list, for interface
