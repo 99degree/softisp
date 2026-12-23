@@ -270,6 +270,37 @@ instead of a short tile. **The image extent is never padded**: a kernel either
 handles the ragged tile or the segment is marked non-tileable. 970 and 1296 are
 both even, so the Bayer quad accepts this frame; a 971-px width falls back.
 
+### 4.1.2 Stride and local pitch
+
+Tile blocks are fixed geometry; the memory layout is what absorbs alignment,
+and it must never assume tight rows. Two pitches are independent:
+
+- the **source pitch** (`PlaneStride`): bytes between consecutive rows of the
+  camera/staging plane, plus the element size. The camera can hand 970 px of
+  content in a 1280 px / 5120 B row, and a halo row is at its absolute plane
+  row, not at `tile_row * tile_width`;
+- the **tile-local pitch** (`TileLayout::local_stride`): the row pitch of the
+  buffer the kernel writes. It is tight by default, or rounded up to the
+  segment's vector/cache-line alignment (`with_alignment`), so the row bytes and
+  the padding are separate: the padding is never read or written.
+
+`TileLayout` ties them together for one tile window: it carries the
+halo-expanded, image-clamped source rect, the source pitch and the local pitch,
+and exposes `source_row_offset(row)` (absolute plane byte offset),
+`source_row_range(row)` / `tile_row_range(row)` (the row to copy and where it
+lands locally), `row_bytes()` / `row_elems()` (what is copied per row),
+`local_row_span()` / `local_padding_bytes()` / `local_stride_elems()`,
+`source_index(x, y)` / `tile_index(x, y)` (tile-local element to source byte and
+to local byte), and `source_span()` / `total_span()` (address spans of the source
+rows and of the local buffer).
+
+The last tile needs no special case: its source rect is clamped to the image,
+so `row_bytes()` is the ragged width and every row range stays in bounds; a
+zero-extent window has a zero span. The Burn adapter (`PlaneLayout::tile_layout`)
+builds it from the AHB pitch and pixel size, so a padded camera row and a
+vector-aligned tile coexist. The full-frame path does not use a tile layout at
+all, so it stays byte-identical.
+
 ### 4.2 Dispatch mapping
 
 Two shapes were considered:
@@ -372,6 +403,12 @@ is shared by every engine):
   `cache_line(pixel_bytes)`, `with_remainder`) - the per-axis origin/extent
   constraint and a segment's capability (alignment plus what the ragged
   remainder must satisfy);
+- `PlaneStride` (`tight`, `padded`, `row_bytes`, `row_elems`, `element_bytes`)
+  and `TileLayout` (`new`, `with_alignment`, `with_local_stride`, `source`,
+  `source_stride`, `row_elems/bytes`, `local_stride(_elems)`,
+  `local_padding_bytes`, `local_row_span`, `source_row_offset/range`,
+  `tile_row_range`, `source_index`, `tile_index`, `source_span`, `total_span`)
+  - the source row pitch and one tile window's stride-correct address layout;
 - `TileConfig` (`new`, `with_halo`, `with_alignment`, `with_tile_alignment`,
   `parse` for `WxH`, `grid`) - the caller's request: tile extent plus the
   segment's halo and alignment. Halo and alignment are segment properties
@@ -381,8 +418,9 @@ is shared by every engine):
 `cam-rust/cam-burn/src/pipeline/tiling.rs` (needs `Tensor<4>`):
 
 - `PlaneLayout` (tight/padded, `padding_bytes`, `span_bytes`, `live_bytes`,
-  `tile_span`, `tile_live_bytes`, `tile_rows_aligned`) - it describes the Burn
-  input staging buffer's address span;
+  `tile_span`, `tile_live_bytes`, `tile_rows_aligned`, `tile_layout`) - it
+  describes the Burn input staging buffer's address span and adapts it to the
+  neutral `TileLayout`;
 - `configured_tile_config` (`SOFTISP_BURN_TILE=WxH`, read per frame);
 - `map_tiles(tensor, grid, &segment)` - exact tile/stitch for a shape-preserving,
   halo-local segment;
@@ -412,9 +450,15 @@ clamping at borders, `tile_at` ownership, a tile larger than the image, zero
 extents (with alignment), `WxH` parsing, the `TileConfig` -> grid round trip
 (with and without alignment), alignment snapping, an alignment larger than the
 image, the ragged remainder of 970x1296, the Bayer/odd-remainder rejection,
-cache-line element sizing and alignment combined with halo. The Burn suite
+cache-line element sizing, alignment combined with halo, padded-vs-tight
+`PlaneStride` addressing (halo rows at absolute plane rows), a source pitch
+that is not a multiple of the tile width, local-pitch alignment and padding, a
+zero-height window, and a byte round trip: every tile's halo rows are read
+through `TileLayout` and the owned region stitched back, reproducing the
+logical full frame exactly once from a padded source. The Burn suite
 (ndarray backend) covers plane span vs live bytes for tight and padded pitches,
-partial/last-row tile spans, cache-line alignment, tiled vs full-frame byte
+partial/last-row tile spans, cache-line alignment, the plane pitch feeding a
+tile layout with an aligned local pitch, tiled vs full-frame byte
 equality for pointwise segments over non-divisible extents, a multi-op chain, a
 plan with no config running the segment exactly once, a tiled plan matching the
 full-frame bytes, the halo reaching the grid, parameter freshness (every tile

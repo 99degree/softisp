@@ -16,7 +16,7 @@
 use super::*;
 
 pub(crate) use cam_engine_common::tiling::{
-    SegmentAlignment, Tile, TileConfig, TileGrid, TileRect,
+    PlaneStride, SegmentAlignment, Tile, TileAlignment, TileConfig, TileGrid, TileLayout, TileRect,
 };
 
 /// Apply a shape-preserving, spatially local `segment` to `tensor` one tile at
@@ -35,6 +35,11 @@ pub(crate) use cam_engine_common::tiling::{
 /// Applying the whole segment per tile (rather than one op across all tiles)
 /// is what keeps a tile's intermediates cache-resident: the ops of tile `i`
 /// run back to back before tile `i + 1` starts.
+///
+/// A `Tensor` carries its own strides, so slicing by the logical `input` rect
+/// is already stride-correct here. [`TileLayout`] is the corresponding model
+/// for a raw staging plane (padded pitch, halo rows, local pitch), reachable
+/// through [`PlaneLayout::tile_layout`].
 pub(crate) fn map_tiles(
     tensor: Tensor<4>,
     grid: &TileGrid,
@@ -290,6 +295,17 @@ impl PlaneLayout {
         tile.width * tile.height * self.pixel_bytes
     }
 
+    /// Address layout of one tile's source window over this plane, with the
+    /// tile-local pitch aligned to `alignment` pixels (the segment's
+    /// [`TileAlignment`]). The source rect is normally the grid's halo-expanded
+    /// `input`; it must stay inside the plane.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn tile_layout(&self, source: TileRect, alignment: TileAlignment) -> TileLayout {
+        debug_assert!(source.right() <= self.width && source.bottom() <= self.height);
+        TileLayout::new(source, PlaneStride::padded(self.stride, self.pixel_bytes))
+            .with_alignment(alignment)
+    }
+
     /// Whether every tile row segment starts on an `align`-byte boundary, so
     /// a tile read never straddles a cache line at its start. Tiles start at
     /// multiples of `tile_width` (and rows at multiples of the stride), so it
@@ -366,6 +382,35 @@ mod tests {
         let page_aligned = PlaneLayout::padded(2592, 1940, 2, 8192);
         assert!(page_aligned.tile_rows_aligned(2048, 4096));
         assert!(!raw16.tile_rows_aligned(32, 0));
+    }
+
+    /// The plane's pitch is the tile's source pitch; the local pitch is
+    /// aligned separately, so a padded camera row and a vector tile coexist.
+    #[test]
+    fn a_tile_layout_uses_the_plane_pitch_and_aligns_locally() {
+        // 970 px of RAW16 content in 1280 px / 5120 B rows.
+        let plane = PlaneLayout::padded(970, 10, 2, 5120);
+        let grid = TileGrid::new(970, 10, 250, 4, 1);
+        let tile = grid.tile(grid.columns() + 1).unwrap();
+        let layout = plane.tile_layout(tile.input, TileAlignment::uniform(32));
+        assert_eq!(layout.source_stride().row_bytes(), 5120);
+        assert_eq!(layout.source_row_offset(0), tile.input.y * 5120);
+        assert_eq!(
+            layout.source_row_range(0).start,
+            tile.input.y * 5120 + tile.input.x * 2
+        );
+        assert_eq!(layout.row_bytes(), tile.input.width * 2);
+        // 32 px * 2 B = 64 B, so the local pitch is a cache line.
+        assert_eq!(layout.local_stride() % 64, 0);
+        assert!(layout.local_stride() >= layout.row_bytes());
+        // A tight plane keeps the same tile windows without row padding.
+        let tight = PlaneLayout::tight(970, 10, 2);
+        assert_eq!(
+            tight
+                .tile_layout(tile.input, TileAlignment::NONE)
+                .local_stride(),
+            tile.input.width * 2
+        );
     }
 
     fn frame(device: &Device, height: usize, width: usize) -> Tensor<4> {

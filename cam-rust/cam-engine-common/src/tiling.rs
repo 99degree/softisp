@@ -161,6 +161,186 @@ fn gcd(mut a: usize, mut b: usize) -> usize {
     a
 }
 
+/// Row pitch of a source plane, with the element size needed to turn element
+/// offsets into bytes.
+///
+/// A camera AHB and the staging buffer can pad rows - 970 px of content in a
+/// 1280 px / 5120 B row - so a plane is addressed by its pitch, never by its
+/// content width. `element_bytes` is the size of one sample (2 for RAW16, 4
+/// for f32, 1 for a mask).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneStride {
+    /// Distance between the starts of consecutive rows, in bytes.
+    pub row_bytes: usize,
+    /// Bytes per element.
+    pub element_bytes: usize,
+}
+
+impl PlaneStride {
+    /// A pitch from a row length in elements and the element size.
+    pub fn tight(width_elems: usize, element_bytes: usize) -> Self {
+        let element_bytes = element_bytes.max(1);
+        Self::padded(width_elems.saturating_mul(element_bytes), element_bytes)
+    }
+
+    /// A pitch in bytes; the element size is clamped to at least 1.
+    pub fn padded(row_bytes: usize, element_bytes: usize) -> Self {
+        Self {
+            row_bytes,
+            element_bytes: element_bytes.max(1),
+        }
+    }
+
+    /// Bytes between the starts of consecutive rows.
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    /// Whole elements between rows (rounded down if the pitch is byte-padded).
+    pub fn row_elems(&self) -> usize {
+        self.row_bytes / self.element_bytes
+    }
+
+    /// Bytes per element.
+    pub fn element_bytes(&self) -> usize {
+        self.element_bytes
+    }
+}
+
+/// Address layout of one tile's source window: a halo-expanded rect inside a
+/// strided source plane, and the tile-local row pitch a kernel writes into.
+///
+/// The source rect is already clamped to the image by [`TileGrid`], so every
+/// [`Self::source_row_range`] is in bounds. Rows are addressed with the source
+/// pitch, never `width * element_bytes`: the halo's top rows are at their
+/// absolute plane row, and a padded plane keeps its padding between rows. The
+/// local pitch is tight by default and can be rounded up to a vector/cache-line
+/// alignment; the padding after each row is never read or written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileLayout {
+    source: TileRect,
+    source_stride: PlaneStride,
+    local_stride: usize,
+}
+
+impl TileLayout {
+    /// A tight local layout for `source` rows addressed with `source_stride`.
+    pub fn new(source: TileRect, source_stride: PlaneStride) -> Self {
+        let row_bytes = source.width * source_stride.element_bytes;
+        debug_assert!(source_stride.row_bytes >= row_bytes);
+        Self {
+            source,
+            source_stride,
+            local_stride: row_bytes,
+        }
+    }
+
+    /// Round the local row pitch up to a multiple of `alignment` elements (the
+    /// segment's [`TileAlignment`]); a no-op alignment keeps it tight.
+    pub fn with_alignment(self, alignment: TileAlignment) -> Self {
+        let align_bytes = alignment.x.max(1) * self.source_stride.element_bytes;
+        let local = TileAlignment::align_up(self.row_bytes(), align_bytes);
+        self.with_local_stride(local)
+    }
+
+    /// Set the local row pitch explicitly; a pitch shorter than one row is
+    /// raised to the row length.
+    pub fn with_local_stride(mut self, local_stride: usize) -> Self {
+        self.local_stride = local_stride.max(self.row_bytes());
+        self
+    }
+
+    /// The halo-expanded source window.
+    pub fn source(&self) -> TileRect {
+        self.source
+    }
+
+    /// The source plane pitch.
+    pub fn source_stride(&self) -> PlaneStride {
+        self.source_stride
+    }
+
+    /// Bytes per element.
+    pub fn element_bytes(&self) -> usize {
+        self.source_stride.element_bytes
+    }
+
+    /// Elements one tile row holds (the source window width).
+    pub fn row_elems(&self) -> usize {
+        self.source.width
+    }
+
+    /// Bytes copied per tile row.
+    pub fn row_bytes(&self) -> usize {
+        self.source.width * self.source_stride.element_bytes
+    }
+
+    /// The tile-local pitch, in bytes.
+    pub fn local_stride(&self) -> usize {
+        self.local_stride
+    }
+
+    /// The tile-local pitch, in elements (rounded down if not a whole number).
+    pub fn local_stride_elems(&self) -> usize {
+        self.local_stride / self.source_stride.element_bytes
+    }
+
+    /// Padding between one row's bytes and the next local row.
+    pub fn local_padding_bytes(&self) -> usize {
+        self.local_stride - self.row_bytes()
+    }
+
+    /// Bytes one local row spans, padding included.
+    pub fn local_row_span(&self) -> usize {
+        self.local_stride
+    }
+
+    /// Byte offset of `row` in the source plane. Row 0 is [`Self::source`]'s
+    /// top, so halo rows are counted at their absolute plane row.
+    pub fn source_row_offset(&self, row: usize) -> usize {
+        (self.source.y + row) * self.source_stride.row_bytes
+    }
+
+    /// Byte range of one tile row in the source plane.
+    pub fn source_row_range(&self, row: usize) -> std::ops::Range<usize> {
+        let start = self.source_row_offset(row) + self.source.x * self.source_stride.element_bytes;
+        start..start + self.row_bytes()
+    }
+
+    /// Byte range of one tile row in the local buffer.
+    pub fn tile_row_range(&self, row: usize) -> std::ops::Range<usize> {
+        let start = row * self.local_stride;
+        start..start + self.row_bytes()
+    }
+
+    /// Source byte index of tile-local element `(x, y)`.
+    pub fn source_index(&self, x: usize, y: usize) -> usize {
+        self.source_row_offset(y) + (self.source.x + x) * self.source_stride.element_bytes
+    }
+
+    /// Local byte index of tile-local element `(x, y)`.
+    pub fn tile_index(&self, x: usize, y: usize) -> usize {
+        y * self.local_stride + x * self.source_stride.element_bytes
+    }
+
+    /// Address span of the source rows this tile reads.
+    pub fn source_span(&self) -> usize {
+        if self.source.height == 0 {
+            return 0;
+        }
+        (self.source.height - 1) * self.source_stride.row_bytes + self.row_bytes()
+    }
+
+    /// Address span of the local tile buffer: every row at the local pitch,
+    /// with the last row ending at its row bytes.
+    pub fn total_span(&self) -> usize {
+        if self.source.height == 0 {
+            return 0;
+        }
+        (self.source.height - 1) * self.local_stride + self.row_bytes()
+    }
+}
+
 /// One scheduled tile.
 ///
 /// `output` is the region this tile owns and writes exactly once (output
@@ -771,5 +951,113 @@ mod tests {
             assert!(tile.input.right() >= tile.output.right());
             assert!(tile.input.right() <= 50 && tile.input.bottom() <= 50);
         }
+    }
+
+    /// Rows are addressed by the source pitch, not by the content width: a
+    /// halo row keeps its absolute plane row and a padded plane keeps its
+    /// padding between rows.
+    #[test]
+    fn plane_stride_addresses_rows_by_pitch() {
+        let source = TileRect {
+            x: 2,
+            y: 1,
+            width: 4,
+            height: 3,
+        };
+        let padded = TileLayout::new(source, PlaneStride::padded(16, 2));
+        assert_eq!(padded.source_row_offset(0), 16);
+        assert_eq!(padded.source_row_offset(2), 3 * 16);
+        assert_eq!(padded.source_row_range(0), 16 + 4..16 + 4 + 8);
+        assert_eq!(padded.source_index(3, 2), 3 * 16 + 4 + 6);
+        assert_eq!(padded.source_span(), 2 * 16 + 8);
+
+        let tight = TileLayout::new(source, PlaneStride::tight(4, 2));
+        assert_eq!(tight.source_stride().row_bytes(), 8);
+        assert_eq!(tight.source_row_offset(2), 2 * 8);
+        assert_eq!(tight.source_span(), 2 * 8 + 8);
+    }
+
+    /// A source pitch that is not a multiple of the tile width is normal; the
+    /// local pitch is a separate alignment knob and never changes the source.
+    #[test]
+    fn a_source_pitch_need_not_be_a_multiple_of_the_tile_width() {
+        let source = TileRect {
+            x: 0,
+            y: 0,
+            width: 5,
+            height: 4,
+        };
+        let layout = TileLayout::new(source, PlaneStride::padded(8, 1));
+        assert_eq!(layout.row_bytes(), 5);
+        assert_eq!(layout.source_span(), 3 * 8 + 5);
+
+        let aligned = layout.with_alignment(TileAlignment::uniform(8));
+        assert_eq!(aligned.local_stride(), 8);
+        assert_eq!(aligned.local_stride_elems(), 8);
+        assert_eq!(aligned.local_padding_bytes(), 3);
+        assert_eq!(aligned.local_row_span(), 8);
+        assert_eq!(aligned.total_span(), 3 * 8 + 5);
+        assert_eq!(aligned.tile_row_range(0), 0..5);
+        assert_eq!(aligned.tile_row_range(3), 24..29);
+        // A local pitch shorter than the row is not a layout.
+        assert_eq!(layout.with_local_stride(1).local_stride(), 5);
+    }
+
+    /// A zero-height window has no span, and element sizes below 1 are clamped.
+    #[test]
+    fn a_zero_height_tile_has_no_span() {
+        let source = TileRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 0,
+        };
+        let layout = TileLayout::new(source, PlaneStride::padded(8, 0));
+        assert_eq!(layout.element_bytes(), 1);
+        assert_eq!(layout.row_bytes(), 4);
+        assert_eq!(layout.total_span(), 0);
+        assert_eq!(layout.source_span(), 0);
+    }
+
+    /// Read each tile's halo rows through its local layout, then stitch the
+    /// owned region back: a padded source reproduces the logical full frame
+    /// exactly once, for a ragged last tile and an aligned local pitch.
+    #[test]
+    fn a_padded_source_round_trips_through_tile_layout() {
+        let (width, height, stride) = (10usize, 7usize, 13usize);
+        let source: Vec<u8> = (0..stride * height + width)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let mut reference = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                reference.push(source[y * stride + x]);
+            }
+        }
+
+        let grid =
+            TileGrid::new(width, height, 4, 3, 1).with_tile_alignment(TileAlignment::uniform(2));
+        let plane = PlaneStride::padded(stride, 1);
+        let mut stitched = vec![u8::MAX; width * height];
+        let mut covered = vec![0u8; width * height];
+        for tile in grid.tiles() {
+            let layout =
+                TileLayout::new(tile.input, plane).with_alignment(TileAlignment::uniform(2));
+            assert!(layout.local_stride().is_multiple_of(2));
+            let mut local = vec![0u8; layout.total_span()];
+            for row in 0..tile.input.height {
+                local[layout.tile_row_range(row)]
+                    .copy_from_slice(&source[layout.source_row_range(row)]);
+            }
+            for y in tile.output.y..tile.output.bottom() {
+                for x in tile.output.x..tile.output.right() {
+                    let value = local[layout.tile_index(x - tile.input.x, y - tile.input.y)];
+                    stitched[y * width + x] = value;
+                    covered[y * width + x] += 1;
+                }
+            }
+        }
+        assert!(covered.iter().all(|count| *count == 1));
+        assert_eq!(stitched, reference);
     }
 }
