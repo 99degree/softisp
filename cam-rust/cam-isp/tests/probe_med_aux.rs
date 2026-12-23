@@ -20,7 +20,6 @@ mod common;
 use std::time::Instant;
 
 use cam_isp::engine::{IspEngine, OutputFormat, ProcessParams};
-use cam_isp::pipeline::IspBlock;
 use cam_isp::profile::PipelineProfile;
 
 fn measure(tag: &str, engine: &mut dyn IspEngine, w: u32, h: u32, with_aux: bool) {
