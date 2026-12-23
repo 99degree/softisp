@@ -1305,7 +1305,7 @@ impl RuntimeSession {
         };
         // Output boundary: stats leave the graph in f32 (narrowed f16 -> f32
         // here) so the controller keeps its expected f32 dtype.
-        let stats_f32 =
+        let mut stats_f32 =
             |index: usize| -> IspResult<Value> { restore_dtype(self.fp16, take(index)?) };
         let (calibration, zone, channel) = if has_stats {
             (
