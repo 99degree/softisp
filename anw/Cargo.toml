@@ -28,7 +28,11 @@ cam-build-support = { path = "../cam-rust/cam-build-support" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = { workspace = true }
-# AHardwareBuffer → Vulkan buffer import for the zero-copy output path.
+# AHardwareBuffer → Vulkan buffer import. The swapchain presenter (Path A) that
+# previously owned these is deleted (C3); wgpu/ash are retained because the
+# engine-side GPU compute passes (`wgpu_input` deinterleave, `wgpu_pack`
+# storage-buffer pack, cfg `burn`) and the always-compiled output-zero-copy
+# probe (`ahb_output_probe`) use `wgpu` directly, and `wgpu_ahb` uses `ash`.
 ash = "0.38"
 # Vulkan is the only wgpu backend the AHB import uses (`as_hal::<Vulkan>`),
 # and it is what the device runs on; pin it explicitly so a build without the
@@ -75,7 +79,11 @@ burn = []
 burn-vulkan = ["burn"]
 
 # Burn wgpu/WGSL backend. Unlike `burn-vulkan` it does not need the native
-# Vulkan storage-buffer extensions, so it works on the Adreno 618.
+# Vulkan storage-buffer extensions, so it works on the Adreno 618. After the
+# swapchain presenter is deleted (C3), `burn-wgpu` no longer gates any
+# present code; it gates the worker's engine-side GPU input
+# (`wgpu_input` deinterleave/verbatim) and output storage-buffer pack
+# (`wgpu_pack`) arms. The presenter itself is gone.
 burn-wgpu = ["burn"]
 
 # Load the Burn engine from libcam_burn.so (see src/engine_loader.rs).
