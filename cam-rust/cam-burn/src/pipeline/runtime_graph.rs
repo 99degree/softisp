@@ -1207,12 +1207,17 @@ impl RuntimeSession {
                     )));
                 }
                 let data = spec_data(spec, &binding.tensor)?;
-                // FP16 boundary: narrow float graph inputs to f16 before the
-                // device upload so the per-frame param payload (and the
-                // `upload_bytes` telemetry) is halved. The RAW frame input stays
-                // INT32 staging (the graph narrows it to f16 at its first float
-                // op) and is counted by `frame_tensor` instead.
-                let data = if self.fp16 && data.dtype().is_float() {
+                // FP16 boundary: narrow float graph inputs to f16. The upload
+                // itself is always f32; the f32->f16 narrowing happens on the
+                // device via a device-side cast so the tensor stays on the Cube
+                // dispatch. A host `TensorData::try_cast` would materialise an
+                // f16 host payload, and `Tensor::from_data` with an f16 host
+                // payload can land on a CPU fallback backend when f16 storage
+                // isn't natively supported by the device, which would carry the
+                // whole graph (and the display output) off the wgpu backend and
+                // break the AHB handoff. The narrowed f16 host payload is kept
+                // only as the cache key and for the upload-byte telemetry.
+                let narrow = if self.fp16 && data.dtype().is_float() {
                     // fp16 is only sound while every value fits the fp16 range;
                     // a wider value rounds to +Inf, so keep f32 and warn instead
                     // of silently narrowing (mirrors cam-mnn's fp16 guard).
@@ -1220,19 +1225,21 @@ impl RuntimeSession {
                         .as_slice::<f32>()
                         .is_ok_and(|values| values.iter().all(|value| value.abs() <= FP16_MAX));
                     if in_range {
-                        cast_data(data, DType::F16)?
+                        Some(cast_data(data.clone(), DType::F16)?)
                     } else {
                         log::warn!(
                             "runtime graph: graph input exceeds the fp16 range; keeping f32"
                         );
-                        data
+                        None
                     }
                 } else {
-                    data
+                    None
                 };
+                // Cache key + telemetry use the (possibly narrowed) host payload.
+                let cache_data = narrow.as_ref().cloned().unwrap_or_else(|| data.clone());
                 let unchanged = input_cache[index]
                     .as_ref()
-                    .is_some_and(|cached| cached.data == data);
+                    .is_some_and(|cached| cached.data == cache_data);
                 if unchanged {
                     input_cache[index]
                         .as_ref()
@@ -1244,10 +1251,19 @@ impl RuntimeSession {
                     // elements × dtype size. Memoized inputs skip the upload
                     // entirely, so only the upload path counts (telemetry
                     // phase-1's `upload_bytes` stays exact).
-                    telemetry::note_upload(data.num_elements() as u64 * data.dtype().size() as u64);
-                    let value = from_data(data.clone(), &self.device)?;
+                    telemetry::note_upload(
+                        cache_data.num_elements() as u64 * cache_data.dtype().size() as u64,
+                    );
+                    // Upload f32 to the device, then narrow f32->f16 on-device
+                    // with a device-side cast so the tensor never leaves the
+                    // Cube dispatch.
+                    let value = if narrow.is_some() {
+                        cast(from_data(data.clone(), &self.device)?, DType::F16)?
+                    } else {
+                        from_data(data.clone(), &self.device)?
+                    };
                     input_cache[index] = Some(CachedInput {
-                        data,
+                        data: cache_data,
                         value: value.clone(),
                     });
                     value
@@ -1960,5 +1976,35 @@ mod tests {
         let frame = pipeline.frame_tensor(&params).expect("frame");
         let (_out1, _host1, _device1) =
             assert_input_memoization_core(&program, &frame, &inputs, kind);
+    }
+
+    /// `float_target` narrows float dtypes to f16 only under fp16 and leaves
+    /// int/uint dtypes untouched. Pure and hermetic: no device or backend.
+    #[test]
+    fn float_target_narrows_only_float_dtypes_under_fp16() {
+        assert_eq!(float_target(false, DType::F32), DType::F32);
+        assert_eq!(float_target(false, DType::F16), DType::F16);
+        assert_eq!(float_target(true, DType::F32), DType::F16);
+        assert_eq!(float_target(true, DType::F16), DType::F16);
+        assert_eq!(float_target(true, DType::I32), DType::I32);
+        assert_eq!(float_target(true, DType::U8), DType::U8);
+    }
+
+    /// `restore_dtype` casts f16 -> f32 under fp16 and passes values through
+    /// otherwise. Runs on the hermetic ndarray device.
+    #[test]
+    fn restore_dtype_restores_f16_to_f32_under_fp16() {
+        let device = ndarray();
+        let f16 = Tensor::<1>::from_floats([1.0, 2.0], &device).cast(DType::F16);
+        // Under fp16, an f16 float value is restored to f32.
+        let restored = restore_dtype(true, Value::Float1(f16.clone())).expect("restore f16");
+        assert_eq!(dtype(&restored), DType::F32);
+        // Without fp16, the value is passed through unchanged.
+        let passthrough = restore_dtype(false, Value::Float1(f16)).expect("restore passthrough");
+        assert_eq!(dtype(&passthrough), DType::F16);
+        // Non-float values pass through regardless of fp16.
+        let i32 = Tensor::<1>::from_ints([1i32, 2], &device);
+        let passthrough_i = restore_dtype(true, Value::Int1(i32)).expect("restore int");
+        assert_eq!(dtype(&passthrough_i), DType::I32);
     }
 }
