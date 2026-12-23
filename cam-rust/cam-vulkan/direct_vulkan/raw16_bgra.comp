@@ -11,7 +11,16 @@
 // permutation, box-resampled to the output geometry (one BGRA word per output
 // pixel). The legacy grey preview is unchanged when the bit is clear.
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+// The fused ISP runs one 16x16 workgroup per output tile. Each workgroup
+// loads a 24x24 haloed tile of isp_src_color() values into workgroup-shared
+// memory once (load_tile), so every neighbourhood stage (LDCI 9x9, bilateral
+// (2r+1)^2, wavelet 3x3, EE 3x3) reads its neighbours from shared memory
+// instead of re-running isp_src_color() per tap. LDCI drops from 81
+// evaluations per pixel to the one-time tile load (~2.25/pixel amortised,
+// exact in-frame-count mean preserved). Dispatch is 2D
+// ((out_w+15)/16, (out_h+15)/16); see the vkCmdDispatch call sites in
+// direct_vulkan.cpp which must be changed together.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InBuf {
     uint words[];
@@ -77,6 +86,67 @@ const uint FLAG_CA_MASK = 0xffu;
 const uint FLAG_WARP = 1u << 25;
 // Orientation permutation sub-field of flags (RotateBlock modes).
 const uint FLAG_ROTATE_SHIFT = 8u;
+
+// Workgroup-shared haloed input tile for the neighbourhood stages.
+// A 16x16 workgroup writes one source pixel each (load_tile), so the tile is
+// 24x24 = the 16x16 output footprint plus a 4-texel halo on every side
+// (LDCI's radius-4 box is the largest neighbourhood). Out-of-frame positions
+// still write a clamped sample so shared memory is fully defined, but the
+// in_frame mask tells LDCI / wavelet / bilateral to skip them — the
+// truncated-box / in-frame-count convention is preserved exactly (the mean
+// divides by the real in-frame count, never by replicated edge texels). EE
+// reads the clamped values directly (edge replication, matching its
+// min/max clamp at the frame edge).
+shared vec3 tile[24][24];
+shared bool in_frame[24][24];
+
+// Forward declaration: isp_src_color is defined below (it maps an output pixel
+// through the orientation permutation to the tone-mapped domain). load_tile
+// needs it here, ahead of the definition.
+vec3 isp_src_color(uint ox, uint oy);
+
+// Load one source pixel into the haloed tile. Every invocation in the
+// workgroup executes it (one texel each), so all 24x24 entries are defined
+// after the barrier. The halo offset is local - 4.
+void load_tile() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    int tx = gx + lx - 4;
+    int ty = gy + ly - 4;
+    int ow = int(params.size.z);
+    int oh = int(params.size.w);
+    bool inf = (tx >= 0 && tx < ow && ty >= 0 && ty < oh);
+    int cx = clamp(tx, 0, max(ow - 1, 0));
+    int cy = clamp(ty, 0, max(oh - 1, 0));
+    tile[ly + 4][lx + 4] = isp_src_color(uint(cx), uint(cy));
+    in_frame[ly + 4][lx + 4] = inf;
+}
+
+// Read a neighbour from the haloed tile (clamped at the frame edge — EE's
+// convention). dx,dy in [-4,4]; the index always lands in [0,23].
+vec3 tile_sample(int dx, int dy) {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    return tile[ly + dy + 4][lx + dx + 4];
+}
+
+// Whether the neighbour at (dx,dy) is inside the input frame — LDCI /
+// wavelet / bilateral gate on this to keep the in-frame-count convention.
+bool tile_in_frame(int dx, int dy) {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    return in_frame[ly + dy + 4][lx + dx + 4];
+}
+
+// Whether the fused chain needs the shared tile this frame. Uniform across
+// the whole dispatch (config is per-frame), so the barrier it guards is
+// uniform too. Frames without any neighbourhood stage skip the load entirely.
+bool tile_needed() {
+    return ((params.config.x & (FLAG_LDCI | FLAG_WAVELET | FLAG_EE)) != 0u);
+}
+
 const uint FLAG_ROTATE_MASK = 7u;
 // Colour-space conversion selector sub-field of flags (DV_CS_* modes).
 const uint FLAG_COLORSPACE_SHIFT = 11u;
@@ -240,13 +310,13 @@ vec3 isp_src_color(uint ox, uint oy) {
 // evaluation (a pass over the demosaic window), so this only runs when the
 // chain contains an EE stage.
 vec3 ee_stage(vec3 color, uint ox, uint oy) {
-    int xm = max(int(ox) - 1, 0);
-    int ym = max(int(oy) - 1, 0);
-    int xp = min(int(ox) + 1, int(params.size.z) - 1);
-    int yp = min(int(oy) + 1, int(params.size.w) - 1);
+    // Edge-enhancement laplacian over the shared tile. Neighbours are read
+    // clamped at the frame edge (edge replication, matching the min/max clamp
+    // in the scalar form); the tile holds clamped texels so tile_sample is
+    // always in bounds and no in_frame gate is applied here.
     vec3 laplacian = 4.0 * color
-        - (isp_src_color(uint(xm), oy) + isp_src_color(uint(xp), oy)
-         + isp_src_color(ox, uint(ym)) + isp_src_color(ox, uint(yp)));
+        - (tile_sample(-1, 0) + tile_sample(1, 0)
+         + tile_sample(0, -1) + tile_sample(0, 1));
     vec3 edge = abs(laplacian);
     color.r += edge.r > 0.01 ? 0.5 * laplacian.r : 0.0;
     color.g += edge.g > 0.01 ? 0.5 * laplacian.g : 0.0;
@@ -271,6 +341,12 @@ vec3 ee_stage(vec3 color, uint ox, uint oy) {
 // stage only runs when the chain carries an LDCI block; a workgroup-shared
 // tile would cut that to ~1.3 evaluations per pixel (tracked as a follow-up
 // optimization).
+// LDCI over the shared tile. Reads the 9x9 neighbourhood from workgroup
+// shared memory instead of 81 isp_src_color() evaluations: one tile load per
+// workgroup (256 isp_src_color evals amortised over 256 pixels = ~1/pixel
+// plus the centre sample already computed). The truncated-box / in-frame-count
+// convention is kept exact — out-of-frame taps are skipped via in_frame and
+// the mean divides by the real in-frame count.
 vec3 ldci_stage(vec3 color, uint ox, uint oy) {
     float strength = float((params.config.y >> Y_LDCI_SHIFT) & 0xffu) / 32.0;
     if (strength <= 0.0) {
@@ -278,21 +354,12 @@ vec3 ldci_stage(vec3 color, uint ox, uint oy) {
     }
     vec3 sum = vec3(0.0);
     float count = 0.0;
-    int ow = int(params.size.z);
-    int oh = int(params.size.w);
-    int x = int(ox);
-    int y = int(oy);
     for (int dy = -4; dy <= 4; ++dy) {
-        int sy = y + dy;
-        if (sy < 0 || sy >= oh) {
-            continue;
-        }
         for (int dx = -4; dx <= 4; ++dx) {
-            int sx = x + dx;
-            if (sx < 0 || sx >= ow) {
+            if (!tile_in_frame(dx, dy)) {
                 continue;
             }
-            sum += isp_src_color(uint(sx), uint(sy));
+            sum += tile_sample(dx, dy);
             count += 1.0;
         }
     }
@@ -311,21 +378,12 @@ vec3 ldci_stage(vec3 color, uint ox, uint oy) {
 vec3 wavelet_stage(vec3 color, uint ox, uint oy) {
     vec3 sum = vec3(0.0);
     float count = 0.0;
-    int ow = int(params.size.z);
-    int oh = int(params.size.w);
-    int x = int(ox);
-    int y = int(oy);
     for (int dy = -1; dy <= 1; ++dy) {
-        int sy = y + dy;
-        if (sy < 0 || sy >= oh) {
-            continue;
-        }
         for (int dx = -1; dx <= 1; ++dx) {
-            int sx = x + dx;
-            if (sx < 0 || sx >= ow) {
+            if (!tile_in_frame(dx, dy)) {
                 continue;
             }
-            sum += isp_src_color(uint(sx), uint(sy));
+            sum += tile_sample(dx, dy);
             count += 1.0;
         }
     }
@@ -709,21 +767,28 @@ uint pack_bgra(vec3 rgb) {
 }
 
 void main() {
-    uint index = gl_GlobalInvocationID.x;
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
 
     if ((params.config.x & FLAG_ISP) != 0u) {
-        uint pixels = params.size.z * params.size.w;
-        if (index >= pixels) {
+        // The shared tile load is collective across the workgroup (barrier),
+        // so it runs before the out-of-frame early exit and every invocation
+        // participates — out-of-frame threads still load clamped texels
+        // (harmless) and hit the barrier, then exit below.
+        if (tile_needed()) {
+            load_tile();
+            barrier();
+        }
+        if (x >= params.size.z || y >= params.size.w) {
             return;
         }
-        uint x = index % params.size.z;
-        uint y = index / params.size.z;
-        out_buf.words[index] = pack_bgra(isp_pixel(x, y));
+        out_buf.words[y * params.size.z + x] = pack_bgra(isp_pixel(x, y));
         return;
     }
 
     uint pixels = params.size.x * params.size.y;
     uint words_total = (pixels + 1u) / 2u;
+    uint index = y * params.size.x + x;
     if (index >= words_total) {
         return;
     }

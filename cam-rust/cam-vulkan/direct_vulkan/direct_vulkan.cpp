@@ -2379,10 +2379,9 @@ bool submit_image(Context* ctx, const Buffer& input, const Image& output,
     vkCmdBindDescriptorSets(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             ctx->image_pipeline_layout, 0, 1, &ctx->image_descriptor_set, 0,
                             nullptr);
-    uint32_t work_items = (p.flags & DV_FLAG_ISP) != 0u
-                              ? p.out_width * p.out_height
-                              : (p.in_width * p.in_height + 1u) / 2u;
-    vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
+    uint32_t dispatch_w = (p.out_width + 15u) / 16u;
+    uint32_t dispatch_h = (p.out_height + 15u) / 16u;
+    vkCmdDispatch(ctx->command_buffer, dispatch_w, dispatch_h, 1);
     if (stats_out != nullptr) {
         record_stats_dispatch(ctx, input, p);
     }
@@ -2440,8 +2439,9 @@ bool submit_isp_image(Context* ctx, const AhbInputImage& input, const Image& out
     vkCmdBindDescriptorSets(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             ctx->isp_in_pipeline_layout, 0, 1, &ctx->isp_in_descriptor_set, 0,
                             nullptr);
-    uint32_t work_items = p.out_width * p.out_height;
-    vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
+    uint32_t dispatch_w = (p.out_width + 15u) / 16u;
+    uint32_t dispatch_h = (p.out_height + 15u) / 16u;
+    vkCmdDispatch(ctx->command_buffer, dispatch_w, dispatch_h, 1);
     if (stats_out != nullptr) {
         record_stats_dispatch_image(ctx, input, p);
     }
@@ -2516,10 +2516,9 @@ bool submit_strided_image(Context* ctx, const Buffer& input, const Image& output
     vkCmdBindDescriptorSets(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             ctx->strided_pipeline_layout, 0, 1, &ctx->image_descriptor_set, 0,
                             nullptr);
-    uint32_t work_items = (p.flags & DV_FLAG_ISP) != 0u
-                              ? p.out_width * p.out_height
-                              : p.in_width * p.in_height;
-    vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
+    uint32_t dispatch_w = (p.out_width + 15u) / 16u;
+    uint32_t dispatch_h = (p.out_height + 15u) / 16u;
+    vkCmdDispatch(ctx->command_buffer, dispatch_w, dispatch_h, 1);
     if (stats_out != nullptr) {
         record_stats_dispatch(ctx, input, p);
     }
@@ -2585,10 +2584,9 @@ bool submit(Context* ctx, const Buffer& input, const Buffer& output, const DvIsp
                        sizeof(p), &p);
     vkCmdBindDescriptorSets(ctx->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             ctx->pipeline_layout, 0, 1, &ctx->descriptor_set, 0, nullptr);
-    uint32_t work_items = (p.flags & DV_FLAG_ISP) != 0u
-                              ? p.out_width * p.out_height
-                              : (p.in_width * p.in_height + 1u) / 2u;
-    vkCmdDispatch(ctx->command_buffer, (work_items + 255u) / 256u, 1, 1);
+    uint32_t dispatch_w = (p.out_width + 15u) / 16u;
+    uint32_t dispatch_h = (p.out_height + 15u) / 16u;
+    vkCmdDispatch(ctx->command_buffer, dispatch_w, dispatch_h, 1);
     if (stats_out != nullptr) {
         record_stats_dispatch(ctx, input, p);
     }
