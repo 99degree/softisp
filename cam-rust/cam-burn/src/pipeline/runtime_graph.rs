@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use crate::telemetry;
 use burn::prelude::{Bool, Device, Int, Tensor};
 use burn::tensor::{DType, TensorData};
+#[cfg(feature = "wgpu")]
+use burn_dispatch::DispatchDevice;
 use burn_ir::{
     ActivationOperationIr, BaseOperationIr, BoolOperationIr, FloatOperationIr, IntOperationIr,
     ModuleOperationIr, NumericOperationIr, OperationIr, TensorId, TensorIr, TensorStatus,
@@ -277,6 +279,45 @@ fn align_dtype(value: Value, target: DType) -> IspResult<Value> {
     }
 }
 
+/// The dtype a float computation targets: f16 when the interpreter runs the
+/// FP16 wgpu path, otherwise the IR's declared dtype (f32). Integer and bool
+/// dtypes are returned unchanged — bitwise/shift ops have no f16 form and
+/// comparisons produce a bool regardless.
+fn float_target(interpreter_fp16: bool, dtype: DType) -> DType {
+    if interpreter_fp16 && dtype.is_float() {
+        DType::F16
+    } else {
+        dtype
+    }
+}
+
+/// Cast a produced tensor back to f32 when the interpreter runs the FP16
+/// path; a no-op otherwise. The caller's contract is f32: the display RGB
+/// tensor feeds the AHB pack (f32/u8/i32) and the stats feed the controller.
+fn restore_dtype(interpreter_fp16: bool, value: Value) -> IspResult<Value> {
+    if interpreter_fp16 && dtype(&value).is_float() {
+        cast(value, DType::F32)
+    } else {
+        Ok(value)
+    }
+}
+
+/// Largest finite f16 value. A graph input above this rounds to +Inf when
+/// narrowed, which would silently corrupt the frame — mirroring cam-mnn's
+/// fp16 guard (`cam-rust/cam-mnn/src/engine/session_build.rs`).
+const FP16_MAX: f32 = 65504.0;
+
+/// Cast a freshly-built `TensorData` payload to `target` before it is uploaded,
+/// so the device payload (and the `upload_bytes` telemetry) uses the narrower
+/// dtype. Used to narrow float graph inputs f32 -> f16 at the boundary.
+fn cast_data(data: TensorData, target: DType) -> IspResult<TensorData> {
+    data.try_cast(target).map_err(|error| {
+        IspError::Config(format!(
+            "runtime graph: cast input payload to {target:?}: {error}"
+        ))
+    })
+}
+
 fn cat(values: Vec<Value>, dim: usize) -> IspResult<Value> {
     macro_rules! arm {
         ($variant:ident) => {{
@@ -416,16 +457,24 @@ fn spec_data(spec: &TensorSpec, tensor: &TensorIr) -> IspResult<TensorData> {
 /// frame's interpreter was per-frame work with no semantic effect (a handle
 /// clone is not an upload, and the session's reference already keeps the
 /// tensor alive for the backend's in-place rules).
+///
+/// `fp16` is true only on the wgpu backend when the `fp16` feature is on —
+/// see `RuntimeSession::from_lowered`. On NdArray (CPU) it is always false, so
+/// the reference path runs f32 and is byte-identical to before this feature.
 struct Interpreter<'a> {
     initializers: &'a HashMap<TensorId, Value>,
     handles: HashMap<TensorId, Value>,
+    /// Narrow float computations to f16. Integer (bitwise/shift) and bool ops
+    /// are never narrowed; float outputs are restored to f32 at the boundary.
+    fp16: bool,
 }
 
 impl<'a> Interpreter<'a> {
-    fn new(initializers: &'a HashMap<TensorId, Value>) -> Self {
+    fn new(initializers: &'a HashMap<TensorId, Value>, fp16: bool) -> Self {
         Self {
             initializers,
             handles: HashMap::new(),
+            fp16,
         }
     }
 
@@ -499,7 +548,9 @@ impl<'a> Interpreter<'a> {
             }
             BaseOperationIr::Cast(desc) => {
                 let x = self.take(&desc.input)?;
-                self.insert(&desc.out, cast(x, desc.out.dtype)?);
+                // In FP16 mode an explicit cast to a float type lands in f16 so
+                // the whole chain stays narrow; non-float targets are unchanged.
+                self.insert(&desc.out, cast(x, float_target(self.fp16, desc.out.dtype))?);
             }
             BaseOperationIr::MaskWhere(desc) => {
                 let tensor = self.take(&desc.tensor)?;
@@ -556,26 +607,50 @@ impl<'a> Interpreter<'a> {
     fn numeric(&mut self, op: &NumericOperationIr) -> IspResult<()> {
         match op {
             NumericOperationIr::Add(desc) => {
-                let lhs = align_dtype(self.take(&desc.lhs)?, desc.out.dtype)?;
-                let rhs = align_dtype(self.take(&desc.rhs)?, desc.out.dtype)?;
+                let lhs = align_dtype(
+                    self.take(&desc.lhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
+                let rhs = align_dtype(
+                    self.take(&desc.rhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
                 let value = numeric_rank!(lhs, rhs, |a, b| a.add(b));
                 self.insert(&desc.out, value);
             }
             NumericOperationIr::Sub(desc) => {
-                let lhs = align_dtype(self.take(&desc.lhs)?, desc.out.dtype)?;
-                let rhs = align_dtype(self.take(&desc.rhs)?, desc.out.dtype)?;
+                let lhs = align_dtype(
+                    self.take(&desc.lhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
+                let rhs = align_dtype(
+                    self.take(&desc.rhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
                 let value = numeric_rank!(lhs, rhs, |a, b| a.sub(b));
                 self.insert(&desc.out, value);
             }
             NumericOperationIr::Mul(desc) => {
-                let lhs = align_dtype(self.take(&desc.lhs)?, desc.out.dtype)?;
-                let rhs = align_dtype(self.take(&desc.rhs)?, desc.out.dtype)?;
+                let lhs = align_dtype(
+                    self.take(&desc.lhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
+                let rhs = align_dtype(
+                    self.take(&desc.rhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
                 let value = numeric_rank!(lhs, rhs, |a, b| a.mul(b));
                 self.insert(&desc.out, value);
             }
             NumericOperationIr::Div(desc) => {
-                let lhs = align_dtype(self.take(&desc.lhs)?, desc.out.dtype)?;
-                let rhs = align_dtype(self.take(&desc.rhs)?, desc.out.dtype)?;
+                let lhs = align_dtype(
+                    self.take(&desc.lhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
+                let rhs = align_dtype(
+                    self.take(&desc.rhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
                 let value = numeric_rank!(lhs, rhs, |a, b| a.div(b));
                 self.insert(&desc.out, value);
             }
@@ -756,21 +831,34 @@ impl<'a> Interpreter<'a> {
     fn module(&mut self, op: &ModuleOperationIr) -> IspResult<()> {
         match op {
             ModuleOperationIr::Conv2d(desc) => {
-                let x = match self.take(&desc.x)? {
+                let mut x = match self.take(&desc.x)? {
                     Value::Float4(t) => t,
                     _ => return Err(mismatch("conv2d input")),
                 };
-                let weight = match self.take(&desc.weight)? {
+                let mut weight = match self.take(&desc.weight)? {
                     Value::Float4(t) => t,
                     _ => return Err(mismatch("conv2d weight")),
                 };
                 let bias = match &desc.bias {
                     Some(tensor) => match self.take(tensor)? {
-                        Value::Float1(t) => Some(t),
+                        Value::Float1(t) => {
+                            if self.fp16 {
+                                Some(t.cast(DType::F16))
+                            } else {
+                                Some(t)
+                            }
+                        }
                         _ => return Err(mismatch("conv2d bias")),
                     },
                     None => None,
                 };
+                // Narrow the convolution to f16 in FP16 mode: x is already f16
+                // when it flowed through a float op, but weight/bias are
+                // constant initializers (f32) that bypass `align_dtype`.
+                if self.fp16 {
+                    x = x.cast(DType::F16);
+                    weight = weight.cast(DType::F16);
+                }
                 let options = &desc.options;
                 let conv = burn::tensor::ops::ConvOptions::new_with_padding(
                     options.stride,
@@ -899,6 +987,10 @@ pub(crate) struct RuntimeSession {
     lowered: std::sync::Arc<LoweredGraph>,
     kind: PipelineKind,
     device: Device,
+    /// Narrow float computations to f16. True only on the wgpu backend when
+    /// the `fp16` feature is on; always false on NdArray (CPU), so the
+    /// reference path is f32 and unchanged.
+    fp16: bool,
     /// Initializer handles kept for the session's lifetime; a frame borrows
     /// them (a handle clone, not an upload).
     initializers: HashMap<TensorId, Value>,
@@ -957,6 +1049,17 @@ fn burn_ir_opt_enabled() -> bool {
     }
 }
 
+/// Whether `device` is the cubecl/wgpu backend. FP16 is a wgpu-only
+/// optimisation; on NdArray (CPU) this is false and the session stays f32.
+#[cfg(feature = "wgpu")]
+fn is_wgpu_device(device: &Device) -> bool {
+    matches!(device.as_dispatch(), DispatchDevice::Cube(_))
+}
+#[cfg(not(feature = "wgpu"))]
+fn is_wgpu_device(_device: &Device) -> bool {
+    false
+}
+
 fn cache_key(bytes: &[u8], optimize: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1000,13 +1103,23 @@ impl RuntimeSession {
 
         let optimize = burn_ir_opt_enabled();
         let key = cache_key(&pruned, optimize);
+        // FP16 is a wgpu-only optimisation: on NdArray (CPU) or without the
+        // `fp16` feature the session stays f32 and the reference path is
+        // unchanged. The lowered graph itself is dtype-agnostic, so sharing the
+        // lowered cache between f32 and f16 sessions is safe.
+        let fp16 = cfg!(feature = "fp16") && is_wgpu_device(&device);
         if let Ok(cache) = lowered_cache().lock() {
             if let Some(lowered) = cache.get(&key) {
                 log::info!(
                     "Burn runtime graph: reusing the lowered {} graph",
                     kind.label()
                 );
-                return Self::from_lowered(kind, std::sync::Arc::clone(lowered), device);
+                return Self::from_lowered(
+                    kind,
+                    std::sync::Arc::clone(lowered),
+                    device.clone(),
+                    fp16,
+                );
             }
         }
 
@@ -1038,7 +1151,7 @@ impl RuntimeSession {
             kind.label(),
             lowered.graph.operations.len()
         );
-        Self::from_lowered(kind, lowered, device)
+        Self::from_lowered(kind, lowered, device, fp16)
     }
 
     /// Open a session on a lowered graph: upload the initializers once.
@@ -1046,6 +1159,7 @@ impl RuntimeSession {
         kind: PipelineKind,
         lowered: std::sync::Arc<LoweredGraph>,
         device: Device,
+        fp16: bool,
     ) -> IspResult<Self> {
         // The telemetry dispatch upper bound: the runtime graph replays this
         // same op list every frame, so the op count is the per-frame dispatch
@@ -1061,6 +1175,7 @@ impl RuntimeSession {
             lowered,
             kind,
             device,
+            fp16,
             initializers,
             input_cache: std::sync::Mutex::new((0..input_slots).map(|_| None).collect()),
         })
@@ -1073,7 +1188,7 @@ impl RuntimeSession {
         frame: Tensor<4, Int>,
         inputs: &Inputs,
     ) -> IspResult<(OutputTensors, Option<Tensor<4>>)> {
-        let mut interpreter = Interpreter::new(&self.initializers);
+        let mut interpreter = Interpreter::new(&self.initializers, self.fp16);
         let mut input_cache = self
             .input_cache
             .lock()
@@ -1092,6 +1207,29 @@ impl RuntimeSession {
                     )));
                 }
                 let data = spec_data(spec, &binding.tensor)?;
+                // FP16 boundary: narrow float graph inputs to f16 before the
+                // device upload so the per-frame param payload (and the
+                // `upload_bytes` telemetry) is halved. The RAW frame input stays
+                // INT32 staging (the graph narrows it to f16 at its first float
+                // op) and is counted by `frame_tensor` instead.
+                let data = if self.fp16 && data.dtype().is_float() {
+                    // fp16 is only sound while every value fits the fp16 range;
+                    // a wider value rounds to +Inf, so keep f32 and warn instead
+                    // of silently narrowing (mirrors cam-mnn's fp16 guard).
+                    let in_range = data
+                        .as_slice::<f32>()
+                        .is_ok_and(|values| values.iter().all(|value| value.abs() <= FP16_MAX));
+                    if in_range {
+                        cast_data(data, DType::F16)?
+                    } else {
+                        log::warn!(
+                            "runtime graph: graph input exceeds the fp16 range; keeping f32"
+                        );
+                        data
+                    }
+                } else {
+                    data
+                };
                 let unchanged = input_cache[index]
                     .as_ref()
                     .is_some_and(|cached| cached.data == data);
@@ -1143,7 +1281,12 @@ impl RuntimeSession {
         let rgb = self
             .kind
             .rgb_output_index()
-            .map(|index| as_float4(take(index)?))
+            .map(|index| {
+                // Output boundary: the display tensor leaves the graph in f32
+                // (narrowed f16 -> f32 here) so the AHB pack keeps its contract.
+                let value = take(index)?;
+                restore_dtype(self.fp16, value).and_then(as_float4)
+            })
             .transpose()?;
         let has_stats = self.kind.has_stats_outputs();
         // Locate each stats tensor by name in the selected output contract
@@ -1160,22 +1303,28 @@ impl RuntimeSession {
                     ))
                 })
         };
+        // Output boundary: stats leave the graph in f32 (narrowed f16 -> f32
+        // here) so the controller keeps its expected f32 dtype.
+        let stats_f32 =
+            |index: usize| -> IspResult<Value> { restore_dtype(self.fp16, take(index)?) };
         let (calibration, zone, channel) = if has_stats {
             (
-                Some(as_float2(take(position("CalibrationBlock/frame")?)?)?),
-                Some(as_float4(take(position("ZoneStatsBlock/frame")?)?)?),
-                Some(as_float2(take(position("ChannelMeansBlock/frame")?)?)?),
+                Some(as_float2(stats_f32(position("CalibrationBlock/frame")?)?)?),
+                Some(as_float4(stats_f32(position("ZoneStatsBlock/frame")?)?)?),
+                Some(as_float2(stats_f32(position("ChannelMeansBlock/frame")?)?)?),
             )
         } else {
             (None, None, None)
         };
         let tone = if has_stats && names.contains(&"ToneStatsBlock/frame") {
-            Some(as_float1(take(position("ToneStatsBlock/frame")?)?)?)
+            Some(as_float1(stats_f32(position("ToneStatsBlock/frame")?)?)?)
         } else {
             None
         };
         let histogram = if has_stats && names.contains(&"CoarseHistogramBlock/frame") {
-            Some(as_float1(take(position("CoarseHistogramBlock/frame")?)?)?)
+            Some(as_float1(stats_f32(position(
+                "CoarseHistogramBlock/frame",
+            )?)?)?)
         } else {
             None
         };

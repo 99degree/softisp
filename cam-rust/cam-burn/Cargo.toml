@@ -47,6 +47,27 @@ onnx-import = ["dep:burn-onnx", "dep:cam-isp"]
 # Runtime graph: compose ONNX from the block chain at launch and lower it onto
 # Burn IR instead of running the build-time generated Rust models.
 burn-runtime-graph = ["dep:onnx-ir", "dep:onnx-ir-burn-ir", "dep:burn-ir"]
+# Narrow the runtime graph's float computations to FP16 on the wgpu backend.
+#
+# This is a wgpu-only optimisation: the flag compiles the FP16 handling in
+# `src/pipeline/runtime_graph.rs`, but the interpreter only activates it when
+# the session device is a cubecl/wgpu device (`is_wgpu_device`). On the NdArray
+# (CPU) reference backend `fp16` stays false, so the CPU path is bit-for-bit
+# unchanged and the CpuEngine golden parity tests are unaffected. Enabling the
+# flag without `wgpu` is a no-op at runtime (the code compiles, the session
+# stays f32).
+#
+# Boundary dtype contract (see `src/pipeline/runtime_graph.rs`):
+#   * graph inputs (params) are cast f32 -> f16 before the device upload, so
+#     upload_bytes halves for every float param binding;
+#   * internal float ops (Add/Sub/Mul/Div, Cast, unary math, conv) run in f16;
+#     int (bitwise/shift) and bool ops are never narrowed;
+#   * the display RGB tensor and every stats tensor are cast f16 -> f32 at the
+#     output boundary, so the AHB pack (f32/u8/i32) and the controller keep
+#     their expected f32 dtype;
+#   * the RAW frame input stays INT32 staging (the graph narrows it to f16 at
+#     its first float op), matching the existing frame_tensor telemetry.
+fp16 = []
 # Native Vulkan/SPIR-V path. Needs a Vulkan 1.2 device with buffer device
 # address; the Adreno ICD on the target device is Vulkan 1.1.
 vulkan = ["burn/vulkan"]
