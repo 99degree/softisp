@@ -15,7 +15,9 @@
 
 use super::*;
 
-pub(crate) use cam_engine_common::tiling::{Tile, TileConfig, TileGrid, TileRect};
+pub(crate) use cam_engine_common::tiling::{
+    SegmentAlignment, Tile, TileConfig, TileGrid, TileRect,
+};
 
 /// Apply a shape-preserving, spatially local `segment` to `tensor` one tile at
 /// a time and stitch the results back into a full frame.
@@ -83,10 +85,16 @@ pub(crate) fn configured_tile_config() -> Option<TileConfig> {
 /// A chosen execution shape for one spatially local segment.
 ///
 /// This is the reusable tile-vs-non-tile decision: the caller builds a plan
-/// from an optional [`TileConfig`] and runs its segment through it. No config
-/// runs the segment once over the whole tensor; a config runs it per tile with
-/// the segment's halo and an exact stitch. Both arms take the same closure, so
-/// opting in or out never duplicates the ops.
+/// from an optional [`TileConfig`], its segment's [`SegmentAlignment`] and runs
+/// its segment through it. No config runs the segment once over the whole
+/// tensor; a config runs it per tile with the segment's halo and an exact
+/// stitch. Both arms take the same closure, so opting in or out never
+/// duplicates the ops.
+///
+/// The plan also refuses a tiling its segment cannot consume: when the image
+/// extent is not a multiple of the aligned step, the last tile is ragged, and a
+/// segment that requires a whole-vector remainder (`SegmentAlignment::vector`,
+/// the packed32 head) gets the full-frame plan instead of a short tile.
 ///
 /// Per-frame parameters are passed by reference into every call
 /// ([`Self::run_with`]), never captured into the plan or cached per tile, so a
@@ -104,6 +112,7 @@ impl TilePlan {
             width,
             height,
             config: None,
+            alignment: SegmentAlignment::SCALAR,
         }
     }
 
@@ -159,11 +168,13 @@ impl TilePlan {
     }
 }
 
-/// Builder for a [`TilePlan`]: set the optional tiling request, then build.
+/// Builder for a [`TilePlan`]: set the optional tiling request and the
+/// segment's alignment capability, then build.
 pub(crate) struct TilePlanBuilder {
     width: usize,
     height: usize,
     config: Option<TileConfig>,
+    alignment: SegmentAlignment,
 }
 
 impl TilePlanBuilder {
@@ -173,13 +184,26 @@ impl TilePlanBuilder {
         self
     }
 
-    /// Freeze the choice into a plan.
+    /// Declare what the segment's ops require of the tile geometry. Defaults
+    /// to [`SegmentAlignment::SCALAR`] (no constraint, any remainder).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn alignment(mut self, alignment: SegmentAlignment) -> Self {
+        self.alignment = alignment;
+        self
+    }
+
+    /// Freeze the choice into a plan. The tiled arm is dropped when the grid's
+    /// ragged remainder does not satisfy the segment's remainder constraint
+    /// (a whole-vector kernel cannot read a short last tile).
     pub(crate) fn build(self) -> TilePlan {
-        TilePlan {
-            grid: self
-                .config
-                .map(|config| config.grid(self.width, self.height)),
-        }
+        let grid = self.config.and_then(|config| {
+            let grid = config
+                .with_tile_alignment(self.alignment.alignment)
+                .grid(self.width, self.height);
+            grid.respects_remainder(self.alignment.remainder)
+                .then_some(grid)
+        });
+        TilePlan { grid }
     }
 }
 
@@ -498,6 +522,86 @@ mod tests {
                 "a tile saw a stale parameter: {:?}",
                 seen.borrow()
             );
+        }
+    }
+
+    /// A segment that reads whole vectors rejects a ragged last tile: the plan
+    /// falls back to the full frame instead of handing it a short one.
+    #[test]
+    fn a_vector_segment_falls_back_when_the_remainder_is_short() {
+        let vector = SegmentAlignment::vector(4);
+        let ragged = TilePlan::builder(10, 8)
+            .config(Some(TileConfig::new(4, 4)))
+            .alignment(vector)
+            .build();
+        assert!(!ragged.is_tiled());
+        assert_eq!(ragged.grid(), None);
+        let exact = TilePlan::builder(12, 8)
+            .config(Some(TileConfig::new(4, 4)))
+            .alignment(vector)
+            .build();
+        assert!(exact.is_tiled());
+        assert_eq!(exact.grid().unwrap().step_width(), 4);
+    }
+
+    /// The packed32 head/CFA segment needs an even remainder; an odd width
+    /// stays full-frame.
+    #[test]
+    fn bayer_segments_reject_odd_extents() {
+        let odd = TilePlan::builder(9, 8)
+            .config(Some(TileConfig::new(4, 4)))
+            .alignment(SegmentAlignment::BAYER)
+            .build();
+        assert!(!odd.is_tiled());
+        let even = TilePlan::builder(10, 8)
+            .config(Some(TileConfig::new(4, 4)))
+            .alignment(SegmentAlignment::BAYER)
+            .build();
+        assert!(even.is_tiled());
+        assert_eq!(even.grid().unwrap().remainder_width(), 2);
+    }
+
+    /// Cache-line alignment snaps the step (250 -> 256 for RAW16) so every tile
+    /// origin starts a 64-byte line.
+    #[test]
+    fn cache_line_alignment_snaps_tile_origins_to_lines() {
+        let plan = TilePlan::builder(2592, 100)
+            .config(Some(TileConfig::new(250, 32)))
+            .alignment(SegmentAlignment::cache_line(2))
+            .build();
+        let grid = plan.grid().expect("tiled");
+        assert_eq!(grid.step_width(), 256);
+        for tile in grid.tiles() {
+            assert_eq!((tile.output.x * 2) % 64, 0);
+        }
+    }
+
+    /// Alignment changes only where tile boundaries fall, never the bytes: the
+    /// stitched result still equals the full-frame run.
+    #[test]
+    fn an_aligned_tiled_plan_matches_the_full_frame_bytes() {
+        let device = Device::ndarray();
+        for (height, width) in [(8, 10), (7, 13)] {
+            let input = frame(&device, height, width);
+            let segment = |tile: Tensor<4>| tile.mul_scalar(1.5).add_scalar(-2.0);
+            let full = TilePlan::full().run(input.clone(), &segment).into_data();
+            for alignment in [
+                SegmentAlignment::BAYER,
+                SegmentAlignment::cache_line(4),
+                SegmentAlignment::vector(2),
+            ] {
+                let plan = TilePlan::builder(width, height)
+                    .config(Some(TileConfig::new(4, 3)))
+                    .alignment(alignment)
+                    .build();
+                if plan.is_tiled() {
+                    assert_eq!(
+                        plan.run(input.clone(), &segment).into_data(),
+                        full,
+                        "{height}x{width} with {alignment:?}"
+                    );
+                }
+            }
         }
     }
 }

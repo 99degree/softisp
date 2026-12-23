@@ -13,8 +13,12 @@
   `TileConfig` request moved to `cam-rust/cam-engine-common/src/tiling.rs`
   (back-end-neutral, shared by every engine), and `TilePlan` now owns the
   reusable tile-vs-non-tile decision so a caller opts in without duplicating
-  its segment. Hermetic tests cover extents, halos, last partial tiles, padded
-  vs tight stride, plan selection and the parameter-freshness contract.
+  its segment. The geometry also carries per-axis alignment (`TileAlignment`,
+  `SegmentAlignment`): origins and non-final extents snap to it, the ragged
+  remainder is checked against the segment's capability, and a segment that
+  cannot consume a short last tile falls back to the full frame. Hermetic tests
+  cover extents, halos, alignment, last partial tiles, padded vs tight stride,
+  plan selection and the parameter-freshness contract.
 - **No build was run in this lane** (per the task): the code is written and
   formatted (`cargo fmt --all`); compilation and the test suite are the main
   agent's gate.
@@ -229,6 +233,43 @@ padded vs tight, the last row and a partial tile.
   op's padding is never reached.
 - One halo per segment, computed from its ops, not per op.
 
+### 4.1.1 Alignment
+
+A tile boundary is not free: the packed32 head reads `W/2` i32 words (an even
+width), a CFA op reads a 2x2 Bayer quad (even x and y), a SIMD kernel wants a
+whole number of 4/8/16-lane vectors, and a cache-line-conscious kernel wants
+64-byte-aligned origins. The geometry therefore carries a per-axis
+`TileAlignment`:
+
+- the **step** between origins is the requested extent rounded up to the
+  alignment (`step = ceil(tile / align) * align`), so every origin and every
+  non-final tile extent is a multiple of the alignment. A 250-px tile at 32-px
+  alignment is a 256-px step; a 100-px tile at 64-px alignment is 128;
+- the **last** tile is the remainder clamped to the image and is allowed to be
+  ragged. `TileGrid::remainder_width/height` expose it and
+  `respects_remainder` checks it against a constraint;
+- **coverage is unchanged**: alignment moves boundaries, it never duplicates or
+  drops a pixel. The partition test runs the whole extent/tile/halo matrix under
+  several alignments;
+- a **zero extent** stays an empty grid, and an alignment larger than the image
+  collapses to one clamped tile.
+
+A segment declares its capability with `SegmentAlignment { alignment,
+remainder }`. Defaults: `SCALAR` (pointwise, no constraint, any remainder),
+`BAYER` (even origins/extents *and* an even remainder for the packed32 head and
+CFA ops), `vector(lanes)` (a whole vector, including the remainder), and
+`cache_line(pixel_bytes)` (origins on a 64-byte line - 32 px for RAW16, 16 for
+RGBA32, 64 for 3-byte RGB - with any remainder, since that is a performance
+constraint).
+
+The remainder rule is what makes an odd image explicit: for 970x1296 with a
+128-px step the last column is 74 px and the last row 16 px. A scalar or
+cache-line segment consumes those; a 64-lane vector segment (or the packed32
+head on an odd width) cannot, and `TilePlan` then returns the full-frame plan
+instead of a short tile. **The image extent is never padded**: a kernel either
+handles the ragged tile or the segment is marked non-tileable. 970 and 1296 are
+both even, so the Bayer quad accepts this frame; a 971-px width falls back.
+
 ### 4.2 Dispatch mapping
 
 Two shapes were considered:
@@ -324,10 +365,17 @@ back-end-neutral, execution needs Burn tensors.
 is shared by every engine):
 
 - `TileRect`, `Tile`, `TileGrid` (columns/rows/len, `tile`, `tiles`, `tile_at`,
-  `config`);
-- `TileConfig` (`new`, `with_halo`, `parse` for `WxH`, `grid`) - the caller's
-  request: tile extent plus the segment's halo. Halo is a segment property
-  (§4.1), so it travels with the request instead of being hardcoded in an
+  `config`, `alignment`, `step_width/height`, `remainder_width/height`,
+  `respects_remainder`);
+- `TileAlignment` (`NONE`, `new`, `uniform`, `is_none`) and
+  `SegmentAlignment` (`SCALAR`, `BAYER`, `vector(lanes)`,
+  `cache_line(pixel_bytes)`, `with_remainder`) - the per-axis origin/extent
+  constraint and a segment's capability (alignment plus what the ragged
+  remainder must satisfy);
+- `TileConfig` (`new`, `with_halo`, `with_alignment`, `with_tile_alignment`,
+  `parse` for `WxH`, `grid`) - the caller's request: tile extent plus the
+  segment's halo and alignment. Halo and alignment are segment properties
+  (§4.1), so they travel with the request instead of being hardcoded in an
   engine.
 
 `cam-rust/cam-burn/src/pipeline/tiling.rs` (needs `Tensor<4>`):
@@ -339,12 +387,15 @@ is shared by every engine):
 - `map_tiles(tensor, grid, &segment)` - exact tile/stitch for a shape-preserving,
   halo-local segment;
 - `TilePlan` + `TilePlanBuilder` - the reusable tile-vs-non-tile decision:
-  `TilePlan::from_env(w, h)` (or `builder(w, h).config(Some(cfg)).build()`)
-  yields either the single full-frame call or per-tile calls with halos and an
-  exact stitch. `run(tensor, &segment)` and `run_with(tensor, &params,
-  &segment)` take the same closure in both arms, so a caller never duplicates
-  the ops; `run_with` forwards the frame's parameter reference into every tile,
-  so each tile reads the current coefficients with no per-tile cache;
+  `TilePlan::from_env(w, h)` (or `builder(w, h).config(Some(cfg))
+  .alignment(segment).build()`) yields either the single full-frame call or
+  per-tile calls with halos and an exact stitch. The builder drops the tiled
+  arm when the ragged remainder does not satisfy the segment's remainder
+  constraint, so a vector kernel never receives a short tile. `run(tensor,
+  &segment)` and `run_with(tensor, &params, &segment)` take the same closure in
+  both arms, so a caller never duplicates the ops; `run_with` forwards the
+  frame's parameter reference into every tile, so each tile reads the current
+  coefficients with no per-tile cache;
 - wired into `pack_display_words` via `map_pointwise` (`pipeline/decode.rs`), so
   the display tail can be tiled with the env var, default off.
 
@@ -355,15 +406,21 @@ depend on `cam-engine-common`, so adopting the helper there means writing the
 equivalent of `TilePlan::run`, not re-deriving the geometry.
 
 Tests (hermetic): the neutral geometry suite covers output tiles partitioning
-the image for a matrix of extents/tile sizes/halos, halo clamping at borders,
-`tile_at` ownership, a tile larger than the image, zero extents, `WxH` parsing
-and the `TileConfig` -> grid round trip. The Burn suite (ndarray backend) covers
-plane span vs live bytes for tight and padded pitches, partial/last-row tile
-spans, cache-line alignment, tiled vs full-frame byte equality for pointwise
-segments over non-divisible extents, a multi-op chain, a plan with no config
-running the segment exactly once, a tiled plan matching the full-frame bytes,
-the halo reaching the grid, and parameter freshness (every tile call sees the
-current frame's value, once per tile).
+the image for a matrix of extents/tile sizes/halos under several alignments
+(origins and non-final extents snapped, every pixel covered once), halo
+clamping at borders, `tile_at` ownership, a tile larger than the image, zero
+extents (with alignment), `WxH` parsing, the `TileConfig` -> grid round trip
+(with and without alignment), alignment snapping, an alignment larger than the
+image, the ragged remainder of 970x1296, the Bayer/odd-remainder rejection,
+cache-line element sizing and alignment combined with halo. The Burn suite
+(ndarray backend) covers plane span vs live bytes for tight and padded pitches,
+partial/last-row tile spans, cache-line alignment, tiled vs full-frame byte
+equality for pointwise segments over non-divisible extents, a multi-op chain, a
+plan with no config running the segment exactly once, a tiled plan matching the
+full-frame bytes, the halo reaching the grid, parameter freshness (every tile
+call sees the current frame's value, once per tile), vector-remainder fallback,
+Bayer odd-extent fallback, cache-line origin snapping and an aligned plan still
+matching the full-frame bytes.
 
 Run:
 

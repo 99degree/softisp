@@ -33,6 +33,134 @@ impl TileRect {
     }
 }
 
+/// Alignment, in pixels, that tile geometry must respect on each axis.
+///
+/// A tile origin is always a multiple of the alignment, and a non-final tile
+/// extent is a multiple as well: the step between origins is the requested
+/// tile extent rounded up to the alignment. The final tile is the remainder
+/// clamped to the image extent, so it can be narrower than the alignment when
+/// the image itself is not a multiple - see [`TileGrid::remainder_width`].
+///
+/// A zero axis means "no constraint" and is stored as `1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileAlignment {
+    pub x: usize,
+    pub y: usize,
+}
+
+impl TileAlignment {
+    /// No constraint: origins and extents may be any pixel.
+    pub const NONE: TileAlignment = TileAlignment { x: 1, y: 1 };
+
+    /// Alignment on each axis; a zero axis is clamped to `1`.
+    pub fn new(x: usize, y: usize) -> Self {
+        Self {
+            x: x.max(1),
+            y: y.max(1),
+        }
+    }
+
+    /// The same alignment on both axes.
+    pub fn uniform(alignment: usize) -> Self {
+        Self::new(alignment, alignment)
+    }
+
+    /// Whether neither axis constrains the geometry.
+    pub fn is_none(&self) -> bool {
+        self.x <= 1 && self.y <= 1
+    }
+
+    /// `value` rounded up to the next multiple of `alignment` (a no-op for
+    /// `alignment <= 1`).
+    fn align_up(value: usize, alignment: usize) -> usize {
+        if alignment <= 1 {
+            return value;
+        }
+        value.div_ceil(alignment).saturating_mul(alignment)
+    }
+}
+
+/// What a segment's ops require of the tile geometry beyond the halo.
+///
+/// `alignment` constrains tile origins and non-final tile extents.
+/// `remainder` constrains the final, ragged tile: when the image extent is not
+/// a multiple of the step, the last column/row is shorter, and a kernel that
+/// reads whole vectors (or a 2x2 Bayer quad) cannot consume a short one. An
+/// engine's tile plan checks the remainder before choosing the tiled path and
+/// falls back to the full frame when it is not satisfied; a scalar/pointwise
+/// kernel accepts any remainder.
+///
+/// Defaults: [`Self::SCALAR`] for pointwise work, [`Self::BAYER`] for the
+/// packed32 head and CFA ops (even x/y for the 2x2 quad), [`Self::vector`] for
+/// SIMD lanes, [`Self::cache_line`] for 64-byte-aligned origins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentAlignment {
+    pub alignment: TileAlignment,
+    pub remainder: TileAlignment,
+}
+
+impl SegmentAlignment {
+    /// Pointwise scalar work: no alignment constraint, any remainder.
+    pub const SCALAR: Self = Self {
+        alignment: TileAlignment::NONE,
+        remainder: TileAlignment::NONE,
+    };
+
+    /// The packed32 head and CFA ops: even origins and extents for the 2x2
+    /// Bayer quad (the packed32 head reads `W/2` i32 words, so an odd width
+    /// has no whole word), and an even remainder.
+    pub const BAYER: Self = Self {
+        alignment: TileAlignment { x: 2, y: 2 },
+        remainder: TileAlignment { x: 2, y: 2 },
+    };
+
+    /// A SIMD/vector kernel with `elements` lanes: origins and extents are a
+    /// multiple of the lane count, including the remainder tile.
+    pub fn vector(elements: usize) -> Self {
+        let alignment = TileAlignment::uniform(elements);
+        Self {
+            alignment,
+            remainder: alignment,
+        }
+    }
+
+    /// Cache-line-friendly origins for `pixel_bytes`-byte pixels: a tile
+    /// origin starts a 64-byte line. The element count is chosen so
+    /// `elements * pixel_bytes` is a multiple of 64 (32 pixels for RAW16, 16
+    /// for RGBA32, 64 for 3-byte RGB). A short remainder is fine - this is a
+    /// performance constraint, not a correctness one.
+    pub fn cache_line(pixel_bytes: usize) -> Self {
+        let pixel_bytes = pixel_bytes.max(1);
+        let elements = 64 / gcd(64, pixel_bytes);
+        Self {
+            alignment: TileAlignment::uniform(elements),
+            remainder: TileAlignment::NONE,
+        }
+    }
+
+    /// Override the remainder constraint.
+    pub fn with_remainder(mut self, remainder: TileAlignment) -> Self {
+        self.remainder = remainder;
+        self
+    }
+}
+
+impl Default for SegmentAlignment {
+    fn default() -> Self {
+        Self::SCALAR
+    }
+}
+
+/// Greatest common divisor, used to size a cache-line alignment.
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let rest = a % b;
+        a = b;
+        b = rest;
+    }
+    a
+}
+
 /// One scheduled tile.
 ///
 /// `output` is the region this tile owns and writes exactly once (output
@@ -50,27 +178,41 @@ pub struct Tile {
 /// `halo` is a property of the *segment*, not of the engine: it is the sum of
 /// the neighborhood radii of its ops (a 3x3 op contributes 1, a bilateral
 /// `k/2`, wavelet 1 per level). A pointwise segment uses `halo == 0`.
+/// `alignment` is the segment's origin/extent constraint (see
+/// [`SegmentAlignment`] and [`TileAlignment`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TileConfig {
     pub width: usize,
     pub height: usize,
     pub halo: usize,
+    pub alignment: TileAlignment,
 }
 
 impl TileConfig {
-    /// A pointwise request (`halo == 0`). Zero extents are clamped to 1 by
-    /// [`Self::grid`] so the grid always terminates.
+    /// A pointwise request (`halo == 0`, no alignment). Zero extents are
+    /// clamped to 1 by [`Self::grid`] so the grid always terminates.
     pub fn new(width: usize, height: usize) -> Self {
         Self {
             width,
             height,
             halo: 0,
+            alignment: TileAlignment::NONE,
         }
     }
 
     /// The same request with the segment's halo.
     pub fn with_halo(self, halo: usize) -> Self {
         Self { halo, ..self }
+    }
+
+    /// The same request with the segment's per-axis alignment.
+    pub fn with_alignment(self, align_x: usize, align_y: usize) -> Self {
+        self.with_tile_alignment(TileAlignment::new(align_x, align_y))
+    }
+
+    /// The same request with a typed alignment.
+    pub fn with_tile_alignment(self, alignment: TileAlignment) -> Self {
+        Self { alignment, ..self }
     }
 
     /// Parse a `WxH` tile extent. Both edges must be positive; anything else
@@ -86,6 +228,7 @@ impl TileConfig {
     /// Lay this request over a `width` x `height` image.
     pub fn grid(self, width: usize, height: usize) -> TileGrid {
         TileGrid::new(width, height, self.width, self.height, self.halo)
+            .with_tile_alignment(self.alignment)
     }
 }
 
@@ -95,6 +238,14 @@ impl TileConfig {
 /// grid is a partial tile whenever the extent does not divide evenly.
 /// `halo` is the number of context pixels a neighborhood op needs on every
 /// side of its output region; a pointwise op uses `halo == 0`.
+///
+/// The step between tile origins is the requested tile extent rounded up to
+/// the grid's [`TileAlignment`], so every origin and every non-final extent is
+/// a multiple of the alignment. The final tile is the remainder clamped to the
+/// image extent and is allowed to be ragged: an image whose extent is not a
+/// multiple of the step (an odd width, 970x1296) ends in a short tile that a
+/// vector kernel must handle or the segment must be marked non-tileable
+/// through [`SegmentAlignment::remainder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TileGrid {
     width: usize,
@@ -102,6 +253,7 @@ pub struct TileGrid {
     tile_width: usize,
     tile_height: usize,
     halo: usize,
+    alignment: TileAlignment,
 }
 
 impl TileGrid {
@@ -120,7 +272,13 @@ impl TileGrid {
             tile_width: tile_width.max(1),
             tile_height: tile_height.max(1),
             halo,
+            alignment: TileAlignment::NONE,
         }
+    }
+
+    /// The same grid with origin/extent alignment constraints.
+    pub fn with_tile_alignment(self, alignment: TileAlignment) -> Self {
+        Self { alignment, ..self }
     }
 
     /// Image width.
@@ -133,12 +291,12 @@ impl TileGrid {
         self.height
     }
 
-    /// Requested tile width (at least 1).
+    /// Requested tile width (at least 1, before alignment rounding).
     pub fn tile_width(&self) -> usize {
         self.tile_width
     }
 
-    /// Requested tile height (at least 1).
+    /// Requested tile height (at least 1, before alignment rounding).
     pub fn tile_height(&self) -> usize {
         self.tile_height
     }
@@ -148,23 +306,41 @@ impl TileGrid {
         self.halo
     }
 
+    /// The origin/extent alignment constraints.
+    pub fn alignment(&self) -> TileAlignment {
+        self.alignment
+    }
+
+    /// Pixel step between tile origins on the x axis: the requested tile
+    /// width rounded up to the x alignment.
+    pub fn step_width(&self) -> usize {
+        TileAlignment::align_up(self.tile_width, self.alignment.x)
+    }
+
+    /// Pixel step between tile origins on the y axis: the requested tile
+    /// height rounded up to the y alignment.
+    pub fn step_height(&self) -> usize {
+        TileAlignment::align_up(self.tile_height, self.alignment.y)
+    }
+
     /// The configuration this grid was built from.
     pub fn config(&self) -> TileConfig {
         TileConfig {
             width: self.tile_width,
             height: self.tile_height,
             halo: self.halo,
+            alignment: self.alignment,
         }
     }
 
     /// Number of tile columns.
     pub fn columns(&self) -> usize {
-        self.width.div_ceil(self.tile_width)
+        self.width.div_ceil(self.step_width())
     }
 
     /// Number of tile rows.
     pub fn rows(&self) -> usize {
-        self.height.div_ceil(self.tile_height)
+        self.height.div_ceil(self.step_height())
     }
 
     /// Total number of tiles.
@@ -184,13 +360,13 @@ impl TileGrid {
         }
         let columns = self.columns();
         let (column, row) = (index % columns, index / columns);
-        let x = column * self.tile_width;
-        let y = row * self.tile_height;
+        let x = column * self.step_width();
+        let y = row * self.step_height();
         let output = TileRect {
             x,
             y,
-            width: self.tile_width.min(self.width - x),
-            height: self.tile_height.min(self.height - y),
+            width: self.step_width().min(self.width - x),
+            height: self.step_height().min(self.height - y),
         };
         let input_x = x.saturating_sub(self.halo);
         let input_y = y.saturating_sub(self.halo);
@@ -208,6 +384,32 @@ impl TileGrid {
         (0..self.len()).filter_map(|index| self.tile(index))
     }
 
+    /// Width of the last tile column (`0` for an empty image). It equals
+    /// [`Self::step_width`] when the image width is an exact multiple and is
+    /// shorter - ragged - otherwise.
+    pub fn remainder_width(&self) -> usize {
+        match self.columns() {
+            0 => 0,
+            columns => self.width - (columns - 1) * self.step_width(),
+        }
+    }
+
+    /// Height of the last tile row (`0` for an empty image).
+    pub fn remainder_height(&self) -> usize {
+        match self.rows() {
+            0 => 0,
+            rows => self.height - (rows - 1) * self.step_height(),
+        }
+    }
+
+    /// Whether the ragged remainder satisfies `remainder` on each axis, i.e.
+    /// a kernel constrained to whole `remainder` units can consume the last
+    /// tile. A zero remainder extent is trivially a multiple.
+    pub fn respects_remainder(&self, remainder: TileAlignment) -> bool {
+        self.remainder_width().is_multiple_of(remainder.x)
+            && self.remainder_height().is_multiple_of(remainder.y)
+    }
+
     /// Index of the tile whose output region contains `(x, y)`, or `None`
     /// outside the image. This is the mapping an output-space pass (the rotate
     /// tail) uses to decide which tile owns a destination pixel.
@@ -215,7 +417,7 @@ impl TileGrid {
         if x >= self.width || y >= self.height {
             return None;
         }
-        Some((y / self.tile_height) * self.columns() + x / self.tile_width)
+        Some((y / self.step_height()) * self.columns() + x / self.step_width())
     }
 }
 
@@ -224,39 +426,67 @@ mod tests {
     use super::*;
 
     /// Every pixel belongs to exactly one output tile, and the input region of
-    /// that tile contains it and stays inside the image.
+    /// that tile contains it and stays inside the image. Alignment only moves
+    /// tile boundaries, never the partition.
     #[test]
     fn output_tiles_partition_the_image() {
         for (width, height) in [(1, 1), (7, 5), (16, 9), (13, 17)] {
             for (tile_width, tile_height) in [(1, 1), (2, 3), (4, 4), (64, 64)] {
                 for halo in [0, 1, 5] {
-                    let grid = TileGrid::new(width, height, tile_width, tile_height, halo);
-                    assert_eq!(grid.len(), grid.tiles().count());
-                    let mut coverage = vec![0u8; width * height];
-                    for tile in grid.tiles() {
-                        assert!(tile.output.width > 0 && tile.output.height > 0);
-                        assert!(tile.input.width > 0 && tile.input.height > 0);
-                        assert!(
-                            tile.input.x <= tile.output.x
-                                && tile.input.y <= tile.output.y
-                                && tile.input.right() >= tile.output.right()
-                                && tile.input.bottom() >= tile.output.bottom(),
-                            "input {:?} must contain output {:?}",
-                            tile.input,
-                            tile.output
-                        );
-                        assert!(tile.input.right() <= width && tile.input.bottom() <= height);
-                        for y in tile.output.y..tile.output.bottom() {
-                            for x in tile.output.x..tile.output.right() {
-                                coverage[y * width + x] += 1;
+                    for align in [1, 2, 3, 8] {
+                        let alignment = TileAlignment::uniform(align);
+                        let grid = TileGrid::new(width, height, tile_width, tile_height, halo)
+                            .with_tile_alignment(alignment);
+                        assert_eq!(grid.len(), grid.tiles().count());
+                        let mut coverage = vec![0u8; width * height];
+                        for tile in grid.tiles() {
+                            assert!(tile.output.width > 0 && tile.output.height > 0);
+                            assert!(tile.input.width > 0 && tile.input.height > 0);
+                            assert!(
+                                tile.input.x <= tile.output.x
+                                    && tile.input.y <= tile.output.y
+                                    && tile.input.right() >= tile.output.right()
+                                    && tile.input.bottom() >= tile.output.bottom(),
+                                "input {:?} must contain output {:?}",
+                                tile.input,
+                                tile.output
+                            );
+                            assert!(tile.input.right() <= width && tile.input.bottom() <= height);
+                            assert!(
+                                tile.output.x.is_multiple_of(alignment.x)
+                                    && tile.output.y.is_multiple_of(alignment.y),
+                                "origin {:?} not aligned to {:?}",
+                                tile.output,
+                                alignment
+                            );
+                            if tile.output.right() < width {
+                                assert!(
+                                    tile.output.width.is_multiple_of(alignment.x),
+                                    "non-final width {} not aligned to {}",
+                                    tile.output.width,
+                                    alignment.x
+                                );
+                            }
+                            if tile.output.bottom() < height {
+                                assert!(
+                                    tile.output.height.is_multiple_of(alignment.y),
+                                    "non-final height {} not aligned to {}",
+                                    tile.output.height,
+                                    alignment.y
+                                );
+                            }
+                            for y in tile.output.y..tile.output.bottom() {
+                                for x in tile.output.x..tile.output.right() {
+                                    coverage[y * width + x] += 1;
+                                }
                             }
                         }
+                        assert!(
+                            coverage.iter().all(|count| *count == 1),
+                            "{width}x{height} tile {tile_width}x{tile_height} halo {halo} \
+                             align {align} does not partition the image"
+                        );
                     }
-                    assert!(
-                        coverage.iter().all(|count| *count == 1),
-                        "{width}x{height} tile {tile_width}x{tile_height} halo {halo} \
-                         does not partition the image"
-                    );
                 }
             }
         }
@@ -401,5 +631,145 @@ mod tests {
         assert_eq!((grid.width(), grid.height()), (13, 11));
         assert_eq!((grid.tile_width(), grid.tile_height()), (4, 3));
         assert_eq!(grid.halo(), 2);
+    }
+
+    /// Alignment is part of the request, so it round-trips too, and the step
+    /// is the requested extent rounded up.
+    #[test]
+    fn config_round_trips_with_alignment() {
+        let config = TileConfig::new(4, 3).with_halo(2).with_alignment(8, 4);
+        let grid = config.grid(13, 11);
+        assert_eq!(grid.config(), config);
+        assert_eq!(grid.alignment(), TileAlignment::new(8, 4));
+        assert_eq!((grid.step_width(), grid.step_height()), (8, 4));
+        assert_eq!((grid.tile_width(), grid.tile_height()), (4, 3));
+    }
+
+    /// Origins and non-final extents snap to the alignment; the step is the
+    /// requested extent rounded up.
+    #[test]
+    fn alignment_snaps_origins_and_non_final_extents() {
+        let alignment = TileAlignment::uniform(4);
+        let grid = TileGrid::new(100, 53, 10, 9, 0).with_tile_alignment(alignment);
+        assert_eq!((grid.step_width(), grid.step_height()), (12, 12));
+        for tile in grid.tiles() {
+            assert!(tile.output.x.is_multiple_of(4));
+            assert!(tile.output.y.is_multiple_of(4));
+            if tile.output.right() < 100 {
+                assert!(tile.output.width.is_multiple_of(4));
+            }
+            if tile.output.bottom() < 53 {
+                assert!(tile.output.height.is_multiple_of(4));
+            }
+        }
+    }
+
+    /// The alignment can be larger than the requested tile and the image: the
+    /// grid then has one tile, clamped to the image, and never exceeds it.
+    #[test]
+    fn alignment_larger_than_the_image_still_covers_it_once() {
+        let grid = TileGrid::new(5, 3, 2, 2, 0).with_tile_alignment(TileAlignment::uniform(64));
+        assert_eq!(grid.len(), 1);
+        assert_eq!(grid.step_width(), 64);
+        let tile = grid.tile(0).unwrap().output;
+        assert_eq!((tile.x, tile.y, tile.width, tile.height), (0, 0, 5, 3));
+        assert_eq!(grid.remainder_width(), 5);
+    }
+
+    /// 970x1296 is a real frame size; a 100-px tile snapped to 64 gives a
+    /// 128-px step and a short last column/row. The remainder is ragged, so a
+    /// 64-lane vector segment would have to reject the grid while a 2-lane
+    /// Bayer-capable one accepts it.
+    #[test]
+    fn an_image_extent_that_is_not_a_multiple_leaves_a_ragged_tile() {
+        let grid =
+            TileGrid::new(970, 1296, 100, 100, 0).with_tile_alignment(TileAlignment::uniform(64));
+        assert_eq!(grid.step_width(), 128);
+        assert_eq!(grid.columns(), 970usize.div_ceil(128));
+        assert_eq!(grid.remainder_width(), 970 - 7 * 128);
+        assert_eq!(grid.remainder_height(), 1296 - 10 * 128);
+        let last = grid.tile(grid.columns() - 1).unwrap().output;
+        assert_eq!(last.x, 7 * 128);
+        assert_eq!((last.width, last.right()), (74, 970));
+        assert!(!grid.respects_remainder(TileAlignment::uniform(64)));
+        assert!(grid.respects_remainder(TileAlignment::uniform(2)));
+    }
+
+    /// An odd image extent leaves an odd remainder: the 2x2 Bayer quad (and
+    /// the packed32 head's W/2 words) cannot consume it.
+    #[test]
+    fn bayer_alignment_rejects_an_odd_remainder() {
+        let bayer = SegmentAlignment::BAYER;
+        let even = TileGrid::new(10, 8, 4, 4, 0).with_tile_alignment(bayer.alignment);
+        assert_eq!(even.remainder_width(), 2);
+        assert!(even.respects_remainder(bayer.remainder));
+        let odd = TileGrid::new(9, 8, 4, 4, 0).with_tile_alignment(bayer.alignment);
+        assert_eq!(odd.remainder_width(), 1);
+        assert!(!odd.respects_remainder(bayer.remainder));
+    }
+
+    /// Cache-line alignment is sized so `elements * pixel_bytes` is a whole
+    /// 64-byte line; it tolerates a short remainder.
+    #[test]
+    fn cache_line_alignment_covers_a_64_byte_line() {
+        assert_eq!(
+            SegmentAlignment::cache_line(2).alignment,
+            TileAlignment::uniform(32)
+        );
+        assert_eq!(
+            SegmentAlignment::cache_line(4).alignment,
+            TileAlignment::uniform(16)
+        );
+        assert_eq!(
+            SegmentAlignment::cache_line(1).alignment,
+            TileAlignment::uniform(64)
+        );
+        assert_eq!(
+            SegmentAlignment::cache_line(3).alignment,
+            TileAlignment::uniform(64)
+        );
+        assert_eq!(
+            SegmentAlignment::cache_line(0).alignment,
+            TileAlignment::uniform(64)
+        );
+        assert!(SegmentAlignment::cache_line(2).remainder.is_none());
+        assert_eq!(
+            SegmentAlignment::vector(4).remainder,
+            TileAlignment::uniform(4)
+        );
+        assert_eq!(SegmentAlignment::default(), SegmentAlignment::SCALAR);
+    }
+
+    /// A zero image extent stays empty under alignment, and the remainder
+    /// helpers do not panic.
+    #[test]
+    fn a_zero_image_extent_stays_empty_with_alignment() {
+        for (width, height) in [(0, 5), (5, 0), (0, 0)] {
+            let grid = TileGrid::new(width, height, 4, 4, 1)
+                .with_tile_alignment(TileAlignment::uniform(64));
+            assert!(grid.is_empty());
+            assert_eq!(grid.tiles().count(), 0);
+            assert_eq!(grid.tile_at(0, 0), None);
+            assert_eq!((grid.remainder_width(), grid.remainder_height()), (0, 0));
+            assert!(grid.respects_remainder(TileAlignment::uniform(2)));
+        }
+    }
+
+    /// Alignment moves the origin but not the halo: an aligned interior tile
+    /// still reads exactly `halo` context pixels on every side.
+    #[test]
+    fn alignment_interacts_with_halo_without_growing_the_owned_region() {
+        let grid = TileGrid::new(50, 50, 6, 6, 3).with_tile_alignment(TileAlignment::uniform(4));
+        assert_eq!(grid.step_width(), 8);
+        let interior = grid.tile(grid.columns() + 1).unwrap();
+        assert_eq!(interior.output.x, 8);
+        assert_eq!(interior.output.width, 8);
+        assert_eq!(interior.input.x, 5);
+        assert_eq!(interior.input.right(), 19);
+        for tile in grid.tiles() {
+            assert!(tile.input.x <= tile.output.x);
+            assert!(tile.input.right() >= tile.output.right());
+            assert!(tile.input.right() <= 50 && tile.input.bottom() <= 50);
+        }
     }
 }
