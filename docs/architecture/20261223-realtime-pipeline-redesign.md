@@ -12,10 +12,13 @@ ROADMAP `docs/overview/ROADMAP.md:3302`.
 
 ## 0. TL;DR
 
-softisp today: **~500 ms/frame at 600×800 (0.48 MP) ≈ ~4.5 fps** on device (Burn wgpu path), dominated by GPU queue
-wait, not compute. The paper shows **5 MP RGB in < 100 ms** on flagship mobile GPUs with **tiny quantized models
-(17–242 KB)**, INT8/FP16, depthwise + channel attention, on LiteRT/TFLite GPU delegate. Scaled by pixels (~20 ms/MP),
-our 0.48 MP budget is **~10 ms/frame** — we are **~50× off**.
+softisp today: **~500 ms/frame ≈ ~4.5 fps** on device (Burn wgpu path), processing the **5.03 MP capture
+(2592×1940)** and presenting a **0.48 MP preview (600×800)**, dominated by GPU queue wait (~460 ms blocked on GPU
+completion), not compute. The paper shows **5 MP RGB in < 100 ms** on flagship mobile GPUs with **tiny quantized
+models (17–242 KB)**, INT8/FP16, depthwise + channel attention, on LiteRT/TFLite GPU delegate. Scaled by pixels
+(~20 ms/MP), the paper's budget for our capture is **~100 ms/frame** (5.03 MP, the same class as the paper's 5 MP);
+only a learned stage that runs at the 0.48 MP preview itself gets the cheaper **~10 ms**. Against the capture scale
+we are **~5× off** (~99 ms/MP in-app today).
 
 This study surveys three redesign directions against the landed measurements, sizes each option's latency budget,
 quality evidence needed, and integration cost in *this repo* (which crate hosts it, which engine runs it), identifies the
@@ -23,9 +26,10 @@ per-frame critical path, and recommends a single small, independently verifiable
 
 Bottom line up front: option (b) (fixed pipeline + efficiency lessons) is the only one that can land without new
 training data or a quality gamble, and it attacks the actually-measured dominant cost (queue wait + upload), but it
-cannot by itself reach ~10 ms. Option (a) (learned RAW→RGB) is the only path to the paper's numbers and is the cheapest
-to *prototype* here because the rectifier already owns ONNX model generation and CPU inference; its risk is quality at
-0.48 MP and the lack of any learned-ISP training data. Option (c) (hybrid tail) splits the difference. Recommended
+cannot by itself reach the paper's ~100 ms capture-scale budget. Option (a) (learned RAW→RGB) is the only path to the
+paper's numbers and is the cheapest to *prototype* here because the rectifier already owns ONNX model generation and
+CPU inference; its risk is quality at 5.03 MP capture scale (a preview-only learned tail is the cheaper 0.48 MP
+variant) and the lack of any learned-ISP training data. Option (c) (hybrid tail) splits the difference. Recommended
 first step: **benchmark the existing rectifier model's latency as a learned-stage baseline** on device (it is already
 loaded per frame, ~1–2 ms on CPU, zero integration work), then **quantize the current Burn graph to FP16** as the
 independent fix that attacks the measured upload/decode bytes without touching quality.
@@ -86,9 +90,13 @@ queue**, not inference. It is the repo's only learned stage today and runs via `
 * The **forward** (~187 ms median) is dominated by submission back-pressure and waits, not kernel time (no GPU
   timestamps exist — see §9 measurement gaps).
 * **Stats** (1.2 ms median) and the rectifier's *compute* are negligible; their cost is queue/readback wait.
-* The paper's < 100 ms at 5 MP on a flagship implies a **~20 ms/MP** budget ⇒ **~10 ms for our 0.48 MP**. We are ~50×
-  off, so neither the current stage chain nor the current engine scheduling is close; option (b) alone cannot close a
-  50× gap, but it attacks the measurable overheads before any learned model is trusted.
+* The paper's < 100 ms at 5 MP on a flagship implies a **~20 ms/MP** budget ⇒ **~100 ms for our 5.03 MP capture**
+  (the same scale as the paper) and only **~10 ms** if a learned stage ran at the **0.48 MP preview** alone. Against
+  the capture scale we are **~5× off** (~99 ms/MP in-app), not ~50× (that earlier figure compared the whole 500 ms
+  frame with the preview's ~10 ms). And most of the 500 ms is synchronization (~460 ms blocked on GPU completion,
+  §1.2), not per-pixel compute: the per-MP budget is a **ceiling for the learned-model track**, not a description of
+  the current chain. Option (b) attacks the measurable overheads (queue waits, upload) before any learned model is
+  trusted.
 
 ---
 
@@ -99,7 +107,7 @@ The paper (MiAlgo LKSNet, 2nd place AVC2 at 17.3 KB; UAIC_ISP best perceptual at
 upsample with skip-connected 3×3 conv features → 3×3 conv RGB output`; losses: MSE + FFT low/high-frequency split +
 color loss + LPIPS + SSIM + cosine. Exported to LiteRT/TFLite GPU delegate, INT8/FP16.
 
-Three redesign options, evaluated for softisp at 600×800:
+Three redesign options, evaluated for softisp at the 5.03 MP capture (2592×1940), presented as a 0.48 MP preview (600×800):
 
 ### Option (a) — Tiny learned RAW→RGB ISP replacing stages (or parts)
 
@@ -109,7 +117,7 @@ our existing engines (Burn over wgpu/Vulkan on Android, or MNN Vulkan) as a sing
 
 | aspect | assessment |
 |---|---|
-| **Expected latency budget** | Paper: 5 MP < 100 ms on Adreno 840 / Mali G1-Ultra ⇒ ~20 ms/MP ⇒ **~10 ms at 0.48 MP** for the model alone. Plus upload (~16–27 ms today, removable via GPU input handoff — already landed, `gpu_input=0` only because the fake camera has no AHB) and display pack. Realistic first target: **~30–50 ms/frame end-to-end** at 600×800 once upload is GPU-side; ~10 ms requires the model to actually run in that envelope, unproven on our hardware (Adreno 642L, one driver build — one device only in the study). |
+| **Expected latency budget** | Paper: 5 MP < 100 ms on Adreno 840 / Mali G1-Ultra ⇒ ~20 ms/MP ⇒ **~100 ms at our 5.03 MP capture** for the model alone (the ~10 ms figure only holds if the learned work itself runs at the 0.48 MP preview, e.g. a preview-only tail). Plus upload (~16–27 ms today, removable via GPU input handoff — already landed, `gpu_input=0` only because the fake camera has no AHB) and display pack. Realistic first target: **~30–50 ms/frame end-to-end** for a preview-scale learned stage at 600×800 once upload is GPU-side (inside the ~100 ms capture-scale ceiling); hitting the paper's ~100 ms with a capture-scale RAW→RGB model is unproven on our hardware (Adreno 642L, one driver build — one device only in the study). |
 | **Quality evidence needed** | None exists yet in-repo for RAW→RGB. Must produce: (1) training data (RAW Bayer ↔ RGB pairs, ideally from this sensor/ISP), (2) a quality target (PSNR/SSIM vs the current fixed pipeline on device frames, plus perceptual), (3) INT8 quantization drop ≤ 1% vs FP32 (mirroring the rectifier's existing validation, `MODEL_SPECIFICATION.md` §5), (4) parity vs `CpuEngine` on the same frames (ARCHITECTURE.md §4 warning: an unrecognized ONNX pattern silently falls back to standard ops; a partially matching pattern can be dispatched to the wrong custom shader with no diagnostic). |
 | **Integration cost — crate** | Model spec/training lives in **`isp-rectifier/`** (already the ONNX home: `generate_rectifier_model()`, `fusedispcontroller_light*.onnx`, distill script). The learned ISP would be a new model there + a new `IspBlock` (or `IspEngine` path) in **`cam-isp/src/blocks/`** emitting the ONNX graph; ONNX→MNN conversion stays in `cam-isp` (`mnn_io_plan.rs`, `convert_onnx_buffer`). |
 | **Integration cost — engine** | **Burn** (`cam-burn`) over wgpu/Vulkan — the app default engine; or **MNN** (`cam-mnn` / `mnn_vulkan`) via the existing fused `isp.*` opset. The rectifier currently uses `tract-onnx` on CPU; a pixel pipeline model must run on GPU, so it would use Burn/MNN, not tract. No new engine crate needed. |
@@ -125,11 +133,11 @@ handoff, rectifier off the shared queue).
 
 | aspect | assessment |
 |---|---|
-| **Expected latency budget** | Attacks the measured buckets: upload 16–27 ms → ~2–5 ms (GPU input handoff + staging reuse), decode ~180 ms → ~2–5 ms (scoped/waiter/fence pack poll removes peer-queue wait), forward 187 ms → lower via fusion/quantization (only lever that lowers the floor rather than moving wait, study §4.5). Study's ranked best moves: GPU input handoff (score 3.0), scoped pack wait (2.0), rectifier stride/CPU backend (2.0), output AHB ring (1.5), dispatch fusion/prune (1.25, highest absolute saving). Conservative estimate: **~200–300 ms/frame** on current hardware — a 2–2.5× improvement, still far from ~10 ms but the only zero-quality-risk path. |
+| **Expected latency budget** | Attacks the measured buckets: upload 16–27 ms → ~2–5 ms (GPU input handoff + staging reuse), decode ~180 ms → ~2–5 ms (scoped/waiter/fence pack poll removes peer-queue wait), forward 187 ms → lower via fusion/quantization (only lever that lowers the floor rather than moving wait, study §4.5). Study's ranked best moves: GPU input handoff (score 3.0), scoped pack wait (2.0), rectifier stride/CPU backend (2.0), output AHB ring (1.5), dispatch fusion/prune (1.25, highest absolute saving). Conservative estimate: **~200–300 ms/frame** on current hardware — a 2–2.5× improvement, still far from the paper's ~100 ms capture-scale budget but the only zero-quality-risk path. |
 | **Quality evidence needed** | None for image quality (same graph semantics). Needed: **numerical parity vs `CpuEngine`** for any dtype change (i32→i16/u16 staging, FP16 quantization) and golden-checksum stability (study §4.5: fusion/pruning is high-risk to golden checksums). Perf evidence: GPU timestamps to rank fusion targets (study §6 measurement gaps). |
 | **Integration cost — crate** | Changes are **in-repo, no new crates**: `cam-burn/src/pipeline/` (exec.rs upload, runtime_graph.rs writes, `pipeline_fused/med/lite/heavy` generated graphs), `cam-isp/src/blocks/` (block dtype/opset), `cam-types/src/mmap_buffer.rs` (staging reuse), `anw/src/` (presenter depth, AHB ring). |
 | **Integration cost — engine** | Burn wgpu (default) primarily; MNN Vulkan secondary. All work inside existing engine crates. |
-| **Risk** | Lowest risk, but cannot reach the paper's numbers alone: it removes overhead, not the per-pixel stage compute. A 50× gap needs an algorithmic change eventually; option (b) is the "buy time" step and is required before option (a) is trustworthy (you need a fast, quantized, fused engine to run the learned model on anyway). |
+| **Risk** | Lowest risk, but cannot reach the paper's numbers alone: it removes overhead, not the per-pixel stage compute. A ~5× gap to the paper's capture-scale budget needs an algorithmic change eventually; option (b) is the "buy time" step and is required before option (a) is trustworthy (you need a fast, quantized, fused engine to run the learned model on anyway). |
 
 ### Option (c) — Hybrid: current stages for geometry/stats + a learned enhancement tail
 
@@ -140,7 +148,7 @@ the learned idea into the pixel domain, only for the tail.
 
 | aspect | assessment |
 |---|---|
-| **Expected latency budget** | Tail runs at reduced RGB resolution (post-CCM downscale already shrinks the frame; `tail_w/tail_h` in `profile/chain/core.rs`). If the tail model runs at, e.g., half-resolution RGB (~0.12 MP at 600×800), its cost is a fraction of option (a)'s full-frame model; end-to-end dominated by the unchanged head/demosaic (≈ current forward) plus a few ms tail. Estimate **~150–250 ms/frame** on current scheduling — better than (b) on quality, worse than (a) on latency ceiling. |
+| **Expected latency budget** | Tail runs at reduced RGB resolution (post-CCM downscale already shrinks the frame; `tail_w/tail_h` in `profile/chain/core.rs`). The RGB tail is 1296×970 (1.26 MP) in the Burn path today before presentation at 600×800 (0.48 MP), so a tail model at, e.g., half-resolution RGB (~0.31 MP) costs a fraction of option (a)'s 5.03 MP capture-scale model; end-to-end dominated by the unchanged head/demosaic (≈ current forward) plus a few ms tail. Estimate **~150–250 ms/frame** on current scheduling — better than (b) on quality, worse than (a) on latency ceiling. |
 | **Quality evidence needed** | Tail must not regress demosaic correctness (colors, moiré) since it only sees post-CCM RGB. Evidence: (1) tail-only quality vs fixed tail on held-out frames, (2) no double-application of WB/CCM (the rectifier already controls those — the tail must not re-color), (3) parity at the tail boundary (CpuEngine vs GPU). |
 | **Integration cost — crate** | New learned-tail block in **`cam-isp/src/blocks/`**, model spec in **`isp-rectifier/`**; chain wiring in `cam-isp/src/profile/chain/post.rs` (post-CCM tail). |
 | **Integration cost — engine** | Burn or MNN Vulkan; tail is a sub-graph inserted into the existing ONNX emission. |
@@ -150,17 +158,17 @@ RAW→RGB model. |
 
 ### Options headline (table summary)
 
-| option | what changes | engine | crate(s) | quality risk | latency target @0.48MP | reaches ~10 ms? |
+| option | what changes | engine | crate(s) | quality risk | latency target @5.03 MP processed (0.48 MP preview) | reaches paper ~100 ms? |
 |---|---|---|---|---|---|---|
-| (a) learned RAW→RGB | replace head→tail with tiny quantized CNN | Burn wgpu or MNN Vulkan | `isp-rectifier` (model), `cam-isp` (block/graph), `cam-burn`/`cam-mnn` | **high** (no training data, no baseline) | ~10–50 ms | possible (paper-aligned), unproven here |
+| (a) learned RAW→RGB | replace head→tail with tiny quantized CNN | Burn wgpu or MNN Vulkan | `isp-rectifier` (model), `cam-isp` (block/graph), `cam-burn`/`cam-mnn` | **high** (no training data, no baseline) | ~100 ms paper ceiling at capture scale; ~10–50 ms only if the stage runs at the 0.48 MP preview | possible (paper-aligned), unproven here |
 | (b) fixed pipeline + efficiency | fusion, FP16/INT8, GPU input handoff, pack-wait removal, AHB ring | Burn wgpu (default), MNN secondary | `cam-burn`, `cam-isp`, `cam-types`, `anw` | **none** (same semantics) | ~200–300 ms | no — removes overhead, not per-pixel compute |
-| (c) hybrid tail | fixed head/demosaic + learned enhancement tail | Burn wgpu or MNN Vulkan | `isp-rectifier` (tail model), `cam-isp` (block + chain wiring) | **medium** (tail boundary, no re-color) | ~150–250 ms | no |
+| (c) hybrid tail | fixed head/demosaic + learned enhancement tail | Burn wgpu or MNN Vulkan | `isp-rectifier` (tail model), `cam-isp` (block + chain wiring) | **medium** (tail boundary, no re-color) | ~150–250 ms; a preview-only tail is the ~10 ms variant | no at capture scale |
 
 ---
 
 ## 3. Critical-path analysis: per-frame vs amortized/movable
 
-### 3.1 What must run per frame (at 600×800)
+### 3.1 What must run per frame (5.03 MP capture → 0.48 MP preview)
 
 From `cam-rust/cam-isp/src/profile/chain/` (`head.rs`, `core.rs`, `post.rs`, `display.rs`) and the burn pipeline
 (`cam-rust/cam-burn/src/pipeline/`):
@@ -215,7 +223,7 @@ Only after these numbers exist should the team decide between option (a) (needs 
 
 **Risks:**
 1. **No training data for option (a).** The rectifier trains from teacher labels (WB/CCM/tone/zoom); a RAW→RGB learned ISP needs RAW↔RGB pairs from this sensor/ISP. Without them, option (a) is a quality gamble with no acceptance criterion.
-2. **One device, one driver.** All measurements are Adreno 642L, one build. The paper's Adreno 840 / Mali G1-Ultra numbers will not transfer 1:1; ~10 ms at 0.48 MP is unproven on our silicon until measured.
+2. **One device, one driver.** All measurements are Adreno 642L, one build. The paper's Adreno 840 / Mali G1-Ultra numbers will not transfer 1:1; the paper's ~100 ms at 5.03 MP (and the ~10 ms preview figure) is unproven on our silicon until measured.
 3. **ONNX pattern fusion.** A learned model's ONNX graph must fuse to the intended custom op (or at least to standard ops MNN/Burn execute correctly). A partially matching pattern can be dispatched to the wrong custom shader with no diagnostic (ARCHITECTURE.md §4). Every new block's GPU result must be validated numerically against `CpuEngine`.
 4. **Golden checksums.** Fusion/quantization (option b) changes op counts and bytes; cam-isp golden tests pin checksums. Expect test updates, not silent passes.
 5. **Queue wait is conserved.** Removing a wait on one worker moves it to another (study §3); any wait fix must be A/B-measured per worker, not assumed.
@@ -223,8 +231,8 @@ Only after these numbers exist should the team decide between option (a) (needs 
 
 **Open questions for the user:**
 1. Which option to fund first: (b) now (zero quality risk, buys 2–2.5×), (a) later once training data exists (paper-aligned, unproven here), or (c) as the middle path?
-2. Is there RAW↔RGB training data (or a path to capture it) for a learned ISP at 600×800? If not, option (a) cannot be accepted on quality.
-3. Is there an acceptance latency target per frame (e.g. ~33 ms for 30 fps, ~16 ms for 60 fps) at 600×800? The paper's ~10 ms/MP is a flagship-mobile target; our hardware may need a relaxed target.
+2. Is there RAW↔RGB training data (or a path to capture it) for a learned ISP at 5.03 MP capture scale (or a preview-only tail at 0.48 MP)? If not, option (a) cannot be accepted on quality.
+3. Is there an acceptance latency target per frame (e.g. ~33 ms for 30 fps = 6.6 ms/MP, ~16 ms for 60 fps = 3.3 ms/MP) at 5.03 MP? The paper's ~20 ms/MP is a flagship-mobile target; our hardware may need a relaxed target.
 4. Should the FP16/i16 staging change (option b) proceed as a standalone clippy/golden-clean change while option (a) data is gathered?
 5. Who owns the device validation runs (no adb; APK path handed to user, installed via normal Android flow, diagnostics from `/sdcard/download/softisp-app.log` + logcat per AGENTS.md §1.7)?
 

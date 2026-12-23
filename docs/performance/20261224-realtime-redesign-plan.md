@@ -27,8 +27,9 @@ landing `:3191`, the hot-path landing `:3195`),
   2-4 times per frame by waits that queue behind the peer's work.
 * **The per-megapixel budget applies to the processed frame, not the output.** The capture is
   2592x1940 = **5.03 MP** - the same class as the paper's 5 MP - whatever the 0.48 MP preview size.
-  The RFC's "~10 ms/frame" (20 ms/MP x 0.48 MP) and the ROADMAP's "~10x smaller" both conflate output
-  with processed pixels and should not be used to size a learned ISP.
+  At 20 ms/MP that is **~101 ms**, not ~10 ms. The RFC's "~10 ms/frame" (20 ms/MP x 0.48 MP) and the
+  ROADMAP's "~10x smaller" both conflate output with processed pixels and should not be used to size
+  a learned ISP; ~10 ms is only the budget of a stage that runs at the preview itself.
 * **Order of work.** First **A2** (remove every full-queue sync from the worker path; take the
   rectifier off the shared queue), then **A1** (ring the Burn output AHB, move the pack wait off the
   worker), then **A3** (cut GPU work: tail downscale, stats prune, param batching, per-op ranking),
@@ -137,6 +138,8 @@ Processed pixels are 5.03 MP (2592x1940) regardless of the 600x800 preview. All 
 | 60 fps | 16.7 ms | 16.7 ms | 3.3 ms/MP |
 | 30 fps | 33.3 ms | 33.3 ms | 6.6 ms/MP |
 | paper (flagship) | 20 ms/MP x 5 MP | 100 ms | 20 ms/MP |
+| paper at our capture | 20 ms/MP x 5.03 MP | ~101 ms | 20 ms/MP |
+| paper at the preview only | 20 ms/MP x 0.48 MP | ~10 ms | 20 ms/MP |
 | our in-app today | measured | ~500 ms | ~99 ms/MP |
 | our offscreen LITE | measured | ~38 ms @ 8.29 MP | ~4.6 ms/MP |
 | our offscreen LITE, scaled to 5.03 MP | linear estimate | ~23 ms | ~4.6 ms/MP |
@@ -146,7 +149,14 @@ queue is shallow. The in-app 99 ms/MP is ~5x the paper budget and ~21x our own o
 gap is the in-app configuration (chain + concurrency + syncs), not the hardware class.
 
 Output-MP framing (500 ms / 0.48 MP = ~1040 ms/MP) is deliberately not used: the work is done at
-capture resolution, so output MP flatters every number.
+capture resolution, so output MP flatters every number. The 1.26 MP tail framing (~397 ms/MP) is not
+used either: head and demosaic still process 5.03 MP.
+
+The table serves two different tracks. For the **current hand-tuned chain** the per-MP number is a
+diagnostic, not a target: ~460 of ~500 ms is CPU blocked on GPU completion, so its budget is
+*removing syncs* (A2/A1/A3), not shrinking pixels. For a **learned ISP** the per-MP number is the
+sizing rule: a capture-scale model is budgeted against 5.03 MP (~101 ms at the paper's rate), while a
+preview-only learned tail (B4) is the cheaper 0.48 MP variant (~10 ms).
 
 **Stage budget for 30 fps** (one frame, end to end): capture/sensor cadence is pipelined across the two
 workers (31 ms each, ~32 fps ceiling); the ISP has ~25 ms; present ~2 ms; ~6 ms margin. That is the
@@ -308,12 +318,20 @@ realized win may be smaller than 4.75x - measure it, do not assume.
 
 ### B1 - Budget and KPI (do now, doc-only)
 
-* Correct the frame size: **5.03 MP processed**, not 0.48 MP. The paper's 5 MP models (17-242 KB,
-  depthwise/attention, INT8/FP16 on LiteRT) are directly comparable in pixel count.
+* Correct the frame size: **5.03 MP processed** (2592x1940 capture), not 0.48 MP. The paper's 5 MP
+  models (17-242 KB, depthwise/attention, INT8/FP16 on LiteRT) are directly comparable in pixel count:
+  at ~20 ms/MP the paper's < 100 ms for 5 MP is **~101 ms for our 5.03 MP** - the same scale.
+* The **0.48 MP preview (600x800)** only sets the budget for a learned stage that itself runs at the
+  preview: ~10 ms. The post-CCM RGB tail is **1.26 MP (1296x970)** today, ~25 ms at the paper's rate.
+* **Two tracks, two budgets.** (a) The current hand-tuned chain is not MP-bound: ~460 of ~500 ms is
+  CPU blocked on GPU completion (deep in-order wgpu queue), so its budget is *removing syncs*
+  (A2/A1/A3), not shrinking pixels; ~99 ms/MP in-app is a diagnostic, not a target. (b) A learned ISP
+  is sized at 5.03 MP for a capture-scale model (paper ceiling ~101 ms) or at 0.48 MP for a
+  preview-only tail (~10 ms, B4).
 * KPI: ms per processed MP of the whole chain, plus end-to-end frame ms. Targets: 30 fps = 6.6 ms/MP;
-  paper = 20 ms/MP; we are at ~99 in-app and ~4.6 offscreen LITE.
+  60 fps = 3.3 ms/MP; paper = 20 ms/MP; we are at ~99 in-app and ~4.6 offscreen LITE.
 * A learned model's budget is what remains after the fixed head and display: ~10-15 ms of model time in
-  a 30 fps frame.
+  a 30 fps frame (the 30 fps target, not the paper ceiling).
 
 ### B2 - What of the paper applies to the current hand-tuned chain
 
@@ -332,16 +350,18 @@ realized win may be smaller than 4.75x - measure it, do not assume.
   chain as the teacher: paired RAW -> FUSED-RGB from real frames, 1-5k pairs.
 * **Model:** a depthwise encoder (3x3 -> 7x7 depthwise -> 3x3 + channel attention) mapping 2592x1940 Bayer
   to 600x800 RGB, exported ONNX from `isp-rectifier/`, run by the Burn runtime graph.
-* **Acceptance:** PSNR/SSIM vs FUSED on held-out frames (target set by the user), <= 50 ms at 600x800 on
-  device, Burn-vs-CPU parity on the same frames. Device validation is user-owned.
+* **Acceptance:** PSNR/SSIM vs FUSED on held-out frames (target set by the user), <= 50 ms per frame on
+  device (5.03 MP capture in -> 600x800 out, ~10 ms/MP - better than the paper's 20), Burn-vs-CPU parity
+  on the same frames. Device validation is user-owned.
 * **Risk:** high - no learned-ISP training today, ONNX pattern fusion, one device. **Depends on:** A3 (a
   fast enough host engine) and B4 (the tail data/model loop).
 
 ### B4 - Hybrid learned tail (option c)
 
 * Keep head -> demosaic -> CCM fixed; learn the post-CCM tail (tone/EE/sharpen/denoise) at the display
-  resolution (0.48 MP). It is the smallest model, has an exact teacher (the current tail), and slots
-  exactly where A3a puts the downscale.
+  resolution (0.48 MP presented; the Burn tail is 1.26 MP today until A3a lands). It is the smallest
+  model, has an exact teacher (the current tail), and slots exactly where A3a puts the downscale. This
+  is the ~10 ms preview-scale budget variant, not the ~101 ms capture-scale one.
 * **Acceptance:** tail quality vs FUSED on held-out frames, <= 10 ms extra, no double WB/CCM (the
   rectifier already owns color). Device validation is user-owned.
 * **Risk:** medium. **Depends on:** A3a.
