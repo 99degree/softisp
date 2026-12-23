@@ -202,6 +202,21 @@ pub(super) enum DisplayOutput {
     Words(Tensor<4, Int>),
 }
 
+impl DisplayOutput {
+    /// The display tensor's host data, whichever layout it carries.
+    ///
+    /// Test-only: callers that only need the bytes (memoization parity, cache
+    /// stability). A consumer that interprets pixels matches the arm instead,
+    /// so production code never flattens the layouts.
+    #[cfg(test)]
+    pub(super) fn into_data(self) -> TensorData {
+        match self {
+            Self::Planes(tensor) => tensor.into_data(),
+            Self::Words(words) => words.into_data(),
+        }
+    }
+}
+
 /// Whether `tensor` is the one-word-per-pixel display layout.
 ///
 /// The legacy two-pixel word pack (`[1,1,H,W/2]`, `pack_two_pixels`) is not

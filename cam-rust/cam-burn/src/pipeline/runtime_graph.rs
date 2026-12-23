@@ -1841,6 +1841,40 @@ mod tests {
             .clone()
     }
 
+    /// The display output as normalized RGB values in `[0,1]`, whichever
+    /// layout it carries.
+    ///
+    /// The packed word is `B | G<<8 | R<<16 | 0xFF<<24` of `floor(v*255)`, so
+    /// unpacking it back to `byte / 255` keeps the float-output comparisons
+    /// meaningful (within one byte). The word is read as i32 and the bytes are
+    /// extracted before any float conversion: the alpha byte would be lost if
+    /// the 32-bit word were converted to f32 first.
+    fn display_values(output: DisplayOutput) -> Vec<f32> {
+        match output {
+            DisplayOutput::Planes(tensor) => tensor
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .expect("f32 data"),
+            DisplayOutput::Words(words) => {
+                let words: Vec<i32> = words
+                    .into_data()
+                    .convert::<i32>()
+                    .try_to_vec::<i32>()
+                    .expect("word data");
+                let plane = words.len();
+                let mut values = vec![0.0f32; plane * 3];
+                for (index, word) in words.iter().enumerate() {
+                    let word = *word as u32;
+                    values[index] = ((word >> 16) & 0xFF) as f32 / 255.0;
+                    values[plane + index] = ((word >> 8) & 0xFF) as f32 / 255.0;
+                    values[2 * plane + index] = (word & 0xFF) as f32 / 255.0;
+                }
+                values
+            }
+        }
+    }
+
     fn app_chain_frame_is_not_blank(
         device: Device,
         width: u32,
@@ -1875,12 +1909,7 @@ mod tests {
             RuntimeSession::from_blocks(kind, &refs, 21, device.clone()).expect("runtime session");
         let frame = pipeline.frame_tensor(&params).expect("frame");
         let (tensors, rgb) = program.run(frame, &inputs).expect("runtime run");
-        let rgb = rgb.expect("display output");
-        let data: Vec<f32> = rgb
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("f32 data");
+        let data = display_values(rgb.expect("display output"));
         let mean = data.iter().sum::<f32>() / data.len() as f32;
         let channel: Vec<f32> = tensors
             .channel
@@ -1950,11 +1979,7 @@ mod tests {
             .run(&params, &IspParams::identity(), &controller)
             .expect("generated run");
         let expected = output.float_data.expect("float output");
-        let actual: Vec<f32> = rgb
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("f32 data");
+        let actual = display_values(rgb);
 
         assert_eq!(actual.len(), expected.len());
         let mut worst = (0usize, 0.0f32);
@@ -1975,8 +2000,10 @@ mod tests {
             actual.iter().sum::<f32>() / actual.len() as f32,
             expected.iter().sum::<f32>() / expected.len() as f32,
         );
+        // One byte of display quantization (the packed word is floor(v*255))
+        // plus the float slack the graphs already had.
         assert!(
-            worst.1 < 1e-3,
+            worst.1 < 1.0 / 255.0 + 1e-3,
             "{} element {}: runtime {} vs generated {}",
             kind.label(),
             worst.0,
@@ -2055,11 +2082,7 @@ mod tests {
         apply_runtime_inputs(&mut inputs, &context, true);
         let frame = pipeline.frame_tensor(params).expect("frame");
         let (_tensors, rgb) = program.run(frame, &inputs).expect("runtime run");
-        rgb.expect("display output")
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("f32 data")
+        display_values(rgb.expect("display output"))
     }
 
     /// Read back any held tensor's device bytes (any rank/kind). Used to prove
