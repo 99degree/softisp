@@ -57,20 +57,16 @@ pub(super) fn configured_profile() -> Option<RequestedProfile> {
 /// exists on tract, but no tract run has validated it either, so it stays out
 /// with the same conservative policy.
 ///
-/// Burn validates the assembled chain against the canonical LITE/MED/HEAVY/
-/// FUSED chains (head + aux, `cam-burn/src/pipeline/kind.rs`), so it cannot run
-/// the two non-canonical shapes: STATS has no display output (no canonical
-/// kind), and `FUSED_NO_STATS` has no aux blocks (the canonical FUSED chain
-/// includes them, and the committed model expects their inputs/outputs). They
-/// are refused here and burn keeps its default; extending the Burn validation
-/// is a recorded follow-up (`docs/overview/ROADMAP.md`).
-///
-/// Every other engine accepts every profile.
+/// Burn validates the assembled chain against the canonical profile kinds
+/// (`cam-burn/src/pipeline/kind.rs`, head + aux). The stats-only STATS chain is
+/// `PipelineKind::StatsOnly` now, so burn accepts it; the no-stats FUSED chain
+/// (`FusedNoStats`) is still refused by this app policy. Every other engine
+/// accepts every profile.
 pub(super) fn profile_runs_on_engine(profile: PipelineProfile, engine_name: &str) -> bool {
     if engine_name.starts_with("burn") {
-        // STATS: no display output. FUSED_NO_STATS: no aux blocks. Neither is a
-        // canonical Burn chain kind today.
-        return profile.label != "STATS" && profile.has_stats();
+        // Every stats-bearing profile, including STATS, now has a Burn kind
+        // (`StatsOnly` for STATS); only the no-stats FUSED chain is refused.
+        return profile.has_stats();
     }
     if !engine_name.starts_with("tract") {
         return true;
@@ -252,12 +248,12 @@ mod tests {
         }
     }
 
-    /// Burn validates against the canonical chain kinds, so the two
-    /// non-canonical shapes are refused: STATS (no display) and the no-stats
-    /// FUSED chain (no aux blocks). Every canonical profile stays accepted.
+    /// Burn has a canonical kind for the stats-only STATS chain, so it is
+    /// accepted now; the no-stats FUSED chain is still refused by app policy.
+    /// Every other profile stays accepted.
     #[test]
-    fn burn_refuses_the_non_canonical_shapes() {
-        assert!(!profile_runs_on_engine(PipelineProfile::STATS, "burn"));
+    fn burn_accepts_stats_only_and_refuses_the_no_stats_chain() {
+        assert!(profile_runs_on_engine(PipelineProfile::STATS, "burn"));
         assert!(!profile_runs_on_engine(
             PipelineProfile::FUSED.with_stats(false),
             "burn"

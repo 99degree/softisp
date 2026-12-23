@@ -1072,7 +1072,7 @@ impl RuntimeSession {
         &self,
         frame: Tensor<4, Int>,
         inputs: &Inputs,
-    ) -> IspResult<(OutputTensors, Tensor<4>)> {
+    ) -> IspResult<(OutputTensors, Option<Tensor<4>>)> {
         let mut interpreter = Interpreter::new(&self.initializers);
         let mut input_cache = self
             .input_cache
@@ -1136,29 +1136,46 @@ impl RuntimeSession {
             })?;
             interpreter.output(&binding.tensor)
         };
-        // The no-stats chain prunes to the display output alone, so its RGB
-        // sits at index 0; the stats-bearing kinds put calibration first.
-        let rgb_index = self.kind.rgb_output_index().ok_or_else(|| {
-            IspError::Config("runtime graph: this pipeline kind has no display output".into())
-        })?;
-        let rgb = as_float4(take(rgb_index)?)?;
+        // The display tensor is optional: the STATS-only chain has none, so its
+        // `IspFrame.data` must never be decoded as pixels. The stats-bearing
+        // kinds put calibration first, so the display rides behind it; the
+        // no-stats chain has the display alone at index 0.
+        let rgb = self
+            .kind
+            .rgb_output_index()
+            .map(|index| as_float4(take(index)?))
+            .transpose()?;
         let has_stats = self.kind.has_stats_outputs();
+        // Locate each stats tensor by name in the selected output contract
+        // instead of hard-coding positions: the STATS-only chain has no display
+        // slot, so its stats shift one position earlier than the display kinds.
+        let position = |name: &str| -> IspResult<usize> {
+            names
+                .iter()
+                .position(|candidate| *candidate == name)
+                .ok_or_else(|| {
+                    IspError::Config(format!(
+                        "runtime graph: output `{name}` is missing from the {} contract",
+                        self.kind.label()
+                    ))
+                })
+        };
         let (calibration, zone, channel) = if has_stats {
             (
-                Some(as_float2(take(0)?)?),
-                Some(as_float4(take(2)?)?),
-                Some(as_float2(take(3)?)?),
+                Some(as_float2(take(position("CalibrationBlock/frame")?)?)?),
+                Some(as_float4(take(position("ZoneStatsBlock/frame")?)?)?),
+                Some(as_float2(take(position("ChannelMeansBlock/frame")?)?)?),
             )
         } else {
             (None, None, None)
         };
-        let tone = if has_stats && names.len() > 4 {
-            Some(as_float1(take(4)?)?)
+        let tone = if has_stats && names.contains(&"ToneStatsBlock/frame") {
+            Some(as_float1(take(position("ToneStatsBlock/frame")?)?)?)
         } else {
             None
         };
-        let histogram = if has_stats && names.len() > 5 {
-            Some(as_float1(take(5)?)?)
+        let histogram = if has_stats && names.contains(&"CoarseHistogramBlock/frame") {
+            Some(as_float1(take(position("CoarseHistogramBlock/frame")?)?)?)
         } else {
             None
         };
@@ -1327,6 +1344,7 @@ mod tests {
             RuntimeSession::from_blocks(kind, &refs, 21, device.clone()).expect("runtime session");
         let frame = pipeline.frame_tensor(&params).expect("frame");
         let (tensors, rgb) = program.run(frame, &inputs).expect("runtime run");
+        let rgb = rgb.expect("display output");
         let data: Vec<f32> = rgb
             .into_data()
             .convert::<f32>()
@@ -1395,6 +1413,7 @@ mod tests {
             RuntimeSession::from_blocks(kind, &refs, 21, device.clone()).expect("runtime session");
         let frame = pipeline.frame_tensor(&params).expect("frame");
         let (_tensors, rgb) = program.run(frame, &inputs).expect("runtime run");
+        let rgb = rgb.expect("display output");
 
         let output = pipeline
             .run(&params, &IspParams::identity(), &controller)
@@ -1505,7 +1524,8 @@ mod tests {
         apply_runtime_inputs(&mut inputs, &context, true);
         let frame = pipeline.frame_tensor(params).expect("frame");
         let (_tensors, rgb) = program.run(frame, &inputs).expect("runtime run");
-        rgb.into_data()
+        rgb.expect("display output")
+            .into_data()
             .convert::<f32>()
             .try_to_vec::<f32>()
             .expect("f32 data")
@@ -1662,7 +1682,7 @@ mod tests {
     ) -> (TensorData, Vec<Option<TensorData>>, Vec<Option<TensorData>>) {
         // Run 1 (cold): uploads every parameter binding into the session cache.
         let (_tensors1, rgb1) = program.run(frame.clone(), inputs).expect("runtime run 1");
-        let out1 = rgb1.into_data();
+        let out1 = rgb1.expect("display output").into_data();
 
         // Structural cache contract after the cold run: the frame binding is
         // staged per frame (never memoized); every parameter binding is cached.
@@ -1689,7 +1709,7 @@ mod tests {
 
         // Run 2 (identical inputs): every parameter binding is a cache hit.
         let (_tensors2, rgb2) = program.run(frame.clone(), inputs).expect("runtime run 2");
-        let out2 = rgb2.into_data();
+        let out2 = rgb2.expect("display output").into_data();
 
         // Core: byte-identical output. If a cached input tensor had been
         // mutated between frames (or reuse corrupted state), run 2 would differ.
@@ -1738,7 +1758,7 @@ mod tests {
         let (_tensors3, rgb3) = program
             .run(frame.clone(), &changed_inputs)
             .expect("runtime run 3");
-        let out3 = rgb3.into_data();
+        let out3 = rgb3.expect("display output").into_data();
         assert!(
             out1 != out3,
             "a changed input must not return the stale cached output"

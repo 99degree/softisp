@@ -204,10 +204,10 @@ mod tests {
     fn build_pipeline(kind: PipelineKind) -> BurnPipeline {
         let mut blocks = canonical_blocks(kind);
         let head = blocks.remove(0);
-        // The no-stats chain has no generated model; it runs on the IR-IR
+        // The non-display chains have no generated model; they run on the IR-IR
         // runtime graph. Every other kind keeps the generated-model path the
         // surrounding tests were written against.
-        let runtime_graph = kind == PipelineKind::FusedNoStats;
+        let runtime_graph = matches!(kind, PipelineKind::FusedNoStats | PipelineKind::StatsOnly);
         BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21, false, runtime_graph)
             .unwrap_or_else(|error| panic!("{} pipeline: {error}", kind.label()))
     }
@@ -583,16 +583,78 @@ mod tests {
         assert!(error.to_string().contains("only supports"));
     }
 
+    /// The stats-only chain (`PipelineProfile::STATS` in cam-isp) is its own
+    /// `PipelineKind` (`StatsOnly`): the packed32 head → stats tap → aux stats
+    /// blocks, with the statistics tensors as the only graph outputs. There is
+    /// no display tensor, so `rgb_output_index` is honestly `None`: a consumer
+    /// must never decode the frame as pixels.
     #[test]
-    fn rejects_the_stats_only_chain_until_burn_grows_a_stats_only_kind() {
+    fn detects_the_stats_only_chain() {
         let mut blocks = PipelineProfile::STATS.build_stats_only_blocks(64, 64, 0);
         for block in &mut blocks {
             block.set_opset_mode(BlockOpsetMode::Primitive);
         }
         let head = blocks.remove(0);
-        let error = detect_kind(head.as_ref(), &blocks)
-            .expect_err("the stats-only chain must be rejected until Burn grows a stats-only kind");
-        assert!(error.to_string().contains("only supports"));
+        let (kind, rotate_mode) = detect_kind(head.as_ref(), &blocks)
+            .unwrap_or_else(|error| panic!("stats-only chain not detected: {error}"));
+        assert_eq!(kind, PipelineKind::StatsOnly);
+        assert_eq!(rotate_mode, None);
+        // The stats tensors are the whole output contract, in decode order.
+        assert_eq!(
+            kind.outputs(),
+            [
+                "CalibrationBlock/frame",
+                "ZoneStatsBlock/frame",
+                "ChannelMeansBlock/frame",
+                "ToneStatsBlock/frame",
+                "CoarseHistogramBlock/frame",
+            ]
+            .as_slice()
+        );
+        assert_eq!(kind.rgb_output_index(), None);
+        assert!(kind.has_stats_outputs());
+        assert_eq!(kind.frame_input(), "raw_frame");
+        assert!(kind.frame_input_verbatim());
+    }
+
+    /// The stats-only chain runs end to end with no display decode: the frame
+    /// is empty (never pixels) and the statistics are queued for the
+    /// controller.
+    #[test]
+    fn stats_only_chain_runs_without_a_display_output() {
+        if !cfg!(feature = "burn-runtime-graph") {
+            return;
+        }
+        let pipeline = build_pipeline(PipelineKind::StatsOnly);
+        // The canonical chain is 64x64; feed the matching frame so the
+        // statically-shaped runtime graph runs at its own geometry.
+        let raw: Vec<u8> = (0..64 * 64)
+            .flat_map(|index| (2000 + (index % 500) as u16).to_le_bytes())
+            .collect();
+        let mut params = ProcessParams::new(64, 64, &raw);
+        params.sensor_max = 4095.0;
+        params.output_format = OutputFormat::Bgra;
+        let controller = Mutex::new(IspController::new());
+        let output = pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("stats-only run");
+        assert_eq!(
+            (output.width, output.height),
+            (0, 0),
+            "a stats-only frame has no display geometry"
+        );
+        assert!(
+            output.data.is_empty(),
+            "a stats-only frame's data is not pixels"
+        );
+        assert!(output.float_data.is_none());
+        assert_eq!(pipeline.mode, cam_isp::contracts::PipelineMode::StatsOnly);
+        let stats = wait_stats(&pipeline).expect("stats-only chain must queue statistics");
+        assert!(stats.calibration.is_some());
+        assert!(stats.channel_means.is_some());
+        assert!(stats.zone_stats.is_some());
+        assert!(stats.tone_stats.is_some());
+        assert!(stats.histogram.is_some());
     }
 
     #[test]
@@ -818,9 +880,11 @@ mod tests {
     #[test]
     fn processes_every_supported_profile() {
         for kind in PipelineKind::ALL {
-            // The no-stats chain has no generated model and runs at the
-            // canonical geometry in `no_stats_chain_runs_without_stats_outputs`.
-            if kind == PipelineKind::FusedNoStats {
+            // The non-display chains have no generated model and no FHD
+            // display output; they run at the canonical geometry in their own
+            // tests (`no_stats_chain_runs_without_stats_outputs`,
+            // `stats_only_chain_runs_without_a_display_output`).
+            if matches!(kind, PipelineKind::FusedNoStats | PipelineKind::StatsOnly) {
                 continue;
             }
             let (output, stats) = process(kind, OutputFormat::Bgra)

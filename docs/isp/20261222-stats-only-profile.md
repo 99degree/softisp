@@ -4,6 +4,10 @@ Status: **implemented + hermetic tests written, verification pending main-agent 
 (subagent worktree `~/worktree/stats-only-impl`, branch `agent-stats-only`;
 no `cargo build/check/test/clippy` in this worktree, no device run).
 
+Burn acceptance landed 2026-12-23 (`PipelineKind::StatsOnly`, branch
+`agent-burn-stats-only`): the chain now runs on Burn's IR-IR runtime graph, and
+the app's engine-compat policy accepts STATS on Burn.
+
 ## 1. Stats-only profile
 
 `PipelineProfile::STATS` (`cam-rust/cam-isp/src/profile/mod.rs`) is a diagnostic
@@ -42,17 +46,20 @@ pixels.
 | MNN | yes (StatsOnly decode branch exists) | yes |
 | direct_vulkan | yes (arbitrary chains) | yes |
 | tract | no (conservative policy: only LITE/YUV validated) | no (fused ops) |
-| Burn | no | no |
+| Burn | yes (`PipelineKind::StatsOnly`) | kind yes, app policy still refuses |
 
-Burn validates against the canonical LITE/MED/HEAVY/FUSED chains
-(`cam-burn/src/pipeline/kind.rs`, head + aux). STATS has no display output and
-the no-stats chain has no aux blocks, so neither matches a canonical kind; both
-are rejected with `Unsupported`. The rejection is pinned by tests
-(`rejects_the_stats_only_chain_until_burn_grows_a_stats_only_kind`, and the
-existing no-stats gate) so extending Burn must update them. Extending Burn is a
-follow-up: a new `PipelineKind`, generated input/output metadata, and a decode
-branch are needed (see `docs/performance/20261221-fused-no-stats-perf-profile.md`
-§2 for the no-stats shape).
+Burn validates against the canonical profile chains
+(`cam-burn/src/pipeline/kind.rs`, head + aux). The stats-only chain is now a
+canonical kind, `PipelineKind::StatsOnly`: detection accepts the packed32 head
+→ stats tap → aux stats blocks shape, its output contract is the five stats
+tensors (`CalibrationBlock/frame`, `ZoneStatsBlock/frame`,
+`ChannelMeansBlock/frame`, `ToneStatsBlock/frame`,
+`CoarseHistogramBlock/frame`) with no display tensor, and
+`rgb_output_index()` is `None` (a consumer must never decode the frame as
+pixels). The runtime graph returns `Option<Tensor<4>>` for the display and
+locates each stats tensor by name, so the stats-only contract needs no
+positional special case. The no-stats FUSED chain is also a Burn kind
+(`FusedNoStats`); the app policy deliberately still refuses it.
 
 ## 3. Selection
 
@@ -63,10 +70,11 @@ branch are needed (see `docs/performance/20261221-fused-no-stats-perf-profile.md
 - `FUSED_NO_STATS` → `PipelineProfile::FUSED.with_stats(false)`;
   `NO_STATS` is an alias for the same chain.
 
-`profile_runs_on_engine` refuses STATS and the no-stats chain on Burn (and STATS
-on tract, per the existing conservative policy). A refused override logs a
-warning and keeps the default. The startup dump logs the requested *name* (the
-profile label cannot distinguish `FUSED` from `FUSED_NO_STATS`).
+`profile_runs_on_engine` accepts STATS on Burn (its kind exists) and still
+refuses the no-stats chain there; STATS stays refused on tract (the existing
+conservative policy). A refused override logs a warning and keeps the default.
+The startup dump logs the requested *name* (the profile label cannot
+distinguish `FUSED` from `FUSED_NO_STATS`).
 
 `anw/src/app/preview.rs::build_chain` routes the STATS profile through
 `build_stats_only_blocks` (both ping-pong engines) and every other profile
@@ -82,7 +90,21 @@ through `build_blocks` + `build_aux_blocks`.
     `validate_chain` clean, `derive_pipeline_mode == StatsOnly`,
     `compose_from_vec` non-empty.
   - `test_has_stats_reflects_the_flags`.
-- `cam-burn` (`pipeline/mod.rs`):
-  `rejects_the_stats_only_chain_until_burn_grows_a_stats_only_kind`.
+- `cam-burn` (`pipeline/mod.rs`): `detects_the_stats_only_chain` (kind,
+  output contract, `rgb_output_index() == None`, verbatim frame input) and
+  `stats_only_chain_runs_without_a_display_output` (empty frame, stats queued).
 - `anw` (`profile_select.rs`): name parsing (case-insensitive, `NO_STATS`
-  alias), the STATS/no-stats engine matrix, and Burn's non-canonical refusals.
+  alias), the STATS/no-stats engine matrix, and Burn accepting STATS while
+  still refusing the no-stats chain.
+
+## 5. 4K bench
+
+`cam-rust/cam-burn/tests/bench_4k_to_fhd.rs` has no STATS-only variant. Its
+`run_variant` is built around a display frame: it allocates an RGBA output AHB,
+asserts the zero-copy display handoff fires every frame, and asserts the output
+is FHD. A stats-only run produces no display tensor (`width == 0`, no
+`GpuDisplay` handoff), so it would need a separate assertion branch for an
+empty frame plus a stats-only read path; the target is also `wgpu`-only and
+device-only, so it cannot be exercised here. The hermetic stats decode test
+above covers the chain; a bench variant is a follow-up once it can be run on a
+device.

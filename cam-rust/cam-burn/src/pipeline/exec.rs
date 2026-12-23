@@ -233,13 +233,14 @@ impl BurnPipeline {
                 load_weights(&mut model, store.as_mut())?;
                 PipelineModel::Fused(Box::new(model))
             }
-            PipelineKind::FusedNoStats => {
-                // No committed reference model was generated for the no-stats
-                // chain; only the IR-IR runtime graph can execute it.
-                return Err(IspError::Unsupported(
-                    "Burn FUSED_NO_STATS has no generated model; it requires the IR-IR runtime graph"
-                        .into(),
-                ));
+            PipelineKind::FusedNoStats | PipelineKind::StatsOnly => {
+                // No committed reference model was generated for these
+                // non-display chains; only the IR-IR runtime graph can
+                // execute them.
+                return Err(IspError::Unsupported(format!(
+                    "Burn {} has no generated model; it requires the IR-IR runtime graph",
+                    kind.label()
+                )));
             }
         };
         let (stats_tx, stats_rx) = std::sync::mpsc::channel();
@@ -379,7 +380,7 @@ impl BurnPipeline {
                         tone: None,
                         histogram: None,
                     },
-                    rgb,
+                    Some(rgb),
                 )
             }
             PipelineModel::Med(model) => {
@@ -423,7 +424,7 @@ impl BurnPipeline {
                         tone: Some(tone_stats),
                         histogram: None,
                     },
-                    rgb,
+                    Some(rgb),
                 )
             }
             PipelineModel::Heavy(model) => {
@@ -488,7 +489,7 @@ impl BurnPipeline {
                         tone: Some(tone_stats),
                         histogram: Some(histogram),
                     },
-                    rgb,
+                    Some(rgb),
                 )
             }
             #[cfg(feature = "burn-runtime-graph")]
@@ -545,7 +546,7 @@ impl BurnPipeline {
                         tone: Some(tone_stats),
                         histogram: Some(histogram),
                     },
-                    rgb,
+                    Some(rgb),
                 )
             }
         };
@@ -1001,7 +1002,7 @@ impl BurnPipeline {
     fn decode(
         &self,
         tensors: OutputTensors,
-        rgb: Tensor<4>,
+        rgb: Option<Tensor<4>>,
         params: &ProcessParams<'_>,
     ) -> IspResult<PipelineOutput> {
         // Decode the display tensor first: it is the frame the presenter
@@ -1021,8 +1022,21 @@ impl BurnPipeline {
         // device and asked for the raw display tensor instead of a readback.
         // Keep the tensor alive (allocation bound) until its pack pass ran.
         // StatsOnly has no display tensor to decode — the stats readback below
-        // is the point of the frame.
+        // is the point of the frame, and `IspFrame.data` is empty, never pixels
+        // (the same contract as tract's StatsOnly branch).
         let want_display = self.mode != cam_isp::contracts::PipelineMode::StatsOnly;
+        // The runtime graph reports the display tensor only when the kind has
+        // one (`rgb_output_index`); the generated models always do. A display
+        // decode without a tensor would be a wiring bug, not a blank frame.
+        let rgb = match (want_display, rgb) {
+            (true, Some(rgb)) => Some(rgb),
+            (true, None) => {
+                return Err(IspError::Config(
+                    "Burn display decode requested but the graph produced no display output".into(),
+                ))
+            }
+            (false, _) => None,
+        };
         //
         // Image-shaped AHBs take the engine's own render pass below instead:
         // the storage-buffer pack path needs a data-buffer AHB, while a
@@ -1046,9 +1060,12 @@ impl BurnPipeline {
             let rotate = self.rotate_mode.unwrap_or(0);
             if let Some(binding) = params.output_ahb {
                 let written = match self.gpu_output.lock() {
-                    Ok(output) => match output.as_ref() {
-                        Some(output) => Some(output.write_display(rgb.clone(), binding, rotate)),
-                        None => {
+                    Ok(output) => match (output.as_ref(), rgb.clone()) {
+                        (Some(output), Some(rgb)) => {
+                            Some(output.write_display(rgb, binding, rotate))
+                        }
+                        (Some(_), None) => None,
+                        (None, _) => {
                             static NO_SETUP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
                             if NO_SETUP.set(()).is_ok() {
                                 log::warn!(
@@ -1098,7 +1115,10 @@ impl BurnPipeline {
             && params.output_buffer.is_none()
             && params.output_format == OutputFormat::PackedRgb
         {
-            Some(self.stage_gpu_display(rgb.clone())?)
+            match rgb.clone() {
+                Some(rgb) => Some(self.stage_gpu_display(rgb)?),
+                None => None,
+            }
         } else {
             None
         };
@@ -1123,7 +1143,9 @@ impl BurnPipeline {
                 ),
                 (None, Some(output)) => output,
                 (None, None) => decode_rgb(
-                    rgb,
+                    rgb.ok_or_else(|| {
+                        IspError::Config("Burn display decode has no display tensor".into())
+                    })?,
                     params.output_format,
                     self.rotate_mode,
                     self.quantize_on_gpu,
@@ -1215,26 +1237,32 @@ impl BurnPipeline {
                 });
             }
         }
-        let external = match (written, params.output_buffer) {
-            (Some(len), Some((ptr, _))) => Some(ExternalBuffer { ptr, len }),
-            (_, Some((ptr, len))) => {
-                if ptr.is_null() || len < data.len() {
-                    return Err(IspError::Unsupported(format!(
-                        "Burn output_buffer is {len} bytes (needs {})",
-                        data.len()
-                    )));
+        // A stats-only frame has no pixels to place in an output buffer: leave
+        // the external slot empty instead of claiming a zero-length write.
+        let external = if !want_display {
+            None
+        } else {
+            match (written, params.output_buffer) {
+                (Some(len), Some((ptr, _))) => Some(ExternalBuffer { ptr, len }),
+                (_, Some((ptr, len))) => {
+                    if ptr.is_null() || len < data.len() {
+                        return Err(IspError::Unsupported(format!(
+                            "Burn output_buffer is {len} bytes (needs {})",
+                            data.len()
+                        )));
+                    }
+                    if !data.is_empty() {
+                        // SAFETY: the caller owns and keeps `output_buffer` alive
+                        // for the returned frame's lifetime (same contract as MNN).
+                        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+                    }
+                    Some(ExternalBuffer {
+                        ptr,
+                        len: data.len(),
+                    })
                 }
-                if !data.is_empty() {
-                    // SAFETY: the caller owns and keeps `output_buffer` alive
-                    // for the returned frame's lifetime (same contract as MNN).
-                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
-                }
-                Some(ExternalBuffer {
-                    ptr,
-                    len: data.len(),
-                })
+                (_, None) => gpu_image_external,
             }
-            (_, None) => gpu_image_external,
         };
 
         Ok(PipelineOutput {
