@@ -17,6 +17,9 @@ cam-mnn = { path = "../cam-rust/cam-mnn", optional = true }
 # optional so the default burn-dynamic build does not compile its C++ span.
 cam-vulkan = { path = "../cam-rust/cam-vulkan", optional = true }
 cam-types = { path = "../cam-rust/cam-types" }
+# App-level support shared with the shim APK: crash log, startup timeline,
+# runtime flags, capability probe, black-screen trap, storage, debug capture.
+softisp-app-support = { path = "../app-support" }
 libc = { workspace = true }
 ndk-sys = { workspace = true, features = ["nativewindow"] }
 android-activity = { workspace = true }
@@ -27,7 +30,6 @@ log = { workspace = true }
 cam-build-support = { path = "../cam-rust/cam-build-support" }
 
 [target.'cfg(target_os = "android")'.dependencies]
-android_logger = { workspace = true }
 # AHardwareBuffer → Vulkan buffer import. The swapchain presenter (Path A) that
 # previously owned these is deleted (C3); wgpu/ash are retained because the
 # engine-side GPU compute passes (`wgpu_input` deinterleave, `wgpu_pack`

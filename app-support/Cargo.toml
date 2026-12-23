@@ -1,0 +1,19 @@
+[package]
+name = "softisp-app-support"
+version = "0.1.0"
+edition = "2021"
+description = "App-level support for the softisp NativeActivity core and its shim: crash log, startup timeline, runtime flags, capability probe"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# The runtime flags are built on cam-types' `Flag` primitive (the same one the
+# engines read), so this crate depends on the shared types crate and never on
+# an engine crate.
+cam-types = { path = "../cam-rust/cam-types" }
+libc = { workspace = true }
+log = { workspace = true }
+# Raw AImageReader / AImage / AHardwareBuffer bindings for the capability probe.
+ndk-sys = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = { workspace = true }

@@ -122,7 +122,7 @@ fn c_name(bytes: &[u8]) -> *const c_char {
 
 /// Resolved `AImageReader_acquireLatestImageAsync` (None when the symbol is
 /// absent on this OS image). Cached once; shared by the probe and callers.
-pub(crate) fn media_ndk_acquire_async() -> Option<AcquireAsyncFn> {
+pub fn media_ndk_acquire_async() -> Option<AcquireAsyncFn> {
     static ACQUIRE_ASYNC: OnceLock<Option<AcquireAsyncFn>> = OnceLock::new();
     *ACQUIRE_ASYNC.get_or_init(|| unsafe {
         resolve_symbol(
@@ -134,7 +134,7 @@ pub(crate) fn media_ndk_acquire_async() -> Option<AcquireAsyncFn> {
 
 /// Resolved `AImage_getHardwareBuffer` (None when absent on this OS image).
 /// Cached once; shared by the probe and callers.
-pub(crate) fn media_ndk_get_hardware_buffer() -> Option<GetHwbFn> {
+pub fn media_ndk_get_hardware_buffer() -> Option<GetHwbFn> {
     static GET_HARDWARE_BUFFER: OnceLock<Option<GetHwbFn>> = OnceLock::new();
     *GET_HARDWARE_BUFFER.get_or_init(|| unsafe {
         resolve_symbol(
@@ -218,12 +218,12 @@ fn rung_name(domain: &str, name: &str) -> &'static str {
 }
 
 /// The `media_ndk/acquire` selected rung: `"async"` or `"sync"`.
-pub(crate) fn media_ndk_acquire_rung() -> &'static str {
+pub fn media_ndk_acquire_rung() -> &'static str {
     rung_name("media_ndk", "acquire")
 }
 
 /// The `media_ndk/ahb_query` selected rung: `"ahb"` or `"copy"`.
-pub(crate) fn media_ndk_ahb_query_rung() -> &'static str {
+pub fn media_ndk_ahb_query_rung() -> &'static str {
     rung_name("media_ndk", "ahb_query")
 }
 

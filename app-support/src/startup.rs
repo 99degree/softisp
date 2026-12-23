@@ -25,7 +25,7 @@ const TAG: &str = "startup";
 /// Phases of the startup window, in program order. `ProcessStart` is `t0=0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
-pub(crate) enum Phase {
+pub enum Phase {
     ProcessStart = 0,
     InitWindow,
     EngineRegistered,
@@ -70,7 +70,7 @@ static MARKS: Mutex<[Option<Instant>; PHASE_COUNT]> = Mutex::new([None; PHASE_CO
 /// (`{name}={ms}ms`) so a truncated log still attributes the window. Safe to
 /// call before [`crate::crashlog::install`]: the record is latched, the line
 /// is simply dropped until the log is ready.
-pub(crate) fn mark(phase: Phase) {
+pub fn mark(phase: Phase) {
     let now = Instant::now();
     // The first writer sets the process origin; every phase measures against it.
     let _ = START.set(now);
@@ -120,7 +120,7 @@ fn summary() -> String {
 /// Latched with [`OnceLock`] so repeated calls are no-ops. Returns `true` the
 /// first time (the summary was emitted), `false` thereafter — used by tests to
 /// cover the once-latch without depending on log output.
-pub(crate) fn report_once() -> bool {
+pub fn report_once() -> bool {
     static REPORTED: OnceLock<()> = OnceLock::new();
     if REPORTED.set(()).is_err() {
         return false;

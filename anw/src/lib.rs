@@ -19,13 +19,10 @@ pub mod ahb_input;
 pub mod ahb_output;
 pub mod ahb_output_probe;
 pub mod camera;
-pub(crate) mod capabilities;
-pub mod crashlog;
 pub mod pipeline;
 pub mod pipeline_runner;
 pub mod presentation;
 pub mod proximity;
-pub mod storage;
 pub mod wgpu_ahb;
 #[cfg(feature = "burn")]
 pub mod wgpu_input;
@@ -33,14 +30,16 @@ pub mod wgpu_input;
 pub mod wgpu_pack;
 
 pub(crate) mod app;
-pub(crate) mod black_screen_trap;
-pub(crate) mod debug_capture;
 mod engine_loader;
-pub(crate) mod startup;
 pub(crate) use cam_engine_common::frame_stats;
 pub(crate) use cam_engine_common::geometry;
 mod present;
-mod runtime_config;
+// App-support modules live in `softisp-app-support`; re-exported here so the
+// existing `crate::<module>::…` call sites stay unchanged.
+pub(crate) use softisp_app_support::{
+    black_screen_trap, capabilities, debug_capture, runtime_config, startup,
+};
+pub use softisp_app_support::{crashlog, storage};
 
 use pipeline_runner::PipelineHandle;
 use presentation::WindowTarget;

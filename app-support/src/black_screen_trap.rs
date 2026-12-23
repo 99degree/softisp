@@ -52,7 +52,7 @@ const INPUT_NONTRIVIAL_MEAN_DEFAULT: f64 = 32.0;
 /// overridden by the matching runtime_config flag when one is defined and
 /// parses as a finite f64.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct BlackScreenConfig {
+pub struct BlackScreenConfig {
     /// Output channel mean (0..255) below which the frame counts as black.
     pub(crate) output_black_floor: f64,
     /// Input raw mean (sensor counts) above which the input counts as
@@ -66,7 +66,7 @@ impl BlackScreenConfig {
     ///
     /// Reading the flags here (rather than baking the values in at startup)
     /// lets a device retune the trap live via `setprop` or a marker file.
-    pub(crate) fn from_flags() -> Self {
+    pub fn from_flags() -> Self {
         Self {
             output_black_floor: parse_f64(
                 BLACK_OUTPUT_FLOOR.value().as_deref(),
@@ -86,7 +86,7 @@ impl BlackScreenConfig {
 /// is under the black floor. Returns `false` for consistent frames, including
 /// genuinely dark scenes (input below the non-trivial threshold) and
 /// non-black outputs. NaN input means never trip the trap.
-pub(crate) fn should_trap(
+pub fn should_trap(
     input_mean: f64,
     output_means: (f64, f64, f64),
     cfg: &BlackScreenConfig,

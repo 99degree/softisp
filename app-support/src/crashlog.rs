@@ -688,7 +688,8 @@ fn write_line_deduped(level: &str, tag: &str, msg: &str, dedupe: bool) {
 ///
 /// Entries are exact lib-crate names (package names with `-` replaced by `_`,
 /// or the `[lib] name` when overridden): `softisp` is the anw lib (package
-/// `softisp-anw`), `softisp_shim` the shim APK's lib. A record matches when
+/// `softisp-anw`), `softisp_shim` the shim APK's lib, and
+/// `softisp_app_support` this support crate shared by both. A record matches when
 /// its module path equals the entry exactly or continues at a `::` boundary
 /// (`cam_isp::...` matches; a hypothetical `cam_isp_fake::...` does not).
 ///
@@ -707,9 +708,11 @@ fn write_line_deduped(level: &str, tag: &str, msg: &str, dedupe: bool) {
 /// `use` it by.
 const WORKSPACE_MODULES: &[&str] = &[
     // App crates: the anw lib is `softisp` (package softisp-anw); the shim
-    // APK hot-loads it and its own lib is `softisp_shim`.
+    // APK hot-loads it and its own lib is `softisp_shim`; the app-support
+    // crate (crash log, startup, flags) is shared by both.
     "softisp",
     "softisp_shim",
+    "softisp_app_support",
     // cam-rust engine crates.
     "cam_isp",
     "cam_types",
@@ -820,7 +823,7 @@ pub fn install_logger() {
         // log, and enable them with SOFTISP_VERBOSE / softisp-verbose when the
         // AHB handoff or upload path needs tracing. INFO and above (including
         // the one-time switch state) are always captured.
-        let max = if crate::ahb_output::verbose_enabled() {
+        let max = if crate::runtime_config::VERBOSE.enabled() {
             log::LevelFilter::Debug
         } else {
             log::LevelFilter::Info
@@ -997,6 +1000,7 @@ mod tests {
             "softisp::engine_loader",
             "softisp::pipeline_runner::worker",
             "softisp_shim",
+            "softisp_app_support::crashlog",
             "cam_isp",
             "cam_mnn::engine::staged",
             "cam_burn::pipeline::exec",

@@ -25,6 +25,7 @@ members = [
     "cam-rust/cam-native-android",
     "libcamera-ipa",
     "anw",
+    "app-support",
     "android-shim-app",
     "cli",
 ]

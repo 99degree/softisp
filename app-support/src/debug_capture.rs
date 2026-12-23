@@ -1,7 +1,7 @@
 //! One-shot runtime capture switches for the debug loop.
 //!
-//! The shim's control intent (`softisp_cmd=capture`) reaches
-//! [`crate::softisp_anw_debug_command`], which arms these counters. Arming is
+//! The shim's control intent (`softisp_cmd=capture`) reaches the anw core's
+//! `softisp_anw_debug_command` entry point, which arms these counters. Arming is
 //! a countdown rather than a flag so the capture lands on a later frame than
 //! the intent itself (the intent arrives between frames) and each arm yields
 //! exactly one pair of files from the *same* frame: the packed display AHB and
@@ -26,12 +26,12 @@ static FREEZE: AtomicBool = AtomicBool::new(false);
 static FROZEN: AtomicBool = AtomicBool::new(false);
 
 /// Arm the next `frames` presented frames for capture.
-pub(crate) fn arm(frames: u32) {
+pub fn arm(frames: u32) {
     PENDING.store(frames.max(1), Ordering::Relaxed);
 }
 
 /// Arm freeze mode: after the capture, the presented frame stays on screen.
-pub(crate) fn arm_freeze() {
+pub fn arm_freeze() {
     FREEZE.store(true, Ordering::Release);
 }
 
@@ -41,12 +41,12 @@ pub(crate) fn freeze_armed() -> bool {
 }
 
 /// Whether the frozen frame has already been presented.
-pub(crate) fn frozen() -> bool {
+pub fn frozen() -> bool {
     freeze_armed() && FROZEN.load(Ordering::Acquire)
 }
 
 /// Clear every capture/freeze switch, so a rebuilt pipeline starts fresh.
-pub(crate) fn reset() {
+pub fn reset() {
     PENDING.store(0, Ordering::Relaxed);
     FREEZE.store(false, Ordering::Relaxed);
     FROZEN.store(false, Ordering::Relaxed);
