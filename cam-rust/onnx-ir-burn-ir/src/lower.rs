@@ -21,10 +21,30 @@ impl LoweringContext {
     /// Lower one ONNX node, appending its operations.
     pub(crate) fn lower_node(&mut self, node: &Node) -> Result<(), LowerError> {
         match node {
-            Node::Add(n) => self.binary_numeric(&n.inputs, &n.outputs[0], NumericOperationIr::Add),
-            Node::Sub(n) => self.binary_numeric(&n.inputs, &n.outputs[0], NumericOperationIr::Sub),
-            Node::Mul(n) => self.binary_numeric(&n.inputs, &n.outputs[0], NumericOperationIr::Mul),
-            Node::Div(n) => self.binary_numeric(&n.inputs, &n.outputs[0], NumericOperationIr::Div),
+            Node::Add(n) => self.binary_numeric(
+                &n.inputs,
+                &n.outputs[0],
+                NumericOperationIr::Add,
+                NumericOperationIr::AddScalar,
+            ),
+            Node::Sub(n) => self.binary_numeric(
+                &n.inputs,
+                &n.outputs[0],
+                NumericOperationIr::Sub,
+                NumericOperationIr::SubScalar,
+            ),
+            Node::Mul(n) => self.binary_numeric(
+                &n.inputs,
+                &n.outputs[0],
+                NumericOperationIr::Mul,
+                NumericOperationIr::MulScalar,
+            ),
+            Node::Div(n) => self.binary_numeric(
+                &n.inputs,
+                &n.outputs[0],
+                NumericOperationIr::Div,
+                NumericOperationIr::DivScalar,
+            ),
             Node::Pow(n) => self.pow(&n.inputs, &n.outputs[0]),
             Node::Neg(n) => self.unary_numeric(&n.inputs, &n.outputs[0], NumericOperationIr::Neg),
             Node::Abs(n) => self.unary_numeric(&n.inputs, &n.outputs[0], NumericOperationIr::Abs),
@@ -55,34 +75,55 @@ impl LoweringContext {
             Node::Unsqueeze(n) => self.unsqueeze(&n.inputs, &n.outputs[0], &n.config),
             Node::Flatten(n) => self.flatten(&n.inputs, &n.outputs[0], n.config.axis),
             Node::Transpose(n) => self.transpose(&n.inputs, &n.outputs[0], &n.config.perm),
-            Node::Greater(n) => {
-                self.binary_compare(&n.inputs, &n.outputs[0], NumericOperationIr::Greater)
-            }
-            Node::GreaterOrEqual(n) => {
-                self.binary_compare(&n.inputs, &n.outputs[0], NumericOperationIr::GreaterEqual)
-            }
-            Node::Less(n) => {
-                self.binary_compare(&n.inputs, &n.outputs[0], NumericOperationIr::Lower)
-            }
-            Node::LessOrEqual(n) => {
-                self.binary_compare(&n.inputs, &n.outputs[0], NumericOperationIr::LowerEqual)
-            }
+            Node::Greater(n) => self.binary_compare(
+                &n.inputs,
+                &n.outputs[0],
+                NumericOperationIr::Greater,
+                NumericOperationIr::GreaterElem,
+            ),
+            Node::GreaterOrEqual(n) => self.binary_compare(
+                &n.inputs,
+                &n.outputs[0],
+                NumericOperationIr::GreaterEqual,
+                NumericOperationIr::GreaterEqualElem,
+            ),
+            Node::Less(n) => self.binary_compare(
+                &n.inputs,
+                &n.outputs[0],
+                NumericOperationIr::Lower,
+                NumericOperationIr::LowerElem,
+            ),
+            Node::LessOrEqual(n) => self.binary_compare(
+                &n.inputs,
+                &n.outputs[0],
+                NumericOperationIr::LowerEqual,
+                NumericOperationIr::LowerEqualElem,
+            ),
             Node::Equal(n) => self.binary_base_equal(&n.inputs, &n.outputs[0]),
             Node::And(n) => self.logical_and(&n.inputs, &n.outputs[0]),
             Node::Or(n) => self.binary_bool(&n.inputs, &n.outputs[0], BoolOperationIr::Or),
             Node::Xor(n) => self.binary_bool(&n.inputs, &n.outputs[0], BoolOperationIr::Xor),
-            Node::BitwiseAnd(n) => {
-                self.binary_int(&n.inputs, &n.outputs[0], IntOperationIr::BitwiseAnd)
-            }
+            Node::BitwiseAnd(n) => self.binary_int(
+                &n.inputs,
+                &n.outputs[0],
+                IntOperationIr::BitwiseAnd,
+                IntOperationIr::BitwiseAndScalar,
+            ),
             Node::BitShift(n) => {
                 // ONNX `direction` is mandatory ("RIGHT"/"LEFT"); it is parsed into the closed
                 // `Direction` enum at graph build, so there is no unknown direction here — the
                 // match maps the resolved value to the matching burn int shift variant.
-                let variant = match n.config.direction {
-                    Direction::Right => IntOperationIr::BitwiseRightShift,
-                    Direction::Left => IntOperationIr::BitwiseLeftShift,
+                let (variant, scalar_variant) = match n.config.direction {
+                    Direction::Right => (
+                        IntOperationIr::BitwiseRightShift,
+                        IntOperationIr::BitwiseRightShiftScalar,
+                    ),
+                    Direction::Left => (
+                        IntOperationIr::BitwiseLeftShift,
+                        IntOperationIr::BitwiseLeftShiftScalar,
+                    ),
                 };
-                self.binary_int(&n.inputs, &n.outputs[0], variant)
+                self.binary_int(&n.inputs, &n.outputs[0], variant, scalar_variant)
             }
             Node::Not(n) => self.unary_bool(&n.inputs, &n.outputs[0]),
             Node::ReduceMean(n) => self.reduce(
@@ -138,8 +179,19 @@ impl LoweringContext {
         inputs: &[Argument],
         output: &Argument,
         variant: fn(BinaryOpIr) -> NumericOperationIr,
+        scalar_variant: fn(ScalarOpIr) -> NumericOperationIr,
     ) -> Result<(), LowerError> {
-        let (lhs, rhs) = self.binary_operands(inputs)?;
+        let lhs = self.peek_arg(inputs, 0)?;
+        if let Some(rhs) = self.single_element_scalar(inputs, 1, lhs.shape.rank()) {
+            let lhs = self.consume(&lhs);
+            let id = self.next_id();
+            let op = ScalarOpIr::create(lhs, rhs, || id);
+            let dtype = op.out.dtype;
+            self.output(output, &op.out);
+            self.push_numeric(dtype, scalar_variant(op));
+            return Ok(());
+        }
+        let (lhs, rhs) = self.binary_operands_from(lhs, inputs)?;
         let id = self.next_id();
         let op = BinaryOpIr::create(lhs, rhs, || id);
         let dtype = op.out.dtype;
@@ -159,8 +211,18 @@ impl LoweringContext {
         inputs: &[Argument],
         output: &Argument,
         variant: fn(BinaryOpIr) -> IntOperationIr,
+        scalar_variant: fn(ScalarOpIr) -> IntOperationIr,
     ) -> Result<(), LowerError> {
-        let (lhs, rhs) = self.binary_operands(inputs)?;
+        let lhs = self.peek_arg(inputs, 0)?;
+        if let Some(rhs) = self.single_element_scalar(inputs, 1, lhs.shape.rank()) {
+            let lhs = self.consume(&lhs);
+            let id = self.next_id();
+            let op = ScalarOpIr::create(lhs, rhs, || id);
+            self.output(output, &op.out);
+            self.push(OperationIr::Int(scalar_variant(op)));
+            return Ok(());
+        }
+        let (lhs, rhs) = self.binary_operands_from(lhs, inputs)?;
         let id = self.next_id();
         let op = BinaryOpIr::create(lhs, rhs, || id);
         self.output(output, &op.out);
@@ -169,7 +231,21 @@ impl LoweringContext {
     }
 
     fn pow(&mut self, inputs: &[Argument], output: &Argument) -> Result<(), LowerError> {
-        let (lhs, rhs) = self.binary_operands(inputs)?;
+        let lhs = self.peek_arg(inputs, 0)?;
+        if let Some(rhs) = self.single_element_scalar(inputs, 1, lhs.shape.rank()) {
+            let dtype = lhs.dtype;
+            let lhs = self.consume(&lhs);
+            let id = self.next_id();
+            let op = ScalarOpIr::create(lhs, rhs, || id);
+            self.output(output, &op.out);
+            if dtype.is_float() {
+                self.push(OperationIr::Float(dtype, FloatOperationIr::PowfScalar(op)));
+            } else {
+                self.push_numeric(dtype, NumericOperationIr::PowiScalar(op));
+            }
+            return Ok(());
+        }
+        let (lhs, rhs) = self.binary_operands_from(lhs, inputs)?;
         let id = self.next_id();
         let op = BinaryOpIr::create(lhs, rhs, || id);
         let dtype = op.out.dtype;
@@ -194,8 +270,21 @@ impl LoweringContext {
         inputs: &[Argument],
         output: &Argument,
         variant: fn(BinaryOpIr) -> NumericOperationIr,
+        scalar_variant: fn(ScalarOpIr) -> NumericOperationIr,
     ) -> Result<(), LowerError> {
-        let (lhs, rhs) = self.binary_operands(inputs)?;
+        let lhs = self.peek_arg(inputs, 0)?;
+        if let Some(rhs) = self.single_element_scalar(inputs, 1, lhs.shape.rank()) {
+            // The operation is wrapped under the input dtype: the boolean output
+            // is carried by `out`, not by the enum's dtype tag.
+            let dtype = lhs.dtype;
+            let lhs = self.consume(&lhs);
+            let id = self.next_id();
+            let op = ScalarOpIr::create_comparison(lhs, rhs, dtype, || id);
+            self.output(output, &op.out);
+            self.push_numeric(dtype, scalar_variant(op));
+            return Ok(());
+        }
+        let (lhs, rhs) = self.binary_operands_from(lhs, inputs)?;
         // The operation is wrapped under the input dtype: the boolean output
         // is carried by `out`, not by the enum's dtype tag.
         let dtype = lhs.dtype;
@@ -250,7 +339,17 @@ impl LoweringContext {
         inputs: &[Argument],
         output: &Argument,
     ) -> Result<(), LowerError> {
-        let (lhs, rhs) = self.binary_operands(inputs)?;
+        let lhs = self.peek_arg(inputs, 0)?;
+        if let Some(rhs) = self.single_element_scalar(inputs, 1, lhs.shape.rank()) {
+            let dtype = lhs.dtype;
+            let lhs = self.consume(&lhs);
+            let id = self.next_id();
+            let op = ScalarOpIr::create_comparison(lhs, rhs, dtype, || id);
+            self.output(output, &op.out);
+            self.push_base(dtype, BaseOperationIr::EqualElem(op));
+            return Ok(());
+        }
+        let (lhs, rhs) = self.binary_operands_from(lhs, inputs)?;
         let dtype = lhs.dtype;
         let id = self.next_id();
         let op = BinaryOpIr::create(lhs, rhs, || id);
@@ -261,6 +360,15 @@ impl LoweringContext {
 
     fn binary_operands(&mut self, inputs: &[Argument]) -> Result<(TensorIr, TensorIr), LowerError> {
         let lhs = self.peek_arg(inputs, 0)?;
+        self.binary_operands_from(lhs, inputs)
+    }
+
+    /// Rank-align and consume both operands, reusing an already-read `lhs`.
+    fn binary_operands_from(
+        &mut self,
+        lhs: TensorIr,
+        inputs: &[Argument],
+    ) -> Result<(TensorIr, TensorIr), LowerError> {
         let rhs = self.peek_arg(inputs, 1)?;
         let rank = lhs.shape.rank().max(rhs.shape.rank());
         let lhs = self.align_rank_raw(lhs, rank)?;
@@ -268,6 +376,62 @@ impl LoweringContext {
         let rhs = self.align_rank_raw(rhs, rank)?;
         let rhs = self.consume(&rhs);
         Ok((lhs, rhs))
+    }
+
+    /// Value of input `index` when it is a compile-time constant with exactly one
+    /// element and a rank no greater than `lhs_rank`.
+    ///
+    /// A single-element operand broadcasts as the scalar itself, so the
+    /// `*Scalar`/`*Elem` Burn IR form is the same IEEE operation on the same
+    /// values as the rank-aligned binary op, without the alignment `Reshape`.
+    /// The `rank <= lhs_rank` guard keeps the output shape equal to the lhs
+    /// shape (a higher-rank rhs would raise the output rank). A single-element
+    /// *runtime* tensor cannot become a `ScalarIr` (Burn IR has no
+    /// tensor-to-scalar op), so it keeps the full binary path.
+    fn single_element_scalar(
+        &self,
+        inputs: &[Argument],
+        index: usize,
+        lhs_rank: usize,
+    ) -> Option<ScalarIr> {
+        if lhs_rank == 0 {
+            return None;
+        }
+        let arg = inputs.get(index)?;
+        if arg.is_optional() {
+            return None;
+        }
+        // Cheap shape gate before `value()`, which copies the whole constant
+        // payload: a known multi-element operand cannot be a scalar. An
+        // unknown static shape falls through to the exact check below.
+        let elements = match &arg.ty {
+            ArgType::ScalarNative(_) | ArgType::ScalarTensor(_) => Some(1),
+            ArgType::Tensor(t) => t.static_shape_known().map(|dims| dims.iter().product()),
+            _ => None,
+        };
+        if matches!(elements, Some(n) if n != 1) {
+            return None;
+        }
+        let data = arg.value()?;
+        if data.num_elements() != 1 || data.shape().rank() > lhs_rank {
+            return None;
+        }
+        let dtype = data.dtype();
+        if dtype.is_float() {
+            Some(ScalarIr::Float(data.scalar_f64().ok()?))
+        } else if dtype.is_int() {
+            Some(ScalarIr::Int(data.scalar_i64().ok()?))
+        } else if dtype.is_uint() {
+            Some(ScalarIr::UInt(
+                data.try_to_vec_as::<u64>().ok()?.first().copied()?,
+            ))
+        } else if dtype.is_bool() {
+            Some(ScalarIr::Bool(
+                data.try_to_vec_as::<bool>().ok()?.first().copied()?,
+            ))
+        } else {
+            None
+        }
     }
 
     /// Left-pad a tensor with unit dimensions, without reading the result yet.

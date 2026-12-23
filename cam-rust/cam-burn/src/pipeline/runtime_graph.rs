@@ -170,6 +170,172 @@ macro_rules! compare_rank {
     };
 }
 
+/// Dispatch a numeric scalar op over one value, converting the scalar to the
+/// tensor's dtype. Mirrors `numeric_rank!` for the `*Scalar` IR forms.
+macro_rules! numeric_scalar_rank {
+    ($value:expr, $scalar:expr, |$t:ident, $s:ident| $body:expr) => {
+        match $value {
+            Value::Float1($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Float1($body)
+            }
+            Value::Float2($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Float2($body)
+            }
+            Value::Float3($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Float3($body)
+            }
+            Value::Float4($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Float4($body)
+            }
+            Value::Int1($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Int1($body)
+            }
+            Value::Int2($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Int2($body)
+            }
+            Value::Int3($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Int3($body)
+            }
+            Value::Int4($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Int4($body)
+            }
+            _ => return Err(mismatch("numeric scalar operand")),
+        }
+    };
+}
+
+/// Dispatch an int-only scalar op (bitwise/shift) over one value.
+macro_rules! int_scalar_rank {
+    ($value:expr, $scalar:expr, |$t:ident, $s:ident| $body:expr) => {
+        match $value {
+            Value::Int1($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Int1($body)
+            }
+            Value::Int2($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Int2($body)
+            }
+            Value::Int3($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Int3($body)
+            }
+            Value::Int4($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Int4($body)
+            }
+            _ => return Err(mismatch("int scalar operand")),
+        }
+    };
+}
+
+/// Dispatch a scalar comparison, producing a bool tensor of the same rank.
+macro_rules! compare_elem_rank {
+    ($value:expr, $scalar:expr, |$t:ident, $s:ident| $body:expr) => {
+        match $value {
+            Value::Float1($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Bool1($body)
+            }
+            Value::Float2($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Bool2($body)
+            }
+            Value::Float3($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Bool3($body)
+            }
+            Value::Float4($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Bool4($body)
+            }
+            Value::Int1($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Bool1($body)
+            }
+            Value::Int2($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Bool2($body)
+            }
+            Value::Int3($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Bool3($body)
+            }
+            Value::Int4($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Bool4($body)
+            }
+            _ => return Err(mismatch("comparison operand")),
+        }
+    };
+}
+
+/// Dispatch a scalar equality, including bool tensors (`EqualElem` is defined
+/// for every kind, unlike the ordered comparisons).
+macro_rules! equal_elem_rank {
+    ($value:expr, $scalar:expr, |$t:ident, $s:ident| $body:expr) => {
+        match $value {
+            Value::Float1($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Bool1($body)
+            }
+            Value::Float2($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Bool2($body)
+            }
+            Value::Float3($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Bool3($body)
+            }
+            Value::Float4($t) => {
+                let $s: f32 = $scalar.elem();
+                Value::Bool4($body)
+            }
+            Value::Int1($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Bool1($body)
+            }
+            Value::Int2($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Bool2($body)
+            }
+            Value::Int3($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Bool3($body)
+            }
+            Value::Int4($t) => {
+                let $s: i64 = $scalar.elem();
+                Value::Bool4($body)
+            }
+            Value::Bool1($t) => {
+                let $s: bool = $scalar.elem();
+                Value::Bool1($body)
+            }
+            Value::Bool2($t) => {
+                let $s: bool = $scalar.elem();
+                Value::Bool2($body)
+            }
+            Value::Bool3($t) => {
+                let $s: bool = $scalar.elem();
+                Value::Bool3($body)
+            }
+            Value::Bool4($t) => {
+                let $s: bool = $scalar.elem();
+                Value::Bool4($body)
+            }
+            _ => return Err(mismatch("equality operand")),
+        }
+    };
+}
+
 /// Reshape any value to a shape of any rank 1..=4.
 fn reshape(value: Value, shape: burn::tensor::Shape) -> IspResult<Value> {
     macro_rules! arms {
@@ -576,6 +742,11 @@ impl<'a> Interpreter<'a> {
                 let value = compare_rank!(lhs, rhs, |a, b| a.not_equal(b));
                 self.insert(&desc.out, value);
             }
+            BaseOperationIr::EqualElem(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let value = equal_elem_rank!(lhs, desc.rhs, |a, s| a.equal_elem(s));
+                self.insert(&desc.out, value);
+            }
             other => return Err(unsupported_operation("base", other)),
         }
         Ok(())
@@ -603,6 +774,21 @@ impl<'a> Interpreter<'a> {
                 let lhs = self.take(&desc.lhs)?;
                 let rhs = self.take(&desc.rhs)?;
                 let value = int_rank!(lhs, rhs, |a, b| a.bitwise_left_shift(b));
+                self.insert(&desc.out, value);
+            }
+            IntOperationIr::BitwiseAndScalar(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let value = int_scalar_rank!(lhs, desc.rhs, |a, s| a.bitwise_and_scalar(s));
+                self.insert(&desc.out, value);
+            }
+            IntOperationIr::BitwiseLeftShiftScalar(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let value = int_scalar_rank!(lhs, desc.rhs, |a, s| a.bitwise_left_shift_scalar(s));
+                self.insert(&desc.out, value);
+            }
+            IntOperationIr::BitwiseRightShiftScalar(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let value = int_scalar_rank!(lhs, desc.rhs, |a, s| a.bitwise_right_shift_scalar(s));
                 self.insert(&desc.out, value);
             }
             other => return Err(unsupported_operation("int", other)),
@@ -748,6 +934,58 @@ impl<'a> Interpreter<'a> {
                 let value = compare_rank!(lhs, rhs, |a, b| a.lower_equal(b));
                 self.insert(&desc.out, value);
             }
+            NumericOperationIr::AddScalar(desc) => {
+                let lhs = align_dtype(
+                    self.take(&desc.lhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
+                let value = numeric_scalar_rank!(lhs, desc.rhs, |a, s| a.add_scalar(s));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::SubScalar(desc) => {
+                let lhs = align_dtype(
+                    self.take(&desc.lhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
+                let value = numeric_scalar_rank!(lhs, desc.rhs, |a, s| a.sub_scalar(s));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::MulScalar(desc) => {
+                let lhs = align_dtype(
+                    self.take(&desc.lhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
+                let value = numeric_scalar_rank!(lhs, desc.rhs, |a, s| a.mul_scalar(s));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::DivScalar(desc) => {
+                let lhs = align_dtype(
+                    self.take(&desc.lhs)?,
+                    float_target(self.fp16, desc.out.dtype),
+                )?;
+                let value = numeric_scalar_rank!(lhs, desc.rhs, |a, s| a.div_scalar(s));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::GreaterElem(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let value = compare_elem_rank!(lhs, desc.rhs, |a, s| a.greater_elem(s));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::GreaterEqualElem(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let value = compare_elem_rank!(lhs, desc.rhs, |a, s| a.greater_equal_elem(s));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::LowerElem(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let value = compare_elem_rank!(lhs, desc.rhs, |a, s| a.lower_elem(s));
+                self.insert(&desc.out, value);
+            }
+            NumericOperationIr::LowerEqualElem(desc) => {
+                let lhs = self.take(&desc.lhs)?;
+                let value = compare_elem_rank!(lhs, desc.rhs, |a, s| a.lower_equal_elem(s));
+                self.insert(&desc.out, value);
+            }
             other => return Err(unsupported_operation("numeric", other)),
         }
         Ok(())
@@ -785,6 +1023,12 @@ impl<'a> Interpreter<'a> {
                     (Value::Float4(a), Value::Float4(b)) => Value::Float4(a.powf(b)),
                     _ => return Err(mismatch("powf operands")),
                 };
+                self.insert(&desc.out, value);
+            }
+            FloatOperationIr::PowfScalar(desc) => {
+                let x = self.take(&desc.lhs)?;
+                let exponent: f32 = desc.rhs.elem();
+                let value = float_rank!(x, |t| t.powf_scalar(exponent));
                 self.insert(&desc.out, value);
             }
             FloatOperationIr::Matmul(desc) => {

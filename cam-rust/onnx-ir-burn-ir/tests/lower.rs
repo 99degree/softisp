@@ -1,18 +1,20 @@
 use burn_backend::Shape;
 use burn_ir::{
     ActivationOperationIr, BaseOperationIr, FloatOperationIr, IntOperationIr, NumericOperationIr,
-    OperationIr, TensorStatus,
+    OperationIr, ScalarIr, TensorStatus,
 };
 use onnx_ir::ir::{ArgType, Argument, DType, OnnxGraph, TensorType};
 use onnx_ir::node::arithmetic::{AddNode, MulNode};
 use onnx_ir::node::bitshift::{BitShiftConfig, BitShiftNode, Direction};
 use onnx_ir::node::bitwiseand::BitwiseAndNode;
 use onnx_ir::node::cast::{CastConfig, CastNode};
+use onnx_ir::node::comparison::GreaterNode;
 use onnx_ir::node::concat::{ConcatConfig, ConcatNode};
 use onnx_ir::node::erf::ErfNode;
 use onnx_ir::node::flatten::{FlattenConfig, FlattenNode};
 use onnx_ir::node::floor::FloorNode;
 use onnx_ir::node::identity::IdentityNode;
+use onnx_ir::node::logic::GreaterNode;
 use onnx_ir::node::reduce::{ReduceAxes, ReduceConfig, ReduceMeanNode};
 use onnx_ir::node::softmax::{SoftmaxConfig, SoftmaxNode};
 use onnx_ir::{Node, OnnxGraph as Graph};
@@ -416,4 +418,124 @@ fn mul_chain_keeps_tensor_identity() {
         lowered.graph.operations[0],
         OperationIr::NumericFloat(_, NumericOperationIr::Mul(_))
     ));
+}
+
+/// A single-element constant rhs is the scalar itself, so the lowerer emits
+/// `AddScalar` instead of `Reshape(rhs) + Add`. `ScalarOpIr::create` keeps the
+/// lhs shape/dtype, which is exactly the broadcast result of the old path.
+#[test]
+fn add_with_single_element_constant_lowers_to_add_scalar() {
+    let a = tensor_arg("a", &[2, 3], DType::I64);
+    let s = Argument::from_const_i64("", 7);
+    let c = tensor_arg("c", &[2, 3], DType::I64);
+    let graph = graph(vec![add("add", a.clone(), s, c.clone())], vec![a], vec![c]);
+
+    let lowered = lower(&graph).expect("lower");
+    // One op: no rank-align Reshape and no separate initializer.
+    assert_eq!(lowered.graph.operations.len(), 1);
+    assert!(lowered.initializers.is_empty());
+    match &lowered.graph.operations[0] {
+        OperationIr::NumericInt(DType::I64, NumericOperationIr::AddScalar(op)) => {
+            assert_eq!(op.rhs, ScalarIr::Int(7));
+            assert_eq!(op.out.shape, Shape::new([2, 3]));
+            assert_eq!(op.out.dtype, DType::I64);
+        }
+        other => panic!("unexpected operation {other:?}"),
+    }
+}
+
+/// A runtime `[1]` operand has no known value, so it cannot become a
+/// `ScalarIr`: the full binary path (rank-align Reshape + Add) is kept.
+#[test]
+fn add_with_runtime_single_element_operand_keeps_binary_op() {
+    let a = tensor_arg("a", &[2, 3], DType::F32);
+    let b = tensor_arg("b", &[1], DType::F32);
+    let c = tensor_arg("c", &[2, 3], DType::F32);
+    let graph = graph(
+        vec![add("add", a.clone(), b.clone(), c.clone())],
+        vec![a, b],
+        vec![c],
+    );
+
+    let lowered = lower(&graph).expect("lower");
+    assert_eq!(lowered.graph.operations.len(), 2);
+    assert!(matches!(
+        lowered.graph.operations[0],
+        OperationIr::BaseFloat(BaseOperationIr::Reshape(_))
+    ));
+    assert!(matches!(
+        lowered.graph.operations[1],
+        OperationIr::NumericFloat(_, NumericOperationIr::Add(_))
+    ));
+}
+
+/// A multi-element constant rhs does not broadcast as a scalar: keep the
+/// binary op.
+#[test]
+fn add_with_multi_element_rhs_keeps_binary_op() {
+    let a = tensor_arg("a", &[2, 3], DType::F32);
+    let b = tensor_arg("b", &[3], DType::F32);
+    let c = tensor_arg("c", &[2, 3], DType::F32);
+    let graph = graph(
+        vec![add("add", a.clone(), b.clone(), c.clone())],
+        vec![a, b],
+        vec![c],
+    );
+
+    let lowered = lower(&graph).expect("lower");
+    assert_eq!(lowered.graph.operations.len(), 2);
+    assert!(matches!(
+        lowered.graph.operations[0],
+        OperationIr::BaseFloat(BaseOperationIr::Reshape(_))
+    ));
+    assert!(matches!(
+        lowered.graph.operations[1],
+        OperationIr::NumericFloat(_, NumericOperationIr::Add(_))
+    ));
+}
+
+#[test]
+fn greater_with_single_element_constant_lowers_to_greater_elem() {
+    let a = tensor_arg("a", &[4, 5], DType::I64);
+    let s = Argument::from_const_i64("", 3);
+    let c = tensor_arg("c", &[4, 5], DType::I64);
+    let node = Node::Greater(GreaterNode {
+        name: "greater".into(),
+        inputs: vec![a.clone(), s],
+        outputs: vec![c.clone()],
+    });
+    let graph = graph(vec![node], vec![a], vec![c]);
+
+    let lowered = lower(&graph).expect("lower");
+    assert_eq!(lowered.graph.operations.len(), 1);
+    match &lowered.graph.operations[0] {
+        OperationIr::NumericInt(DType::I64, NumericOperationIr::GreaterElem(op)) => {
+            assert_eq!(op.rhs, ScalarIr::Int(3));
+            assert_eq!(op.out.shape, Shape::new([4, 5]));
+        }
+        other => panic!("unexpected operation {other:?}"),
+    }
+}
+
+#[test]
+fn bitwise_and_with_single_element_constant_lowers_to_scalar() {
+    let x = tensor_arg("x", &[1, 1, 2, 2], DType::I64);
+    let mask = Argument::from_const_i64("", 0xFFFF);
+    let out = tensor_arg("out", &[1, 1, 2, 2], DType::I64);
+    let node = Node::BitwiseAnd(BitwiseAndNode {
+        name: "bitwise_and".into(),
+        inputs: vec![x.clone(), mask],
+        outputs: vec![out.clone()],
+    });
+    let graph = graph(vec![node], vec![x], vec![out]);
+
+    let lowered = lower(&graph).expect("lower");
+    assert_eq!(lowered.graph.operations.len(), 1);
+    match &lowered.graph.operations[0] {
+        OperationIr::Int(IntOperationIr::BitwiseAndScalar(op)) => {
+            assert_eq!(op.rhs, ScalarIr::Int(0xFFFF));
+            assert_eq!(op.out.shape, Shape::new([1, 1, 2, 2]));
+        }
+        other => panic!("unexpected operation {other:?}"),
+    }
 }
