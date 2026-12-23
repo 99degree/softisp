@@ -113,10 +113,7 @@ impl LoweringContext {
                 // ONNX `direction` is mandatory ("RIGHT"/"LEFT"); it is parsed into the closed
                 // `Direction` enum at graph build, so there is no unknown direction here — the
                 // match maps the resolved value to the matching burn int shift variant.
-                let (variant, scalar_variant): (
-                    fn(BinaryOpIr) -> IntOperationIr,
-                    fn(ScalarOpIr) -> IntOperationIr,
-                ) = match n.config.direction {
+                let (variant, scalar_variant): IntVariantPair = match n.config.direction {
                     Direction::Right => (
                         IntOperationIr::BitwiseRightShift,
                         IntOperationIr::BitwiseRightShiftScalar,
@@ -1328,6 +1325,12 @@ fn ensure_tensor(arg: &Argument) -> Result<(), LowerError> {
 
 /// Static value of a Clip bound, whether it arrives as a config value or as a
 /// constant input tensor.
+/// The tensor and scalar constructors of one int binary op.
+type IntVariantPair = (
+    fn(BinaryOpIr) -> IntOperationIr,
+    fn(ScalarOpIr) -> IntOperationIr,
+);
+
 enum Bound<'a> {
     Static(f64),
     Runtime(&'a Argument),
