@@ -1194,6 +1194,17 @@ impl Drop for AhbOutputSlot {
 mod tests {
     use super::*;
 
+    /// Serializes the tests that probe raw fd numbers: a parallel test opening
+    /// a pipe could reuse the number between the close under test and the
+    /// `fcntl` probe.
+    static FD_PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn fd_probe() -> std::sync::MutexGuard<'static, ()> {
+        FD_PROBE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn missing_surface_presenter_forces_host_output() {
         // With no ASurfaceControl the CPU blit is the only presenter. Keeping
@@ -1310,6 +1321,7 @@ mod tests {
 
     #[test]
     fn a_wedged_presenter_lease_is_retired_at_the_deadline() {
+        let _fd = fd_probe();
         // The presenter never releases the slot (lost compositor callback):
         // the deadline path must reclaim it instead of wedging the worker, and
         // close the pending release fence rather than leaking its fd.
@@ -1342,9 +1354,9 @@ mod tests {
 
     #[test]
     fn retire_reclaims_the_slot_and_closes_a_pending_fence() {
+        let _fd = fd_probe();
         let lease = Arc::new(SlotLease::new());
         let first = lease.acquire().expect("acquire");
-        let first_token = first.token.expect("owned lease has a token");
         assert!(first.is_current());
         assert!(!lease.is_free());
 
@@ -1467,6 +1479,7 @@ mod tests {
 
     #[test]
     fn a_late_release_fence_is_closed_when_the_slot_is_gone() {
+        let _fd = fd_probe();
         // The compositor can release the buffer after the slot dropped. The
         // callback then owns the fence fd and must close it (audit defect #9)
         // instead of storing it for a drain that will never happen.
@@ -1522,6 +1535,7 @@ mod tests {
 
     #[test]
     fn a_release_completes_once_when_the_drain_and_the_callback_race() {
+        let _fd = fd_probe();
         // hide()/drop() drain the pending list and the compositor fires the
         // same release afterwards. Both sides hold their own reference to the
         // release state, so the late caller reads live memory, loses the
@@ -1538,7 +1552,7 @@ mod tests {
 
         // The compositor fires later with a real fence fd.
         let mut fds = [0i32; 2];
-        assert_eq(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         cb(context, fds[0]);
 
         // The late fd was closed (not stored, not leaked) and the lease was
