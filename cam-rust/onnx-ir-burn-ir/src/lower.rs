@@ -113,7 +113,10 @@ impl LoweringContext {
                 // ONNX `direction` is mandatory ("RIGHT"/"LEFT"); it is parsed into the closed
                 // `Direction` enum at graph build, so there is no unknown direction here — the
                 // match maps the resolved value to the matching burn int shift variant.
-                let (variant, scalar_variant) = match n.config.direction {
+                let (variant, scalar_variant): (
+                    fn(BinaryOpIr) -> IntOperationIr,
+                    fn(ScalarOpIr) -> IntOperationIr,
+                ) = match n.config.direction {
                     Direction::Right => (
                         IntOperationIr::BitwiseRightShift,
                         IntOperationIr::BitwiseRightShiftScalar,
