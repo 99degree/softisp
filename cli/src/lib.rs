@@ -552,9 +552,23 @@ pub extern "C" fn my_entry() -> ! {
     std::process::exit(run_cli())
 }
 
+/// Register the ISP engines the CLI's runtime commands can use.
+///
+/// C3 (core rlib inventory) removed the CPU engine registration from
+/// `cam_isp::init()`. The CLI is a dev/tool binary, not the core library, so
+/// it registers the CPU engine itself: `IpaContext::new`'s requested backend
+/// (`mnn`/`tract` — the CLI links neither engine crate) then misses the named
+/// selection and falls through to CPU, exactly as it did pre-C3, while an
+/// explicit `--backend cpu` resolves directly. Registration replaces by name
+/// (idempotent), so this coexists with any engine a host already registered.
+fn register_cli_engines() {
+    cam_isp::cpu::register_cpu_engine();
+}
+
 fn run_cli() -> i32 {
     let args = Args::parse();
     env_logger::init();
+    register_cli_engines();
 
     match args.command {
         Some(Commands::Generate {
@@ -1676,5 +1690,24 @@ mod tests {
         assert_eq!(orig.use_unpack, converted.use_unpack);
         assert_eq!(orig.use_fcs, converted.use_fcs);
         assert_eq!(orig.use_ee, converted.use_ee);
+    }
+
+    /// The CLI startup registration must make `IpaContext::new` succeed for
+    /// the default config (backend `mnn-vulkan`, `neural_enabled: false`):
+    /// the CLI links no MNN/tract engine, so the named selection misses and
+    /// falls through to the CPU engine — the pre-C3 behavior that C3's
+    /// removal of the CPU registration from `cam_isp::init()` would
+    /// otherwise break with a registry-miss error. Hermetic: CPU engine
+    /// construction is pure Rust and `IpaContext::new` stops at engine
+    /// selection (the pipeline builds in `ctx.init()`).
+    #[test]
+    fn test_default_config_context_after_cli_registration() {
+        register_cli_engines();
+        let result = IpaContext::new(IpaConfig::default());
+        assert!(
+            result.is_ok(),
+            "IpaContext::new with the default config failed after CLI engine registration: {:?}",
+            result.err()
+        );
     }
 }
