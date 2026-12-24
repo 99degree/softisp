@@ -49,7 +49,6 @@ pub mod onnx_startup;
 pub mod pipeline;
 pub mod postprocess;
 pub mod profile;
-pub mod profile_builder;
 pub mod rectifier_model;
 pub mod unified_pipeline;
 /// Last-value cache + host scratch for MNN runtime tensor uploads. The plan's
@@ -81,7 +80,6 @@ pub mod eis;
 pub mod genetic;
 pub mod gpu_watchdog;
 pub mod isp_ops;
-pub mod r#match;
 pub mod npu;
 pub mod optimizer;
 pub mod predictor;
