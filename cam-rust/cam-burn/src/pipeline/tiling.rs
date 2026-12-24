@@ -413,6 +413,14 @@ mod tests {
         );
     }
 
+    // The hermetic CPU test backend. Upstream deprecated `ndarray` in favour
+    // of `flex`, but `flex` is a different CubeCL backend and is not enabled
+    // in this crate's burn dependency — not a drop-in for bit-identity tests.
+    #[allow(deprecated)]
+    fn cpu_device() -> Device {
+        Device::ndarray()
+    }
+
     fn frame(device: &Device, height: usize, width: usize) -> Tensor<4> {
         let values: Vec<f32> = (0..3 * height * width)
             .map(|index| (index as f32) * 0.125 - 7.0)
@@ -424,7 +432,7 @@ mod tests {
     /// frame produces the full-frame bytes.
     #[test]
     fn tiled_pointwise_segment_is_bit_identical_to_the_full_frame() {
-        let device = Device::ndarray();
+        let device = cpu_device();
         for (height, width) in [(4, 4), (7, 5), (13, 6)] {
             let input = frame(&device, height, width);
             let segment = |tile: Tensor<4>| tile.mul_scalar(255.0).clamp(0.0, 255.0).floor();
@@ -444,7 +452,7 @@ mod tests {
     /// keeps the layout intact (TensorData equality covers shape and bytes).
     #[test]
     fn tiled_segment_keeps_the_layout_for_a_longer_chain() {
-        let device = Device::ndarray();
+        let device = cpu_device();
         let input = frame(&device, 9, 11);
         let segment = |tile: Tensor<4>| {
             tile.mul_scalar(2.0)
@@ -464,7 +472,7 @@ mod tests {
     /// up in the second run's tiles (no per-tile or per-frame cache).
     #[test]
     fn tiled_segment_reads_the_current_parameters() {
-        let device = Device::ndarray();
+        let device = cpu_device();
         let input = frame(&device, 6, 5);
         let gain = Cell::new(2.0f32);
         let segment = |tile: Tensor<4>| tile.mul_scalar(gain.get());
@@ -481,7 +489,7 @@ mod tests {
     /// the whole tensor, and the plan reports no grid.
     #[test]
     fn a_plan_without_config_runs_the_segment_once() {
-        let device = Device::ndarray();
+        let device = cpu_device();
         let input = frame(&device, 5, 7);
         let calls = Cell::new(0usize);
         let seen = RefCell::new(Vec::new());
@@ -503,7 +511,7 @@ mod tests {
     /// full-frame bytes: choosing tiled vs non-tiled never changes the ops.
     #[test]
     fn a_tiled_plan_matches_the_full_frame_bytes() {
-        let device = Device::ndarray();
+        let device = cpu_device();
         for (height, width) in [(4, 4), (7, 5), (13, 6)] {
             let input = frame(&device, height, width);
             let segment = |tile: Tensor<4>| tile.mul_scalar(255.0).clamp(0.0, 255.0).floor();
@@ -545,7 +553,7 @@ mod tests {
     /// changes every tile of the next run, with no stale cache.
     #[test]
     fn a_tiled_plan_passes_the_current_parameters_to_every_tile() {
-        let device = Device::ndarray();
+        let device = cpu_device();
         let input = frame(&device, 6, 5);
         let plan = TilePlan::builder(5, 6)
             .config(Some(TileConfig::new(2, 2)))
@@ -625,7 +633,7 @@ mod tests {
     /// stitched result still equals the full-frame run.
     #[test]
     fn an_aligned_tiled_plan_matches_the_full_frame_bytes() {
-        let device = Device::ndarray();
+        let device = cpu_device();
         for (height, width) in [(8, 10), (7, 13)] {
             let input = frame(&device, height, width);
             let segment = |tile: Tensor<4>| tile.mul_scalar(1.5).add_scalar(-2.0);

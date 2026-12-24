@@ -2103,7 +2103,7 @@ mod tests {
                 backing: IoBacking::Device,
                 acquire: SyncFenceToken::new(7, 3),
                 release: SyncFenceToken::new(8, 4),
-                ..IspIoBuffer::memfd(&vec![0u8; 64], Default::default()).expect("device memfd")
+                ..IspIoBuffer::memfd(&[0u8; 64], Default::default()).expect("device memfd")
             }),
             output: None,
         };
@@ -2129,7 +2129,7 @@ mod tests {
                 backing: IoBacking::Device,
                 acquire: SyncFenceToken::new(-1, 5),
                 release: SyncFenceToken::new(8, 3),
-                ..IspIoBuffer::memfd(&vec![0u8; 64], Default::default()).expect("device memfd")
+                ..IspIoBuffer::memfd(&[0u8; 64], Default::default()).expect("device memfd")
             }),
             output: None,
         };

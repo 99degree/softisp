@@ -347,7 +347,7 @@ fn run_variant(
     // AHB-backed input: point the legacy input_buffer at the mapped AHB memory
     // (real source = AHB). The gpu_input_pending path takes precedence in
     // frame_tensor(), so this is both honest (AHB source) and a safe fallback.
-    params.input_buffer = Some((in_map as *mut u8, raw_byte_len));
+    params.input_buffer = Some((in_map, raw_byte_len));
     params.input_ahb = Some(AhbBinding::new(
         in_ahb_ptr,
         in_ahb_len,

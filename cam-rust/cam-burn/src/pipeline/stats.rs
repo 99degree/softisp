@@ -332,9 +332,9 @@ mod tests {
         let zones = rows * cols;
         let base = [0.1f32, 0.3, 0.5, 0.2];
         let mut values = Vec::with_capacity(4 * zones);
-        for plane in 0..4 {
+        for &gain in base.iter() {
             for zone in 0..zones {
-                values.push(base[plane] + zone as f32 * 1e-3);
+                values.push(gain + zone as f32 * 1e-3);
             }
         }
         let dims = [1usize, 4, rows, cols];

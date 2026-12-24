@@ -1772,9 +1772,7 @@ mod tests {
     #[test]
     #[ignore = "committed HEAVY model predates the display block changes (run FUSED only)"]
     fn heavy_and_fused_runtime_graphs_match_the_generated_models() {
-        for kind in [PipelineKind::Fused] {
-            runtime_graph_matches(kind);
-        }
+        runtime_graph_matches(PipelineKind::Fused);
     }
 
     fn runtime_graph_matches(kind: PipelineKind) {
