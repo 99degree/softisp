@@ -48,8 +48,9 @@ fn black_screen_warn_due() -> bool {
 
 /// All per-window state, dropped and rebuilt when the window changes.
 pub(super) struct Preview {
-    /// Two pinned ISP workers. The runner owns the camera and both engines;
-    /// this struct only consumes ordered results and presents them.
+    /// The pinned ISP workers (one or two; the A0 knob resolves the count).
+    /// The runner owns the camera and every engine; this struct only consumes
+    /// ordered results and presents them.
     pub(super) runner: PipelineRunner,
     pub(super) config: PipelineConfig,
     /// Shared 3A controller: engine A measures stats and advances it; the
@@ -85,9 +86,6 @@ struct BuildContext {
     rotate_mode: i32,
 }
 
-/// The two ping-pong ISP engines (A / B) built for one pipeline attempt.
-type EnginePair = (Box<dyn IspEngine>, Box<dyn IspEngine>);
-
 /// One engine's assembled chain: the head, then the blocks handed to
 /// `IspEngine::build` as its `aux_blocks`.
 type BuiltChain = (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>);
@@ -120,14 +118,26 @@ fn build_chain(
 }
 
 impl Preview {
-    /// Build the two ping-pong engines for `engine_name`.
+    /// Build the pipeline engines for `engine_name`: one per worker. `workers`
+    /// is the count resolved by [`crate::runtime_config::pipeline_workers`]
+    /// (the A0 knob): one engine for a single-worker run, two for the default
+    /// A/B stats pair.
     ///
-    /// Returns the pair and the profile they were built from. An error means
-    /// this engine cannot run the pipeline, so the caller tries the next one.
+    /// Returns the engines and the profile they were built from. An error
+    /// means this engine cannot run the pipeline, so the caller tries the
+    /// next one.
     fn build_engines(
         engine_name: &str,
         ctx: &BuildContext,
-    ) -> Result<(EnginePair, PipelineProfile, Arc<Mutex<IspController>>), String> {
+        workers: usize,
+    ) -> Result<
+        (
+            Vec<Box<dyn IspEngine>>,
+            PipelineProfile,
+            Arc<Mutex<IspController>>,
+        ),
+        String,
+    > {
         let mut engine: Box<dyn IspEngine> = select_engine_by_name(engine_name)
             .or_else(cam_isp::engine::select_engine)
             .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
@@ -259,8 +269,11 @@ impl Preview {
         // in 0..1, and every pixel lands 8x too large in the wrong channel.
         profile.output_format = crate::pipeline::OUTPUT_FORMAT;
 
-        // Build the pipeline blocks once, then build two engines with identical chains
-        // for dual-GPU ping-pong (engine A / engine B).
+        // Build the pipeline blocks, then one engine per worker. The default
+        // is two identical chains for dual-GPU ping-pong (engine A / engine
+        // B); a single-worker run (`SOFTISP_PIPELINE_WORKERS=1`) builds only
+        // engine A, so it does not pay the second graph build, warm-up or
+        // session memory.
         let (head_a, blocks) = build_chain(
             profile,
             ctx.pipeline_width,
@@ -268,17 +281,9 @@ impl Preview {
             ctx.bayer_pattern,
         )?;
 
-        // Build a second identical set of blocks for the second engine.
-        let (head_b, blocks_b) = build_chain(
-            profile,
-            ctx.pipeline_width,
-            ctx.pipeline_height,
-            ctx.bayer_pattern,
-        )?;
-
-        // One 3A controller for both workers. Engine A measures stats and
-        // advances it; engine B skips the GPU->host readback and consumes the
-        // same tuned AWB/CCM/tone state on the next frame.
+        // One 3A controller for all workers. Engine A measures stats and
+        // advances it; engine B (when built) skips the GPU->host readback and
+        // consumes the same tuned AWB/CCM/tone state on the next frame.
         let shared_controller = Arc::new(Mutex::new(IspController::new()));
 
         // Tell the engine whether the chain divides by `sensor_max` up front.
@@ -302,27 +307,40 @@ impl Preview {
         if warm_up {
             engine.warm_up(ctx.pipeline_width, ctx.pipeline_height);
         }
-        let engine_a = engine;
+        let mut engines = vec![engine];
 
-        let mut engine_b: Box<dyn IspEngine> = select_engine_by_name(engine_name)
-            .or_else(cam_isp::engine::select_engine)
-            .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
-        engine_b.set_normalizes_at_input(!profile.normalize_at_display);
-        engine_b.share_controller(&shared_controller);
-        engine_b.set_stats_enabled(false);
-        log_build_resources("engine B build start");
-        engine_b
-            .build(head_b, blocks_b, None, 21)
-            .map_err(|e| format!("engine.build failed: {e}"))?;
-        log_build_resources("engine B build done");
-        // Warm B too: its stream is separate, and a cold first B frame would
-        // stall the ping-pong right after A's warm frame. Warm-up telemetry is
-        // suppressed per engine, so neither frame pollutes the timing lines.
-        if warm_up {
-            engine_b.warm_up(ctx.pipeline_width, ctx.pipeline_height);
+        // The second engine (and its identical chain) exists only when the
+        // knob asks for more than one worker.
+        if workers > 1 {
+            let (head_b, blocks_b) = build_chain(
+                profile,
+                ctx.pipeline_width,
+                ctx.pipeline_height,
+                ctx.bayer_pattern,
+            )?;
+
+            let mut engine_b: Box<dyn IspEngine> = select_engine_by_name(engine_name)
+                .or_else(cam_isp::engine::select_engine)
+                .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
+            engine_b.set_normalizes_at_input(!profile.normalize_at_display);
+            engine_b.share_controller(&shared_controller);
+            engine_b.set_stats_enabled(false);
+            log_build_resources("engine B build start");
+            engine_b
+                .build(head_b, blocks_b, None, 21)
+                .map_err(|e| format!("engine.build failed: {e}"))?;
+            log_build_resources("engine B build done");
+            // Warm B too: its stream is separate, and a cold first B frame
+            // would stall the ping-pong right after A's warm frame. Warm-up
+            // telemetry is suppressed per engine, so neither frame pollutes
+            // the timing lines.
+            if warm_up {
+                engine_b.warm_up(ctx.pipeline_width, ctx.pipeline_height);
+            }
+            engines.push(engine_b);
         }
 
-        Ok(((engine_a, engine_b), profile, shared_controller))
+        Ok((engines, profile, shared_controller))
     }
 }
 
@@ -443,9 +461,12 @@ impl Preview {
             bayer_pattern,
             rotate_mode,
         };
+        // Resolved once per pipeline build (the A0 knob): one engine for a
+        // single-worker run, two for the default A/B stats pair.
+        let workers = crate::runtime_config::pipeline_workers();
         let mut built = None;
         for name in &candidates {
-            match Self::build_engines(name, &context) {
+            match Self::build_engines(name, &context, workers) {
                 Ok(result) => {
                     built = Some(result);
                     break;
@@ -455,16 +476,19 @@ impl Preview {
                 }
             }
         }
-        let Some(((engine_a, engine_b), profile, controller)) = built else {
+        let Some((engines, profile, controller)) = built else {
             return Err(format!(
                 "no ISP engine could build the pipeline (tried {})",
                 candidates.join(", ")
             ));
         };
+        let worker_count = engines.len();
 
-        // One worker per engine: the two interpreters can enter `runSession`
-        // concurrently, so camera capture and staging for frame N+1 overlap
-        // inference on frame N. `PipelineRunner` owns both engines and the
+        // One worker per engine: with two, the interpreters can enter
+        // `runSession` concurrently, so camera capture and staging for frame
+        // N+1 overlap inference on frame N. A single-worker run (the A0 knob)
+        // serializes capture, inference and handoff on one stream — the
+        // queue-wait A/B baseline. `PipelineRunner` owns every engine and the
         // camera; this struct only presents ordered results.
         let show_raw = Arc::new(AtomicBool::new(false));
         let config = PipelineConfig {
@@ -473,14 +497,13 @@ impl Preview {
             bayer_pattern,
             input_geometry: Some((pipeline_width, pipeline_height)),
         };
-        let engine_label = engine_a.backend_name();
-        let runner =
-            PipelineRunner::new(session, [engine_a, engine_b], config, Arc::clone(&show_raw));
+        let engine_label = engines[0].backend_name();
+        let runner = PipelineRunner::new(session, engines, config, Arc::clone(&show_raw));
         crate::set_pipeline_handle(runner.handle());
         let ahb_present = runner.ahb_present();
 
         log::info!(
-            "pipeline built: profile {} with {} at {}x{}px{} (two ISP workers)",
+            "pipeline built: profile {} with {} at {}x{}px{} ({} ISP workers)",
             profile.label,
             engine_label,
             pipeline_width,
@@ -488,9 +511,10 @@ impl Preview {
             match profile.post_ccm_downscale {
                 (0, 0) => String::new(),
                 (w, h) => format!(", RGB tail {w}x{h}"),
-            }
+            },
+            worker_count
         );
-        // Plan/build done: both engines and the block chain are constructed.
+        // Plan/build done: all engines and the block chain are constructed.
         startup::mark(Phase::PlanBuild);
 
         Ok(Self {
@@ -592,7 +616,7 @@ impl Preview {
     /// repaint the last good frame so the UI never goes blank.
     /// Present the next ordered ISP result, or repaint the last good frame.
     ///
-    /// Capture and inference run on the two workers owned by `runner`. This
+    /// Capture and inference run on the workers owned by `runner`. This
     /// method never blocks on the camera and never touches the surface from a
     /// worker thread.
     pub(super) fn render_once(&mut self, target: &WindowTarget<'_>) {

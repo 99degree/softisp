@@ -1,13 +1,16 @@
-//! Two-worker ISP pipeline.
+//! Multi-worker ISP pipeline (one pinned worker per engine).
 //!
 //! `DualGpuEngine::process()` is a round-robin selector, not a pipeline: it
 //! waits for engine A to finish before engine B starts, so the second engine
 //! only doubled session memory. This module drives one engine per worker
-//! thread instead. Camera capture is serialized behind a mutex; each finished
-//! frame carries a sequence number assigned at capture time, and the
-//! presenting thread reorders results before blitting them. Presentation and
-//! window lifetime stay on the main thread — `ANativeWindow` is not touched
-//! from a worker.
+//! thread instead. The worker count is the engine count the caller builds:
+//! two by default (the A/B stats pair), one when the A0 knob
+//! (`crate::runtime_config::pipeline_workers`, `SOFTISP_PIPELINE_WORKERS=1`)
+//! resolves to a single worker. Camera capture is serialized behind a mutex;
+//! each finished frame carries a sequence number assigned at capture time,
+//! and the presenting thread reorders results before blitting them.
+//! Presentation and window lifetime stay on the main thread — `ANativeWindow`
+//! is not touched from a worker.
 
 use std::collections::BTreeMap;
 
@@ -100,9 +103,9 @@ pub(crate) struct Done {
     pub(crate) kind: FrameKind,
 }
 
-/// Owns the camera, the two pinned engines, and the reorder queue.
+/// Owns the camera, the pinned engines, and the reorder queue.
 ///
-/// Dropping the runner signals both workers and joins them, so engines are
+/// Dropping the runner signals every worker and joins them, so engines are
 /// never torn down while a `process()` call is in flight.
 pub(crate) struct PipelineRunner {
     camera: Arc<Mutex<Option<CameraSession>>>,
@@ -121,7 +124,7 @@ pub(crate) struct PipelineRunner {
     first_infer_reported: bool,
 }
 
-/// State shared by both workers. Bundled so `worker_loop` stays below the
+/// State shared by every worker. Bundled so `worker_loop` stays below the
 /// clippy argument limit without weakening any of the ownership guarantees.
 struct WorkerShared {
     camera: Arc<Mutex<Option<CameraSession>>>,
@@ -161,9 +164,17 @@ impl WorkerShared {
 impl PipelineRunner {
     /// Start one worker per engine. `camera` may be `None` on first launch
     /// while permission is pending; `set_camera` installs it later.
+    ///
+    /// The engine count is the worker count: `app/preview.rs` resolves it via
+    /// [`crate::runtime_config::pipeline_workers`] (the A0 knob: one engine
+    /// for a single-worker run, two for the default A/B stats pair) and this
+    /// runner spawns exactly what it is given. One worker keeps every
+    /// invariant: the in-flight permit and the reorder queue are
+    /// worker-count-agnostic, each worker owns its output AHB ring (no lease
+    /// races), and every seq-assigned frame reaches the presenter.
     pub(crate) fn new(
         camera: Option<CameraSession>,
-        engines: [Box<dyn IspEngine>; 2],
+        engines: Vec<Box<dyn IspEngine>>,
         config: PipelineConfig,
         show_raw: Arc<AtomicBool>,
     ) -> Self {
@@ -222,6 +233,17 @@ impl PipelineRunner {
             tx,
         };
 
+        // The resolved worker count, logged once per pipeline build: the A0
+        // A/B reads this line to confirm which configuration the run used.
+        log::info!("pipeline runner: starting {} worker(s)", engines.len());
+        if engines.len() < 2 && crate::runtime_config::HAL_CONTROLLER.enabled() {
+            log::warn!(
+                "HAL fallback controller needs the second worker (engine B of the \
+                 stats pair); with {} worker(s) it never activates",
+                engines.len()
+            );
+        }
+
         let workers = engines
             .into_iter()
             .enumerate()
@@ -262,7 +284,7 @@ impl PipelineRunner {
     /// Drop the current session after a fatal camera callback.
     ///
     /// Workers hold the mutex only for the duration of `next_frame()`, so this
-    /// waits for an in-flight capture to finish and then leaves both workers
+    /// waits for an in-flight capture to finish and then leaves the workers
     /// idle until `set_camera()` installs a fresh device.
     pub(crate) fn clear_camera(&self) {
         *self.camera.lock().unwrap() = None;
@@ -343,7 +365,7 @@ impl Drop for PipelineRunner {
 }
 
 /// Body of one pinned worker. At most one frame is in flight per worker, so
-/// the result channel is naturally bounded to two entries.
+/// the result channel is naturally bounded to one entry per worker.
 /// Whether the camera AHB is kept away from the MNN frame input.
 ///
 /// The import is opt-in. `run_prepared` warns that an input AHB's acquire fence
@@ -515,7 +537,7 @@ mod tests {
         };
         let mut runner = PipelineRunner::new(
             None,
-            [make_engine(), make_engine()],
+            vec![make_engine(), make_engine()],
             PipelineConfig {
                 sensor_max: 1023.0,
                 black_level: [0.0; 4],
@@ -536,6 +558,36 @@ mod tests {
         assert!(runner.poll().is_none());
         assert!(!runner.has_camera());
         assert_eq!(drops.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cancel_joins_single_worker_and_releases_engine() {
+        // The A0 single-worker knob resolves to one engine; the runner must
+        // spawn, join and release exactly that worker. The backpressure and
+        // reorder invariants are worker-count-agnostic, so one worker needs
+        // no separate teardown path.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut runner = PipelineRunner::new(
+            None,
+            vec![Box::new(TrackedEngine {
+                drops: Arc::clone(&drops),
+                controller: Mutex::new(IspController::new()),
+                output: None,
+            })],
+            PipelineConfig {
+                sensor_max: 1023.0,
+                black_level: [0.0; 4],
+                bayer_pattern: 0,
+                input_geometry: None,
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        runner.cancel();
+        assert!(runner.workers.is_empty());
+        assert!(runner.pending.is_empty());
+        assert!(runner.poll().is_none());
+        assert!(!runner.has_camera());
+        assert_eq!(drops.load(AtomicOrdering::SeqCst), 1);
     }
 
     #[test]
@@ -566,7 +618,7 @@ mod tests {
 
         let mut first = PipelineRunner::new(
             None,
-            [make_engine(), make_engine()],
+            vec![make_engine(), make_engine()],
             config,
             Arc::clone(&show_raw),
         );
@@ -591,7 +643,7 @@ mod tests {
         drop(probe);
 
         let mut restarted =
-            PipelineRunner::new(None, [make_engine(), make_engine()], config, show_raw);
+            PipelineRunner::new(None, vec![make_engine(), make_engine()], config, show_raw);
         assert!(!restarted.handle().is_cancelled());
         assert!(restarted.poll().is_none());
         restarted.pending.push(Done {
@@ -646,7 +698,7 @@ mod tests {
         };
         let mut runner = PipelineRunner::new(
             None,
-            [make_engine(), make_engine()],
+            vec![make_engine(), make_engine()],
             config,
             Arc::clone(&show_raw),
         );

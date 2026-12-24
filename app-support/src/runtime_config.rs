@@ -115,6 +115,50 @@ pub const ENGINE: Flag = Flag::new("SOFTISP_ENGINE", "debug.softisp.engine", Non
 /// enable, it cannot carry a value), exactly like `SOFTISP_ENGINE` and
 /// `/sdcard/download/softisp-engine`; see `anw/src/app/profile_select.rs`.
 pub const PROFILE: Flag = Flag::new("SOFTISP_PROFILE", "debug.softisp.profile", None);
+/// Number of ISP pipeline workers. `1` forces a single-worker pipeline — the
+/// A0 re-baseline A/B that isolates the multi-worker queue-wait contribution
+/// to the ~500 ms/frame (two workers on one in-order wgpu queue multiply the
+/// sync waits; see
+/// `docs/performance/20261224-realtime-redesign-plan.md`). A plain marker
+/// file counts as `1`. Absent, or any value other than `1`, keeps
+/// [`DEFAULT_PIPELINE_WORKERS`]; a garbage value is logged and ignored. Flip
+/// it before launch: the count is resolved when the pipeline is built.
+pub const PIPELINE_WORKERS: Flag = Flag::new(
+    "SOFTISP_PIPELINE_WORKERS",
+    "debug.softisp.pipeline_workers",
+    Some("/sdcard/download/softisp-pipeline-workers"),
+);
+
+/// Worker count the pipeline runs with when [`PIPELINE_WORKERS`] does not
+/// request `1`: one engine per worker, built as the A/B stats pair.
+pub const DEFAULT_PIPELINE_WORKERS: usize = 2;
+
+/// Resolved pipeline worker count: [`DEFAULT_PIPELINE_WORKERS`] unless the
+/// knob requests `1`. A present-but-unhonoured value is logged and ignored.
+pub fn pipeline_workers() -> usize {
+    let value = PIPELINE_WORKERS.value();
+    let workers = pipeline_workers_from(value.as_deref());
+    if let Some(raw) = value.as_deref().filter(|raw| raw.trim() != "1") {
+        log::warn!(
+            "ignoring pipeline_workers '{raw}': only '1' selects the single-worker \
+             pipeline, keeping {DEFAULT_PIPELINE_WORKERS} workers"
+        );
+    }
+    workers
+}
+
+/// [`pipeline_workers`] on a raw flag value: only `1` (trimmed) selects the
+/// single-worker pipeline; absent or anything else keeps
+/// [`DEFAULT_PIPELINE_WORKERS`]. Pure so the parsing is covered without
+/// env/property/marker state.
+fn pipeline_workers_from(value: Option<&str>) -> usize {
+    if value.is_some_and(|value| value.trim() == "1") {
+        1
+    } else {
+        DEFAULT_PIPELINE_WORKERS
+    }
+}
+
 /// Marker-gated HAL/vendor 3A reference capture + comparison log. Default
 /// OFF: the capture session installs no capture callback and no line is
 /// logged. When enabled, each capture result's standard 3A metadata (AWB
@@ -191,6 +235,7 @@ pub const ALL: &[(&str, &Flag)] = &[
     ("burn_warm_up", &BURN_WARM_UP),
     ("engine", &ENGINE),
     ("profile", &PROFILE),
+    ("pipeline_workers", &PIPELINE_WORKERS),
     ("hal_3a_ref", &HAL_3A_REF),
     ("hal_controller", &HAL_CONTROLLER),
     ("fake_camera", &FAKE_CAMERA),
@@ -237,6 +282,25 @@ mod tests {
         assert!(!burn_warm_up_from(Some("0")));
         assert!(!burn_warm_up_from(Some("off")));
         assert!(!burn_warm_up_from(Some("false")));
+    }
+
+    #[test]
+    fn pipeline_workers_defaults_to_two_and_only_one_forces_single() {
+        // Absent keeps the two-worker default.
+        assert_eq!(pipeline_workers_from(None), DEFAULT_PIPELINE_WORKERS);
+        // Only `1` (trimmed) selects the single-worker pipeline.
+        assert_eq!(pipeline_workers_from(Some("1")), 1);
+        assert_eq!(pipeline_workers_from(Some(" 1 ")), 1);
+        // Any other value — the default itself, zero, garbage, empty — keeps
+        // the default; the marker file resolves to "1" upstream, so it is
+        // covered by the `Some("1")` arm.
+        assert_eq!(pipeline_workers_from(Some("2")), DEFAULT_PIPELINE_WORKERS);
+        assert_eq!(pipeline_workers_from(Some("0")), DEFAULT_PIPELINE_WORKERS);
+        assert_eq!(
+            pipeline_workers_from(Some("garbage")),
+            DEFAULT_PIPELINE_WORKERS
+        );
+        assert_eq!(pipeline_workers_from(Some("")), DEFAULT_PIPELINE_WORKERS);
     }
 
     #[test]

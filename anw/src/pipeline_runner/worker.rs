@@ -18,7 +18,10 @@ const HAL3A_LOG_EVERY: u64 = 100;
 /// engine B with stats off, and `PipelineRunner::new` gives worker `i`
 /// engine `i`. The HAL fallback controller feeds only this worker — both
 /// workers share one controller, and engine A's worker already feeds it
-/// from its own stats (feeding it from both would double-apply).
+/// from its own stats (feeding it from both would double-apply). A
+/// single-worker run (the A0 knob, `SOFTISP_PIPELINE_WORKERS=1`) has no
+/// worker 1, so the fallback never activates there; `PipelineRunner::new`
+/// warns when the flag and a one-engine pipeline are combined.
 const HAL_FALLBACK_WORKER: usize = 1;
 
 /// Whether a worker needs the AHB input/output slots for its engine.
@@ -1251,9 +1254,10 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         }
 
         // Assigned under the camera lock above, so sequence order == capture
-        // order even though the two workers finish in either order. Every
-        // assigned sequence must reach the presenter: skipping one would stall
-        // `PipelineRunner::poll()` forever at that missing sequence.
+        // order even though the workers finish in either order (a single
+        // worker is trivially in order). Every assigned sequence must reach
+        // the presenter: skipping one would stall `PipelineRunner::poll()`
+        // forever at that missing sequence.
         let s = seq.fetch_add(1, Ordering::SeqCst);
         // `raw_stats` is O(1) on the empty `data` of an AHB skip-CPU frame and
         // returns the same no-data result the zero-filled placeholder used to
