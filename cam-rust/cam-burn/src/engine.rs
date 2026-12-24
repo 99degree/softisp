@@ -1062,7 +1062,12 @@ impl BurnEngine {
         // frame's backpressure valve, the consumer's `DisplayCompletion` wait,
         // or teardown spent completing a pack this engine submitted without
         // waiting inline — it never folds into `wait_ms` (that contract is
-        // same-frame waits).
+        // same-frame waits). `decode_image_reshape_ms` /
+        // `decode_image_flush_ms` / `decode_image_submit_ms` then split
+        // `decode_image_ms` itself (they nest inside it): the permuted-layout
+        // reshape copy, the `wgpu_tensor_buffer` resolve (whose flush also feeds
+        // `fwd_ms`), and the encoder+submit — so the residual image-branch cost
+        // is attributable without another run.
         if telemetry::enabled() {
             let snapshot = telemetry::take_frame(self.telemetry_tag);
             let ms = |ns: u64| ns as f64 / 1e6;
@@ -1073,7 +1078,8 @@ impl BurnEngine {
                  pack_ms={:.3} engine={} decode_image_ms={:.3} decode_stage_ms={:.3} \
                  decode_host_ms={:.3} decode_host_write_ms={:.3} \
                  decode_stage_reshape_ms={:.3} decode_stage_buffer_ms={:.3} \
-                 pack_wait_ms={:.3}",
+                 pack_wait_ms={:.3} decode_image_reshape_ms={:.3} \
+                 decode_image_flush_ms={:.3} decode_image_submit_ms={:.3}",
                 self.backend.id(),
                 ms(snapshot.fwd_ns),
                 ms(snapshot.gpu_ns),
@@ -1097,6 +1103,9 @@ impl BurnEngine {
                 ms(snapshot.decode_stage_reshape_ns),
                 ms(snapshot.decode_stage_buffer_ns),
                 ms(snapshot.pack_wait_ns),
+                ms(snapshot.decode_image_reshape_ns),
+                ms(snapshot.decode_image_flush_ns),
+                ms(snapshot.decode_image_submit_ns),
             );
         }
 

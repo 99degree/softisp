@@ -256,6 +256,16 @@ per-frame `process()` wall should approach GPU throughput (≈2 frames overlappe
 instead of GPU + sync serialized; in ANW the total is unchanged until the
 presenter waits the completion handle itself (the follow-up).
 
+**Image-branch sub-phases (added 2026-12-24):** the residual `decode_image_ms`
+(19–48 ms) is now split into `decode_image_reshape_ms` (the permuted-layout
+`[3*H,W]`+`[1,3,H,W]` view-or-copy), `decode_image_flush_ms` (the
+`wgpu_tensor_buffer` `cube.client.flush()` resolve, which also feeds `fwd_ms`)
+and `decode_image_submit_ms` (encoder + `queue.submit`, no wait), appended after
+`pack_wait_ms`. Together with `pack_wait_ms` they account for the whole image
+branch, so the residual is attributable without another instrumentation pass —
+the open question is whether it is the reshape copy or the flush/submit queue
+latency (the 19–48 ms spread hints at the latter).
+
 **Measured (2026-12-24, zero-copy LITE long, `SOFTISP_VK_TIMING=1`):**
 
 | metric | inline-wait image | **deferred image** |

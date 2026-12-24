@@ -599,18 +599,23 @@ impl GpuOutput {
         // after a convolution); the shader indexes tightly packed NCHW rows.
         // Merging C and H into one axis is a view in the canonical layout and
         // a copy otherwise, exactly as the app-side pack does.
+        let reshape_started = std::time::Instant::now();
         let tensor = rgb.reshape([3 * height as usize, width as usize]).reshape([
             1,
             3,
             height as usize,
             width as usize,
         ]);
+        telemetry::note_decode_image_reshape(reshape_started.elapsed().as_nanos() as u64);
         // Keep the tensor handle bound until the pass ran: the raw buffer below
         // keeps the wgpu allocation alive, but only a live tensor keeps cubecl's
         // pool from reusing it for another allocation. With the wait deferred
         // the pending entry holds this clone until the pack completed.
         let keep_alive = tensor.clone();
-        let Some(buffer) = crate::wgpu_output::wgpu_tensor_buffer(tensor) else {
+        let buffer_started = std::time::Instant::now();
+        let buffer_result = crate::wgpu_output::wgpu_tensor_buffer(tensor);
+        telemetry::note_decode_image_flush(buffer_started.elapsed().as_nanos() as u64);
+        let Some(buffer) = buffer_result else {
             static NOT_WGPU: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             warn_once(
                 &NOT_WGPU,
@@ -640,7 +645,8 @@ impl GpuOutput {
         let result = {
             let mut pack = self.pack.lock().map_err(|_| "AHB pack mutex poisoned")?;
             let pack = pack.get_or_insert_with(|| DisplayPack::new(device));
-            pack.pack_submit(
+            let submit_started = std::time::Instant::now();
+            let submitted = pack.pack_submit(
                 device,
                 queue,
                 &src,
@@ -650,7 +656,9 @@ impl GpuOutput {
                 width,
                 height,
                 rotate,
-            )
+            );
+            telemetry::note_decode_image_submit(submit_started.elapsed().as_nanos() as u64);
+            submitted
         };
         drop(src);
         match result {
