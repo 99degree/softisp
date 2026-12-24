@@ -7,8 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 cam-engine-common = { path = "../cam-rust/cam-engine-common" }
-cam-ipa = { path = "../cam-rust/cam-ipa" }
-cam-isp = { path = "../cam-rust/cam-isp", features = ["rectifier"] }
+cam-isp = { path = "../cam-rust/cam-isp" }
 # MNN engine stack (backend extraction C2): the `mnn` feature links it for
 # the on-device benchmark path; the production APK instead ships the same
 # stack as `libcam_mnn.so`, dlopened by the shim (no feature needed).
@@ -67,6 +66,7 @@ burn-dynamic = ["burn"]
 # ── APK packaging (cargo-apk2) ───────────────────────────────────────────
 
 [dev-dependencies]
+cam-ipa = { path = "../cam-rust/cam-ipa" }
 env_logger = { workspace = true }
 
 [package.metadata.android]
