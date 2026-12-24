@@ -101,6 +101,12 @@ struct VkTiming {
     /// contains the `cube.client.flush()` that ALSO folds into `fwd_ms`
     /// (`note_flush`), so this column and `fwd_ms` overlap by that flush.
     decode_stage_buffer_ns: AtomicU64,
+    /// Deferred image-pack wait: the wall the *next* frame's decode (or the
+    /// presenter's acquire, or teardown) spent waiting for a pack this engine
+    /// submitted but did not wait inline. Its own column — deliberately NOT
+    /// `wait_ns`, whose contract is same-frame waits (this one is attributed
+    /// to the frame that performed it, not the frame that submitted it).
+    pack_wait_ns: AtomicU64,
     /// Deferred stats readback wall (reader thread; previous frame's tensors).
     stats_ns: AtomicU64,
     /// Rectifier readback wall (rectifier worker thread).
@@ -138,6 +144,7 @@ impl VkTiming {
             decode_host_ns: AtomicU64::new(0),
             decode_stage_reshape_ns: AtomicU64::new(0),
             decode_stage_buffer_ns: AtomicU64::new(0),
+            pack_wait_ns: AtomicU64::new(0),
             stats_ns: AtomicU64::new(0),
             rect_ns: AtomicU64::new(0),
             gpu_ns: AtomicU64::new(0),
@@ -286,6 +293,12 @@ impl VkTiming {
         self.gpu_display.store(true, Ordering::Relaxed);
     }
 
+    /// A deferred image-pack wait: feeds ONLY `pack_wait_ns` — never
+    /// `wait_ns`/`sync_points`, whose contract is same-frame waits.
+    fn pack_wait(&self, ns: u64) {
+        self.pack_wait_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
     /// Read one frame's accumulators and reset them (the frame boundary).
     fn snapshot(&self) -> FrameSnapshot {
         FrameSnapshot {
@@ -299,6 +312,7 @@ impl VkTiming {
             decode_host_ns: self.decode_host_ns.swap(0, Ordering::Relaxed),
             decode_stage_reshape_ns: self.decode_stage_reshape_ns.swap(0, Ordering::Relaxed),
             decode_stage_buffer_ns: self.decode_stage_buffer_ns.swap(0, Ordering::Relaxed),
+            pack_wait_ns: self.pack_wait_ns.swap(0, Ordering::Relaxed),
             stats_ns: self.stats_ns.swap(0, Ordering::Relaxed),
             rect_ns: self.rect_ns.swap(0, Ordering::Relaxed),
             gpu_ns: self.gpu_ns.swap(0, Ordering::Relaxed),
@@ -475,6 +489,21 @@ pub fn note_wait(ns: u64) {
         if let Some(slot) = slot() {
             slot.wait(ns);
         }
+    }
+}
+
+/// Record a deferred image-pack wait of `ns` against engine `tag`'s slot.
+///
+/// Unlike the other hooks this takes the tag explicitly: the wait may run on
+/// the presenter thread, which carries no engine scope, so thread-local
+/// routing would drop it. Warm-up suppression still applies. Feeds only the
+/// `pack_wait_ms` column — never `wait_ms`/`sync_points`, whose contract is
+/// same-frame waits (this wait belongs to the frame that performed it, not
+/// the frame that submitted the pack).
+pub fn note_pack_wait(tag: usize, ns: u64) {
+    let tag = tag % MAX_ENGINE_TAGS;
+    if enabled() && !SUPPRESSED[tag].load(Ordering::Relaxed) {
+        SLOTS[tag].pack_wait(ns);
     }
 }
 
@@ -709,6 +738,9 @@ pub struct FrameSnapshot {
     /// `stage_gpu_display`'s `wgpu_tensor_buffer` + slot-store wall (nests in
     /// `decode_stage_ns`; contains the flush that also feeds `fwd_ms`).
     pub decode_stage_buffer_ns: u64,
+    /// Deferred image-pack wait wall (the next frame's decode, the presenter's
+    /// acquire, or teardown — whoever waited first).
+    pub pack_wait_ns: u64,
     pub stats_ns: u64,
     pub rect_ns: u64,
     /// Device-timestamp span of the forward replay (0 when unmeasured).
@@ -771,6 +803,7 @@ mod tests {
         timing.decode_host(3_300);
         timing.decode_stage_reshape(1_400);
         timing.decode_stage_buffer(800);
+        timing.pack_wait(600);
         timing.stats(2_000, 200);
         timing.rect(500, 80);
         timing.drain(300);
@@ -799,6 +832,8 @@ mod tests {
         // The stage sub-columns split `decode_stage_ns` (they nest inside it).
         assert_eq!(snapshot.decode_stage_reshape_ns, 1_400);
         assert_eq!(snapshot.decode_stage_buffer_ns, 800);
+        // The deferred pack wait is its own column: never the same-frame wait.
+        assert_eq!(snapshot.pack_wait_ns, 600);
         assert_eq!(snapshot.stats_ns, 2_000);
         assert_eq!(snapshot.rect_ns, 500);
         assert_eq!(snapshot.gpu_ns, 4_000);
@@ -826,6 +861,7 @@ mod tests {
         assert_eq!(empty.decode_host_ns, 0);
         assert_eq!(empty.decode_stage_reshape_ns, 0);
         assert_eq!(empty.decode_stage_buffer_ns, 0);
+        assert_eq!(empty.pack_wait_ns, 0);
         assert_eq!(empty.stats_ns, 0);
         assert_eq!(empty.rect_ns, 0);
         assert_eq!(empty.gpu_ns, 0);
@@ -891,6 +927,7 @@ mod tests {
         note_decode_host(999);
         note_decode_stage_reshape(999);
         note_decode_stage_buffer(999);
+        note_pack_wait(TEST_TAG, 999);
         note_stats(999, 999);
         note_rect(999, 999);
         note_drain(999);
@@ -909,6 +946,7 @@ mod tests {
         assert_eq!(snapshot.decode_host_ns, 0);
         assert_eq!(snapshot.decode_stage_reshape_ns, 0);
         assert_eq!(snapshot.decode_stage_buffer_ns, 0);
+        assert_eq!(snapshot.pack_wait_ns, 0);
         assert_eq!(snapshot.stats_ns, 0);
         assert_eq!(snapshot.rect_ns, 0);
         assert_eq!(snapshot.gpu_ns, 0);

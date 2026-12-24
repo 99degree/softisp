@@ -222,6 +222,40 @@ the pack and defer its wait (release fence / wait at the next frame's start
 after submitting that frame's work) so the CPU-side wait pipelines with the
 next frame's GPU execution instead of serializing inside `decode`.
 
+**Deferred image-pack wait (implemented 2026-12-24).** `DisplayPack::pack` now
+SUBMITs and returns the `wgpu::SubmissionIndex` without polling; `GpuOutput`
+records each unwaited pack (`PendingPack`: source tensor keep-alive +
+submission) and the wait happens where the pixels are consumed:
+
+- **Backpressure valve** (`flush_if_backpressured`, inside `write_display`):
+  when `MAX_PENDING = 2` packs are in flight the oldest is waited — a consumer
+  that never waits cannot grow the keep-alive set or the queue without bound,
+  and a tight producer loop keeps ~2 frames of GPU work in flight instead of
+  serializing every frame.
+- **`DisplayCompletion` handle** (`GpuEngine::display_completion`, cam-isp):
+  an idempotent wait token for the frame just processed. It does NOT yet cross
+  the `dlopen` boundary `anw` loads engines through (only `IspEngine`'s vtable
+  is rebuilt there), so the presenter-side overlap is a ROADMAP follow-up.
+- **`IspEngine::flush_pending_display`** (defaulted no-op; `IspEngine` rather
+  than only `GpuEngine` so it crosses the dlopen vtable): the worker calls it
+  right after `process()` and before the frame's AHB travels to the presenter
+  — interim correctness path, same total wait as before but out of `decode`;
+  the bench calls it once after its frame loop (before the AHBs are unlocked).
+- **Teardown**: `GpuOutput::drop` drains pending packs (never leave a submitted
+  pack pointing at a recycled source tensor).
+- **Telemetry**: new `pack_wait_ms` column (appended after
+  `decode_stage_buffer_ms`) — the deferred wait's wall, fed by the valve, the
+  completion handle and the flushes; deliberately never `wait_ms`/`sync_points`
+  (that contract is same-frame waits). `note_pack_wait` takes the engine tag
+  explicitly because the wait may run on a thread without the engine's
+  telemetry scope.
+
+Expected effect: `decode_image_ms` drops to the submit-only wall (~0); the
+pack wait reappears as `pack_wait_ms` at the valve/flush. In the bench the
+per-frame `process()` wall should approach GPU throughput (≈2 frames overlapped)
+instead of GPU + sync serialized; in ANW the total is unchanged until the
+presenter waits the completion handle itself (the follow-up).
+
 ## 5b. Packed-word skip and the display output stride
 
 **Skip condition** (`decode_rgb`, cam-burn): `output_format == PackedRgb`

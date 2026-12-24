@@ -1749,6 +1749,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 stage_ns = total_ns;
                 match engine.process(&params) {
                     Ok(out) => {
+                        // The engine may have submitted the display pack
+                        // without waiting it (the deferred image path): force
+                        // every outstanding pack before this frame's AHB (the
+                        // ring slot the presenter is about to read) travels on.
+                        // No-op for engines that wait inline (the default).
+                        engine.flush_pending_display();
                         let kind = if config.float_output() {
                             FrameKind::PlanarRgbF32
                         } else {
@@ -1948,6 +1954,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                     let result = engine.process(&params);
                     match result {
                         Ok(out) => {
+                            // The engine may have submitted the display pack
+                            // without waiting it (the deferred image path):
+                            // force every outstanding pack before this frame's
+                            // AHB travels to the presenter. No-op for engines
+                            // that wait inline (the default).
+                            engine.flush_pending_display();
                             if let Some(gpu) = gpu_engine {
                                 let ahb_written = out.external_data.is_some();
                                 if gpu_ahb_used {

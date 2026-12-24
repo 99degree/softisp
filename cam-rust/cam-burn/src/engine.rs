@@ -1057,7 +1057,12 @@ impl BurnEngine {
         // source), i.e. the copy/write half. `decode_stage_reshape_ms` /
         // `decode_stage_buffer_ms` then split `decode_stage_ms` itself (they
         // nest inside it, so they do not add to the frame total); the buffer
-        // column contains the flush that also feeds `fwd_ms`.
+        // column contains the flush that also feeds `fwd_ms`. The final
+        // `pack_wait_ms` is the deferred image-pack wait: the wall the next
+        // frame's backpressure valve, the consumer's `DisplayCompletion` wait,
+        // or teardown spent completing a pack this engine submitted without
+        // waiting inline — it never folds into `wait_ms` (that contract is
+        // same-frame waits).
         if telemetry::enabled() {
             let snapshot = telemetry::take_frame(self.telemetry_tag);
             let ms = |ns: u64| ns as f64 / 1e6;
@@ -1067,7 +1072,8 @@ impl BurnEngine {
                  upload_bytes={} readback_bytes={} sync_points={} gpu_input={} gpu_display={} \
                  pack_ms={:.3} engine={} decode_image_ms={:.3} decode_stage_ms={:.3} \
                  decode_host_ms={:.3} decode_host_write_ms={:.3} \
-                 decode_stage_reshape_ms={:.3} decode_stage_buffer_ms={:.3}",
+                 decode_stage_reshape_ms={:.3} decode_stage_buffer_ms={:.3} \
+                 pack_wait_ms={:.3}",
                 self.backend.id(),
                 ms(snapshot.fwd_ns),
                 ms(snapshot.gpu_ns),
@@ -1090,6 +1096,7 @@ impl BurnEngine {
                 ms(snapshot.decode_host_ns.saturating_sub(snapshot.display_ns)),
                 ms(snapshot.decode_stage_reshape_ns),
                 ms(snapshot.decode_stage_buffer_ns),
+                ms(snapshot.pack_wait_ns),
             );
         }
 
@@ -1175,6 +1182,15 @@ impl IspEngine for BurnEngine {
         self
     }
 
+    fn flush_pending_display(&self) {
+        // The deferred image-path pack waits live behind the wgpu setup;
+        // without it every pack waited inline and there is nothing pending.
+        #[cfg(feature = "wgpu")]
+        if let Some(pipeline) = self.pipeline.as_ref() {
+            pipeline.flush_pending_display();
+        }
+    }
+
     fn build(
         &mut self,
         mut pipeline_head: Box<dyn IspBlock>,
@@ -1257,7 +1273,7 @@ impl IspEngine for BurnEngine {
         // inside this library, where wgpu is one crate instance).
         #[cfg(feature = "wgpu")]
         if let Some((_, setup)) = self.wgpu.as_ref() {
-            pipeline.set_wgpu_setup(setup.clone());
+            pipeline.set_wgpu_setup(setup.clone(), self.telemetry_tag);
         }
         // The controller MLP runs on the CPU device, never the frame
         // pipeline's: its inference ends in a synchronous readback, which on
@@ -1718,6 +1734,16 @@ impl cam_isp::engine::GpuEngine for BurnEngine {
         let target = crate::wgpu_pack::OutputAhbTarget::import(&setup.device, ahb, len)?;
         *slot = Some(target);
         Ok(())
+    }
+
+    fn flush_pending_display(&self) {
+        cam_isp::engine::IspEngine::flush_pending_display(self);
+    }
+
+    fn display_completion(&self) -> Option<std::sync::Arc<dyn cam_isp::engine::DisplayCompletion>> {
+        self.pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.display_completion())
     }
 
     fn pack_display_to_ahb(&self) -> Result<Option<(u32, u32)>, String> {

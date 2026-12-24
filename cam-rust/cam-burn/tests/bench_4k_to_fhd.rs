@@ -472,6 +472,11 @@ fn run_variant(
         }
     }
 
+    // The display packs were submitted without inline waits (the deferred
+    // image path): drain them before the AHBs are unlocked/released, exactly
+    // where production waits before the presenter reads the frame.
+    engine.flush_pending_display();
+
     ahb::unlock(in_ahb_ptr);
     ahb::release(in_ahb_ptr);
     ahb::release(out_ahb_ptr);

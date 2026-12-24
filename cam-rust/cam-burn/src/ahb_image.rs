@@ -10,9 +10,16 @@
 //!
 //! The pack pass is one render pass: a fullscreen triangle whose fragment
 //! shader reads the display tensor (a read-only storage buffer) and writes
-//! native RGBA into the AHB image. The queue is waited on before returning,
-//! so the existing busy-flag handoff needs no fence of its own (the CPU
-//! window path already blocks on the readback it replaces).
+//! native RGBA into the AHB image. The pack is SUBMITTED but not waited on
+//! inline (the A1b split made submit/wait separate steps; this is the deferred
+//! wait it flagged as the follow-up): waiting inside the pack made `decode`
+//! absorb the frame's whole GPU tail (~200 ms), because the pack is queued
+//! behind this frame's forward on the shared queue. The wait instead happens
+//! where the pixels are needed — the consumer's acquire point
+//! (`DisplayCompletion`, once it can travel to the presenting thread), the
+//! backpressure valve in `write_display`, or teardown
+//! (`flush_pending_display`) — and the AHB is only read after the matching
+//! wait, so the handoff stays safe.
 
 use std::ffi::c_void;
 use std::num::NonZeroU64;
@@ -21,6 +28,7 @@ use std::sync::Mutex;
 use burn::prelude::Tensor;
 use burn_wgpu::wgpu::{self, hal};
 
+use cam_isp::engine::DisplayCompletion;
 use cam_types::AhbBinding;
 
 use crate::telemetry;
@@ -405,39 +413,48 @@ impl DisplayPack {
 /// A submitted display pack: the submission index the scoped wait targets.
 ///
 /// The A1b split keeps the submit on the worker's critical path and the wait
-/// separate, so the wait is scoped to this pack's own submission - never the
-/// peer worker's later forward on the shared queue - and can later be deferred
-/// off the worker once a completion fence exists for the presenter to drain.
-/// Until then [`PackSubmission::wait`] runs immediately after the submit with
-/// identical bytes and ordering.
+/// separate; the wait is now DEFERRED off the worker (see [`GpuOutput`]): the
+/// submission is recorded in the pending set and waited where the pixels are
+/// consumed, scoped to this pack's own submission - never the peer worker's
+/// later forward on the shared queue.
 struct PackSubmission {
     submission_index: wgpu::SubmissionIndex,
 }
 
 impl PackSubmission {
-    /// Wait for this pack's own completion.
-    ///
-    /// Waiting for the whole queue (`wait_indefinitely`) made `decode` absorb
-    /// the peer's forward (~235 ms); scoping to the pack submission lets the
-    /// workers overlap and drops decode to the pack's own completion (~2-5 ms
-    /// on the image path). The output bytes are identical - the pack render
-    /// pass is fully complete before this returns, so the AHB handoff stays
-    /// safe.
-    fn wait(self, device: &wgpu::Device) -> Result<(), String> {
-        let started = telemetry::bracket();
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(self.submission_index),
-                timeout: None,
-            })
-            .map(|_| ())
-            .map_err(|error| format!("waiting for the AHB pack: {error}"))?;
-        if let Some(start) = started {
-            telemetry::note_wait(start.elapsed().as_nanos() as u64);
-        }
-        Ok(())
+    /// Wait for this pack's own completion, attributing the wall to engine
+    /// `tag`'s deferred-pack column (`pack_wait_ms` — never the same-frame
+    /// `wait_ms`, whose contract is same-frame waits). Consumes the
+    /// submission; the caller's keep-alive tensor (held alongside in
+    /// [`PendingPack`]) must outlive this call, which the callers guarantee by
+    /// dropping it only after the wait returns.
+    fn wait(self, device: &wgpu::Device, tag: usize) {
+        let started = std::time::Instant::now();
+        // A poll error cannot happen on a live device; the pass is no longer
+        // "pending" as far as bookkeeping goes either way.
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: Some(self.submission_index),
+            timeout: None,
+        });
+        telemetry::note_pack_wait(tag, started.elapsed().as_nanos() as u64);
     }
 }
+
+/// One submitted-but-unwaited display pack: the source tensor (kept alive so
+/// cubecl's pool cannot recycle its allocation while the pass is in flight)
+/// and the submission whose completion means the AHB holds the frame.
+struct PendingPack {
+    /// Keep-alive handle: exists solely to keep the source allocation alive
+    /// until the pack ran. It is destructed (and dropped) with the entry after
+    /// the wait — never inspected for its contents.
+    tensor: Tensor<4>,
+    submission: PackSubmission,
+}
+
+/// Backpressure cap on unwaited packs: `write_display` waits the oldest when
+/// this many are already in flight, so a consumer that never waits cannot
+/// grow the keep-alive set (and the queue) without bound.
+const MAX_PENDING: usize = 2;
 
 /// The Burn-device half of the display output: the wgpu runtime, the imported
 /// AHB images and the pack pipeline.
@@ -445,15 +462,82 @@ pub(crate) struct GpuOutput {
     setup: burn_wgpu::WgpuSetup,
     images: Mutex<Vec<AhbImage>>,
     pack: Mutex<Option<DisplayPack>>,
+    /// Submitted-but-unwaited display packs, oldest first (see
+    /// [`MAX_PENDING`]).
+    pending: Mutex<Vec<PendingPack>>,
+    /// Telemetry slot the deferred waits are attributed to.
+    tag: usize,
 }
 
 impl GpuOutput {
-    pub(crate) fn new(setup: burn_wgpu::WgpuSetup) -> Self {
+    pub(crate) fn new(setup: burn_wgpu::WgpuSetup, tag: usize) -> Self {
         Self {
             setup,
             images: Mutex::new(Vec::new()),
             pack: Mutex::new(None),
+            pending: Mutex::new(Vec::new()),
+            tag,
         }
+    }
+
+    /// Wait for every submitted-but-unwaited display pack: teardown, the end
+    /// of a bench loop, a retiring slot, and — while no [`DisplayCompletion`]
+    /// handle travels to the presenter — right after `process()` and before
+    /// the frame's AHB is handed on. Each wait feeds `pack_wait_ms` only.
+    pub(crate) fn flush_pending(&self) {
+        let entries: Vec<PendingPack> = self
+            .pending
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default();
+        for PendingPack {
+            tensor: _tensor,
+            submission,
+        } in entries
+        {
+            // `_tensor` (the keep-alive) drops at the end of this iteration,
+            // after the wait completed.
+            submission.wait(&self.setup.device, self.tag);
+        }
+    }
+
+    /// Backpressure valve: wait the oldest pack when too many are in flight,
+    /// bounding the keep-alive set for consumers that never wait.
+    fn flush_if_backpressured(&self) {
+        let over = self
+            .pending
+            .lock()
+            .is_ok_and(|pending| pending.len() >= MAX_PENDING);
+        if !over {
+            return;
+        }
+        let oldest = self.pending.lock().ok().and_then(|mut pending| {
+            if pending.is_empty() {
+                None
+            } else {
+                Some(pending.remove(0))
+            }
+        });
+        if let Some(PendingPack {
+            tensor: _tensor,
+            submission,
+        }) = oldest
+        {
+            submission.wait(&self.setup.device, self.tag);
+        }
+    }
+
+    /// The newest submitted-but-unwaited pack, for the frame's consumer to wait
+    /// at its acquire point. `None` when every pack was already waited.
+    pub(crate) fn completion(&self) -> Option<std::sync::Arc<dyn DisplayCompletion>> {
+        let pending = self.pending.lock().ok()?;
+        let last = pending.last()?;
+        Some(std::sync::Arc::new(PackCompletion {
+            device: self.setup.device.clone(),
+            submission_index: last.submission.submission_index.clone(),
+            tag: self.tag,
+            waited: std::sync::atomic::AtomicBool::new(false),
+        }))
     }
 
     /// Write the `[1,3,H,W]` display tensor into the AHB, rotated by `rotate`.
@@ -521,9 +605,10 @@ impl GpuOutput {
             height as usize,
             width as usize,
         ]);
-        // Keep the tensor handle bound until the pass waited: the raw buffer
-        // below keeps the wgpu allocation alive, but only a live tensor keeps
-        // cubecl's pool from reusing it for another allocation.
+        // Keep the tensor handle bound until the pass ran: the raw buffer below
+        // keeps the wgpu allocation alive, but only a live tensor keeps cubecl's
+        // pool from reusing it for another allocation. With the wait deferred
+        // the pending entry holds this clone until the pack completed.
         let keep_alive = tensor.clone();
         let Some(buffer) = crate::wgpu_output::wgpu_tensor_buffer(tensor) else {
             static NOT_WGPU: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -549,17 +634,13 @@ impl GpuOutput {
         let (texture, view) = self.image_view(key)?;
         let device = &self.setup.device;
         let queue = &self.setup.queue;
-        // A1b: submit and wait are separate steps. The submit is the worker's
-        // critical path; the scoped wait covers only this pack's own
-        // submission. Deferring the wait further (a waiter thread, or the AHB
-        // acquire fence the presenter drains) is the planned follow-up: it
-        // needs a completion fence, which is outside this split. Until then the
-        // wait runs here, immediately after the submit, with identical bytes
-        // and ordering.
+        // Backpressure before adding another pack: bound the unwaited set so a
+        // consumer that never waits cannot grow it without limit.
+        self.flush_if_backpressured();
         let result = {
             let mut pack = self.pack.lock().map_err(|_| "AHB pack mutex poisoned")?;
             let pack = pack.get_or_insert_with(|| DisplayPack::new(device));
-            let submission = pack.pack_submit(
+            pack.pack_submit(
                 device,
                 queue,
                 &src,
@@ -569,18 +650,32 @@ impl GpuOutput {
                 width,
                 height,
                 rotate,
-            )?;
-            submission.wait(device)
+            )
         };
-        // The source buffer and the keep-alive tensor stay alive until the wait
-        // above completes, exactly as before the split.
         drop(src);
-        drop(keep_alive);
-        if result.is_ok() {
-            trace_write(image_width, image_height, buffer.offset, buffer.size);
-            diagnose_pack(device, queue, &texture, image_width, image_height);
+        match result {
+            Ok(submission) => {
+                // Deferred wait: record the pack (with the source tensor kept
+                // alive) so the consumer's completion handle, the backpressure
+                // valve, or teardown completes it later. The AHB is never read
+                // before the matching wait.
+                let mut pending = self
+                    .pending
+                    .lock()
+                    .map_err(|_| "AHB pack pending mutex poisoned")?;
+                pending.push(PendingPack {
+                    tensor: keep_alive,
+                    submission,
+                });
+                trace_write(image_width, image_height, buffer.offset, buffer.size);
+                diagnose_pack(device, queue, &texture, image_width, image_height);
+                Ok(Some((image_width, image_height)))
+            }
+            Err(error) => {
+                drop(keep_alive);
+                Err(error)
+            }
         }
-        result.map(|()| Some((image_width, image_height)))
     }
 
     /// The render-target view for `key`, importing the AHB on first use.
@@ -622,6 +717,42 @@ impl GpuOutput {
             view: view.clone(),
         });
         Ok((texture, view))
+    }
+}
+
+/// One frame's deferred display-pack wait, handed to the frame's consumer.
+///
+/// Idempotent: the first `wait` blocks until the pack's writes reached the AHB
+/// (and records the wait in `pack_wait_ms`); every later caller returns at
+/// once. The device handle is a cheap clone, so the consumer can hold it past
+/// the engine's own pending bookkeeping.
+struct PackCompletion {
+    device: burn_wgpu::wgpu::Device,
+    submission_index: wgpu::SubmissionIndex,
+    tag: usize,
+    waited: std::sync::atomic::AtomicBool,
+}
+
+impl DisplayCompletion for PackCompletion {
+    fn wait(&self) {
+        if self.waited.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(self.submission_index.clone()),
+            timeout: None,
+        });
+        telemetry::note_pack_wait(self.tag, started.elapsed().as_nanos() as u64);
+    }
+}
+
+impl Drop for GpuOutput {
+    fn drop(&mut self) {
+        // Last-resort drain: never leave a submitted pack pointing at a source
+        // tensor this teardown is about to recycle, and never leave the queue
+        // holding work nobody will ever wait for.
+        self.flush_pending();
     }
 }
 

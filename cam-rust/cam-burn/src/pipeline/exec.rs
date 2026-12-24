@@ -751,10 +751,37 @@ impl BurnPipeline {
     /// output. Called once by the engine build with the shared setup; without
     /// it the output stays on the host path.
     #[cfg(feature = "wgpu")]
-    pub(crate) fn set_wgpu_setup(&self, setup: burn_wgpu::WgpuSetup) {
+    pub(crate) fn set_wgpu_setup(&self, setup: burn_wgpu::WgpuSetup, tag: usize) {
         if let Ok(mut output) = self.gpu_output.lock() {
-            *output = Some(GpuOutput::new(setup));
+            *output = Some(GpuOutput::new(setup, tag));
         }
+    }
+
+    /// Wait for every display pack this engine submitted but has not waited
+    /// on yet (the image path's deferred pack waits): teardown, the end of a
+    /// bench loop, a retiring slot. No-op without a wgpu setup.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn flush_pending_display(&self) {
+        if let Ok(output) = self.gpu_output.lock() {
+            if let Some(output) = output.as_ref() {
+                output.flush_pending();
+            }
+        }
+    }
+
+    /// The newest submitted-but-unwaited display pack (the frame just
+    /// processed, when it took the deferred image path), for the frame's
+    /// consumer to wait at its acquire point. `None` without a wgpu setup or
+    /// when every pack was already waited.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn display_completion(
+        &self,
+    ) -> Option<std::sync::Arc<dyn cam_isp::engine::DisplayCompletion>> {
+        self.gpu_output.lock().ok().and_then(|output| {
+            output
+                .as_ref()
+                .and_then(crate::ahb_image::GpuOutput::completion)
+        })
     }
 
     /// Stage the display tensor for the AHB pack pass instead of reading it back.
