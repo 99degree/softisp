@@ -157,11 +157,11 @@ fn resolve_registered(name: &str, registered: &[&'static str]) -> Option<&'stati
 ///
 /// Resolution is exact (see [`resolve_registered`]); instantiation delegates
 /// to `select_engine_by_name` — the only public creation path — with the
-/// *resolved* registry name, never the caller's raw string, so its partial
-/// matching cannot pick a substring-colliding engine. Residual: if a resolved
-/// name were a proper substring of a higher-priority registered name,
-/// instantiation could still land elsewhere; impossible for the declared
-/// matrix (`CPU`, `mnn_vulkan_a`).
+/// *resolved* registry name, never the caller's raw string. `select_engine_by_name`
+/// matches exactly first (so a resolved name can never be hijacked by a
+/// higher-priority name that merely starts with it); the family-prefix
+/// fallback only applies when nothing matches exactly, which cannot happen
+/// for a resolved registry name. The declared matrix is (`CPU`, `mnn_vulkan_a`).
 pub fn make_engine(name: &str) -> Result<Box<dyn IspEngine>, EngineUnavailable> {
     register_test_engines();
     let registered = engine_names();
