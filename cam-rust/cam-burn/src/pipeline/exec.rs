@@ -248,8 +248,15 @@ impl BurnPipeline {
                     .into(),
             ));
         }
-        let blocks = canonical_blocks(kind);
-        let inputs = Inputs::from_blocks(&blocks, kind, runtime_graph)?;
+        // A3a: the specs come from the *actual* chain, not the canonical one.
+        // The app's post-CCM tail downscale declares its output extent as a
+        // graph input (`RgbDownscaleBlock/sizes`), and the runtime graph is
+        // composed from this very chain, so the spec must carry the chain's
+        // own geometry; built from the canonical chain (no downscale) that
+        // input would be unbound and the first forward would fail loudly. The
+        // chain carries every block the canonical one has, so the kind's
+        // declared inputs still resolve.
+        let inputs = Inputs::from_blocks(&chain, kind, runtime_graph)?;
         // IR-IR runtime graph is the default execution path: compose the block
         // chain to ONNX at launch, lower it to Burn IR, and execute it. The
         // generated Rust models (`src/generated/`) are maintenance/reference

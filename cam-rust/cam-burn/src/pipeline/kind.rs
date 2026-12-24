@@ -227,15 +227,44 @@ fn canonical_chain_ids() -> &'static [Vec<String>; 6] {
     })
 }
 
+/// Whether a chain id is a post-CCM tail downscale block.
+///
+/// Both forms the profile builder emits for `post_ccm_downscale` —
+/// `RgbDownscaleBlock` ("rgb_downscale", the fused-opset profiles) and
+/// `AdaptiveDownscaleBlock` ("adaptive_downscale", the primitive ones) — fill
+/// the same role: the app inserts one after CCM so the RGB tail runs at the
+/// display fit (A3a), the way it inserts the orientation block. LITE's
+/// canonical chain also carries an `RgbDownscaleBlock` (its declared
+/// working-size downscale), which the stripped match removes from both sides.
+fn is_tail_downscale_id(id: &str) -> bool {
+    id == "rgb_downscale" || id == "adaptive_downscale"
+}
+
+/// [`canonical_chain_ids`] with the tail-downscale blocks removed: the
+/// expected side of [`detect_kind`]'s downscale-tolerant retry.
+fn canonical_chain_ids_without_downscale() -> &'static [Vec<String>; 6] {
+    static IDS: OnceLock<[Vec<String>; 6]> = OnceLock::new();
+    IDS.get_or_init(|| {
+        std::array::from_fn(|index| {
+            canonical_chain_ids()[index]
+                .iter()
+                .filter(|id| !is_tail_downscale_id(id))
+                .cloned()
+                .collect()
+        })
+    })
+}
+
 pub(super) fn detect_kind(
     head: &dyn IspBlock,
     aux: &[Box<dyn IspBlock>],
 ) -> IspResult<(PipelineKind, Option<i32>)> {
     // The committed models are generated from canonical chains built at a
-    // fixed size. The app adds two stages that depend on the real sensor:
-    // a RotateBlock for the orientation and, above the stats downscale limit,
-    // a StatsDownscaleBlock. Neither exists in the generated graph, so strip
-    // them from the structural match; the orientation is replayed on the host.
+    // fixed size. The app adds stages that depend on the real sensor: a
+    // RotateBlock for the orientation, a StatsDownscaleBlock above the stats
+    // downscale limit, and the post-CCM tail downscale (A3a). None exists in
+    // the generated graph, so strip them from the structural match; the
+    // orientation is replayed on the host.
     let mut rotate_mode = None;
     let mut actual = Vec::new();
     for block in chain_blocks(head, aux) {
@@ -257,8 +286,79 @@ pub(super) fn detect_kind(
             return Ok((PipelineKind::ALL[index], rotate_mode));
         }
     }
+    // The tail downscale is a geometry stage, not a chain identity: the
+    // executed graph is composed from the actual chain either way, so classify
+    // the kind with it ignored on both sides. The exact match above ran first,
+    // so chains without a downscale are unaffected, and a chain that reaches
+    // this retry is one the strict match already rejected.
+    let stripped: Vec<String> = actual
+        .iter()
+        .filter(|id| !is_tail_downscale_id(id))
+        .cloned()
+        .collect();
+    if stripped.len() != actual.len() {
+        for (index, expected) in canonical_chain_ids_without_downscale().iter().enumerate() {
+            if *expected == stripped {
+                return Ok((PipelineKind::ALL[index], rotate_mode));
+            }
+        }
+    }
     Err(IspError::Unsupported(format!(
         "Burn engine only supports the LITE, MED, HEAVY, FUSED, FUSED_NO_STATS and STATS primitive profile chains; got [{}]",
         actual.join(", ")
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An app-shaped chain with the post-CCM tail downscale: the profile
+    /// builder inserts it after CCM, every block retargeted to Primitive
+    /// exactly like `BurnEngine::build` does before the match.
+    fn downscaled_chain(
+        kind: PipelineKind,
+        width: u32,
+        height: u32,
+        downscale: (u32, u32),
+    ) -> Vec<Box<dyn IspBlock>> {
+        let mut profile = kind.profile();
+        profile.post_ccm_downscale = downscale;
+        let mut blocks = profile.build_blocks(width, height, 0);
+        blocks.extend(profile.build_aux_blocks(height as i64, width as i64));
+        for block in &mut blocks {
+            block.set_opset_mode(BlockOpsetMode::Primitive);
+        }
+        blocks
+    }
+
+    #[test]
+    fn detect_kind_accepts_the_post_ccm_tail_downscale() {
+        // FUSED: the tail block is the RgbDownscaleBlock, which no canonical
+        // FUSED chain has.
+        let mut blocks = downscaled_chain(PipelineKind::Fused, 64, 48, (16, 12));
+        let head = blocks.remove(0);
+        let (kind, _) = detect_kind(head.as_ref(), &blocks).expect("downscaled FUSED chain");
+        assert_eq!(kind, PipelineKind::Fused);
+
+        // LITE: the tail block is the AdaptiveDownscaleBlock (opset 0), and
+        // the canonical LITE chain's own working-size RgbDownscaleBlock is
+        // stripped from both sides of the match.
+        let mut blocks = downscaled_chain(PipelineKind::Lite, 64, 48, (16, 12));
+        let head = blocks.remove(0);
+        let (kind, _) = detect_kind(head.as_ref(), &blocks).expect("downscaled LITE chain");
+        assert_eq!(kind, PipelineKind::Lite);
+    }
+
+    #[test]
+    fn detect_kind_still_rejects_a_chain_no_kind_matches() {
+        // The stripped retry tolerates only the tail downscale; any other
+        // unmatched stage keeps the chain rejected.
+        let mut blocks = downscaled_chain(PipelineKind::Fused, 64, 48, (16, 12));
+        blocks.push(Box::new(cam_isp::blocks::IdentityBlock::new(
+            "burn_unmatched_extra",
+        )));
+        let head = blocks.remove(0);
+        assert!(detect_kind(head.as_ref(), &blocks).is_err());
+    }
 }

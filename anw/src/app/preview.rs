@@ -98,6 +98,25 @@ struct EnginesBuilt {
 /// `IspEngine::build` as its `aux_blocks`.
 type BuiltChain = (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>);
 
+/// The default post-CCM tail extent: display-fitted, for every engine.
+///
+/// The surface aspect-fits the (possibly rotated) frame into the window, so
+/// anything above that fit is invisible; the RGB tail runs at that fit instead
+/// of the demosaic RGB size. The same rule applies to every engine (A3a):
+/// Burn's `detect_kind` accepts the tail-downscale block, so Burn runs the
+/// same display-fitted tail the other engines run instead of scaling at
+/// presentation, and the presented extent and the output AHB follow it.
+fn display_fitted_tail_extent(
+    tail_w: u32,
+    tail_h: u32,
+    window: (u32, u32),
+    rotate: i32,
+) -> (u32, u32) {
+    let edge_cap = display_fitted_edge(tail_w, tail_h, window, rotate)
+        .map_or(TAIL_MAX_EDGE, |edge| edge.min(TAIL_MAX_EDGE));
+    post_ccm_downscale(tail_w, tail_h, edge_cap)
+}
+
 /// Assemble one engine's chain: the head, then the blocks passed to
 /// `IspEngine::build` as its `aux_blocks`.
 ///
@@ -225,11 +244,7 @@ impl Preview {
         // device without a rebuild.
         let tail_w = (ctx.pipeline_width / 2).max(2);
         let tail_h = (ctx.pipeline_height / 2).max(2);
-        // The Burn engine runs a committed fixed-shape model per profile, so
-        // its chain must match the canonical one exactly - an extra downscale
-        // stage makes `detect_kind` reject it. Burn scales at presentation.
-        let tail_downscale_supported = !engine.backend_name().starts_with("burn");
-        profile.post_ccm_downscale = if !TAIL_DOWNSCALE_ENABLED || !tail_downscale_supported {
+        profile.post_ccm_downscale = if !TAIL_DOWNSCALE_ENABLED {
             (0, 0)
         } else if let Some((ow, oh)) = tail_downscale_override() {
             if ow < tail_w || oh < tail_h {
@@ -242,14 +257,12 @@ impl Preview {
                 (0, 0)
             }
         } else {
-            let edge_cap = display_fitted_edge(
+            display_fitted_tail_extent(
                 tail_w,
                 tail_h,
                 (ctx.target_width, ctx.target_height),
                 ctx.rotate_mode,
             )
-            .map_or(TAIL_MAX_EDGE, |edge| edge.min(TAIL_MAX_EDGE));
-            post_ccm_downscale(tail_w, tail_h, edge_cap)
         };
         if profile.post_ccm_downscale != (0, 0) {
             log::info!(
@@ -1152,5 +1165,41 @@ mod tests {
         assert_eq!(preview_presents(false, true), false); // surface owns: skip
         assert_eq!(preview_presents(true, false), false); // worker presented: skip
         assert_eq!(preview_presents(true, true), false); // worker presented: skip
+    }
+
+    /// A3a: the tail extent follows the display fit, for every engine. The
+    /// helper takes no engine argument — Burn included since `detect_kind`
+    /// accepts the tail downscale — and the extent it returns is what the
+    /// presented frame and the output AHB latch.
+    #[test]
+    fn tail_extent_is_display_fitted_for_every_engine() {
+        // The device geometry: 2592x1940 capture, 1296x970 demosaic RGB, a
+        // 600x800 window, the sensor rotated a quarter turn for upright
+        // display. The /2 exact factor is the mildest one under the fit.
+        let extent = display_fitted_tail_extent(1296, 970, (600, 800), 1);
+        assert_eq!(extent, (648, 485));
+        assert_ne!(extent, (1296, 970), "not the full capture tail");
+        // The presented extent is the rotated tail; the presenter scales it to
+        // fit the window and never crops, so it must not exceed the window.
+        let presented = (extent.1, extent.0);
+        assert!(presented.0 <= 600 && presented.1 <= 800);
+
+        // The same frame shown unrotated: the fit is 600 on the long edge and
+        // no exact factor reaches it (1296/2 = 648 > 600), so the tail stays
+        // full — the exact-factor rule, not an engine difference.
+        assert_eq!(display_fitted_tail_extent(1296, 970, (600, 800), 0), (0, 0));
+
+        // A portrait sensor reports the RGB frame already upright: the cap
+        // applies to the long edge the same way.
+        assert_eq!(
+            display_fitted_tail_extent(970, 1296, (600, 800), 0),
+            (485, 648)
+        );
+
+        // A window at least as large as the tail needs no downscale at all.
+        assert_eq!(
+            display_fitted_tail_extent(1296, 970, (1296, 970), 0),
+            (0, 0)
+        );
     }
 }

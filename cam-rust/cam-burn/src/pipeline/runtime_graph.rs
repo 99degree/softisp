@@ -1941,6 +1941,60 @@ mod tests {
         );
     }
 
+    /// A3a: the app runs the Burn display tail at the preview extent. The
+    /// chain carries the post-CCM `RgbDownscaleBlock` (`post_ccm_downscale`),
+    /// `detect_kind` accepts it, and the runtime graph — composed from this
+    /// very chain — executes it, so the decoded display extent is the tail
+    /// extent, not the demosaic RGB size. The production path end to end:
+    /// `runtime_graph = true`, `PackedRgb` output, no AHB (host decode).
+    #[test]
+    fn fused_tail_downscale_runs_the_display_at_the_tail_extent() {
+        let device = ndarray();
+        let width = 64u32;
+        let height = 48u32;
+        // 64x48 sensor -> 32x24 demosaic RGB -> /2 exact-factor tail.
+        let tail = (16u32, 12u32);
+
+        let mut profile = PipelineProfile::FUSED;
+        profile.post_ccm_downscale = tail;
+        let mut blocks = {
+            let mut built = profile.build_blocks(width, height, 0);
+            built.extend(profile.build_aux_blocks(height as i64, width as i64));
+            for block in &mut built {
+                block.set_opset_mode(BlockOpsetMode::Primitive);
+            }
+            built
+        };
+        let head = blocks.remove(0);
+        let pipeline = BurnPipeline::new(head.as_ref(), &blocks, device.clone(), 21, false, true)
+            .expect("the downscaled FUSED chain must build");
+
+        let raw = raw_frame_at(width, height);
+        let mut params = ProcessParams::new(width, height, &raw);
+        params.sensor_max = 4095.0;
+        params.output_format = OutputFormat::PackedRgb;
+        let controller = Mutex::new(IspController::new());
+        let output = pipeline
+            .run(&params, &IspParams::identity(), &controller)
+            .expect("frame");
+        assert_eq!(
+            (output.width, output.height),
+            (tail.0, tail.1),
+            "the display tail must run at the downscaled extent {tail:?}, got {}x{}",
+            output.width,
+            output.height
+        );
+        assert_ne!(
+            (output.width, output.height),
+            (width / 2, height / 2),
+            "the tail must not run at the full demosaic RGB extent"
+        );
+        assert!(
+            !output.data.is_empty(),
+            "the packed-word decode must produce presenter bytes"
+        );
+    }
+
     fn run_parity(kind: PipelineKind, width: u32, height: u32, device: Device) {
         let mut blocks = canonical_blocks_at(kind, width, height);
         let head = blocks.remove(0);

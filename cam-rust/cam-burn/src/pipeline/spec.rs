@@ -17,8 +17,12 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
+    /// The graph-input specs for `kind`, collected from the chain that will
+    /// actually run: the app chain may carry blocks the canonical one does not
+    /// (the post-CCM tail downscale, A3a), and a graph composed from that chain
+    /// consumes their declared inputs.
     pub(super) fn from_blocks(
-        blocks: &[Box<dyn IspBlock>],
+        blocks: &[&dyn IspBlock],
         kind: PipelineKind,
         runtime_graph: bool,
     ) -> IspResult<Self> {
@@ -163,10 +167,6 @@ impl Inputs {
 
     pub(super) fn set_f32_shaped(&mut self, name: &str, values: &[f32], dims: &[i64]) {
         self.set_values(name, values.to_vec(), Vec::new(), Some(dims.to_vec()));
-    }
-
-    pub(super) fn set_i32(&mut self, name: &str, values: &[i64]) {
-        self.set_values(name, Vec::new(), values.to_vec(), None);
     }
 
     fn set_values(

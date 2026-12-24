@@ -131,15 +131,12 @@ pub(super) fn apply_runtime_inputs(
     let tone_stage = inputs.has("ToneBlock/contrast");
     let tone = &context.isp_tone;
 
-    if inputs.has("RgbDownscaleBlock/sizes") {
-        // LITE declares its RGB working size with an explicit Resize. The
-        // output size is a runtime tensor, so bind it to the actual frame
-        // (half the sensor, the post-demosaic working size) instead of the
-        // 64x64 canonical default baked at build time.
-        let out_h = (context.height() / 2).max(1);
-        let out_w = (context.width() / 2).max(1);
-        inputs.set_i32("RgbDownscaleBlock/sizes", &[1, 3, out_h, out_w]);
-    }
+    // `RgbDownscaleBlock/sizes` (LITE's declared working size, or the app's
+    // post-CCM tail extent) needs no per-frame binding here: `Inputs` is built
+    // from the actual chain (`BurnPipeline::new`), so the spec already carries
+    // the downscale block's own baked extent — the value the graph's static
+    // shapes expect. Deriving it from the frame instead would force the tail
+    // to half the sensor, which is wrong for a tail downscaled further (A3a).
 
     for name in BAYER_WB_GAINS_ALIASES {
         inputs.set_f32(name, &context.bayer);

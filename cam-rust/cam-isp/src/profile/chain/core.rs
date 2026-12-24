@@ -221,3 +221,53 @@ impl PipelineProfile {
         (tail_w, tail_h)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A3a: a caller-supplied `post_ccm_downscale` must reach the tail
+    /// geometry every block below CCM is built at — this is the extent the
+    /// Burn display tail runs at once `detect_kind` accepts the block. The
+    /// demosaic RGB size stays the no-downscale default.
+    #[test]
+    fn post_ccm_downscale_sets_the_tail_geometry() {
+        // 2592x1940 sensor -> 1296x970 demosaic RGB; the display-fitted /2
+        // exact-factor tail is 648x485 (the FUSED fused-opset form: one
+        // RgbDownscaleBlock).
+        let mut profile = PipelineProfile::FUSED;
+        profile.post_ccm_downscale = (648, 485);
+        let mut blocks = Vec::new();
+        let (tail_w, tail_h) = profile.push_core_stages(&mut blocks, 2592, 1940, 0, 2592, 1940);
+        assert_eq!((tail_w, tail_h), (648, 485));
+        assert!(
+            blocks.iter().any(|block| block.id() == "rgb_downscale"),
+            "the FUSED tail downscale must be the RgbDownscaleBlock"
+        );
+
+        // Without the downscale the tail stays at the demosaic RGB size and
+        // no downscale block is emitted.
+        let mut plain = PipelineProfile::FUSED;
+        let mut blocks = Vec::new();
+        let (tail_w, tail_h) = plain.push_core_stages(&mut blocks, 2592, 1940, 0, 2592, 1940);
+        assert_eq!((tail_w, tail_h), (1296, 970));
+        assert!(!blocks.iter().any(|block| block.id() == "rgb_downscale"));
+    }
+
+    /// The primitive-opset profiles (LITE here) take the AdaptiveDownscaleBlock
+    /// form for the tail downscale; the tail geometry is the same contract.
+    #[test]
+    fn post_ccm_downscale_covers_the_primitive_profiles() {
+        let mut profile = PipelineProfile::LITE;
+        profile.post_ccm_downscale = (16, 12);
+        let mut blocks = Vec::new();
+        let (tail_w, tail_h) = profile.push_core_stages(&mut blocks, 64, 48, 0, 64, 48);
+        assert_eq!((tail_w, tail_h), (16, 12));
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block.id() == "adaptive_downscale"),
+            "a primitive-opset tail downscale must be the AdaptiveDownscaleBlock"
+        );
+    }
+}
