@@ -86,6 +86,14 @@ struct BuildContext {
     rotate_mode: i32,
 }
 
+/// A successful [`Preview::build_engines`] result: the per-worker engines,
+/// the profile they were built from, and the shared 3A controller.
+struct EnginesBuilt {
+    engines: Vec<Box<dyn IspEngine>>,
+    profile: PipelineProfile,
+    controller: Arc<Mutex<IspController>>,
+}
+
 /// One engine's assembled chain: the head, then the blocks handed to
 /// `IspEngine::build` as its `aux_blocks`.
 type BuiltChain = (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>);
@@ -130,14 +138,7 @@ impl Preview {
         engine_name: &str,
         ctx: &BuildContext,
         workers: usize,
-    ) -> Result<
-        (
-            Vec<Box<dyn IspEngine>>,
-            PipelineProfile,
-            Arc<Mutex<IspController>>,
-        ),
-        String,
-    > {
+    ) -> Result<EnginesBuilt, String> {
         let mut engine: Box<dyn IspEngine> = select_engine_by_name(engine_name)
             .or_else(cam_isp::engine::select_engine)
             .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
@@ -340,7 +341,11 @@ impl Preview {
             engines.push(engine_b);
         }
 
-        Ok((engines, profile, shared_controller))
+        Ok(EnginesBuilt {
+            engines,
+            profile,
+            controller: shared_controller,
+        })
     }
 }
 
@@ -476,7 +481,12 @@ impl Preview {
                 }
             }
         }
-        let Some((engines, profile, controller)) = built else {
+        let Some(EnginesBuilt {
+            engines,
+            profile,
+            controller,
+        }) = built
+        else {
             return Err(format!(
                 "no ISP engine could build the pipeline (tried {})",
                 candidates.join(", ")
