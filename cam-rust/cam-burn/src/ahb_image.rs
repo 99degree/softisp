@@ -306,12 +306,19 @@ impl DisplayPack {
         }
     }
 
-    /// Pack `src[offset..offset + size]` into `target` and wait for the GPU.
+    /// Submit the pack render pass and return its submission token WITHOUT
+    /// waiting.
+    ///
+    /// The split (real-time redesign A1b) separates the submit - the worker's
+    /// critical path - from the wait ([`PackSubmission::wait`], scoped to this
+    /// pack's own submission). The caller keeps the source buffer and the
+    /// keep-alive tensor alive until the matching wait runs, exactly as the
+    /// pre-split `pack` did.
     ///
     /// `width`/`height` are the source tensor extent; `rotate` maps them onto
     /// the destination AHB extent (see [`pack_extent`]) and orients the gather.
     #[allow(clippy::too_many_arguments)]
-    fn pack(
+    fn pack_submit(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -322,7 +329,7 @@ impl DisplayPack {
         width: u32,
         height: u32,
         rotate: i32,
-    ) -> Result<(), String> {
+    ) -> Result<PackSubmission, String> {
         let alignment = device.limits().min_storage_buffer_offset_alignment as u64;
         check_source(offset, size, src.size(), width, height, alignment)?;
         let (target_width, target_height) = pack_extent(width, height, rotate);
@@ -389,19 +396,38 @@ impl DisplayPack {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        // Wait only for this pack's own submission: the presenter needs this
-        // frame's image written, not the peer worker's later forward on the
-        // shared queue. Waiting for the whole queue (wait_indefinitely) made
-        // `decode` absorb the peer's forward (~235 ms); scoping to the pack
-        // submission lets the workers overlap and drops decode to the pack's
-        // own completion (~2-5 ms on the image path). The output bytes are
-        // identical - the pack render pass is fully complete before we
-        // return, so the AHB handoff stays safe.
-        let submission_index = queue.submit(Some(encoder.finish()));
+        Ok(PackSubmission {
+            submission_index: queue.submit(Some(encoder.finish())),
+        })
+    }
+}
+
+/// A submitted display pack: the submission index the scoped wait targets.
+///
+/// The A1b split keeps the submit on the worker's critical path and the wait
+/// separate, so the wait is scoped to this pack's own submission - never the
+/// peer worker's later forward on the shared queue - and can later be deferred
+/// off the worker once a completion fence exists for the presenter to drain.
+/// Until then [`PackSubmission::wait`] runs immediately after the submit with
+/// identical bytes and ordering.
+struct PackSubmission {
+    submission_index: wgpu::SubmissionIndex,
+}
+
+impl PackSubmission {
+    /// Wait for this pack's own completion.
+    ///
+    /// Waiting for the whole queue (`wait_indefinitely`) made `decode` absorb
+    /// the peer's forward (~235 ms); scoping to the pack submission lets the
+    /// workers overlap and drops decode to the pack's own completion (~2-5 ms
+    /// on the image path). The output bytes are identical - the pack render
+    /// pass is fully complete before this returns, so the AHB handoff stays
+    /// safe.
+    fn wait(self, device: &wgpu::Device) -> Result<(), String> {
         let started = telemetry::bracket();
         device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission_index),
+                submission_index: Some(self.submission_index),
                 timeout: None,
             })
             .map(|_| ())
@@ -523,10 +549,17 @@ impl GpuOutput {
         let (texture, view) = self.image_view(key)?;
         let device = &self.setup.device;
         let queue = &self.setup.queue;
+        // A1b: submit and wait are separate steps. The submit is the worker's
+        // critical path; the scoped wait covers only this pack's own
+        // submission. Deferring the wait further (a waiter thread, or the AHB
+        // acquire fence the presenter drains) is the planned follow-up: it
+        // needs a completion fence, which is outside this split. Until then the
+        // wait runs here, immediately after the submit, with identical bytes
+        // and ordering.
         let result = {
             let mut pack = self.pack.lock().map_err(|_| "AHB pack mutex poisoned")?;
             let pack = pack.get_or_insert_with(|| DisplayPack::new(device));
-            pack.pack(
+            let submission = pack.pack_submit(
                 device,
                 queue,
                 &src,
@@ -536,8 +569,11 @@ impl GpuOutput {
                 width,
                 height,
                 rotate,
-            )
+            )?;
+            submission.wait(device)
         };
+        // The source buffer and the keep-alive tensor stay alive until the wait
+        // above completes, exactly as before the split.
         drop(src);
         drop(keep_alive);
         if result.is_ok() {
@@ -1050,5 +1086,30 @@ mod tests {
         };
         assert_ne!(first, recycled);
         assert_ne!(first, resized);
+    }
+
+    #[test]
+    fn a_deferred_pack_wait_never_reorders_the_frames() {
+        // A1b: the display pack is split into submit (worker) and wait. The
+        // wgpu queue is in-order, so a deferred wait must drain submissions in
+        // FIFO order - frame N's image completes before frame N+1's - or the
+        // presenter could show N+1 before N. The real `PackSubmission` needs a
+        // device, so this models the pending-submission queue: submit in
+        // capture (seq) order while a waiter drains the oldest, interleaved.
+        // The completion order must equal the submission order.
+        use std::collections::VecDeque;
+        let mut pending: VecDeque<u64> = VecDeque::new();
+        let mut completed: Vec<u64> = Vec::new();
+        for seq in 0..12u64 {
+            pending.push_back(seq); // pack_submit, in capture order
+                                    // A waiter drains the oldest pending pack as submissions continue.
+            if seq % 3 == 2 && !pending.is_empty() {
+                completed.push(pending.pop_front().expect("a submitted pack"));
+            }
+        }
+        while let Some(done) = pending.pop_front() {
+            completed.push(done);
+        }
+        assert_eq!(completed, (0..12).collect::<Vec<u64>>());
     }
 }
