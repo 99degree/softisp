@@ -6,7 +6,10 @@ use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::{missing_api_message, missing_symbols, LayerGate, PendingRelease};
+use super::{
+    missing_api_message, missing_symbols, LayerGate, PendingRelease, PresentError, PresentFrame,
+    Presented,
+};
 
 // ── Function pointer types ──────────────────────────────────────────────
 
@@ -332,43 +335,50 @@ pub unsafe fn create_layer(window: *mut c_void) -> Result<AhbLayer, String> {
     AhbLayer::new(window)
 }
 
-/// Present `ahb` on the layer.
+/// Present one frame on the layer.
 ///
-/// `ahb` is the producer-owned `AHardwareBuffer*` (`R8G8B8A8` image at
-/// `width`×`height`) whose pixels are already valid — the engine flushed it
-/// (`AHardwareBuffer_unlock`, or GPU completion waited) before this call.
-/// `release`, when supplied, is forwarded to `ASurfaceTransaction_setBufferWithRelease`
-/// (API 36+) so the compositor reports when the buffer is reusable; on older
-/// devices the callback is invoked immediately with fence `-1`.
+/// `frame.binding` is the producer-owned `AHardwareBuffer*` (`R8G8B8A8` image
+/// at `width`×`height`) whose pixels are already valid — the engine flushed it
+/// (`AHardwareBuffer_unlock`, or GPU completion waited) before this call. The
+/// acquire fence, when valid, is handed to `ASurfaceTransaction_setBuffer`
+/// (the framework takes ownership). `frame.lease`, when supplied, becomes the
+/// release context: with `ASurfaceTransaction_setBufferWithRelease` (API 36+)
+/// the compositor reports when the buffer is reusable; on older devices the
+/// callback is invoked immediately with fence `-1`.
 ///
-/// Returns a bytes-touched hint (`width * height * 4`) for bookkeeping.
+/// Returns a bytes-touched hint (`width * height * 4`) for bookkeeping, `0`
+/// when the layer is hidden and the buffer was dropped.
 ///
 /// # Source of truth
 ///
 /// This layer has no `IspIoBuffer` parameter, so it cannot reach into the
-/// shared AHB sidecar (`IspIoBuffer.ahb`). `ahb` is the sole source of truth
-/// for the buffer to present: the caller resolves it (for example from
-/// `IspIoBuffer.ahb` via `AhbHandle::as_ptr()` on Android) and passes it in
-/// here. When `ahb` is null the call explicitly fails with `"null
+/// shared AHB sidecar (`IspIoBuffer.ahb`). `frame.binding.ptr` is the sole
+/// source of truth for the buffer to present: the caller resolves it (for
+/// example from `IspIoBuffer.ahb` via `AhbHandle::as_ptr()` on Android) and
+/// passes it in here. When it is null the call explicitly fails with `"null
 /// AHardwareBuffer"` rather than silently falling back to a stale or
-/// sidecar-derived buffer — there is only one source of truth and it is this
-/// argument.
+/// sidecar-derived buffer.
 ///
 /// # Safety
 ///
-/// `ahb` must remain valid until SurfaceFlinger releases it; `release`'s
-/// context/callback must outlive the present call. The caller must have
-/// registered the release's completion with [`AhbLayer::pending`] first, so a
-/// hide/drop can complete it if the compositor never does.
+/// `frame.binding.ptr` must remain valid until SurfaceFlinger releases it,
+/// and its fence fds must be valid (or `-1`). The acquire fence fd is owned by
+/// the caller until the transaction is submitted. The release context is
+/// registered with [`AhbLayer::pending`] here, so a hide/drop can complete it
+/// if the compositor never does.
 ///
 /// Ported from `anw/src/ahb_display.rs` (`AhbDisplay::present_ahb_raw`).
 pub unsafe fn present(
     layer: &mut AhbLayer,
-    ahb: *mut c_void,
-    width: u32,
-    height: u32,
-    release: Option<(*mut c_void, ReleaseCb)>,
-) -> Result<usize, String> {
+    frame: PresentFrame<'_>,
+) -> Result<Presented, PresentError> {
+    let PresentFrame { binding, lease } = frame;
+    let ahb = binding.ptr;
+    let acquisition_fd = binding.fences.acquire.fd;
+    // The release's completion is registered before anything can fail: every
+    // path below that does not hand it to the compositor invokes it with -1,
+    // so the lease is always released exactly once.
+    let release = lease.map(|lease| lease.into_release_context(layer.pending()));
     if layer.gate.hide_pending() {
         // A previous hide transaction failed: retry before touching the
         // buffer. Attaching a buffer while the layer is meant to be detached
@@ -385,7 +395,7 @@ pub unsafe fn present(
         if let Some((context, callback)) = release {
             callback(context, -1);
         }
-        return Ok(0);
+        return Ok(Presented::default());
     }
     if ahb.is_null() {
         if let Some((context, callback)) = release {
@@ -404,11 +414,13 @@ pub unsafe fn present(
         return Err("ASurfaceTransaction_create returned null".into());
     }
 
-    // No acquire fence: the AHB write has completed before present, and the
-    // framework takes ownership of whatever fd is passed. With the API 36
-    // entry point the compositor reports the buffer as reusable through the
-    // callback (possibly via a release fence the callback must drain);
-    // without it the callback runs right away with fence -1, as before.
+    // The acquire fence (when valid) is handed over with the buffer: the
+    // framework takes ownership of the fd. With the API 36 entry point the
+    // compositor reports the buffer as reusable through the callback
+    // (possibly via a release fence the callback must drain); without it the
+    // callback runs right away with fence -1. Pre-36 pacing (setOnComplete +
+    // getPreviousReleaseFenceFd) is a recorded follow-up: it needs the
+    // ASurfaceControl lifetime question answered on a device first.
     match (layer.loader.txn_set_buffer_with_release, release) {
         (Some(set_buffer_with_release), Some((context, callback))) => {
             // The caller registered this release's completion with
@@ -417,10 +429,12 @@ pub unsafe fn present(
             // the compositor fires it. A buffer never consumed on a hidden
             // layer never generates a release, so the caller's slot would
             // otherwise stay busy forever.
-            set_buffer_with_release(txn, layer.control, ahb, -1, context, callback);
+            set_buffer_with_release(txn, layer.control, ahb, acquisition_fd, context, callback);
         }
         (_, release) => {
-            (layer.loader.txn_set_buffer)(txn, layer.control, ahb, -1);
+            (layer.loader.txn_set_buffer)(txn, layer.control, ahb, acquisition_fd);
+            // No per-buffer release hook on this device: report the buffer as
+            // released right away (the pre-existing behavior).
             if let Some((context, callback)) = release {
                 callback(context, -1);
             }
@@ -433,9 +447,18 @@ pub unsafe fn present(
     (layer.loader.txn_apply)(txn);
     (layer.loader.txn_delete)(txn);
 
+    let width = binding.width;
+    let height = binding.height;
     layer.window_width = width;
     layer.window_height = height;
-    Ok((width as usize) * (height as usize) * 4)
+    // The binding's extent is the allocation geometry; fall back to the
+    // content length when a producer left it unknown.
+    let bytes = if width > 0 && height > 0 {
+        (width as usize) * (height as usize) * 4
+    } else {
+        binding.len
+    };
+    Ok(Presented { bytes })
 }
 
 /// Check that this device exports every Path B entry point.

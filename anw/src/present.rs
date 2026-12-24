@@ -2,6 +2,7 @@
 
 use crate::app::FrameKind;
 use crate::presentation::WindowTarget;
+use cam_engine_common::present::{PresentError, Presented};
 
 /// AHB-presented frames are handed to SurfaceFlinger by buffer handle; the
 /// presenter never needs a CPU view of their pixels.
@@ -39,11 +40,11 @@ pub(crate) fn repaint_allowed(ahb_display: bool) -> bool {
 
 /// Whether a present result actually put a frame on screen.
 ///
-/// `Ok(0)` means the sink dropped the frame (AHB layer hidden, buffer
-/// refused): that is not a present, so it must not mark the first frame shown
-/// or advance the caller's shown-frame accounting (audit defect #13).
-pub(crate) fn presented_ok(result: &Result<usize, String>) -> bool {
-    result.as_ref().is_ok_and(|&count| count > 0)
+/// A zero-byte `Presented` means the sink dropped the frame (AHB layer hidden,
+/// buffer refused): that is not a present, so it must not mark the first frame
+/// shown or advance the caller's shown-frame accounting (audit defect #13).
+pub(crate) fn presented_ok(result: &Result<Presented, PresentError>) -> bool {
+    result.as_ref().is_ok_and(|presented| presented.bytes > 0)
 }
 
 /// Whether the present layer owns the window's buffer queue.
@@ -113,11 +114,11 @@ mod tests {
 
     #[test]
     fn a_zero_byte_present_is_not_a_presented_frame() {
-        // `Ok(0)` is the sink's "dropped" answer (hidden layer, refused
-        // buffer); only a positive byte count proves a frame was shown
-        // (audit defect #13).
-        assert!(!presented_ok(&Ok(0)));
-        assert!(presented_ok(&Ok(4)));
+        // A zero-byte `Presented` is the sink's "dropped" answer (hidden
+        // layer, refused buffer); only a positive byte count proves a frame
+        // was shown (audit defect #13).
+        assert!(!presented_ok(&Ok(Presented { bytes: 0 })));
+        assert!(presented_ok(&Ok(Presented { bytes: 4 })));
         assert!(!presented_ok(&Err("dropped".to_string())));
     }
 }

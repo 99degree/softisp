@@ -10,9 +10,17 @@
 //! dlsym resolver, `create_layer`/`present`/`hide`/`show`, the release
 //! callback, and the `probe`/`available` availability state machine. Each
 //! public item notes where its logic came from.
+//!
+//! The AHB output slot and its lease live in [`slot`] (moved from `anw`): the
+//! layer here owns the release bookkeeping they register with, and
+//! [`PresentFrame`] is the one handoff that ties a buffer's binding to the
+//! lease that keeps it busy.
 
 use std::os::raw::{c_int, c_void};
 use std::sync::Mutex;
+
+use cam_types::AhbBinding;
+use slot::AhbLease;
 
 /// AHB output slot, lease and release context (moved from `anw`).
 pub mod slot;
@@ -68,6 +76,48 @@ fn missing_api_message(missing: &[&str]) -> String {
 pub use android::{available, create_layer, present, probe, AhbLayer, ReleaseCb};
 #[cfg(not(target_os = "android"))]
 pub use stub::{available, create_layer, present, probe, AhbLayer, ReleaseCb};
+
+// ── Present request / result ────────────────────────────────────────────
+
+/// One frame handed to the compositor.
+///
+/// `binding` is the cross-engine AHB currency already defined in
+/// [`cam_types`]: pointer, content length, fences, row stride and allocation
+/// extent. It is non-owning; the AHB must stay valid until SurfaceFlinger
+/// releases it.
+pub struct PresentFrame<'a> {
+    /// The AHB to attach: `ptr`, content `len`, geometry in `width`/`height`
+    /// and the fence tokens.
+    ///
+    /// The acquire fence ([`cam_types::AhbFenceTokens::acquire`]) is handed to
+    /// `ASurfaceTransaction_setBuffer`, which takes ownership of the fd: after
+    /// the transaction is submitted the caller must not close it. When the
+    /// present is dropped before submission the caller still owns the fd.
+    pub binding: &'a AhbBinding,
+    /// The slot lease that keeps the buffer busy until the compositor
+    /// releases it.
+    ///
+    /// Consumed exactly once by [`present`]: it becomes the release context
+    /// registered with the layer's pending list, so a hide/drop can complete
+    /// it when the compositor never fires. Dropping the lease without
+    /// presenting releases the slot immediately.
+    pub lease: Option<AhbLease>,
+}
+
+/// What a successful present reported.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Presented {
+    /// Bytes the presented buffer covers (`width * height * 4` for an image),
+    /// or `0` when the layer refused the buffer (hidden, or no transaction).
+    /// Only a positive value proves a frame reached the screen.
+    pub bytes: usize,
+}
+
+/// Reason a present failed.
+///
+/// The present layer reports human-readable reasons (missing symbols, null
+/// buffer, failed transaction); the app logs them verbatim.
+pub type PresentError = String;
 
 // ── Pending release-callback state machine ───────────────────────────────
 

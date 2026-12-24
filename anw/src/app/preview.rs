@@ -703,8 +703,8 @@ impl Preview {
         // once on every path out of this function. There is no `return` between
         // this point and the release below, `AhbLease::Drop` covers any scope
         // exit that drops it without an explicit release, and Path B hands the
-        // lease to the compositor's buffer-release callback (which
-        // `cam_engine_common::present::present` always invokes, even on error).
+        // lease to `present` inside `PresentFrame` (which always completes it,
+        // even on error).
         let mut ahb_lease = done.ahb.take().map(|frame| frame.lease);
 
         let present_t0 = Instant::now();
@@ -715,75 +715,63 @@ impl Preview {
         // producers on it, so the re-show is gated on surface retirement, not
         // on the submit-based stall clock (audit defect #7).
         let surface_owns = window_owned_by_surface();
-        let mut release_handed_off = false;
-        let presented = if !preview_presents(done.presented, surface_owns) {
-            // The worker already presented it through the swapchain, or the
-            // swapchain owns the window and the surface path is healthy:
-            // keep the AHB layer hidden.
-            if let Some(display) = self.ahb_display.as_mut() {
-                if let Err(e) = display.hide() {
-                    write_line("WARN", "display", &format!("AHB layer hide failed: {e}"));
-                }
-            }
-            Ok(0)
-        } else {
-            // The surface path never took the window (no swapchain), so the
-            // preview presents through the AHB/SurfaceControl layer itself.
-            match (source, self.ahb_display.as_mut()) {
-                // Path B: hand the GPU-written AHB straight to SurfaceFlinger,
-                // no CPU blit, no `ANativeWindow_lock`.
-                (PresentSource::Ahb, Some(display)) => {
-                    let ahb_ptr = ahb_view
-                        .as_ref()
-                        .map_or(std::ptr::null_mut(), |v| v.ahb_ptr());
-                    // Hand the layer's pending-release list to the release
-                    // context so the compositor trampoline can unregister
-                    // itself on first fire and hide()/drop() can complete any
-                    // still-pending callback with fence -1.
-                    let pending = display.pending();
-                    // The compositor callback becomes the lease owner; the
-                    // callback clears it only if no newer frame took it.
-                    let release = match (ahb_view.as_ref(), ahb_lease.take()) {
-                        (Some(view), Some(lease)) => Some(view.release_context(lease, pending)),
-                        (_, lease) => {
-                            drop(lease);
-                            None
-                        }
-                    };
-                    release_handed_off = release.is_some();
-                    unsafe {
-                        cam_engine_common::present::present(
-                            display,
-                            ahb_ptr,
-                            done.width,
-                            done.height,
-                            release,
-                        )
+        let presented: Result<cam_engine_common::present::Presented, String> =
+            if !preview_presents(done.presented, surface_owns) {
+                // The worker already presented it through the swapchain, or the
+                // swapchain owns the window and the surface path is healthy:
+                // keep the AHB layer hidden.
+                if let Some(display) = self.ahb_display.as_mut() {
+                    if let Err(e) = display.hide() {
+                        write_line("WARN", "display", &format!("AHB layer hide failed: {e}"));
                     }
                 }
-                _ => present_frame_strided(
-                    target,
-                    bytes,
-                    src_stride,
-                    done.width,
-                    done.height,
-                    done.kind,
-                ),
-            }
-        };
+                Ok(Default::default())
+            } else {
+                // The surface path never took the window (no swapchain), so the
+                // preview presents through the AHB/SurfaceControl layer itself.
+                match (source, self.ahb_display.as_mut()) {
+                    // Path B: hand the GPU-written AHB straight to SurfaceFlinger,
+                    // no CPU blit, no `ANativeWindow_lock`.
+                    (PresentSource::Ahb, Some(display)) => match ahb_view.as_ref() {
+                        Some(view) => {
+                            // The slot's binding carries the presentable
+                            // pointer, extent and acquire fence; the lease rides
+                            // along and becomes the compositor release context.
+                            let binding = view.binding();
+                            unsafe {
+                                cam_engine_common::present::present(
+                                    display,
+                                    cam_engine_common::present::PresentFrame {
+                                        binding: &binding,
+                                        lease: ahb_lease.take(),
+                                    },
+                                )
+                            }
+                        }
+                        None => Ok(Default::default()),
+                    },
+                    _ => present_frame_strided(
+                        target,
+                        bytes,
+                        src_stride,
+                        done.width,
+                        done.height,
+                        done.kind,
+                    )
+                    .map(|bytes| cam_engine_common::present::Presented { bytes }),
+                }
+            };
         let t_present = present_t0.elapsed();
-        // The compositor's release callback frees the slot on API 36+; without
-        // it the callback already ran inside present_ahb_raw. A failed handoff
-        // keeps the lease here and releases it now.
-        if !release_handed_off {
-            if let Some(lease) = ahb_lease.take() {
-                lease.release();
-            }
+        // Any lease not handed to `present` is released here: the CPU blit and
+        // hidden-layer paths never give it to the compositor. A lease `present`
+        // took is completed by the release callback (or by the layer's drain).
+        if let Some(lease) = ahb_lease.take() {
+            lease.release();
         }
         let is_first_frame = self.frames == 0;
-        // `Ok(0)` means the frame was not shown (AHB layer hidden, or the
-        // surface dropped it): `Ok(false)`/`Ok(0)` is not "presented"
-        // (audit defect #13).
+        // A zero-byte `Presented` means the frame was not shown (AHB layer
+        // hidden, or the surface dropped it): it is not "presented" (audit
+        // defect #13).
         let shown = presented_ok(&presented);
         match presented {
             Ok(_) => {
@@ -1045,8 +1033,15 @@ impl Preview {
         let view = ahb.clone();
         if let Some(view) = view {
             if let Some(display) = self.ahb_display.as_mut() {
+                let binding = view.binding();
                 let _ = unsafe {
-                    cam_engine_common::present::present(display, view.ahb_ptr(), w, h, None)
+                    cam_engine_common::present::present(
+                        display,
+                        cam_engine_common::present::PresentFrame {
+                            binding: &binding,
+                            lease: None,
+                        },
+                    )
                 };
                 return;
             }

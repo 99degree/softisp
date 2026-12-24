@@ -6,7 +6,7 @@
 use std::os::raw::{c_int, c_void};
 use std::sync::Arc;
 
-use super::{LayerGate, PendingRelease};
+use super::{LayerGate, PendingRelease, PresentError, PresentFrame, Presented};
 
 /// Opaque handle to one present layer — a stub on non-Android hosts; no
 /// layer can be created without `ASurfaceControl`.
@@ -64,14 +64,13 @@ pub unsafe fn create_layer(_window: *mut c_void) -> Result<AhbLayer, String> {
         .to_string())
 }
 
-/// Errors: no SurfaceFlinger layer exists on non-Android hosts.
+/// Errors: no SurfaceFlinger layer exists on non-Android hosts. The lease is
+/// dropped, which releases its slot (no compositor can ever release it here).
 pub unsafe fn present(
     _layer: &mut AhbLayer,
-    _ahb: *mut c_void,
-    _width: u32,
-    _height: u32,
-    _release: Option<(*mut c_void, ReleaseCb)>,
-) -> Result<usize, String> {
+    frame: PresentFrame<'_>,
+) -> Result<Presented, PresentError> {
+    drop(frame.lease);
     Err("AHB present layer is unavailable on non-Android hosts: \
             libnativewindow.so / libandroid.so and ASurfaceControl do not exist here"
         .to_string())
