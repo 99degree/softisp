@@ -44,6 +44,12 @@
 //! - `pack_ns`: the display pack op-chain wall (building the packed word
 //!   tensor), kept apart from `display_ns`, the readback that drains it. A
 //!   large `display_ns` with a small `pack_ns` is a wait, not pixel math.
+//! - `decode_image_ns` / `decode_stage_ns` / `decode_host_ns`: the three
+//!   mutually exclusive `decode()` branches (AHB image write, staged
+//!   GPU-display, host readback+copy) — they sum to (nearly) the phase wall
+//!   the bench reports as `decode`, so one line attributes it. The host
+//!   branch's readback half is `display_ns` (unchanged); its copy half is
+//!   `decode_host_ns - display_ns` at the emit site.
 //! - `stats_ns`: deliberately excluded from `wait_ns` — the deferred stats
 //!   readback belongs to the previous frame's tensors, so keeping it its own
 //!   column makes the frame skew visible (design §6 risk 5).
@@ -73,6 +79,17 @@ struct VkTiming {
     /// Display pack op-chain wall (the tensor ops that build the readback
     /// source, before the readback).
     pack_ns: AtomicU64,
+    /// `decode()`'s AHB image-write branch wall (`GpuOutput::write_display`):
+    /// encoder + submit + the scoped poll inside it (which feeds `wait_ns`
+    /// itself — this column does not double-count it).
+    decode_image_ns: AtomicU64,
+    /// `decode()`'s staged GPU-display branch wall (the reshape pair +
+    /// `wgpu_tensor_buffer` flush in `stage_gpu_display`).
+    decode_stage_ns: AtomicU64,
+    /// `decode()`'s host fallback branch wall (`decode_packed_words` /
+    /// `decode_rgb`): the readback half is `display_ns`, the row-copy half is
+    /// `decode_host_ns - display_ns`.
+    decode_host_ns: AtomicU64,
     /// Deferred stats readback wall (reader thread; previous frame's tensors).
     stats_ns: AtomicU64,
     /// Rectifier readback wall (rectifier worker thread).
@@ -105,6 +122,9 @@ impl VkTiming {
             drain_ns: AtomicU64::new(0),
             display_ns: AtomicU64::new(0),
             pack_ns: AtomicU64::new(0),
+            decode_image_ns: AtomicU64::new(0),
+            decode_stage_ns: AtomicU64::new(0),
+            decode_host_ns: AtomicU64::new(0),
             stats_ns: AtomicU64::new(0),
             rect_ns: AtomicU64::new(0),
             gpu_ns: AtomicU64::new(0),
@@ -176,6 +196,22 @@ impl VkTiming {
         self.pack_ns.fetch_add(ns, Ordering::Relaxed);
     }
 
+    /// One `decode()` branch wall: feeds `decode_image_ns`, `decode_stage_ns`
+    /// or `decode_host_ns` only — never `wait_ns` (the blocking waits inside
+    /// a branch, the image path's scoped poll and the host readback, already
+    /// feed `wait_ns`/`display_ns` through their own hooks).
+    fn decode_image(&self, ns: u64) {
+        self.decode_image_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    fn decode_stage(&self, ns: u64) {
+        self.decode_stage_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    fn decode_host(&self, ns: u64) {
+        self.decode_host_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
     /// One display readback: feeds `display_ns`, `wait_ns` and `sync_points`,
     /// and counts the readback.
     fn display(&self, ns: u64, bytes: u64) {
@@ -232,6 +268,9 @@ impl VkTiming {
             drain_ns: self.drain_ns.swap(0, Ordering::Relaxed),
             display_ns: self.display_ns.swap(0, Ordering::Relaxed),
             pack_ns: self.pack_ns.swap(0, Ordering::Relaxed),
+            decode_image_ns: self.decode_image_ns.swap(0, Ordering::Relaxed),
+            decode_stage_ns: self.decode_stage_ns.swap(0, Ordering::Relaxed),
+            decode_host_ns: self.decode_host_ns.swap(0, Ordering::Relaxed),
             stats_ns: self.stats_ns.swap(0, Ordering::Relaxed),
             rect_ns: self.rect_ns.swap(0, Ordering::Relaxed),
             gpu_ns: self.gpu_ns.swap(0, Ordering::Relaxed),
@@ -492,6 +531,41 @@ pub fn note_pack(ns: u64) {
     }
 }
 
+/// Attribute `decode()`'s AHB image-write branch: `ns` wall of
+/// `GpuOutput::write_display` (encoder + submit + its scoped poll). Feeds
+/// `decode_image_ms` only — the scoped poll already feeds `wait_ms`.
+pub fn note_decode_image(ns: u64) {
+    if enabled() {
+        if let Some(slot) = slot() {
+            slot.decode_image(ns);
+        }
+    }
+}
+
+/// Attribute `decode()`'s staged GPU-display branch: `ns` wall of
+/// `stage_gpu_display` (the reshape pair + `wgpu_tensor_buffer` flush). Feeds
+/// `decode_stage_ms` only (the flush itself feeds `fwd_ms` through
+/// `note_flush`).
+pub fn note_decode_stage(ns: u64) {
+    if enabled() {
+        if let Some(slot) = slot() {
+            slot.decode_stage(ns);
+        }
+    }
+}
+
+/// Attribute `decode()`'s host fallback branch: `ns` wall of
+/// `decode_packed_words` / `decode_rgb` — readback (`display_ms`) plus the
+/// row copy. Feeds `decode_host_ms` only; the emit site splits the two as
+/// `display_ms` and `decode_host_ms - display_ms`.
+pub fn note_decode_host(ns: u64) {
+    if enabled() {
+        if let Some(slot) = slot() {
+            slot.decode_host(ns);
+        }
+    }
+}
+
 /// Attribute one display readback: `ns` wall + `bytes` payload. Feeds
 /// `display_ms`, `wait_ms` and `sync_points`, and counts the readback.
 pub fn note_display(ns: u64, bytes: u64) {
@@ -570,6 +644,13 @@ pub struct FrameSnapshot {
     pub display_ns: u64,
     /// Display pack op-chain wall (the encode half of `display_ns`'s wait).
     pub pack_ns: u64,
+    /// `decode()`'s AHB image-write branch wall (0 when another branch ran).
+    pub decode_image_ns: u64,
+    /// `decode()`'s staged GPU-display branch wall (0 when another branch ran).
+    pub decode_stage_ns: u64,
+    /// `decode()`'s host fallback branch wall — includes `display_ns`, its
+    /// readback half.
+    pub decode_host_ns: u64,
     pub stats_ns: u64,
     pub rect_ns: u64,
     /// Device-timestamp span of the forward replay (0 when unmeasured).
@@ -627,6 +708,9 @@ mod tests {
         timing.readback(80);
         timing.display(1_000, 400);
         timing.pack(750);
+        timing.decode_image(1_100);
+        timing.decode_stage(2_200);
+        timing.decode_host(3_300);
         timing.stats(2_000, 200);
         timing.rect(500, 80);
         timing.drain(300);
@@ -647,6 +731,11 @@ mod tests {
         assert_eq!(snapshot.display_ns, 1_000);
         // The pack chain is its own column: it never folds into the wait.
         assert_eq!(snapshot.pack_ns, 750);
+        // So are the three decode branches: they split the bench's `decode`
+        // phase wall, and none of them folds into the wait either.
+        assert_eq!(snapshot.decode_image_ns, 1_100);
+        assert_eq!(snapshot.decode_stage_ns, 2_200);
+        assert_eq!(snapshot.decode_host_ns, 3_300);
         assert_eq!(snapshot.stats_ns, 2_000);
         assert_eq!(snapshot.rect_ns, 500);
         assert_eq!(snapshot.gpu_ns, 4_000);
@@ -669,6 +758,9 @@ mod tests {
         assert_eq!(empty.drain_ns, 0);
         assert_eq!(empty.display_ns, 0);
         assert_eq!(empty.pack_ns, 0);
+        assert_eq!(empty.decode_image_ns, 0);
+        assert_eq!(empty.decode_stage_ns, 0);
+        assert_eq!(empty.decode_host_ns, 0);
         assert_eq!(empty.stats_ns, 0);
         assert_eq!(empty.rect_ns, 0);
         assert_eq!(empty.gpu_ns, 0);
@@ -729,6 +821,9 @@ mod tests {
         note_gpu(999);
         note_display(999, 999);
         note_pack(999);
+        note_decode_image(999);
+        note_decode_stage(999);
+        note_decode_host(999);
         note_stats(999, 999);
         note_rect(999, 999);
         note_drain(999);
@@ -742,6 +837,9 @@ mod tests {
         assert_eq!(snapshot.drain_ns, 0);
         assert_eq!(snapshot.display_ns, 0);
         assert_eq!(snapshot.pack_ns, 0);
+        assert_eq!(snapshot.decode_image_ns, 0);
+        assert_eq!(snapshot.decode_stage_ns, 0);
+        assert_eq!(snapshot.decode_host_ns, 0);
         assert_eq!(snapshot.stats_ns, 0);
         assert_eq!(snapshot.rect_ns, 0);
         assert_eq!(snapshot.gpu_ns, 0);

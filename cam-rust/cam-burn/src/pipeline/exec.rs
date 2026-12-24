@@ -1262,6 +1262,9 @@ impl BurnPipeline {
             // The image pass orients the gather itself: the graph output is
             // pre-rotate and the AHB is allocated at the presented extent.
             let rotate = self.rotate_mode.unwrap_or(0);
+            // Sub-phase telemetry: the whole image-write branch (import check,
+            // encoder, submit, scoped poll) lands in `decode_image_ms`.
+            let image = telemetry::bracket();
             if let Some(binding) = params.output_ahb {
                 let written = match self.gpu_output.lock() {
                     Ok(output) => match (output.as_ref(), planes.clone()) {
@@ -1309,6 +1312,9 @@ impl BurnPipeline {
                     None => {}
                 }
             }
+            if let Some(start) = image {
+                telemetry::note_decode_image(start.elapsed().as_nanos() as u64);
+            }
         }
         #[cfg(feature = "wgpu")]
         let gpu_output = if want_display
@@ -1319,10 +1325,17 @@ impl BurnPipeline {
             && params.output_format == OutputFormat::PackedRgb
             && words.is_none()
         {
-            match planes.clone() {
+            // Sub-phase telemetry: the stage branch (reshape pair + the
+            // `wgpu_tensor_buffer` flush) lands in `decode_stage_ms`.
+            let stage = telemetry::bracket();
+            let staged = match planes.clone() {
                 Some(planes) => Some(self.stage_gpu_display(planes)?),
                 None => None,
+            };
+            if let Some(start) = stage {
+                telemetry::note_decode_stage(start.elapsed().as_nanos() as u64);
             }
+            staged
         } else {
             None
         };
@@ -1356,7 +1369,12 @@ impl BurnPipeline {
                     } else {
                         ahb_stride
                     };
-                    match (planes, words) {
+                    // Sub-phase telemetry: the host branch wall lands in
+                    // `decode_host_ms`; its readback half is `display_ms`
+                    // (noted inside the decode fn), the row-copy half is the
+                    // difference at the emit site.
+                    let host = telemetry::bracket();
+                    let decoded = match (planes, words) {
                         (_, Some(words)) => {
                             decode_packed_words(words, self.rotate_mode, output_slice, row_stride)?
                         }
@@ -1373,7 +1391,11 @@ impl BurnPipeline {
                                 "Burn display decode has no display tensor".into(),
                             ))
                         }
+                    };
+                    if let Some(start) = host {
+                        telemetry::note_decode_host(start.elapsed().as_nanos() as u64);
                     }
+                    decoded
                 }
             }
         };

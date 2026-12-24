@@ -1045,8 +1045,16 @@ impl BurnEngine {
         // pack_ms ≪ display_ms means the decode is waiting, not packing. The
         // trailing `engine=<tag>` field
         // separates the two ping-pong engines' lines (per-engine accumulator
-        // slots, keyed by construction order): appended last so the existing
-        // column set and order stay stable for device-log parsing.
+        // slots, keyed by construction order). New columns are only ever
+        // APPENDED at the end of the line (the `pack_ms`, `engine=` and now
+        // `decode_*_ms` rule) so the existing column set and order stay stable
+        // for device-log parsing: the four `decode_*_ms` columns follow
+        // `engine=` and split the bench's `decode` phase wall into `decode()`'s
+        // three mutually exclusive branches — `decode_image_ms` (AHB image
+        // write), `decode_stage_ms` (staged GPU display), `decode_host_ms`
+        // (host readback + row copy) — plus `decode_host_write_ms`, the host
+        // branch minus its readback (`display_ms`, the only `note_display`
+        // source), i.e. the copy/write half.
         if telemetry::enabled() {
             let snapshot = telemetry::take_frame(self.telemetry_tag);
             let ms = |ns: u64| ns as f64 / 1e6;
@@ -1054,7 +1062,8 @@ impl BurnEngine {
                 "{} timing: fwd_ms={:.3} gpu_ms={:.3} wait_ms={:.3} drain_ms={:.3} \
                  display_ms={:.3} stats_ms={:.3} rect_ms={:.3} dispatches≈{} \
                  upload_bytes={} readback_bytes={} sync_points={} gpu_input={} gpu_display={} \
-                 pack_ms={:.3} engine={}",
+                 pack_ms={:.3} engine={} decode_image_ms={:.3} decode_stage_ms={:.3} \
+                 decode_host_ms={:.3} decode_host_write_ms={:.3}",
                 self.backend.id(),
                 ms(snapshot.fwd_ns),
                 ms(snapshot.gpu_ns),
@@ -1071,6 +1080,10 @@ impl BurnEngine {
                 snapshot.gpu_display as u8,
                 ms(snapshot.pack_ns),
                 self.telemetry_tag,
+                ms(snapshot.decode_image_ns),
+                ms(snapshot.decode_stage_ns),
+                ms(snapshot.decode_host_ns),
+                ms(snapshot.decode_host_ns.saturating_sub(snapshot.display_ns)),
             );
         }
 

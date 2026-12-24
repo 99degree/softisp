@@ -177,6 +177,16 @@ launches are deferred to the readback's drain, so on the wgpu backend
 `pack_ms` is the eager encode and `display_ms` carries the drain; a large
 `display_ms` with a small `pack_ms` is a wait, not pixel math.
 
+**Sub-phase columns (2026-12-24, appended after `engine=`):** `decode_image_ms`
+(AHB image write), `decode_stage_ms` (staged GPU display), `decode_host_ms`
+(host readback + row copy) — the three mutually exclusive `decode()` branches,
+which sum to the bench's `decode` wall — plus `decode_host_write_ms` =
+`decode_host_ms - display_ms`, the host branch's copy/write half (its readback
+half stays `display_ms`). Open question the next bench run must answer: with
+`pack_ms = display_ms = 0` and `readback_bytes = 384`, why is `decode` still
+~30 ms — which branch's non-readback work (the image path's scoped poll, or
+the stage path's reshape/flush) is holding it.
+
 ## 5b. Packed-word skip and the display output stride
 
 **Skip condition** (`decode_rgb`, cam-burn): `output_format == PackedRgb`
