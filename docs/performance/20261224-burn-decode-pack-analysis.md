@@ -266,6 +266,19 @@ branch, so the residual is attributable without another instrumentation pass —
 the open question is whether it is the reshape copy or the flush/submit queue
 latency (the 19–48 ms spread hints at the latter).
 
+**Attribution result (2026-12-24, zero-copy LITE long):** the reshape is a
+**zero-copy view** — `decode_image_reshape_ms` = 0.14–0.19, so the display
+tensor's layout is already canonical and the earlier "reshape copy" hypothesis
+is wrong. The whole residual is the **flush**: `decode_image_flush_ms` =
+32.8–47.8 (`resolve_tensor_float` + `cube.client.flush()`), `decode_image_submit_ms`
+= 2.2–5.7, `pack_wait_ms` ≈ 0.05. The runtime graph is lazy (`program.run`
+does not flush), so decode's `wgpu_tensor_buffer` is the FIRST submit/resolve
+of the fused graph: ~20 ms CPU resolve + ~10–30 ms submit (the spread is queue
+backpressure). **But the flush is only ~16% of the wall** — the same run shows
+wall 254 ms vs `run` phases ~56 ms (predict 0.1, stats 0, tuned 0.7), so
+**~200 ms/frame is inside `process()` outside every measured phase**: the known
+unattributed GPU/queue wait. That, not the 40 ms flush, is the real bottleneck.
+
 **Measured (2026-12-24, zero-copy LITE long, `SOFTISP_VK_TIMING=1`):**
 
 | metric | inline-wait image | **deferred image** |
