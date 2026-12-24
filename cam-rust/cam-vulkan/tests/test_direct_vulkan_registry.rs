@@ -8,6 +8,10 @@ use cam_vulkan::register;
 #[test]
 fn test_direct_vulkan_is_explicit_opt_in_only() {
     cam_isp::init();
+    // C3 (core rlib inventory): `init()` no longer registers the CPU engine;
+    // the auto-selection assertion below needs a registered image engine, so
+    // this test registers CPU explicitly.
+    cam_isp::cpu::register_cpu_engine();
     register();
     let auto = select_engine().expect("auto selection should find an engine");
     assert_ne!(

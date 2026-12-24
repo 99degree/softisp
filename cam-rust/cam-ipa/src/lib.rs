@@ -59,6 +59,11 @@ mod tests {
 
     #[test]
     fn test_context_creation() {
+        // C3 (core rlib inventory): `cam_isp::init()` no longer registers the
+        // CPU engine (the core must not carry it), so the hermetic test
+        // registers one explicitly. Production hosts load `libcam_cpu.so` or
+        // link an engine crate instead.
+        cam_isp::cpu::register_cpu_engine();
         let config = IpaConfig::default();
         let ctx = IpaContext::new(config);
         assert!(ctx.is_ok());

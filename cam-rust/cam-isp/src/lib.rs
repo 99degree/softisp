@@ -99,7 +99,6 @@ pub mod tensor_names;
 #[cfg(feature = "cabi")]
 pub mod cabi;
 
-use log::info;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
@@ -137,25 +136,25 @@ unsafe fn window_acquire(_window: *mut c_void) {}
 #[inline]
 unsafe fn window_release(_window: *mut c_void) {}
 
-/// Initialize the ISP library — registers all built-in engines.
-/// Safe to call multiple times.
+/// Initialize the ISP library. Safe to call multiple times.
 ///
-/// Registers the CPU and ONNX (if `ort`) engines. The MNN engine left
-/// `cam-isp` in backend extraction C2: link `cam-mnn` and call
-/// `cam_mnn::register()` (static path), or load `libcam_mnn.so` (dynamic
-/// path), to make `mnn_vulkan_a`/`mnn_vulkan_b` selectable. The direct-Vulkan
-/// engine lives in `cam-vulkan`: link it and call `cam_vulkan::register()` (static
-/// path), or load `libcam_vulkan.so` (dynamic path), to make
-/// `direct_vulkan_a`/`direct_vulkan_b` selectable. After calling `init()`, use `engine::select_engine()` or
-/// `engine::select_engine_by_name()` to get an engine instance.
+/// Registers no engine (C3, core rlib inventory: the core must not carry the
+/// `cpu`/`simd`/`demosaic`/… cluster statically, so the SIMD-backend log that
+/// used to run here — the last core reference into `simd` — is gone with it).
+/// Engines register themselves: `libcam_cpu.so` (dynamic hosts, via anw's
+/// `engine_loader`) or an explicit [`cpu::register_cpu_engine`] (tests, static
+/// hosts) makes `CPU` selectable. The MNN engine left `cam-isp` in backend
+/// extraction C2: link `cam-mnn` and call `cam_mnn::register()` (static path),
+/// or load `libcam_mnn.so` (dynamic path), to make
+/// `mnn_vulkan_a`/`mnn_vulkan_b` selectable. The direct-Vulkan engine lives in
+/// `cam-vulkan`: link it and call `cam_vulkan::register()` (static path), or
+/// load `libcam_vulkan.so` (dynamic path), to make
+/// `direct_vulkan_a`/`direct_vulkan_b` selectable. After calling `init()`, use
+/// `engine::select_engine()` or `engine::select_engine_by_name()` to get an
+/// engine instance.
 pub fn init() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        info!(
-            "cam_isp::init — SIMD backend: {}",
-            simd::selector::active_backend_name()
-        );
-        cpu::register_cpu_engine();
         #[cfg(feature = "ort")]
         {
             // OnnxEngine is available via engine selection
@@ -213,9 +212,14 @@ pub extern "C" fn cam_isp_init() {
 mod tests {
     use super::*;
 
+    /// C3 (core rlib inventory): `init()` no longer registers the CPU engine —
+    /// the core must not carry the CPU cluster statically. The registration
+    /// seam itself must keep working: tests (and static hosts) register CPU
+    /// explicitly, and selection then resolves it.
     #[test]
-    fn test_init_registers_engines() {
+    fn test_cpu_registration_seam_works() {
         init();
+        cpu::register_cpu_engine();
         let engine = engine::select_engine();
         assert!(engine.is_some());
     }
@@ -224,6 +228,9 @@ mod tests {
     fn test_init_is_idempotent() {
         init();
         init(); // second call is a no-op via Once
+                // C3: init() registers nothing; the selectable engine comes from the
+                // explicit registration (idempotent by name).
+        cpu::register_cpu_engine();
         let e1 = engine::select_engine();
         let e2 = engine::select_engine();
         assert!(e1.is_some());

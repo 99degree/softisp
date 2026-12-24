@@ -474,9 +474,17 @@ pub struct BridgeStats {
 mod tests {
     use super::*;
 
+    /// C3 (core rlib inventory): `cam_isp::init()` no longer registers the CPU
+    /// engine (the core must not carry it). These bridge tests resolve the
+    /// "cpu" engine from the registry, so they register it explicitly.
+    fn init_with_cpu() {
+        cam_isp::init();
+        cam_isp::cpu::register_cpu_engine();
+    }
+
     #[test]
     fn test_cpu_engine_select() {
-        cam_isp::init();
+        init_with_cpu();
         match cam_isp::engine::select_engine_by_name("cpu") {
             Some(e) => println!("CPU engine found: {}", e.backend_name()),
             None => panic!("CPU engine NOT found"),
@@ -485,7 +493,7 @@ mod tests {
 
     #[test]
     fn test_camera_isp_service_creation() {
-        cam_isp::init();
+        init_with_cpu();
         let service = CameraIspService::new("cpu", 1023.0, 0);
         match service {
             Ok(_) => println!("Service created OK"),
@@ -495,7 +503,7 @@ mod tests {
 
     #[test]
     fn test_camera_isp_service_process() {
-        cam_isp::init();
+        init_with_cpu();
         let service = CameraIspService::new("cpu", 1023.0, 0).unwrap();
         let data = vec![128u8; 64 * 48 * 2];
         let result = service.process_raw_frame(&data, 64, 48, 0);
@@ -524,7 +532,7 @@ mod tests {
 
     #[test]
     fn test_android_hal_bridge() {
-        cam_isp::init();
+        init_with_cpu();
         let bridge = AndroidHalIspBridge::new();
         bridge.init("cpu", 1023.0, 0).unwrap();
 
@@ -535,7 +543,7 @@ mod tests {
 
     #[test]
     fn test_v4l2_bridge() {
-        cam_isp::init();
+        init_with_cpu();
         let bridge = V4l2IspBridge::new();
         bridge.set_sensor(SensorSpec {
             name: "test".into(),

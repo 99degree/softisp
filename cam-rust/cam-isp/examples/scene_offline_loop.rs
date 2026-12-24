@@ -163,6 +163,9 @@ fn main() {
 
     // ── Engine (runtime selection; no compile-time engine references) ─────
     cam_isp::init();
+    // C3 (core rlib inventory): `init()` no longer registers the CPU engine;
+    // this example's default engine is `cpu`, so register it explicitly.
+    cam_isp::cpu::register_cpu_engine();
     let mut engine = match select_engine_by_name(&engine_name) {
         Some(e) => e,
         None => {

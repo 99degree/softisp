@@ -143,10 +143,14 @@ pub(super) fn android_main(app: AndroidApp) {
     // dir, so kernels are re-JIT'd every launch). See init_cubecl_cache.
     init_cubecl_cache(&app);
 
-    // Register the ISP engines and builtin blocks before anything selects one.
-    // The registry starts empty: without this call `select_engine_by_name`
-    // matches nothing, and the first frame dies with "no ISP engine matching
-    // ...". It is idempotent, so a recreated activity may call it again.
+    // Seed the ISP registration seam and populate the engine registry before
+    // anything selects one. The registry starts empty: `cam_isp::init()` no
+    // longer registers engines (C3, core rlib inventory: the CPU engine left
+    // the core), so `CPU` arrives via `libcam_cpu.so` in `engine_loader`'s
+    // list below, and MNN / DirectVulkan via the static or dynamic paths.
+    // Without any of these `select_engine_by_name` matches nothing, and the
+    // first frame dies with "no ISP engine matching ...". `init()` is
+    // idempotent, so a recreated activity may call it again.
     cam_isp::init();
     // The statically linked MNN engine registers here when the `mnn` feature
     // is on (backend extraction C2: `cam_isp::init()` no longer registers it).

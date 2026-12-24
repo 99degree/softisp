@@ -573,7 +573,11 @@ impl IspEngine for CpuEngine {
 
 /// Register the CPU engine factory.
 ///
-/// Called by `cam_isp::init()`.
+/// No longer called by `cam_isp::init()` (C3, core rlib inventory: the core
+/// must not carry the CPU cluster statically). Tests and static hosts call it
+/// directly; dynamic hosts load `libcam_cpu.so`, whose `softisp_cpu_register`
+/// pushes the same factory through the dynamic engine ABI. Re-registration by
+/// name replaces the factory (idempotent).
 pub fn register_cpu_engine() {
     let factory = EngineFactory {
         name: "CPU",

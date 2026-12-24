@@ -17,6 +17,10 @@ use cam_isp::unified_pipeline::{UnifiedConfig, UnifiedPipeline};
 
 fn main() {
     cam_isp::init();
+    // C3 (core rlib inventory): `init()` no longer registers the CPU engine;
+    // this example links only cam-isp/cam-disp, so its "auto" preference
+    // resolves to CPU only when it is registered explicitly.
+    cam_isp::cpu::register_cpu_engine();
     println!("[1/4] ISP engine registry initialized");
 
     // -----------------------------------------------------------------

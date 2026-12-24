@@ -909,6 +909,9 @@ mod tests {
     #[test]
     fn test_unified_pipeline_info_display() {
         crate::init();
+        // C3 (core rlib inventory): `init()` no longer registers the CPU
+        // engine; register it explicitly so the hermetic build resolves.
+        crate::cpu::register_cpu_engine();
         // Use MED profile instead of PRO (PRO has custom ISP ops
         // that MNNConvert cannot handle)
         let config = UnifiedConfig::fhd().with_gpu_warp();
@@ -923,6 +926,8 @@ mod tests {
     #[test]
     fn test_unified_pipeline_float_rgb_format() {
         crate::init();
+        // C3: explicit CPU registration (init() no longer registers it).
+        crate::cpu::register_cpu_engine();
         let config = UnifiedConfig::hd().with_gpu_warp();
         if let Ok(pipeline) = UnifiedPipeline::new(config) {
             let info = pipeline.info();
@@ -935,6 +940,8 @@ mod tests {
     #[ignore = "heavy: 4K pipeline execution"]
     fn test_unified_4k_bayer_fhd_argb8888() {
         crate::init();
+        // C3: explicit CPU registration (init() no longer registers it).
+        crate::cpu::register_cpu_engine();
         // 4K bayer input → FHD output, ARGB8888 format
         let config = UnifiedConfig {
             profile: PipelineProfile::HEAVY,
@@ -962,6 +969,10 @@ mod tests {
     #[test]
     fn test_unified_force_input16() {
         crate::init();
+        // C3 (core rlib inventory): `init()` no longer registers the CPU
+        // engine; this hermetic test registers it explicitly so the "auto"
+        // preference resolves.
+        crate::cpu::register_cpu_engine();
         let config = UnifiedConfig {
             profile: PipelineProfile::MED.with_force_input16(),
             target_width: 640,
@@ -983,6 +994,8 @@ mod tests {
     #[ignore = "heavy benchmark: 30 full-pipeline frames; the MNN engine it targeted moved to cam-mnn (C2). C2 also dropped its !cfg!(feature=\"mnn\") early-return: under --ignored on a non-MNN host it attempts a HEAVY build (CPU fallback) that may panic — run it only where the MNN stack is linked"]
     fn bench_4k_fhd_argb8888_fps() {
         crate::init();
+        // C3: explicit CPU registration (init() no longer registers it).
+        crate::cpu::register_cpu_engine();
         let config = UnifiedConfig {
             profile: PipelineProfile::HEAVY,
             target_width: 1920,

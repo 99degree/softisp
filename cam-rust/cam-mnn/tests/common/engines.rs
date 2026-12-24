@@ -111,15 +111,19 @@ impl std::fmt::Display for EngineUnavailable {
     }
 }
 
-/// Register every engine a test may resolve: the built-ins via `cam_isp::init()`
-/// and the MNN engines via [`cam_mnn::register`] (the static registration
-/// path — this is the crate under test, so no dev-dep or feature gate is
-/// involved). Once-guarded and idempotent — the registry must not be
-/// re-registered per test.
+/// Register every engine a test may resolve: the CPU engine via
+/// `cam_isp::cpu::register_cpu_engine()` and the MNN engines via
+/// [`cam_mnn::register`] (the static registration path — this is the crate
+/// under test, so no dev-dep or feature gate is involved). Once-guarded and
+/// idempotent — the registry must not be re-registered per test. C3 (core rlib
+/// inventory): `cam_isp::init()` no longer registers the CPU engine (the core
+/// must not carry it), so the helper registers it explicitly and the declared
+/// `cpu` arms keep resolving.
 pub fn register_test_engines() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         cam_isp::init();
+        cam_isp::cpu::register_cpu_engine();
         cam_mnn::register();
     });
 }

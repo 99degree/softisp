@@ -324,9 +324,11 @@ mod tests {
             return;
         }
         // `build()` picks the engine out of the registry, and the registry is
-        // empty until `cam_isp::init()` runs. Without this the manager fell
-        // back to the CPU engine, so the test claimed to cover the MNN path
-        // while never touching it.
+        // only populated by a linked/dlopened engine crate (C3, core rlib
+        // inventory: `cam_isp::init()` no longer registers any engine).
+        // Without `mnn_vulkan` registered the manager fell back to its direct
+        // CPU construction, so the test claimed to cover the MNN path while
+        // never touching it.
         crate::init();
         let mut mgr = PipelineManager::new();
         mgr.set_profile(PipelineProfile::MED);

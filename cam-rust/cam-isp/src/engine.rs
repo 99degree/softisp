@@ -848,7 +848,10 @@ impl EngineRegistry {
 
 /// Register an engine factory.
 ///
-/// Called during `init()` to register available backends.
+/// Called when an engine registers itself: the static `register()` paths
+/// (`cam_mnn::register()`, `cam_vulkan::register()`), the dynamic engine
+/// loader (`libcam_*.so` hosts), and tests (`cpu::register_cpu_engine()`).
+/// `cam_isp::init()` no longer registers any engine (C3, core rlib inventory).
 pub fn register_engine(factory: EngineFactory) {
     let mut registry = REGISTRY
         .lock()
@@ -1178,6 +1181,10 @@ mod tests {
     #[test]
     fn test_select_engine() {
         crate::init();
+        // C3 (core rlib inventory): `init()` no longer registers the CPU
+        // engine; tests register it explicitly (dynamic hosts load
+        // `libcam_cpu.so` instead).
+        crate::cpu::register_cpu_engine();
         let engine = select_engine();
         assert!(engine.is_some());
     }

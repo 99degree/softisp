@@ -112,9 +112,12 @@ impl std::fmt::Display for EngineUnavailable {
     }
 }
 
-/// Register every engine a test may resolve: the built-ins via `cam_isp::init()`
-/// and the rectifier plugin. Once-guarded and idempotent — the registry must
-/// not be re-registered per test. MNN is deliberately absent: the engines
+/// Register every engine a test may resolve: the CPU engine via
+/// `cam_isp::cpu::register_cpu_engine()` and the rectifier plugin. Once-guarded
+/// and idempotent — the registry must not be re-registered per test. C3 (core
+/// rlib inventory): `cam_isp::init()` no longer registers the CPU engine (the
+/// core must not carry it), so the helper registers it explicitly and the
+/// declared `cpu` arms keep resolving. MNN is deliberately absent: the engines
 /// moved to `cam-mnn` (C2), and the MNN arms of this suite run from
 /// `cam-mnn/tests/` (plan §9.5 fallback — the optional dev-dep design was
 /// rejected by Cargo); declared `mnn_vulkan` arms skip-with-reason here.
@@ -122,6 +125,7 @@ pub fn register_test_engines() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         cam_isp::init();
+        cam_isp::cpu::register_cpu_engine();
         super::register_rectifier_engine();
     });
 }

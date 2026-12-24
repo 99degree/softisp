@@ -22,10 +22,13 @@ pub struct EngineManager {
 impl EngineManager {
     /// Create a new engine manager, selecting the engine from the registry.
     pub fn new(config: IpaConfig) -> IpaResult<Self> {
-        // Register the ISP library's built-in engines (CPU fallback) so context
-        // creation succeeds even in hermetic lib tests that link cam-isp but
-        // never call cam_isp::init() or link an engine crate.
-        cam_isp::init();
+        // C3 (core rlib inventory): `cam_isp::init()` no longer registers the
+        // CPU engine, so this crate must not assume one is present — an
+        // engine has to be registered before context creation. Device hosts
+        // load `libcam_cpu.so` (anw's `engine_loader`) or link an engine
+        // crate; hermetic tests call `cam_isp::cpu::register_cpu_engine()`
+        // themselves. The registry chain is unchanged: the requested name
+        // first, then any registered image engine.
         let requested = match config.backend {
             EngineBackend::MnnVulkan => "mnn",
             EngineBackend::Cpu => "cpu",
@@ -34,7 +37,9 @@ impl EngineManager {
         let mut engine = cam_isp::engine::select_engine_by_name(requested)
             .or_else(cam_isp::engine::select_engine)
             .ok_or_else(|| {
-                IpaError::InvalidConfig(format!("no ISP engine available for {requested}"))
+                IpaError::InvalidConfig(format!(
+                    "no ISP engine available for {requested} — register an engine first (cam_isp::cpu::register_cpu_engine(), cam_mnn::register(), or libcam_cpu.so)"
+                ))
             })?;
 
         // Share controller with engine
