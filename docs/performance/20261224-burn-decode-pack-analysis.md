@@ -187,6 +187,22 @@ half stays `display_ms`). Open question the next bench run must answer: with
 ~30 ms — which branch's non-readback work (the image path's scoped poll, or
 the stage path's reshape/flush) is holding it.
 
+**Second attribution run + stage split (2026-12-24):** the run answered it —
+`decode ≈ 31.6 ms` = `decode_stage_ms 27-33` (image 0.03, host 0), i.e. all of
+it is `stage_gpu_display`, with `decode_stage_reshape_ms` /
+`decode_stage_buffer_ms` now splitting that branch (the buffer half contains
+the `cube.client.flush()` that also feeds `fwd_ms`, so flush ≈ `fwd_ms −
+forward` ≈ 3-7 ms); **open question: the ≈25 ms left in the reshape/materialize
+half** — with the fusion backend the copy is deferred to the resolve, so a
+near-zero reshape column plus a large buffer column names the resolve as the
+site. The bench's output binding now carries its extent exactly like the
+production `PresentSlot::binding()` (`with_row_stride` + `with_extent`, and a
+byte-correct `len`/stride — `AHardwareBuffer_describe`'s stride is pixels, so
+the old `stride * height` capacity was ~4x too small and `write_display`'s
+`binding.len >= width*height*4` check rejected it), which moves the bench from
+the stage branch onto the production image render pass; the run summary prints
+`image/stage/host` frame counts so a log says which branch it measured.
+
 ## 5b. Packed-word skip and the display output stride
 
 **Skip condition** (`decode_rgb`, cam-burn): `output_format == PackedRgb`
