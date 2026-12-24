@@ -7,11 +7,15 @@
 //!
 //! ZERO-COPY display path (the user directive: RGBA8888 output is fine):
 //! the activation is `output_ahb.is_some() && output_buffer.is_none() &&
-//! output_format == PackedRgb` (exec.rs) — the engine then STAGES the
-//! display tensor as a shareable `GpuDisplay` buffer instead of reading
-//! 24.9 MB back to the host (the host path's post cost). The AHB allocated
-//! here is RGBA8888 (the format the presenter imports); each frame is
-//! consumed via `take_gpu_display()`.
+//! output_format == PackedRgb` (exec.rs) — with an EXTENT-carrying binding
+//! (mirroring production `PresentSlot::binding()`, which sets
+//! `with_extent(width, height)`) the engine writes the display tensor into
+//! the AHB through its own render pass (`GpuOutput::write_display`,
+//! `decode_image_ms`); without an extent it STAGES the tensor as a shareable
+//! `GpuDisplay` buffer (`decode_stage_ms`) instead of reading 24.9 MB back to
+//! the host (the host path's post cost). The AHB allocated here is RGBA8888
+//! (the format the presenter imports); each staged frame is consumed via
+//! `take_gpu_display()`, each imaged frame via `frame.external_data`.
 //!
 //! ZERO-COPY input path (real critical path, this bench): the source frame
 //! lives in an AHardwareBuffer (BLOB, mapped for CPU write once), and each
@@ -59,7 +63,14 @@ mod ahb {
     use cam_native_android::ahb::{ahb_allocate, ahb_describe, ahb_lock, ahb_release, ahb_unlock};
     use cam_types::isp_io::AhbHandle;
 
-    /// Allocate an RGBA8888 AHB; returns (ptr, len, row_stride).
+    /// Allocate an RGBA8888 AHB; returns `(ptr, len_bytes, row_stride_bytes)`.
+    ///
+    /// `AHardwareBuffer_describe`'s `stride` is in PIXELS for image formats —
+    /// the reading `cam-engine-common`'s present slot uses (`info.stride *
+    /// 4`, slot.rs) — while `AhbBinding::{len,row_stride}` are BYTES
+    /// (`exec.rs` compares `row_stride` against `width * 4`, and
+    /// `write_display` checks `binding.len >= width*height*4`). A platform
+    /// that already reports a byte stride (>= `width * 4`) is kept as-is.
     pub fn allocate_rgba(width: u32, height: u32) -> (*mut c_void, usize, u32) {
         let desc = cam_native_android::ahb::Desc {
             width,
@@ -79,10 +90,15 @@ mod ahb {
         let handle = unsafe { AhbHandle::from_raw(ptr as *mut c_void) };
         let described = unsafe { ahb_describe(handle) }
             .expect("AHardwareBuffer_describe should succeed for a fresh allocation");
+        let stride_bytes = if described.stride >= width * 4 {
+            described.stride as usize
+        } else {
+            described.stride.saturating_mul(4) as usize
+        };
         (
             ptr as *mut c_void,
-            described.stride as usize * described.height.max(1) as usize,
-            described.stride,
+            stride_bytes.saturating_mul(described.height.max(1) as usize),
+            stride_bytes as u32,
         )
     }
 
@@ -313,8 +329,9 @@ fn run_variant(
         "Input path:    GPU-STAGED (begin_gpu_input + queue.write_buffer from AHB mapping) => gpu_input=1"
     );
     println!(
-        "Output path:   ZERO-COPY (output_ahb + PackedRgb -> staged GpuDisplay; \
-         AHB RGBA8888 {}x{} len={} stride={})",
+        "Output path:   ZERO-COPY (output_ahb + PackedRgb -> AHB image render pass; \
+         staged GpuDisplay only when the binding carries no extent; \
+         AHB RGBA8888 {}x{} len={}B stride={}B)",
         post_w, post_h, out_ahb_len, out_ahb_stride
     );
     println!(
@@ -340,8 +357,16 @@ fn run_variant(
     params.target_height = post_h;
     params.sensor_max = 1023.0;
     params.output_format = OutputFormat::PackedRgb;
-    let mut binding = AhbBinding::new(out_ahb_ptr, out_ahb_len, AhbFenceTokens::default());
-    binding.row_stride = out_ahb_stride;
+    // Mirror the production caller (`PresentSlot::binding()`,
+    // cam-engine-common/src/present/slot.rs): pointer + capacity + fences,
+    // then the mapping's row stride (bytes) and the allocation extent. The
+    // extent is what makes `image_slot` true in `exec.rs::decode`, so the
+    // frame takes the AHB image render pass instead of the staged GpuDisplay;
+    // `write_display` also validates the binding extent against the rotated
+    // frame extent (`image_extent`).
+    let binding = AhbBinding::new(out_ahb_ptr, out_ahb_len, AhbFenceTokens::default())
+        .with_row_stride(out_ahb_stride)
+        .with_extent(post_w, post_h);
     params.output_ahb = Some(binding);
 
     // Warmup (the first frame carries the kernel-compile costs; one frame
@@ -358,6 +383,13 @@ fn run_variant(
     let mut failures = 0;
     let mut gpu_input_frames = 0usize;
     let mut handoffs = 0usize;
+    // Which `decode()` branch produced each frame: the AHB image render pass
+    // (leaves `frame.external_data`; this bench never sets `output_buffer`, so
+    // that flag is the image path's alone), the staged GpuDisplay
+    // (`take_gpu_display` returns it), or the host readback/copy (neither).
+    let mut image_frames = 0usize;
+    let mut stage_frames = 0usize;
+    let mut host_frames = 0usize;
     let mut frames = 0usize;
     // Engine phase split, summed from each frame's FramePhaseTimings:
     // upload (prep), forward (inference), decode (display), stats (deferred).
@@ -388,6 +420,16 @@ fn run_variant(
                 if gpu_out {
                     handoffs += 1;
                 }
+                let branch = if frame.external_data.is_some() {
+                    image_frames += 1;
+                    "image"
+                } else if gpu_out {
+                    stage_frames += 1;
+                    "stage"
+                } else {
+                    host_frames += 1;
+                    "host"
+                };
                 let (mut upload, mut forward, mut decode, mut stats) = (0.0, 0.0, 0.0, 0.0);
                 if let Some(aux) = frame.aux.as_ref() {
                     if aux.stats_measured {
@@ -406,7 +448,7 @@ fn run_variant(
                     }
                 }
                 println!(
-                    "  [{:2}] {}x{:<4}  {:7.1}ms  ({} bytes)  gpu_input={} gpu_output={} \
+                    "  [{:2}] {}x{:<4}  {:7.1}ms  ({} bytes)  branch={branch} gpu_input={} gpu_output={} \
                      phases upload={:.1} forward={:.1} decode={:.1} stats={:.1} ms",
                     frames - 1,
                     frame.width,
@@ -467,6 +509,11 @@ fn run_variant(
         handoffs, frames
     );
     println!(
+        "  Output branch: image (AHB render pass) {image_frames} / \
+         stage (GpuDisplay) {stage_frames} / host (readback) {host_frames} \
+         of {frames} frames"
+    );
+    println!(
         "  Stats measured: {stats_measured_frames}/{frames} frames \
          (the `burn phases:` lines above carry the log-side split)"
     );
@@ -478,8 +525,11 @@ fn run_variant(
         "every frame must use the GPU-staged AHB input path (gpu_input=1)"
     );
     assert_eq!(
-        handoffs, frames,
-        "every frame must exercise the zero-copy output handoff"
+        image_frames + stage_frames,
+        frames,
+        "every frame must take a zero-copy output branch (AHB image render pass or \
+         staged GpuDisplay), never the host readback: image={image_frames} \
+         stage={stage_frames} host={host_frames}"
     );
     if !profile.has_stats() {
         assert_eq!(
