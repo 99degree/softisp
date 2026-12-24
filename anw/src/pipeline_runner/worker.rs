@@ -78,6 +78,27 @@ const STAGE_LOG_EVERY: u64 = 100;
 /// its session imports the AHB once and must see the same buffer every frame.
 const DV_OUTPUT_RING: usize = 3;
 
+/// Frames the pipeline may hold queued for the presenter before capture is
+/// throttled (real-time redesign A1c, presenter depth). One finished frame per
+/// worker: while the presenter hands frame N to the compositor, frame N+1 can
+/// already be captured and processed instead of both workers stalling on
+/// `queued > 0`. Bounded well below the camera's `MAX_IMAGES` so the reader is
+/// never starved, and the reorder queue still presents in capture order.
+const QUEUED_CAP: usize = 2;
+
+/// Whether capture must wait: the in-flight cap is reached, or the presenter
+/// queue already holds `queued_cap` frames. Pure so the A1c backpressure is
+/// hermetically testable; the pre-A1c behaviour is `queued_cap == 1` (stop at
+/// `queued > 0`).
+fn capture_throttled(
+    in_flight: usize,
+    queued: usize,
+    in_flight_cap: usize,
+    queued_cap: usize,
+) -> bool {
+    in_flight >= in_flight_cap || queued >= queued_cap
+}
+
 /// Whether the input-stage line is due for sequence `frame`: the first frame
 /// (0) always logs, then every `every` frame. Pure so it has a hermetic test.
 fn should_log_stage(frame: u64, every: u64) -> bool {
@@ -1013,11 +1034,20 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // This keeps the AImageReader from exhausting its MAX_IMAGES buffers,
         // which wedges the RAW stream.
         let queued_len = queued.load(Ordering::Acquire);
-        if in_flight.load(Ordering::Acquire) >= in_flight_cap || queued_len > 0 {
+        // A1c presenter depth: capture runs until the queue holds
+        // `QUEUED_CAP` frames (one finished frame per worker), so the next
+        // frame is already in flight while the presenter hands this one to the
+        // compositor. The reorder queue still presents in capture order.
+        if capture_throttled(
+            in_flight.load(Ordering::Acquire),
+            queued_len,
+            in_flight_cap,
+            QUEUED_CAP,
+        ) {
             throttled_skips += 1;
             if throttled_skips == 1 || throttled_skips.is_multiple_of(100) {
                 log::warn!(
-                    "worker {worker}: capture throttled (in_flight={}, queued={}, cap={in_flight_cap}, skips={throttled_skips})",
+                    "worker {worker}: capture throttled (in_flight={}, queued={}, cap={in_flight_cap}, queued_cap={QUEUED_CAP}, skips={throttled_skips})",
                     in_flight.load(Ordering::Relaxed),
                     queued_len
                 );
@@ -2321,6 +2351,25 @@ mod tests {
         assert_eq!(pick_free_slot(&[false, true, false], 1), Some(2));
         // Every slot leased: the caller decides whether to block.
         assert_eq!(pick_free_slot(&[true, true, true], 0), None);
+    }
+
+    #[test]
+    fn capture_throttle_allows_a_queued_frame_per_worker() {
+        // A1c: capture keeps running until the presenter queue holds
+        // QUEUED_CAP frames, so the next frame is already in flight while this
+        // one is with the compositor. The pre-A1c gate (`queued > 0`) is the
+        // `queued_cap == 1` case.
+        // A free pipeline captures.
+        assert!(!capture_throttled(0, 0, 2, QUEUED_CAP));
+        // One queued frame: still captures (the pre-A1c gate would stop here).
+        assert!(!capture_throttled(1, 1, 2, QUEUED_CAP));
+        // The queue full, or the in-flight cap reached: throttle.
+        assert!(capture_throttled(0, QUEUED_CAP, 2, QUEUED_CAP));
+        assert!(capture_throttled(2, 0, 2, QUEUED_CAP));
+        assert!(capture_throttled(2, QUEUED_CAP, 2, QUEUED_CAP));
+        // The legacy `queued > 0` gate is exactly `queued_cap == 1`.
+        assert!(capture_throttled(0, 1, 2, 1));
+        assert!(!capture_throttled(0, 0, 2, 1));
     }
 
     #[test]
