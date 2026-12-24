@@ -72,8 +72,10 @@ const STAGE_LOG_EVERY: u64 = 100;
 /// next present), so a single slot serializes the worker with the display: the
 /// worker blocks in `wait_ready` for roughly one present interval every frame.
 /// A small ring lets the worker fill a free slot while the presenter still
-/// reads a previous one. MNN and Burn keep one stable slot - their sessions
-/// import the AHB once and must see the same buffer every frame.
+/// reads a previous one. Burn uses a shallower ring
+/// ([`crate::ahb_output::burn_output_ring_len`]: depth 2 where the compositor
+/// release callback is real, depth 1 otherwise); MNN keeps one stable slot -
+/// its session imports the AHB once and must see the same buffer every frame.
 const DV_OUTPUT_RING: usize = 3;
 
 /// Whether the input-stage line is due for sequence `frame`: the first frame
@@ -150,9 +152,13 @@ struct WorkerState<'a> {
     /// [`RETIRED_OUTPUT_SLOTS`].
     retired_slots: Vec<AhbOutputSlot>,
     prepared: Option<PreparedFrame<'a>>,
-    /// Output AHB slots. One for MNN/Burn (their sessions bind a stable
-    /// buffer); [`DV_OUTPUT_RING`] for DirectVulkan, so a presenter lease on
-    /// one slot does not stall the next frame.
+    /// Output AHB slots. One for MNN (its session binds a stable buffer);
+    /// [`DV_OUTPUT_RING`] for DirectVulkan and the Burn ring depth
+    /// (`crate::ahb_output::burn_output_ring_len`) for Burn, so a presenter
+    /// lease on one slot does not stall the next frame. A frame's view is
+    /// always taken from the slot its own lease was acquired on (the loop's
+    /// `leased_slot`), never `ahb_ring.first()`: with a ring the first slot may
+    /// still be leased by the presenter.
     ahb_ring: Vec<AhbOutputSlot>,
     input_ahb_slot: Option<AhbInputSlot>,
     ahb_wanted_last: bool,
@@ -985,6 +991,16 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         gpu_input_disabled: crate::runtime_config::BURN_GPU_INPUT_OFF.enabled(),
         gpu_input_warned: false,
     };
+    // The Burn output ring depth is a platform property (the API level gates
+    // the compositor release callback) plus an optional runtime override.
+    // Resolve it once per worker instead of reading the system property and
+    // the marker file on every frame's critical path; flip
+    // `SOFTISP_OUTPUT_AHB_RING` before launch, like the worker-count knob.
+    let burn_ring_len = if burn_active {
+        crate::ahb_output::burn_output_ring_len()
+    } else {
+        crate::ahb_output::SINGLE_RING_DEPTH
+    };
     while !stop.load(Ordering::Acquire) {
         // Freeze mode keeps one captured frame on screen: stop consuming camera
         // frames so nothing can replace it while it is inspected.
@@ -1042,11 +1058,17 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             .geometry
             .and_then(|input| engine.as_ahb().and_then(|ahb| ahb.output_extent(input)));
         // DirectVulkan binds its output AHB per frame, so it can rotate a
-        // small ring; MNN/Burn sessions import one buffer once and keep it.
+        // small ring. Burn's image-import cache is keyed per AHB
+        // (ptr, generation, extent — `cam-burn`'s `ImageKey`), so it too can
+        // rotate: depth 2 where the compositor release callback is real
+        // (API 36+), depth 1 where the callback fires immediately. MNN sessions
+        // import one buffer once and keep it.
         let ring_len = if ahb_native && mnn.is_none() && !burn_active {
             DV_OUTPUT_RING
+        } else if burn_active {
+            burn_ring_len
         } else {
-            1
+            crate::ahb_output::SINGLE_RING_DEPTH
         };
         refresh_output_slot(&mut state, ahb_wanted, declared_output, ring_len);
 
@@ -1835,10 +1857,15 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         presented: false,
                         ahb: if pixels_in_ahb {
                             ahb_lease.take().map(|lease| AhbFrame {
+                                // The view comes from the slot this frame's
+                                // lease was taken on, not `first()`: with a ring
+                                // the first slot may still be leased by the
+                                // presenter, and handing out its view would pair
+                                // the lease with the wrong AHB.
                                 view: state
                                     .ahb_ring
-                                    .first()
-                                    .expect("an output lease implies a slot")
+                                    .get(leased_slot.expect("an output lease implies a slot"))
+                                    .expect("an output lease implies a live ring slot")
                                     .view(),
                                 lease,
                             })
@@ -1990,7 +2017,14 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             data,
             presented: surface_presented,
             ahb: if gpu_pixels_in_ahb && !surface_presented {
-                match (state.ahb_ring.first(), ahb_lease.take()) {
+                // The view comes from the slot this frame's lease was taken
+                // on, not `first()`: with a ring the first slot may still be
+                // leased by the presenter, and pairing its view with this
+                // frame's lease would publish the wrong AHB. A missing lease
+                // index falls into the safe arm below (the lease is dropped,
+                // nothing is published).
+                let leased = leased_slot.and_then(|index| state.ahb_ring.get(index));
+                match (leased, ahb_lease.take()) {
                     (Some(slot), Some(lease)) if lease.is_current() => Some(AhbFrame {
                         view: slot.view(),
                         lease,
@@ -2287,6 +2321,20 @@ mod tests {
         assert_eq!(pick_free_slot(&[false, true, false], 1), Some(2));
         // Every slot leased: the caller decides whether to block.
         assert_eq!(pick_free_slot(&[true, true, true], 0), None);
+    }
+
+    #[test]
+    fn a_depth_two_ring_leases_the_free_slot_not_the_leased_one() {
+        // A1a: with a depth-2 ring and slot 0 leased by the presenter, the next
+        // frame leases slot 1. The frame's view is taken from that leased index
+        // (what `Done.ahb` reads), never `first()` (the leased slot 0).
+        let busy = [true, false]; // slot 0 leased, slot 1 free
+        assert_eq!(pick_free_slot(&busy, 0), Some(1));
+        // Both leased: no slot, the caller blocks or falls back.
+        assert_eq!(pick_free_slot(&[true, true], 0), None);
+        // Rotation still spreads frames over a fully free depth-2 ring.
+        assert_eq!(pick_free_slot(&[false, false], 0), Some(0));
+        assert_eq!(pick_free_slot(&[false, false], 1), Some(1));
     }
 
     #[test]

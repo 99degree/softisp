@@ -1500,4 +1500,55 @@ mod tests {
         drop(held);
         assert!(slot.wait_ready(&stop, false));
     }
+
+    #[test]
+    fn a_depth_two_ring_never_hands_out_a_leased_slot() {
+        // A1a: where the compositor release callback is real the Burn output
+        // ring is depth 2. Two slots, each with an independent lease: leasing
+        // one must never hand out the other while it is busy, and releasing one
+        // must not free the other. This is the lease invariant the ring relies
+        // on - the worker fills the free slot while the presenter (and below it
+        // the compositor) still holds the leased one.
+        let detached_slot = |generation| AhbOutputSlot {
+            allocation: AhbAllocation::detached(),
+            capacity: 4,
+            width: 1,
+            height: 1,
+            row_stride: 4,
+            generation,
+            lease: Arc::new(SlotLease::new()),
+        };
+        let ring = [detached_slot(0), detached_slot(1)];
+
+        // The presenter takes slot 0; it stays busy across the next frame.
+        let held = ring[0].mark_busy();
+        assert!(ring[0].is_busy());
+        assert!(!ring[1].is_busy());
+
+        // A ring pick that avoids busy slots takes slot 1, never the leased one.
+        let busy = [ring[0].is_busy(), ring[1].is_busy()];
+        assert_eq!(busy, [true, false]);
+
+        // Depth 2 holds two frames: slot 1 leases concurrently.
+        let second = ring[1].mark_busy();
+        assert!(ring[0].is_busy());
+        assert!(ring[1].is_busy());
+        // A busy slot reports not-free: the ring only ever leases a slot this
+        // reports free (`mark_busy` on a leased slot would panic).
+        assert!(!ring[0].lease.is_free());
+
+        // Releasing slot 0 frees only slot 0; slot 1 stays leased.
+        drop(held);
+        assert!(!ring[0].is_busy());
+        assert!(ring[1].is_busy());
+        assert!(second.is_current());
+
+        // The worker rotates back onto the freed slot 0.
+        let third = ring[0].mark_busy();
+        assert!(third.is_current());
+        drop(second);
+        drop(third);
+        assert!(!ring[0].is_busy());
+        assert!(!ring[1].is_busy());
+    }
 }

@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use cam_engine_common::present::slot;
+use cam_types::runtime_config::Flag;
 
 pub(crate) use cam_engine_common::present::slot::{
     AhbLease, AhbView, MAP_OWNER_PREVIEW, MAP_OWNER_WORKER,
@@ -73,6 +74,15 @@ pub(crate) fn device_api_level() -> i32 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
+}
+
+/// Host builds have no Android system properties: report an API level below
+/// every Android gate so platform-dependent defaults fail closed. The ring
+/// depth and the AHB API gate both resolve to their conservative value here;
+/// the device-only paths are `#[cfg]`-gated anyway.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn device_api_level() -> i32 {
+    0
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -155,6 +165,80 @@ fn slot_usage() -> slot::AhbSlotUsage {
     }
 }
 
+// ── Output AHB ring depth (real-time redesign A1a) ──────────────────────
+//
+// The Burn output ring lets the worker fill one slot while the presenter (and
+// below it the compositor) still holds the previous one, removing the
+// per-frame lease wait. It is only safe where the compositor reports a real
+// buffer release: below API 36 the release callback fires immediately (fence
+// `-1`, `cam_engine_common::present::android`), so a second slot could be
+// overwritten while the surface is still scanning it out. Depth stays 1 there.
+
+/// Output ring depth when the platform has a real compositor release callback:
+/// the worker can be one buffer ahead of the display.
+pub(crate) const BURN_RING_DEPTH: usize = 2;
+
+/// Output ring depth where the release callback is not real (or the engine
+/// binds one stable buffer): a single slot, serialized with the display.
+pub(crate) const SINGLE_RING_DEPTH: usize = 1;
+
+/// First Android release exporting
+/// `ASurfaceTransaction_setBufferWithRelease`, the entry point through which
+/// the compositor reports a presented buffer as reusable. The device trace
+/// proved `buffer_released` fires from it on API 36+.
+pub(crate) const RELEASE_CALLBACK_MIN_API: i32 = 36;
+
+/// Runtime override for the Burn output ring depth, consistent with the
+/// `SOFTISP_OUTPUT_AHB*` switches: `SOFTISP_OUTPUT_AHB_RING=1` (or
+/// `debug.softisp.output_ahb_ring` / `/sdcard/download/softisp-output-ahb-ring`)
+/// forces depth 1 for an A/B against the ring. Absent or any other value keeps
+/// the platform default. The override can only lower the depth, never raise it
+/// past what the release callback supports (see [`burn_output_ring_len_for`]).
+pub(crate) const OUTPUT_AHB_RING: Flag = Flag::new(
+    "SOFTISP_OUTPUT_AHB_RING",
+    "debug.softisp.output_ahb_ring",
+    Some("/sdcard/download/softisp-output-ahb-ring"),
+);
+
+/// Whether the platform reports a real compositor buffer-release callback.
+/// Pure so the API gate is covered without a device.
+pub(crate) fn release_callback_available(api: i32) -> bool {
+    api >= RELEASE_CALLBACK_MIN_API
+}
+
+/// [`ring_override_from`] on a raw flag value: a positive depth, else `None`
+/// (absent, `0`, garbage all keep the platform default).
+fn ring_override_from(value: Option<&str>) -> Option<usize> {
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|depth| *depth >= SINGLE_RING_DEPTH)
+}
+
+/// The Burn output ring depth for a platform API level and an optional runtime
+/// override. Pure so the A1a gate is hermetically testable.
+///
+/// The platform default is [`BURN_RING_DEPTH`] when the release callback is
+/// real (API 36+) and [`SINGLE_RING_DEPTH`] otherwise. The override may force
+/// depth 1 (disable the ring) but is clamped to the platform default, so it can
+/// never ask for a depth the compositor cannot honour on this device.
+pub(crate) fn burn_output_ring_len_for(api: i32, override_depth: Option<usize>) -> usize {
+    let platform = if release_callback_available(api) {
+        BURN_RING_DEPTH
+    } else {
+        SINGLE_RING_DEPTH
+    };
+    override_depth.map_or(platform, |depth| depth.clamp(SINGLE_RING_DEPTH, platform))
+}
+
+/// The resolved Burn output ring depth for this device: the platform default
+/// from [`device_api_level`] with the [`OUTPUT_AHB_RING`] override applied.
+pub(crate) fn burn_output_ring_len() -> usize {
+    burn_output_ring_len_for(
+        device_api_level(),
+        ring_override_from(OUTPUT_AHB_RING.value().as_deref()),
+    )
+}
+
 pub(crate) fn output_ahb_enabled() -> bool {
     init_switches();
     !FORCE_HOST_OUTPUT.load(Ordering::SeqCst) && ENABLED.load(Ordering::Relaxed)
@@ -169,12 +253,14 @@ pub(crate) fn verbose_enabled() -> bool {
 pub(crate) fn log_switch_state() {
     init_switches();
     log::info!(
-        "output AHB={} verbose={} ({} / {} / {})",
+        "output AHB={} verbose={} ring={} ({} / {} / {} / {})",
         if output_ahb_enabled() { "on" } else { "off" },
         if verbose_enabled() { "on" } else { "off" },
+        burn_output_ring_len(),
         crate::runtime_config::OUTPUT_AHB.env(),
         crate::runtime_config::OUTPUT_AHB_OFF.env(),
-        crate::runtime_config::VERBOSE.env()
+        crate::runtime_config::VERBOSE.env(),
+        OUTPUT_AHB_RING.env()
     );
 }
 
@@ -251,5 +337,48 @@ mod tests {
         assert!(ahb_api_unavailable(25));
         assert!(!ahb_api_unavailable(26));
         assert!(!ahb_api_unavailable(36));
+    }
+
+    #[test]
+    fn ring_depth_is_two_only_with_a_real_release_callback() {
+        // A1a: the API 36+ compositor reports a real buffer release, so the
+        // Burn output ring may be depth 2. Below it the release callback fires
+        // immediately and a second slot could be overwritten while displayed.
+        assert!(release_callback_available(36));
+        assert!(release_callback_available(37));
+        assert!(!release_callback_available(35));
+        assert!(!release_callback_available(26));
+
+        assert_eq!(burn_output_ring_len_for(36, None), BURN_RING_DEPTH);
+        assert_eq!(burn_output_ring_len_for(35, None), SINGLE_RING_DEPTH);
+        assert_eq!(burn_output_ring_len_for(24, None), SINGLE_RING_DEPTH);
+        // An absent/unknown API level (0 - what the non-Android build reports)
+        // stays at depth 1. Asserted on the explicit value, never on
+        // `device_api_level()`: the lib tests compile for the host, which on a
+        // device build is `aarch64-linux-android` and would report the real
+        // (possibly 36+) API, making the expectation run-dependent.
+        assert_eq!(burn_output_ring_len_for(0, None), SINGLE_RING_DEPTH);
+    }
+
+    #[test]
+    fn ring_override_can_only_lower_the_depth() {
+        // Forcing depth 1 disables the ring on any platform (the A/B knob).
+        assert_eq!(burn_output_ring_len_for(36, Some(1)), SINGLE_RING_DEPTH);
+        // An override above the platform default is clamped: depth 2 is never
+        // asked of a platform whose release callback fires immediately.
+        assert_eq!(burn_output_ring_len_for(35, Some(2)), SINGLE_RING_DEPTH);
+        assert_eq!(burn_output_ring_len_for(36, Some(2)), BURN_RING_DEPTH);
+        assert_eq!(burn_output_ring_len_for(36, Some(4)), BURN_RING_DEPTH);
+    }
+
+    #[test]
+    fn ring_override_parses_only_a_positive_depth() {
+        assert_eq!(ring_override_from(None), None);
+        assert_eq!(ring_override_from(Some("1")), Some(1));
+        assert_eq!(ring_override_from(Some(" 2 ")), Some(2));
+        // `0`, empty and garbage keep the platform default.
+        assert_eq!(ring_override_from(Some("0")), None);
+        assert_eq!(ring_override_from(Some("")), None);
+        assert_eq!(ring_override_from(Some("garbage")), None);
     }
 }
