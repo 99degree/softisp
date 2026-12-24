@@ -203,6 +203,25 @@ the old `stride * height` capacity was ~4x too small and `write_display`'s
 the stage branch onto the production image render pass; the run summary prints
 `image/stage/host` frame counts so a log says which branch it measured.
 
+**Third run — image path live (2026-12-24, `SOFTISP_VK_TIMING=1`):** with the
+fixed binding all 83 frames take `branch=image`, and `decode` *rises* to
+207.5 ms (`decode_image_ms 195-206`, stage/host 0): `write_display`'s scoped
+`device.poll(Wait{submission_index})` waits for its own pack submission, which
+is queued on the shared queue **behind this frame's forward**, so the poll
+absorbs the whole GPU tail of the frame. Wall 323.3 ms/frame (vs 294.5 on the
+stage branch), `gpu_ms ≈ 110`, `drain_ms = 0` (the end-of-frame drain now
+finds nothing left — decode already waited), `fwd_ms ≈ 47`.
+
+Conclusion (both runs): **`decode` contains no pixel work at all** — `pack_ms =
+display_ms = 0`, host branch 0. It is the frame's first synchronous wait on the
+GPU queue, so it absorbs whatever the queue owes: ~30 ms of reshape/flush on
+the stage branch, ~200 ms of frame-GPU-tail on the image branch. The frame is
+GPU/queue-bound (`gpu_ms ≈ 110`, remaining wall = submission + poll latency),
+so shrinking `decode` further requires **overlap, not faster decode**: submit
+the pack and defer its wait (release fence / wait at the next frame's start
+after submitting that frame's work) so the CPU-side wait pipelines with the
+next frame's GPU execution instead of serializing inside `decode`.
+
 ## 5b. Packed-word skip and the display output stride
 
 **Skip condition** (`decode_rgb`, cam-burn): `output_format == PackedRgb`
