@@ -6,7 +6,7 @@ use cam_types::{AhbBinding, ToneParams};
 use log::{info, warn};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::controller::IspController;
 use crate::pipeline::{BlockKind, IspBlock, IspFrame};
@@ -539,6 +539,22 @@ pub trait IspEngine: Send + Sync {
     /// Mutable variant of [`IspEngine::as_any`].
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 
+    /// Wait for every display pack this engine submitted but has not waited
+    /// on yet (the deferred image-path pack waits).
+    ///
+    /// An engine may submit the pass that writes the display into the caller's
+    /// output AHB and return from `process()` before that pass completed; this
+    /// forces every outstanding pack to finish. Call it where no next frame
+    /// follows — teardown, the end of a bench loop, a retiring slot — and
+    /// before a frame whose AHB is about to be read without a
+    /// [`DisplayCompletion`] handle to wait on. The default is a no-op for
+    /// engines whose packs wait inline.
+    ///
+    /// This lives on `IspEngine` (not only [`GpuEngine`]) because `anw` loads
+    /// engines through `dlopen` and rebuilds `Box<dyn IspEngine>` from the
+    /// shared library's vtable: only this trait's methods cross that boundary.
+    fn flush_pending_display(&self) {}
+
     /// Build the engine from a pipeline of blocks.
     ///
     /// Compiles the block chain into an executable model (ONNX/MNN/etc.)
@@ -702,6 +718,25 @@ pub trait AhbEngine: Send + Sync {
     }
 }
 
+/// One frame's deferred display-pack wait.
+///
+/// An engine may submit the pass that writes the display into the caller's
+/// output AHB and return from `process()` before that pass completed, so the
+/// frame's AHB is only safe to read once this handle has been waited. The
+/// presenter waits it at its frame-acquire point — before it maps, blits or
+/// hands the AHB to the compositor — because the AHB fence tokens carry no
+/// acquire fence (`AhbView::binding()` reports `acquire = -1`).
+///
+/// `wait` is idempotent: whoever waits first performs the blocking wait (and
+/// records the telemetry), every later caller returns only once the pack's
+/// writes reached the AHB. Implementations must be `Send + Sync` — the handle
+/// travels from the worker thread that ran `process()` to the presenting
+/// thread.
+pub trait DisplayCompletion: Send + Sync {
+    /// Block until this frame's display pack completed.
+    fn wait(&self);
+}
+
 /// The GPU-facing part of an engine: AHB staging on the engine's own GPU.
 ///
 /// The engine owns every `wgpu` type. Callers hand it plain data - an
@@ -764,6 +799,33 @@ pub trait GpuEngine: Send + Sync {
     /// display tensor to pack (e.g. the engine already wrote the AHB itself).
     fn pack_display_to_ahb(&self) -> Result<Option<(u32, u32)>, String> {
         Ok(None)
+    }
+
+    /// Wait for every display pack this engine submitted but has not waited
+    /// on yet (the image path's deferred pack waits).
+    ///
+    /// Engines that defer the pack wait bound the unwaited set themselves (a
+    /// backpressure valve inside the pack path waits the oldest once too many
+    /// are in flight), so this only has to run where no next frame follows:
+    /// teardown, a bench after its frame loop, a slot about to be retired,
+    /// and — while no [`DisplayCompletion`] handle travels to the presenter —
+    /// right after `process()` and before the frame's AHB is handed on.
+    /// No-op default for engines whose packs wait inline.
+    fn flush_pending_display(&self) {}
+
+    /// The newest pack this engine submitted but has not waited on — the pack
+    /// of the frame just processed, when that frame took the deferred image
+    /// path.
+    ///
+    /// `None` when this frame left no unwaited pack. The handle lets the
+    /// frame's consumer wait at its acquire point instead of the producer
+    /// flushing synchronously, so the pack wait can overlap the next frame's
+    /// work. NOTE: this does not yet cross the `dlopen` boundary `anw` loads
+    /// engines through (only `IspEngine`'s vtable is rebuilt there), so the
+    /// producer-side flush is the interim correctness path; carrying the
+    /// handle to the presenter is a recorded ROADMAP follow-up.
+    fn display_completion(&self) -> Option<Arc<dyn DisplayCompletion>> {
+        None
     }
 
     /// Run the marker-gated output-capability probe on this engine's GPU:
