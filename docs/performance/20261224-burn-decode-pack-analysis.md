@@ -256,6 +256,31 @@ per-frame `process()` wall should approach GPU throughput (≈2 frames overlappe
 instead of GPU + sync serialized; in ANW the total is unchanged until the
 presenter waits the completion handle itself (the follow-up).
 
+**Measured (2026-12-24, zero-copy LITE long, `SOFTISP_VK_TIMING=1`):**
+
+| metric | inline-wait image | **deferred image** |
+| --- | --- | --- |
+| wall | 323.3 ms/frame | **258.1 ms/frame** (−20%, 103 frames, 3.9 fps) |
+| `decode` | 207.5 | **42.5** |
+| `decode_image_ms` | ~195–207 | 19–48 |
+| `pack_wait_ms` | — | 0.05–0.09 |
+| `wait_ms` / `drain_ms` | ~243 drain | ~0 / 0 |
+| `gpu_ms` | ~110 | ~110 |
+
+The deferred wait is the best zero-copy number yet (the stage branch topped
+out at 293.2, the inline image path at 323.3). `decode` is now the image
+branch's reshape/materialize + `wgpu_tensor_buffer` flush + submit, not the
+GPU-tail poll; `pack_wait_ms ≈ 0` confirms the backpressure valve's wait is
+free (the prior pack completes during the next frame's forward). The residual
+`decode` (~42 ms) is the permuted-layout reshape copy + flush — a separate
+target (make the display tensor's physical layout canonical so the reshape is a
+view). The remaining wall (~258 ms) is dominated by GPU execution (`gpu_ms ≈
+110`) plus queue/submission latency. In ANW the worker flushes synchronously
+before the AHB travels on (both the ring path and the legacy path), so the
+total is unchanged there until the presenter waits the `DisplayCompletion`
+handle itself — the recorded follow-up (it does not cross the `dlopen` vtable
+yet).
+
 ## 5b. Packed-word skip and the display output stride
 
 **Skip condition** (`decode_rgb`, cam-burn): `output_format == PackedRgb`
