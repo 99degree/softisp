@@ -49,7 +49,11 @@
 //!   GPU-display, host readback+copy) — they sum to (nearly) the phase wall
 //!   the bench reports as `decode`, so one line attributes it. The host
 //!   branch's readback half is `display_ns` (unchanged); its copy half is
-//!   `decode_host_ns - display_ns` at the emit site.
+//!   `decode_host_ns - display_ns` at the emit site. The stage branch nests
+//!   two sub-columns — `decode_stage_reshape_ns` (the reshape pair) and
+//!   `decode_stage_buffer_ns` (`wgpu_tensor_buffer` + slot store, which
+//!   overlaps `fwd_ms` by the flush) — splitting `decode_stage_ns` rather
+//!   than adding to the frame total.
 //! - `stats_ns`: deliberately excluded from `wait_ns` — the deferred stats
 //!   readback belongs to the previous frame's tensors, so keeping it its own
 //!   column makes the frame skew visible (design §6 risk 5).
@@ -90,6 +94,13 @@ struct VkTiming {
     /// `decode_rgb`): the readback half is `display_ns`, the row-copy half is
     /// `decode_host_ns - display_ns`.
     decode_host_ns: AtomicU64,
+    /// `stage_gpu_display`'s reshape pair wall (the `[3*H,W]` +
+    /// `[1,3,H,W]` view-or-materialize step), split out of `decode_stage_ns`.
+    decode_stage_reshape_ns: AtomicU64,
+    /// `stage_gpu_display`'s `wgpu_tensor_buffer` + slot-store wall. It
+    /// contains the `cube.client.flush()` that ALSO folds into `fwd_ms`
+    /// (`note_flush`), so this column and `fwd_ms` overlap by that flush.
+    decode_stage_buffer_ns: AtomicU64,
     /// Deferred stats readback wall (reader thread; previous frame's tensors).
     stats_ns: AtomicU64,
     /// Rectifier readback wall (rectifier worker thread).
@@ -125,6 +136,8 @@ impl VkTiming {
             decode_image_ns: AtomicU64::new(0),
             decode_stage_ns: AtomicU64::new(0),
             decode_host_ns: AtomicU64::new(0),
+            decode_stage_reshape_ns: AtomicU64::new(0),
+            decode_stage_buffer_ns: AtomicU64::new(0),
             stats_ns: AtomicU64::new(0),
             rect_ns: AtomicU64::new(0),
             gpu_ns: AtomicU64::new(0),
@@ -212,6 +225,19 @@ impl VkTiming {
         self.decode_host_ns.fetch_add(ns, Ordering::Relaxed);
     }
 
+    /// The `stage_gpu_display` sub-phases: feeds `decode_stage_reshape_ns`
+    /// (the reshape pair) or `decode_stage_buffer_ns` (the buffer resolve +
+    /// slot store) only. Both nest inside `decode_stage_ns`, so they split it
+    /// rather than add to the frame total.
+    fn decode_stage_reshape(&self, ns: u64) {
+        self.decode_stage_reshape_ns
+            .fetch_add(ns, Ordering::Relaxed);
+    }
+
+    fn decode_stage_buffer(&self, ns: u64) {
+        self.decode_stage_buffer_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
     /// One display readback: feeds `display_ns`, `wait_ns` and `sync_points`,
     /// and counts the readback.
     fn display(&self, ns: u64, bytes: u64) {
@@ -271,6 +297,8 @@ impl VkTiming {
             decode_image_ns: self.decode_image_ns.swap(0, Ordering::Relaxed),
             decode_stage_ns: self.decode_stage_ns.swap(0, Ordering::Relaxed),
             decode_host_ns: self.decode_host_ns.swap(0, Ordering::Relaxed),
+            decode_stage_reshape_ns: self.decode_stage_reshape_ns.swap(0, Ordering::Relaxed),
+            decode_stage_buffer_ns: self.decode_stage_buffer_ns.swap(0, Ordering::Relaxed),
             stats_ns: self.stats_ns.swap(0, Ordering::Relaxed),
             rect_ns: self.rect_ns.swap(0, Ordering::Relaxed),
             gpu_ns: self.gpu_ns.swap(0, Ordering::Relaxed),
@@ -566,6 +594,31 @@ pub fn note_decode_host(ns: u64) {
     }
 }
 
+/// Attribute `stage_gpu_display`'s reshape pair: `ns` wall of the
+/// `[3*H,W]` + `[1,3,H,W]` reshapes (a view in the canonical layout, a
+/// materializing copy otherwise). Feeds `decode_stage_reshape_ms`, which
+/// nests inside `decode_stage_ms`.
+pub fn note_decode_stage_reshape(ns: u64) {
+    if enabled() {
+        if let Some(slot) = slot() {
+            slot.decode_stage_reshape(ns);
+        }
+    }
+}
+
+/// Attribute `stage_gpu_display`'s buffer resolve + slot store: `ns` wall of
+/// `wgpu_tensor_buffer` (including its `cube.client.flush()`, which also
+/// feeds `fwd_ms` through `note_flush` — the two columns overlap by that
+/// flush) plus the `gpu_display` slot store. Feeds `decode_stage_buffer_ms`,
+/// which nests inside `decode_stage_ms`.
+pub fn note_decode_stage_buffer(ns: u64) {
+    if enabled() {
+        if let Some(slot) = slot() {
+            slot.decode_stage_buffer(ns);
+        }
+    }
+}
+
 /// Attribute one display readback: `ns` wall + `bytes` payload. Feeds
 /// `display_ms`, `wait_ms` and `sync_points`, and counts the readback.
 pub fn note_display(ns: u64, bytes: u64) {
@@ -651,6 +704,11 @@ pub struct FrameSnapshot {
     /// `decode()`'s host fallback branch wall — includes `display_ns`, its
     /// readback half.
     pub decode_host_ns: u64,
+    /// `stage_gpu_display`'s reshape-pair wall (nests in `decode_stage_ns`).
+    pub decode_stage_reshape_ns: u64,
+    /// `stage_gpu_display`'s `wgpu_tensor_buffer` + slot-store wall (nests in
+    /// `decode_stage_ns`; contains the flush that also feeds `fwd_ms`).
+    pub decode_stage_buffer_ns: u64,
     pub stats_ns: u64,
     pub rect_ns: u64,
     /// Device-timestamp span of the forward replay (0 when unmeasured).
@@ -711,6 +769,8 @@ mod tests {
         timing.decode_image(1_100);
         timing.decode_stage(2_200);
         timing.decode_host(3_300);
+        timing.decode_stage_reshape(1_400);
+        timing.decode_stage_buffer(800);
         timing.stats(2_000, 200);
         timing.rect(500, 80);
         timing.drain(300);
@@ -736,6 +796,9 @@ mod tests {
         assert_eq!(snapshot.decode_image_ns, 1_100);
         assert_eq!(snapshot.decode_stage_ns, 2_200);
         assert_eq!(snapshot.decode_host_ns, 3_300);
+        // The stage sub-columns split `decode_stage_ns` (they nest inside it).
+        assert_eq!(snapshot.decode_stage_reshape_ns, 1_400);
+        assert_eq!(snapshot.decode_stage_buffer_ns, 800);
         assert_eq!(snapshot.stats_ns, 2_000);
         assert_eq!(snapshot.rect_ns, 500);
         assert_eq!(snapshot.gpu_ns, 4_000);
@@ -761,6 +824,8 @@ mod tests {
         assert_eq!(empty.decode_image_ns, 0);
         assert_eq!(empty.decode_stage_ns, 0);
         assert_eq!(empty.decode_host_ns, 0);
+        assert_eq!(empty.decode_stage_reshape_ns, 0);
+        assert_eq!(empty.decode_stage_buffer_ns, 0);
         assert_eq!(empty.stats_ns, 0);
         assert_eq!(empty.rect_ns, 0);
         assert_eq!(empty.gpu_ns, 0);
@@ -824,6 +889,8 @@ mod tests {
         note_decode_image(999);
         note_decode_stage(999);
         note_decode_host(999);
+        note_decode_stage_reshape(999);
+        note_decode_stage_buffer(999);
         note_stats(999, 999);
         note_rect(999, 999);
         note_drain(999);
@@ -840,6 +907,8 @@ mod tests {
         assert_eq!(snapshot.decode_image_ns, 0);
         assert_eq!(snapshot.decode_stage_ns, 0);
         assert_eq!(snapshot.decode_host_ns, 0);
+        assert_eq!(snapshot.decode_stage_reshape_ns, 0);
+        assert_eq!(snapshot.decode_stage_buffer_ns, 0);
         assert_eq!(snapshot.stats_ns, 0);
         assert_eq!(snapshot.rect_ns, 0);
         assert_eq!(snapshot.gpu_ns, 0);

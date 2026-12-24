@@ -1054,7 +1054,10 @@ impl BurnEngine {
         // write), `decode_stage_ms` (staged GPU display), `decode_host_ms`
         // (host readback + row copy) — plus `decode_host_write_ms`, the host
         // branch minus its readback (`display_ms`, the only `note_display`
-        // source), i.e. the copy/write half.
+        // source), i.e. the copy/write half. `decode_stage_reshape_ms` /
+        // `decode_stage_buffer_ms` then split `decode_stage_ms` itself (they
+        // nest inside it, so they do not add to the frame total); the buffer
+        // column contains the flush that also feeds `fwd_ms`.
         if telemetry::enabled() {
             let snapshot = telemetry::take_frame(self.telemetry_tag);
             let ms = |ns: u64| ns as f64 / 1e6;
@@ -1063,7 +1066,8 @@ impl BurnEngine {
                  display_ms={:.3} stats_ms={:.3} rect_ms={:.3} dispatches≈{} \
                  upload_bytes={} readback_bytes={} sync_points={} gpu_input={} gpu_display={} \
                  pack_ms={:.3} engine={} decode_image_ms={:.3} decode_stage_ms={:.3} \
-                 decode_host_ms={:.3} decode_host_write_ms={:.3}",
+                 decode_host_ms={:.3} decode_host_write_ms={:.3} \
+                 decode_stage_reshape_ms={:.3} decode_stage_buffer_ms={:.3}",
                 self.backend.id(),
                 ms(snapshot.fwd_ns),
                 ms(snapshot.gpu_ns),
@@ -1084,6 +1088,8 @@ impl BurnEngine {
                 ms(snapshot.decode_stage_ns),
                 ms(snapshot.decode_host_ns),
                 ms(snapshot.decode_host_ns.saturating_sub(snapshot.display_ns)),
+                ms(snapshot.decode_stage_reshape_ns),
+                ms(snapshot.decode_stage_buffer_ns),
             );
         }
 

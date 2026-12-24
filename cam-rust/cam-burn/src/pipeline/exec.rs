@@ -773,9 +773,20 @@ impl BurnPipeline {
         // in the canonical layout and a copy otherwise, so this reshape pair
         // materializes the buffer in logical NCHW order exactly when needed.
         let [_, _, height, width] = dims;
+        // Sub-phase telemetry: the reshape pair alone (`decode_stage_reshape_ms`)
+        // vs the buffer resolve + slot store (`decode_stage_buffer_ms`), both
+        // nesting inside `decode()`'s `decode_stage_ms`. The fusion backend
+        // defers the materializing copy to the resolve/flush inside
+        // `wgpu_tensor_buffer`, so a near-zero reshape column with a large
+        // buffer column means the wall is the resolve, not the reshape calls.
+        let reshape = telemetry::bracket();
         let tensor = tensor
             .reshape([3 * height, width])
             .reshape([1, 3, height, width]);
+        if let Some(start) = reshape {
+            telemetry::note_decode_stage_reshape(start.elapsed().as_nanos() as u64);
+        }
+        let buffer_started = telemetry::bracket();
         let buffer = crate::wgpu_output::wgpu_tensor_buffer(tensor.clone()).ok_or_else(|| {
             IspError::Unsupported(
                 "Burn display tensor is not on the wgpu backend; cannot share it with the AHB output"
@@ -793,6 +804,12 @@ impl BurnPipeline {
             height: height as u32,
             rotate: self.rotate_mode.unwrap_or(0),
         });
+        // The buffer column spans the resolve (which drains the fusion stream)
+        // and this slot store: together they are the "give the caller a
+        // shareable buffer" half of the stage branch.
+        if let Some(start) = buffer_started {
+            telemetry::note_decode_stage_buffer(start.elapsed().as_nanos() as u64);
+        }
         // The display tensor stays on the GPU: zero readback bytes this frame,
         // flagged so the timing line stays comparable across display paths.
         telemetry::note_gpu_display();
