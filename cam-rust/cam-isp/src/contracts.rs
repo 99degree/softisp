@@ -22,7 +22,7 @@ pub use crate::error::{IspError, IspResult};
 // --- Engine contract ------------------------------------------------------
 
 pub use crate::engine::{
-    derive_pipeline_mode, register_engine, select_engine_by_name, EngineCapabilities,
+    ChainRequest, derive_pipeline_mode, register_engine, select_engine_by_name, EngineCapabilities,
     EngineFactory, GpuEngine, IspEngine, OutputFormat, PipelineMode, ProcessParams,
 };
 

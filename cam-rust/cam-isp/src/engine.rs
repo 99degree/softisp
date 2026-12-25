@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::controller::IspController;
 use crate::pipeline::{BlockKind, IspBlock, IspFrame};
+use crate::profile::PipelineProfile;
 
 /// Output pixel format selector.
 ///
@@ -340,6 +341,35 @@ impl<'a> From<&ProcessParams<'a>> for PrepareParams {
     }
 }
 
+/// What the core asks an engine to build: the resolved profile, the input
+/// geometry, and the two build-time knobs the core decides. Plain data —
+/// no trait objects, no closures — so nothing but data crosses the
+/// shared-object boundary at build time.
+///
+/// The engine constructs its own chain from `profile` (its own `cam-isp`
+/// copy of the builders, or its own canonical builder); the core never
+/// sees the blocks.
+#[derive(Debug, Clone, Copy)]
+pub struct ChainRequest {
+    /// The resolved profile: stage flags, stats flags, fuse stages,
+    /// downscales, rotate_mode, output_format default. `Copy` plain data.
+    pub profile: PipelineProfile,
+    /// Pipeline input extent (the sensor's active array, post-orientation
+    /// as the core sees it). `build_blocks`/`build_stats_only_blocks`
+    /// defensive-normalise `< 2` themselves (chain.rs:68-69, :309-310).
+    pub width: u32,
+    /// Android Bayer pattern 0..=3; out-of-range falls back to RGGB with a
+    /// log inside the builders (chain.rs:73-82).
+    pub bayer_pattern: i32,
+    /// The format the graph must emit AND the engine must decode — the two
+    /// must agree or every pixel lands wrong silently (preview.rs:253-260).
+    /// anw sets this from `crate::pipeline::OUTPUT_FORMAT` before build.
+    pub output_format: OutputFormat,
+    /// ONNX opset for graph composition (21 from anw, 18 from cam-ipa).
+    /// Chain-less engines ignore it.
+    pub opset_version: i64,
+}
+
 /// Runtime capabilities of a backend engine.
 /// Queried before building pipelines to select optimal input mode.
 #[derive(Debug, Clone)]
@@ -572,6 +602,27 @@ pub trait IspEngine: Send + Sync {
         warp_block: Option<Box<dyn IspBlock>>,
         opset_version: i64,
     ) -> crate::error::IspResult<()>;
+
+    /// Build the engine from a `ChainRequest` descriptor.
+    ///
+    /// Plain-data replacement for [`IspEngine::build`]: no `Box<dyn IspBlock>`
+    /// crosses the shared-object boundary, so engine `.so`s can be built
+    /// against a different cam-isp revision than the core as long as the
+    /// descriptor layout matches. Engines construct their own chain from
+    /// `req.profile` using their own `cam-isp` copy, then run their existing
+    /// internal build path unchanged.
+    ///
+    /// Defaults to `Err(Unsupported)` so unmigrated engines keep compiling
+    /// while the old `build` still works. Engines override this in C5 S3; the
+    /// core switches to it at S4; `build` is removed at S5.
+    ///
+    /// ABI: added at `ENGINE_ABI_REVISION` 8, old `build` removed at revision 9.
+    fn build_from(&mut self, req: ChainRequest) -> crate::error::IspResult<()> {
+        let _ = req;
+        Err(crate::error::IspError::Unsupported(
+            "engine does not accept a ChainRequest yet".into(),
+        ))
+    }
 
     /// Access the ISP controller for reading AWB/AE/tone state.
     fn controller(&self) -> &Mutex<IspController>;
