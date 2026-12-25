@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cam_isp::contracts::{
-    BlockOpsetMode, IspBlock, IspController, IspEngine, IspError, IspFrame, IspResult,
-    PipelineMode, ProcessParams,
+    ChainRequest, BlockOpsetMode, IspBlock, IspController, IspEngine, IspError, IspFrame,
+    IspResult, PipelineMode, ProcessParams,
 };
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::isp_io::{IoBacking, IspIo, IspIoBuffer};
@@ -305,6 +305,301 @@ impl TractEngine {
             param_tensor_cache: Mutex::new(HashMap::new()),
             mode: PipelineMode::Full,
         }
+    }
+
+    /// Shared compose path: retarget the chain to Primitive opset, compose
+    /// ONNX, bind parameter inputs, build and optimize the plan. Used by both
+    /// `build` (core-supplied chain) and `build_from` (engine-built chain).
+    fn build_from_blocks(&mut self, mut all: Vec<Box<dyn IspBlock>>, opset_version: i64) -> IspResult<()> {
+        // Profiles may request MNN's fused `isp.*` ops, but tract executes
+        // standard ONNX only - an unknown op parses as an `UnimplementedOp`
+        // that cannot be made typed. Retarget the chain to the primitive form
+        // of the same stages, exactly as the Burn engine does.
+        for block in &mut all {
+            block.set_opset_mode(BlockOpsetMode::Primitive);
+        }
+
+        let head = all[0].as_ref();
+        let frame_name = head.graph_input_name().map(str::to_string);
+        let frame_datum = datum_from_onnx(head.input_elem_type() as i64)?;
+        let layout = FrameLayout::of(head);
+
+        // Shared startup: assemble chain, derive mode, compose ONNX.
+        let head = all.remove(0);
+        let aux = all;
+        let cam_isp::onnx_startup::OnnxStartup {
+            blocks,
+            mode,
+            onnx: model_bytes,
+        } = cam_isp::onnx_startup::build_onnx_startup(head, aux, opset_version)?;
+        self.mode = mode;
+
+        // Parameter tensors: the chain declares them, and each block queues the
+        // default it used to bake as a Const initializer.
+        let mut defaults: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut declared: Vec<(String, i64, Vec<i64>)> = Vec::new();
+        for block in &blocks {
+            declared.extend(block.extra_inputs());
+            for (name, bytes) in block.extra_input_defaults() {
+                defaults.insert(name, bytes);
+            }
+        }
+
+        let display_name = blocks
+            .iter()
+            .find(|block| block.id() == "display")
+            .and_then(|block| block.frame_tensor().map(str::to_string));
+
+        let mut specs: Vec<ParamSpec> = Vec::new();
+        for (name, elem, dims) in &declared {
+            if specs.iter().any(|spec| spec.name == *name) {
+                continue;
+            }
+            let Some(bytes) = defaults.get(name) else {
+                continue;
+            };
+            specs.push(ParamSpec {
+                name: name.clone(),
+                datum: datum_from_onnx(*elem)?,
+                dims: dims.iter().map(|&d| d.max(0) as usize).collect(),
+                bytes: bytes.clone(),
+            });
+        }
+
+        log::info!("tract: composed {} bytes of ONNX", model_bytes.len());
+        // The composer emits fully symbolic N,C,H,W value infos for the
+        // intermediate tensors. They are hints, but tract unifies them with the
+        // concrete shapes its ops infer and refuses (Sym(N) vs Val(1)), so the
+        // parser is told to ignore them.
+        let parsed = tract_onnx::onnx()
+            .with_ignore_value_info(true)
+            .model_for_read(&mut Cursor::new(&model_bytes))
+            .map_err(|e| IspError::Onnx(format!("tract parse: {e:?}")))?;
+        let typed = match parsed.clone().into_typed() {
+            Ok(model) => model,
+            Err(error) => {
+                // Some blocks keep geometry (Resize sizes) as run-time inputs,
+                // so tract cannot infer their output shape. Retry, pinning the
+                // smallest set of parameter inputs that lets shapes resolve.
+                log::warn!(
+                    "tract: type analysis failed ({error:?}); pinning parameter inputs until shapes resolve"
+                );
+                pin_until_typed(parsed, &specs)?
+            }
+        };
+        let (model, backend) = apply_backend(typed);
+        let plan: Plan = model
+            .into_optimized()
+            .and_then(|model| model.into_runnable())
+            .map_err(|e| IspError::Onnx(format!("tract load: {e:?}")))?;
+
+        // Declared inputs the engine binds as the in-graph LSC strength
+        // scalar. Collected before the input loop because a gain map's
+        // deadness depends on its own namespace having one of these, and the
+        // plan's input order is not guaranteed to put a strength before its
+        // gain map.
+        let strength_inputs: Vec<String> = declared
+            .iter()
+            .filter(|(name, elem, dims)| {
+                let Ok(datum) = datum_from_onnx(*elem) else {
+                    return false;
+                };
+                let dims: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
+                is_strength(name, datum, &dims)
+            })
+            .map(|(name, _, _)| name.clone())
+            .collect();
+
+        let mut inputs = Vec::new();
+        for outlet in &plan.model().inputs {
+            let name = plan.model().node(outlet.node).name.clone();
+            if Some(name.as_str()) == frame_name.as_deref() {
+                log::info!("tract: frame input '{name}' ({frame_datum:?}, {layout:?})");
+                inputs.push(Input { name, param: None });
+                continue;
+            }
+            let Some((_, elem, dims)) = declared.iter().find(|(n, _, _)| *n == name) else {
+                return Err(IspError::Onnx(format!(
+                    "tract: graph input '{name}' is not declared by any block"
+                )));
+            };
+            let datum = datum_from_onnx(*elem)?;
+            let dims: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
+            // The strength check runs before the default lookup on purpose:
+            // the in-graph form pins a build-time strength default (the
+            // block's static fallback), and consuming it here would freeze
+            // the controller's value at build time — the staleness this
+            // binding exists to prevent.
+            let param = if is_strength(&name, datum, &dims) {
+                log::info!(
+                    "tract: LSC strength input '{name}' ({datum:?} {dims:?}) bound from the controller"
+                );
+                Param {
+                    datum,
+                    dims,
+                    bytes: Vec::new(),
+                    strength: true,
+                    gain_map: false,
+                    gain_cache: None,
+                }
+            } else {
+                match defaults.remove(&name) {
+                    Some(bytes) => {
+                        log::info!("tract: parameter input '{name}' ({datum:?} {dims:?})");
+                        Param {
+                            datum,
+                            dims,
+                            bytes,
+                            strength: false,
+                            gain_map: false,
+                            gain_cache: None,
+                        }
+                    }
+                    None if is_gain_map(&name, datum, &dims) => {
+                        // In the in-graph form the graph computes the map
+                        // from the namespace's `/strength` scalar, so this
+                        // declaration is dead — no node reads it, yet tract
+                        // still lists it as a plan input. Rebuilding it per
+                        // frame would burn a host-side [1,C,H,W] build and
+                        // binding for a value nothing consumes; the static
+                        // identity (all ones) satisfies the input once, at
+                        // build time. A legacy form (no strength sibling in
+                        // the same namespace) keeps the per-frame
+                        // controller-bound rebuild.
+                        //
+                        // Limitation: a Primitive block with a custom falloff
+                        // declares the strength scalar but keeps the legacy
+                        // `Mul` on `gain_map`; no profile builds one today
+                        // (`with_falloff` is test-only), and such a chain
+                        // would get the static identity here instead of the
+                        // controller-bound map.
+                        let ns = name
+                            .strip_suffix("/gain_map")
+                            .expect("is_gain_map guarantees the suffix");
+                        let in_graph = strength_inputs
+                            .iter()
+                            .any(|strength| strength.strip_suffix("/strength") == Some(ns));
+                        if in_graph {
+                            let bytes = build_gain_map(&dims, 0.0)?;
+                            log::info!(
+                                "tract: gain-map input '{name}' is dead in the in-graph LSC form; feeding a static identity map"
+                            );
+                            Param {
+                                datum,
+                                dims,
+                                bytes,
+                                strength: false,
+                                gain_map: false,
+                                gain_cache: None,
+                            }
+                        } else {
+                            log::info!(
+                                "tract: parameter input '{name}' ({datum:?} {dims:?}) per-frame binding"
+                            );
+                            Param {
+                                datum,
+                                dims,
+                                bytes: defaults.remove(&name).unwrap_or_default(),
+                                strength: false,
+                                gain_map: false,
+                                gain_cache: None,
+                            }
+                        }
+                    }
+                    None => {
+                        // Gain-map declarations without a `/strength` sibling
+                        // are legacy (pre-in-graph-LSC) forms. They keep the
+                        // per-frame controller-bound rebuild path.
+                        log::info!(
+                            "tract: parameter input '{name}' ({datum:?} {dims:?}) per-frame binding (legacy gain map)"
+                        );
+                        Param {
+                            datum,
+                            dims,
+                            bytes: defaults.remove(&name).unwrap_or_default(),
+                            strength: false,
+                            gain_map: false,
+                            gain_cache: None,
+                        }
+                    }
+                }
+            };
+            inputs.push(Input { name, param: Some(param) });
+        }
+
+        // Stats output mapping: which labelled outputs the stats blocks
+        // produce, so the controller can read them back via `stats()`.
+        let labelled_output = |name: &str| -> Option<usize> {
+            plan.model().outputs.iter().position(|outlet| {
+                plan.model()
+                    .outlet_labels
+                    .get(outlet)
+                    .is_some_and(|label| label == name)
+            })
+        };
+        let output = if self.mode == PipelineMode::StatsOnly {
+            // No display tensor by contract; do not fall back to output 0,
+            // which would decode a stats tensor as pixels.
+            0
+        } else {
+            display_name
+                .as_ref()
+                .and_then(|name| labelled_output(name))
+                .unwrap_or(0)
+        };
+        let stats: Vec<(StatsKind, usize)> = [
+            ("ChannelMeansBlock/frame", StatsKind::ChannelMeans),
+            ("ZoneStatsBlock/frame", StatsKind::Zone),
+            ("ToneStatsBlock/frame", StatsKind::Tone),
+            ("CoarseHistogramBlock/frame", StatsKind::Histogram),
+        ]
+        .into_iter()
+        .filter_map(|(name, kind)| labelled_output(name).map(|ix| (kind, ix)))
+        .collect();
+        let stats_empty = stats.is_empty();
+        log::info!(
+            "tract: plan ready on {backend:?} mode={:?} ({} inputs, {} outputs, display '{}' at {output}, {} stats)",
+            self.mode,
+            inputs.len(),
+            plan.model().outputs.len(),
+            display_name.as_deref().unwrap_or("?"),
+            stats.len(),
+        );
+        let mut runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| IspError::Config("tract runtime mutex poisoned".into()))?;
+        // A rebuild can change the input shapes/datasets; drop any parameter
+        // tensors cached against the previous plan so dedup cannot push a
+        // stale-shaped tensor into the new plan. Lock order matches
+        // `prepare_inputs` (runtime guard held, then cache).
+        self.param_tensor_cache
+            .lock()
+            .map(|mut cache| cache.clear())
+            .map_err(|_| IspError::Config("tract param cache mutex poisoned".into()))?;
+        *runtime = Some(Runtime {
+            plan,
+            inputs,
+            layout,
+            frame_datum,
+            output,
+            stats,
+            backend,
+        });
+        // A chain without stats outputs cannot feed the controller: record
+        // that so `stats_enabled()` reports it and the worker selects the
+        // camera-SDK fallback instead of silently feeding nothing. This only
+        // ever disables the feed, so `set_stats_enabled(false)` ahead of
+        // `build()` is respected and a full chain keeps its stats.
+        if self.stats_enabled && stats_empty {
+            self.stats_enabled = false;
+        }
+        // A new plan invalidates any stats snapshot held for the next frame.
+        *self
+            .previous_stats
+            .lock()
+            .map_err(|_| IspError::Config("tract previous-stats mutex poisoned".into()))? = None;
+        Ok(())
     }
 
     /// Per-frame parameter tensors, as raw little-endian bytes by tensor name.
@@ -814,289 +1109,24 @@ impl IspEngine for TractEngine {
         let mut all: Vec<Box<dyn IspBlock>> = Vec::with_capacity(aux_blocks.len() + 1);
         all.push(pipeline_head);
         all.extend(aux_blocks);
+        self.build_from_blocks(all, opset_version)
+    }
 
-        // Profiles may request MNN's fused `isp.*` ops, but tract executes
-        // standard ONNX only - an unknown op parses as an `UnimplementedOp`
-        // that cannot be made typed. Retarget the chain to the primitive form
-        // of the same stages, exactly as the Burn engine does.
-        for block in &mut all {
-            block.set_opset_mode(BlockOpsetMode::Primitive);
-        }
 
-        let head = all[0].as_ref();
-        let frame_name = head.graph_input_name().map(str::to_string);
-        let frame_datum = datum_from_onnx(head.input_elem_type() as i64)?;
-        let layout = FrameLayout::of(head);
-
-        // Shared startup: assemble chain, derive mode, compose ONNX.
-        let head = all.remove(0);
-        let aux = all;
-        let cam_isp::onnx_startup::OnnxStartup {
-            blocks,
-            mode,
-            onnx: model_bytes,
-        } = cam_isp::onnx_startup::build_onnx_startup(head, aux, opset_version)?;
-        self.mode = mode;
-
-        // Parameter tensors: the chain declares them, and each block queues the
-        // default it used to bake as a Const initializer.
-        let mut defaults: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut declared: Vec<(String, i64, Vec<i64>)> = Vec::new();
-        for block in &blocks {
-            declared.extend(block.extra_inputs());
-            for (name, bytes) in block.extra_input_defaults() {
-                defaults.insert(name, bytes);
-            }
-        }
-
-        let display_name = blocks
-            .iter()
-            .find(|block| block.id() == "display")
-            .and_then(|block| block.frame_tensor().map(str::to_string));
-
-        let mut specs: Vec<ParamSpec> = Vec::new();
-        for (name, elem, dims) in &declared {
-            if specs.iter().any(|spec| spec.name == *name) {
-                continue;
-            }
-            let Some(bytes) = defaults.get(name) else {
-                continue;
-            };
-            specs.push(ParamSpec {
-                name: name.clone(),
-                datum: datum_from_onnx(*elem)?,
-                dims: dims.iter().map(|&d| d.max(0) as usize).collect(),
-                bytes: bytes.clone(),
-            });
-        }
-
-        log::info!("tract: composed {} bytes of ONNX", model_bytes.len());
-        // The composer emits fully symbolic N,C,H,W value infos for the
-        // intermediate tensors. They are hints, but tract unifies them with the
-        // concrete shapes its ops infer and refuses (Sym(N) vs Val(1)), so the
-        // parser is told to ignore them.
-        let parsed = tract_onnx::onnx()
-            .with_ignore_value_info(true)
-            .model_for_read(&mut Cursor::new(&model_bytes))
-            .map_err(|e| IspError::Onnx(format!("tract parse: {e:?}")))?;
-        let typed = match parsed.clone().into_typed() {
-            Ok(model) => model,
-            Err(error) => {
-                // Some blocks keep geometry (Resize sizes) as run-time inputs,
-                // so tract cannot infer their output shape. Retry, pinning the
-                // smallest set of parameter inputs that lets shapes resolve.
-                log::warn!(
-                    "tract: type analysis failed ({error:?}); pinning parameter inputs until shapes resolve"
-                );
-                pin_until_typed(parsed, &specs)?
-            }
-        };
-        let (model, backend) = apply_backend(typed);
-        let plan: Plan = model
-            .into_optimized()
-            .and_then(|model| model.into_runnable())
-            .map_err(|e| IspError::Onnx(format!("tract load: {e:?}")))?;
-
-        // Declared inputs the engine binds as the in-graph LSC strength
-        // scalar. Collected before the input loop because a gain map's
-        // deadness depends on its own namespace having one of these, and the
-        // plan's input order is not guaranteed to put a strength before its
-        // gain map.
-        let strength_inputs: Vec<String> = declared
-            .iter()
-            .filter(|(name, elem, dims)| {
-                let Ok(datum) = datum_from_onnx(*elem) else {
-                    return false;
-                };
-                let dims: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
-                is_strength(name, datum, &dims)
-            })
-            .map(|(name, _, _)| name.clone())
-            .collect();
-
-        let mut inputs = Vec::new();
-        for outlet in &plan.model().inputs {
-            let name = plan.model().node(outlet.node).name.clone();
-            if Some(name.as_str()) == frame_name.as_deref() {
-                log::info!("tract: frame input '{name}' ({frame_datum:?}, {layout:?})");
-                inputs.push(Input { name, param: None });
-                continue;
-            }
-            let Some((_, elem, dims)) = declared.iter().find(|(n, _, _)| *n == name) else {
-                return Err(IspError::Onnx(format!(
-                    "tract: graph input '{name}' is not declared by any block"
-                )));
-            };
-            let datum = datum_from_onnx(*elem)?;
-            let dims: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
-            // The strength check runs before the default lookup on purpose:
-            // the in-graph form pins a build-time strength default (the
-            // block's static fallback), and consuming it here would freeze
-            // the controller's value at build time — the staleness this
-            // binding exists to prevent.
-            let param = if is_strength(&name, datum, &dims) {
-                log::info!(
-                    "tract: LSC strength input '{name}' ({datum:?} {dims:?}) bound from the controller"
-                );
-                Param {
-                    datum,
-                    dims,
-                    bytes: Vec::new(),
-                    strength: true,
-                    gain_map: false,
-                    gain_cache: None,
-                }
-            } else {
-                match defaults.remove(&name) {
-                    Some(bytes) => {
-                        log::info!("tract: parameter input '{name}' ({datum:?} {dims:?})");
-                        Param {
-                            datum,
-                            dims,
-                            bytes,
-                            strength: false,
-                            gain_map: false,
-                            gain_cache: None,
-                        }
-                    }
-                    None if is_gain_map(&name, datum, &dims) => {
-                        // In the in-graph form the graph computes the map
-                        // from the namespace's `/strength` scalar, so this
-                        // declaration is dead — no node reads it, yet tract
-                        // still lists it as a plan input. Rebuilding it per
-                        // frame would burn a host-side [1,C,H,W] build and
-                        // binding for a value nothing consumes; the static
-                        // identity (all ones) satisfies the input once, at
-                        // build time. A legacy form (no strength sibling in
-                        // the same namespace) keeps the per-frame
-                        // controller-bound rebuild.
-                        //
-                        // Limitation: a Primitive block with a custom falloff
-                        // declares the strength scalar but keeps the legacy
-                        // `Mul` on `gain_map`; no profile builds one today
-                        // (`with_falloff` is test-only), and such a chain
-                        // would get the static identity here instead of the
-                        // controller-bound map.
-                        let ns = name
-                            .strip_suffix("/gain_map")
-                            .expect("is_gain_map guarantees the suffix");
-                        let in_graph = strength_inputs
-                            .iter()
-                            .any(|strength| strength.strip_suffix("/strength") == Some(ns));
-                        if in_graph {
-                            let bytes = build_gain_map(&dims, 0.0)?;
-                            log::info!(
-                                "tract: gain-map input '{name}' is dead in the in-graph LSC form; feeding a static identity map"
-                            );
-                            Param {
-                                datum,
-                                dims,
-                                bytes,
-                                strength: false,
-                                gain_map: false,
-                                gain_cache: None,
-                            }
-                        } else {
-                            log::info!(
-                                "tract: gain-map input '{name}' ({datum:?} {dims:?}) bound from the controller"
-                            );
-                            Param {
-                                datum,
-                                dims,
-                                bytes: Vec::new(),
-                                strength: false,
-                                gain_map: true,
-                                gain_cache: None,
-                            }
-                        }
-                    }
-                    None => {
-                        return Err(IspError::Onnx(format!(
-                            "tract: no value for graph input '{name}' \
-                             (no block default and the engine cannot bind it)"
-                        )))
-                    }
-                }
-            };
-            inputs.push(Input {
-                name,
-                param: Some(param),
-            });
-        }
-
-        // Every block registers its output, so the plan's output order is
-        // not the chain order: find the display tensor by its ONNX label.
-        let labelled_output = |name: &str| {
-            plan.model().outputs.iter().position(|outlet| {
-                plan.model()
-                    .outlet_labels
-                    .get(outlet)
-                    .is_some_and(|label| label == name)
-            })
-        };
-        let output = if self.mode == PipelineMode::StatsOnly {
-            // No display tensor by contract; do not fall back to output 0,
-            // which would decode a stats tensor as pixels.
-            0
+    /// C5 S3: build from a plain-data `ChainRequest`. Constructs the chain
+    /// from `req.profile` (mirroring anw's preview.rs logic), then runs the
+    /// existing Primitive retarget + ONNX compose path unchanged — byte-identical
+    /// output because retarget is a per-block `set_opset_mode` call.
+    fn build_from(&mut self, req: crate::engine::ChainRequest) -> IspResult<()> {
+        let all: Vec<Box<dyn IspBlock>> = if req.profile.label == "STATS" {
+            req.profile
+                .build_stats_only_blocks(req.width, req.height, req.bayer_pattern)
         } else {
-            display_name
-                .as_ref()
-                .and_then(|name| labelled_output(name))
-                .unwrap_or(0)
+            let mut blocks = req.profile.build_blocks(req.width, req.height, req.bayer_pattern);
+            blocks.extend(req.profile.build_aux_blocks(req.height as i64, req.width as i64));
+            blocks
         };
-        let stats: Vec<(StatsKind, usize)> = [
-            ("ChannelMeansBlock/frame", StatsKind::ChannelMeans),
-            ("ZoneStatsBlock/frame", StatsKind::Zone),
-            ("ToneStatsBlock/frame", StatsKind::Tone),
-            ("CoarseHistogramBlock/frame", StatsKind::Histogram),
-        ]
-        .into_iter()
-        .filter_map(|(name, kind)| labelled_output(name).map(|ix| (kind, ix)))
-        .collect();
-        let stats_empty = stats.is_empty();
-        log::info!(
-            "tract: plan ready on {backend:?} mode={:?} ({} inputs, {} outputs, display '{}' at {output}, {} stats)",
-            self.mode,
-            inputs.len(),
-            plan.model().outputs.len(),
-            display_name.as_deref().unwrap_or("?"),
-            stats.len(),
-        );
-        let mut runtime = self
-            .runtime
-            .lock()
-            .map_err(|_| IspError::Config("tract runtime mutex poisoned".into()))?;
-        // A rebuild can change the input shapes/datasets; drop any parameter
-        // tensors cached against the previous plan so dedup cannot push a
-        // stale-shaped tensor into the new plan. Lock order matches
-        // `prepare_inputs` (runtime guard held, then cache).
-        self.param_tensor_cache
-            .lock()
-            .map(|mut cache| cache.clear())
-            .map_err(|_| IspError::Config("tract param cache mutex poisoned".into()))?;
-        *runtime = Some(Runtime {
-            plan,
-            inputs,
-            layout,
-            frame_datum,
-            output,
-            stats,
-            backend,
-        });
-        // A chain without stats outputs cannot feed the controller: record
-        // that so `stats_enabled()` reports it and the worker selects the
-        // camera-SDK fallback instead of silently feeding nothing. This only
-        // ever disables the feed, so `set_stats_enabled(false)` ahead of
-        // `build()` is respected and a full chain keeps its stats.
-        if self.stats_enabled && stats_empty {
-            self.stats_enabled = false;
-        }
-        // A new plan invalidates any stats snapshot held for the next frame.
-        *self
-            .previous_stats
-            .lock()
-            .map_err(|_| IspError::Config("tract previous-stats mutex poisoned".into()))? = None;
-        Ok(())
+        self.build_from_blocks(all, req.opset_version)
     }
 
     fn process(&self, p: &ProcessParams) -> IspResult<IspFrame> {
