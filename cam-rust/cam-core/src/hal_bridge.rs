@@ -3,7 +3,8 @@
 //! Creates a `FrameProcessor` that routes raw camera frames through
 //! `IspEngine` and can be attached to `AndroidCameraAdapter`.
 
-use cam_isp::engine::select_engine;
+use cam_isp::engine::{ChainRequest, select_engine};
+use cam_isp::profile::PipelineProfile;
 use log::info;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -22,23 +23,21 @@ pub fn create_isp_processor(
     height: u32,
     target_width: u32,
 ) -> Result<FrameProcessor, cam_isp::error::IspError> {
-    use cam_isp::blocks;
+    // C5: construct a ChainRequest descriptor instead of building the
+    // block chain directly. The engine builds its own chain from the
+    // descriptor via build_from(). Maps to PipelineProfile::LITE (closest
+    // canonical to the hand-built chain: RawInput → Normalize → CFA → BLC
+    // → BayerWB → Demosaic → CCM → Tone → Display).
+    let build_req = ChainRequest {
+        profile: PipelineProfile::LITE,
+        width,
+        height,
+        bayer_pattern: 2, // GBRG pattern, matching DemosaicBlock::new(2)
+        output_format: PipelineProfile::LITE.output_format,
+        opset_version: 21,
+    };
 
-    // 1. Build default block chain
-    let raw_input = Box::new(blocks::RawInputBlock::new());
-    let normalize = Box::new(blocks::NormalizeBlock::new());
-    let cfa = Box::new(blocks::CfaBlock::new());
-    let blc = Box::new(blocks::BlcBlock::new());
-    let bayer_wb = Box::new(blocks::BayerWbBlock::new());
-    let demosaic = Box::new(blocks::DemosaicBlock::new(2)); // GBRG pattern
-    let ccm = Box::new(blocks::CcmBlock::new());
-    let tone = Box::new(blocks::ToneBlock::new());
-    let display = Box::new(blocks::DisplayBlock::new(target_width));
-
-    let aux: Vec<Box<dyn cam_isp::pipeline::IspBlock>> =
-        vec![normalize, cfa, blc, bayer_wb, demosaic, ccm, tone, display];
-
-    // 2. Select and build engine
+    // Select and build engine
     let mut engine = select_engine().ok_or_else(|| "No ISP engine available".to_string())?;
 
     info!(
@@ -48,7 +47,7 @@ pub fn create_isp_processor(
         height
     );
 
-    engine.build(raw_input, aux, None, 21)?;
+    engine.build_from(build_req)?;
 
     // 3. Wrap engine in Arc<Mutex<>> for shared ownership with the closure
     let engine = Arc::new(Mutex::new(Some(engine)));
