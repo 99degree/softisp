@@ -220,7 +220,7 @@ mod tests {
     }
 
     fn build_pipeline(kind: PipelineKind) -> BurnPipeline {
-        let mut blocks = canonical_blocks(kind);
+        let mut blocks = canonical_blocks_at(kind, WIDTH, HEIGHT);
         let head = blocks.remove(0);
         // The non-display chains have no generated model; they run on the IR-IR
         // runtime graph. Every other kind keeps the generated-model path the
@@ -562,7 +562,14 @@ mod tests {
             return;
         }
         let kind = PipelineKind::FusedNoStats;
-        let pipeline = build_pipeline(kind);
+        // Build at the canonical 64x64 geometry this test feeds; the
+        // statically-shaped runtime graph runs at its own geometry.
+        let mut blocks = canonical_blocks_at(kind, 64, 64);
+        let head = blocks.remove(0);
+        let runtime_graph = matches!(kind, PipelineKind::FusedNoStats | PipelineKind::StatsOnly);
+        let pipeline =
+            BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21, false, runtime_graph)
+                .unwrap_or_else(|error| panic!("{} pipeline: {error}", kind.label()));
         // The canonical chain is 64x64; feed the matching frame so the
         // statically-shaped runtime graph runs at its own geometry.
         let raw: Vec<u8> = (0..64 * 64)
