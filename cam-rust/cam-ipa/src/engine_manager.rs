@@ -4,8 +4,7 @@ use crate::types::IspControllerRef;
 use crate::{EngineBackend, IpaConfig, IpaError, IpaResult};
 use cam_isp::{
     controller::IspController,
-    engine::{BackendCapabilities, IspEngine, ProcessParams},
-    pipeline::IspBlock,
+    engine::{BackendCapabilities, ChainRequest, IspEngine, ProcessParams},
     profile::PipelineProfile,
 };
 use std::sync::{Arc, Mutex};
@@ -61,24 +60,21 @@ impl EngineManager {
     pub fn build(&mut self) -> IpaResult<()> {
         let width = self.config.image_width;
         let height = self.config.image_height;
+        let output_format = self.profile.output_format;
 
-        // Build the main pipeline blocks from the profile
-        let main_blocks = self.profile.build_blocks(width, height, 0);
+        // C5: construct a ChainRequest descriptor instead of building the
+        // block chain in cam-ipa. The engine builds its own chain from the
+        // descriptor via build_from().
+        let build_req = ChainRequest {
+            profile: self.profile,
+            width,
+            height,
+            bayer_pattern: 0,
+            output_format,
+            opset_version: 18,
+        };
 
-        if main_blocks.is_empty() {
-            return Err(IpaError::InvalidConfig("Profile produced no blocks".into()));
-        }
-
-        // Split into head and aux
-        let mut main_blocks = main_blocks;
-        let head = main_blocks.remove(0);
-        let aux_blocks: Vec<Box<dyn IspBlock>> = main_blocks;
-
-        // Build aux stats blocks
-        let stats_aux = self.profile.build_aux_blocks(height as i64, width as i64);
-        let all_aux: Vec<Box<dyn IspBlock>> = aux_blocks.into_iter().chain(stats_aux).collect();
-
-        self.engine.build(head, all_aux, None, 18)?;
+        self.engine.build_from(build_req)?;
 
         self.is_built = true;
         Ok(())
