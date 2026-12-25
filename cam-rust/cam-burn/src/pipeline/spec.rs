@@ -36,29 +36,58 @@ impl Inputs {
         let mut declared_names = HashMap::new();
         let mut defaults = HashMap::new();
         for block in blocks {
-            for (name, elem_type, dims) in block.extra_inputs() {
+            // The runtime graph substitutes the display block with the
+            // `PackedRgb` word producer (`packed_display_block`), so the graph
+            // it composes consumes the pack chain's `scale_255`/`pack_w` inputs
+            // even for a profile whose native display format (Bgra/FloatRgb)
+            // declares neither. Collect the substituted display's inputs and
+            // defaults so the spec map matches the graph that actually runs —
+            // otherwise the first forward fails with "not part of the generated
+            // graph" for every non-`PackedRgb` profile. Gated on the feature
+            // (not the `runtime_graph` flag): a `RuntimeSession` built directly
+            // against `runtime_graph=false` inputs still substitutes.
+            #[cfg(feature = "burn-runtime-graph")]
+            let packed = crate::pipeline::runtime_graph::packed_display_block(*block);
+            #[cfg(feature = "burn-runtime-graph")]
+            let (extra_inputs, extra_defaults) = match packed.as_ref() {
+                Some(producer) => (producer.extra_inputs(), producer.extra_input_defaults()),
+                None => ((*block).extra_inputs(), (*block).extra_input_defaults()),
+            };
+            #[cfg(not(feature = "burn-runtime-graph"))]
+            let (extra_inputs, extra_defaults) =
+                ((*block).extra_inputs(), (*block).extra_input_defaults());
+            for (name, elem_type, dims) in extra_inputs {
                 let key = tensor_key(&name);
                 declared_names.insert(key.clone(), name.clone());
                 declared.insert(key, (elem_type, dims));
             }
-            for (name, bytes) in block.extra_input_defaults() {
+            for (name, bytes) in extra_defaults {
                 defaults.insert(tensor_key(&name), bytes);
             }
         }
 
         let mut specs = HashMap::new();
         let mut unbound = Vec::new();
+        let mut stale = Vec::new();
         for name in input_names {
             if *name == kind.frame_input() {
                 continue;
             }
             let key = tensor_key(name);
-            let (elem_type, dims) = declared.remove(&key).ok_or_else(|| {
-                IspError::Unsupported(format!(
-                    "Burn {} graph input `{name}` is not declared by the primitive block chain",
-                    kind.label()
-                ))
-            })?;
+            let Some((elem_type, dims)) = declared.remove(&key) else {
+                // The kind's input list comes from the committed model's
+                // metadata, and the chain's blocks no longer declare all of
+                // it: the universal `AdaptiveDownscaleBlock` (scales
+                // initializer) replaced the `RgbDownscaleBlock` that declared
+                // `rgb_downscale_block_sizes`. The IR-IR graph is composed
+                // from the chain and validated at run time against its real
+                // input list, so the stale entry is simply not consumed there
+                // — warn instead of failing the build. The generated model's
+                // forward really does ask for it, so that path keeps the hard
+                // error.
+                stale.push(*name);
+                continue;
+            };
             if !defaults.contains_key(&key) {
                 unbound.push(*name);
             }
@@ -66,6 +95,21 @@ impl Inputs {
                 (*name).to_string(),
                 decode_spec(elem_type, &dims, defaults.get(&key))?,
             );
+        }
+        if !stale.is_empty() {
+            if runtime_graph {
+                log::warn!(
+                    "Burn {} metadata lists graph inputs the primitive block chain no longer declares (stale generated-model contract; the runtime graph ignores them): {}",
+                    kind.label(),
+                    stale.join(", ")
+                );
+            } else {
+                return Err(IspError::Unsupported(format!(
+                    "Burn {} graph inputs [{}] are not declared by the primitive block chain; the committed model predates the chain — regenerate it under `onnx-import` or run the runtime graph",
+                    kind.label(),
+                    stale.join(", ")
+                )));
+            }
         }
         if !unbound.is_empty() {
             // Not fatal: the engine binds these per frame. Naming them at build

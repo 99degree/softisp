@@ -286,33 +286,33 @@ mod tests {
     }
 
     #[test]
-    fn post_ccm_downscale_uses_an_exact_integer_factor() {
-        // The factor must divide both RGB edges exactly. (The Resize path now
-        // also survives an inexact ratio, but an exact one keeps the declared
-        // and computed shapes identical instead of relying on that.)
+    fn post_ccm_downscale_aspect_fits_the_longest_edge_to_the_cap() {
+        // Relaxed: no exact-integer-factor requirement. The longest edge is
+        // aspect-fitted to the cap (mildest downscale that fits), at any ratio.
+        // AdaptiveDownscaleBlock carries the non-integer source->target scale
+        // (its `out_dims` reproduces MNN's floor(scale*input)), so the declared
+        // and computed shapes stay consistent on MNN too.
         let (w, h) = post_ccm_downscale(2320, 1736, TAIL_MAX_EDGE);
-        assert_eq!((w, h), (1160, 868));
-        assert_eq!(2320 % 2, 0);
-        assert_eq!(1736 % 2, 0);
+        assert_eq!((w, h), (1920, 1437));
+        assert_eq!(w.max(h), TAIL_MAX_EDGE);
         let src = 2320.0 / 1736.0;
         let dst = w as f64 / h as f64;
-        assert!((src - dst).abs() < 1e-9, "aspect drifted: {src} vs {dst}");
+        assert!((src - dst).abs() < 1e-3, "aspect drifted: {src} vs {dst}");
     }
 
     #[test]
-    fn post_ccm_downscale_prefers_the_mildest_factor_that_fits() {
-        // 4640x3472 Bayer is 2320x1736 RGB; /2 is the first exact factor that
-        // brings it under the cap.
-        assert_eq!(post_ccm_downscale(2320, 1736, TAIL_MAX_EDGE), (1160, 868));
+    fn post_ccm_downscale_is_the_mildest_fit_and_off_when_it_already_fits() {
+        // 4640x3472 Bayer is 2320x1736 RGB; over the cap -> aspect-fit to it.
+        assert_eq!(post_ccm_downscale(2320, 1736, TAIL_MAX_EDGE), (1920, 1437));
         // 3268x2448 Bayer is 1634x1224 RGB, which already fits -> no resample.
         assert_eq!(post_ccm_downscale(1634, 1224, TAIL_MAX_EDGE), (0, 0));
     }
 
     #[test]
-    fn post_ccm_downscale_skips_sensors_with_no_exact_factor() {
-        // 1921 is prime-ish with the height: no factor brings it under the cap
-        // without inventing a size, so the tail stays full-resolution.
-        assert_eq!(post_ccm_downscale(4000, 3001, TAIL_MAX_EDGE), (0, 0));
+    fn post_ccm_downscale_no_longer_skips_a_sensor_without_an_exact_factor() {
+        // Old rule: no exact divisor under the cap -> (0,0), tail stayed at
+        // demosaic size. Relaxed: aspect-fit to the cap at any ratio.
+        assert_eq!(post_ccm_downscale(4000, 3001, TAIL_MAX_EDGE), (1920, 1440));
     }
 
     #[test]
@@ -325,10 +325,9 @@ mod tests {
 
     #[test]
     fn post_ccm_downscale_caps_a_tall_frame_by_its_long_edge() {
-        // Portrait frame: the cap applies to the longer (vertical) edge.
-        // 1940x2592 RGB shares only small factors with the cap, so this stays
-        // full-size rather than inventing a geometry.
-        assert_eq!(post_ccm_downscale(1940, 2592, TAIL_MAX_EDGE), (970, 1296));
+        // Portrait frame: the cap applies to the longer (vertical) edge; the
+        // width aspect-fits alongside it.
+        assert_eq!(post_ccm_downscale(1940, 2592, TAIL_MAX_EDGE), (1437, 1920));
         let (w, h) = post_ccm_downscale(1940, 2592, TAIL_MAX_EDGE);
         assert!(w <= super::TAIL_MAX_EDGE && h <= super::TAIL_MAX_EDGE);
     }

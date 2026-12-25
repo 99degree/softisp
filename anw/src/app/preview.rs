@@ -1138,25 +1138,33 @@ mod tests {
     fn tail_extent_is_display_fitted_for_every_engine() {
         // The device geometry: 2592x1940 capture, 1296x970 demosaic RGB, a
         // 600x800 window, the sensor rotated a quarter turn for upright
-        // display. The /2 exact factor is the mildest one under the fit.
+        // display. The relaxed rule aspect-fits the longest edge to the fit
+        // (the mildest downscale under it, any ratio) — AdaptiveDownscaleBlock
+        // carries the non-integer scale (its `out_dims` reproduces MNN's
+        // `floor(scale * input)`), so no exact-factor constraint applies.
         let extent = display_fitted_tail_extent(1296, 970, (600, 800), 1);
-        assert_eq!(extent, (648, 485));
+        assert_eq!(extent, (800, 599));
         assert_ne!(extent, (1296, 970), "not the full capture tail");
         // The presented extent is the rotated tail; the presenter scales it to
         // fit the window and never crops, so it must not exceed the window.
         let presented = (extent.1, extent.0);
         assert!(presented.0 <= 600 && presented.1 <= 800);
 
-        // The same frame shown unrotated: the fit is 600 on the long edge and
-        // no exact factor reaches it (1296/2 = 648 > 600), so the tail stays
-        // full — the exact-factor rule, not an engine difference.
-        assert_eq!(display_fitted_tail_extent(1296, 970, (600, 800), 0), (0, 0));
+        // The same frame shown unrotated: the fit is 600 on the long edge, so
+        // the tail aspect-fits to it. (The old exact-factor rule left this at
+        // (0, 0) — 1296/2 = 648 > 600 and no exact divisor reaches the fit —
+        // which is why rotation used to make the input and output resolutions
+        // differ; now every mismatch downscales.)
+        assert_eq!(
+            display_fitted_tail_extent(1296, 970, (600, 800), 0),
+            (600, 449)
+        );
 
         // A portrait sensor reports the RGB frame already upright: the cap
         // applies to the long edge the same way.
         assert_eq!(
             display_fitted_tail_extent(970, 1296, (600, 800), 0),
-            (485, 648)
+            (599, 800)
         );
 
         // A window at least as large as the tail needs no downscale at all.

@@ -15,33 +15,29 @@ pub const TAIL_MAX_EDGE: u32 = 1920;
 /// Returns `(0, 0)` when the sensor already fits: downscaling a frame that is
 /// already small enough would cost a resample and lose detail for nothing.
 ///
-/// Otherwise the factor is the largest divisor of `gcd(w, h)` that brings the
-/// longest edge under `edge_cap` (the caller passes the smaller of
-/// [`TAIL_MAX_EDGE`] and what the display can show). An integer factor is not a preference
-/// — it is required for the graph to run. MNN computes a Resize's extent from
-/// the scale as a floor of a float multiply, so a non-integer ratio rounds to a
-/// width nobody declared and the session fails (see
-/// `TAIL_DOWNSCALE_ENABLED`). Dividing exactly keeps `scale == 1/k` precise and
-/// the result square with both the block's own `out_dims` and the tail.
+/// Otherwise the longest edge is aspect-fitted to `edge_cap` (the caller passes
+/// the smaller of [`TAIL_MAX_EDGE`] and what the display can show) — the
+/// *mildest* downscale that brings the frame under the cap, at any ratio.
+///
+/// The old rule required an exact integer divisor of `gcd(w, h)` and returned
+/// `(0, 0)` when none fit, because a naive Resize path let MNN derive the output
+/// extent from a floored float scale and reject a non-integer ratio. The tail now
+/// uses `AdaptiveDownscaleBlock`, whose `out_dims` reproduces MNN's
+/// `floor(scale * input)` arithmetic exactly and declares *that* extent, so a
+/// non-integer source->target ratio is MNN-safe. Rotation makes the input and
+/// output resolutions differ, so the exact-divisor rule left the RGB tail at
+/// demosaic size for most real frames; aspect-fitting to the cap always lands it
+/// at the display-fitted extent.
 pub fn post_ccm_downscale(w: u32, h: u32, edge_cap: u32) -> (u32, u32) {
     if w.max(h) <= edge_cap {
         return (0, 0);
     }
-    let g = gcd(w, h);
-    // Divisors of the gcd, ascending, so the first that fits is the mildest.
-    let mut best = 0;
-    for k in 1..=g {
-        if g.is_multiple_of(k) && w.max(h) / k <= edge_cap {
-            best = k;
-            break;
-        }
-    }
-    if best <= 1 {
-        // No exact reduction fits the budget. Leave the tail at full size
-        // rather than feed the graph a geometry it cannot reproduce.
-        return (0, 0);
-    }
-    ((w / best).max(2), (h / best).max(2))
+    // Aspect-fit the longest edge to the cap (mildest downscale that fits), any
+    // ratio. f64 rounding keeps both edges integral and square with the aspect.
+    let scale = edge_cap as f64 / w.max(h) as f64;
+    let tw = ((w as f64 * scale).round() as u32).max(2);
+    let th = ((h as f64 * scale).round() as u32).max(2);
+    (tw, th)
 }
 /// Longest edge of `w`x`h` that the window can actually show, aspect-fit.
 ///
@@ -98,27 +94,35 @@ mod tests {
     }
 
     #[test]
-    fn post_ccm_downscale_uses_an_exact_integer_factor() {
-        // The factor must divide both RGB edges exactly so the declared and
-        // computed shapes stay identical.
+    fn post_ccm_downscale_aspect_fits_the_longest_edge_to_the_cap() {
+        // Relaxed: no exact-integer-factor requirement. The longest edge is
+        // aspect-fitted to the cap (the mildest downscale that fits), at any
+        // ratio. AdaptiveDownscaleBlock carries the non-integer source->target
+        // scale (its `out_dims` reproduces MNN's floor(scale*input)).
         let (w, h) = post_ccm_downscale(2320, 1736, TAIL_MAX_EDGE);
-        assert_eq!((w, h), (1160, 868));
-        assert_eq!(2320 % 2, 0);
-        assert_eq!(1736 % 2, 0);
+        assert_eq!((w, h), (1920, 1437));
+        // The longest edge lands exactly on the cap; aspect is preserved to
+        // within the integer rounding of the short edge.
+        assert_eq!(w.max(h), TAIL_MAX_EDGE);
         let src = 2320.0 / 1736.0;
         let dst = w as f64 / h as f64;
-        assert!((src - dst).abs() < 1e-9, "aspect drifted: {src} vs {dst}");
+        assert!((src - dst).abs() < 1e-3, "aspect drifted: {src} vs {dst}");
     }
 
     #[test]
-    fn post_ccm_downscale_prefers_the_mildest_factor_that_fits() {
-        assert_eq!(post_ccm_downscale(2320, 1736, TAIL_MAX_EDGE), (1160, 868));
+    fn post_ccm_downscale_is_the_mildest_fit_and_off_when_it_already_fits() {
+        // 2320x1736 exceeds the 1920 cap -> aspect-fit to the cap (mildest).
+        assert_eq!(post_ccm_downscale(2320, 1736, TAIL_MAX_EDGE), (1920, 1437));
+        // 1634x1224 already fits -> no resample.
         assert_eq!(post_ccm_downscale(1634, 1224, TAIL_MAX_EDGE), (0, 0));
     }
 
     #[test]
-    fn post_ccm_downscale_skips_sensors_with_no_exact_factor() {
-        assert_eq!(post_ccm_downscale(4000, 3001, TAIL_MAX_EDGE), (0, 0));
+    fn post_ccm_downscale_no_longer_skips_a_sensor_without_an_exact_factor() {
+        // Old rule: no exact divisor of gcd(w,h) under the cap -> (0,0), so the
+        // RGB tail stayed at demosaic size. Relaxed: aspect-fit to the cap at
+        // any ratio, so a 4000x3001 sensor still lands at the cap.
+        assert_eq!(post_ccm_downscale(4000, 3001, TAIL_MAX_EDGE), (1920, 1440));
     }
 
     #[test]
@@ -130,7 +134,9 @@ mod tests {
 
     #[test]
     fn post_ccm_downscale_caps_a_tall_frame_by_its_long_edge() {
-        assert_eq!(post_ccm_downscale(1940, 2592, TAIL_MAX_EDGE), (970, 1296));
+        // Portrait frame: the cap applies to the longer (vertical) edge; the
+        // width aspect-fits alongside it.
+        assert_eq!(post_ccm_downscale(1940, 2592, TAIL_MAX_EDGE), (1437, 1920));
         let (w, h) = post_ccm_downscale(1940, 2592, TAIL_MAX_EDGE);
         assert!(w <= TAIL_MAX_EDGE && h <= TAIL_MAX_EDGE);
     }

@@ -229,13 +229,13 @@ fn canonical_chain_ids() -> &'static [Vec<String>; 6] {
 
 /// Whether a chain id is a post-CCM tail downscale block.
 ///
-/// Both forms the profile builder emits for `post_ccm_downscale` —
-/// `RgbDownscaleBlock` ("rgb_downscale", the fused-opset profiles) and
-/// `AdaptiveDownscaleBlock` ("adaptive_downscale", the primitive ones) — fill
-/// the same role: the app inserts one after CCM so the RGB tail runs at the
-/// display fit (A3a), the way it inserts the orientation block. LITE's
-/// canonical chain also carries an `RgbDownscaleBlock` (its declared
-/// working-size downscale), which the stripped match removes from both sides.
+/// The profile builder emits an `AdaptiveDownscaleBlock` ("adaptive_downscale")
+/// for every *real* `post_ccm_downscale` — fused opset where tail fusion is
+/// allowed, primitive otherwise — filling the same role the app's orientation
+/// block plays: the RGB tail runs at the display fit (A3a). LITE's canonical
+/// chain also carries a downscale slot (its identity working-size declaration,
+/// an `RgbDownscaleBlock` — the declared-`Resize` form whose `sizes` input the
+/// committed model consumes), which the stripped match removes from both sides.
 fn is_tail_downscale_id(id: &str) -> bool {
     id == "rgb_downscale" || id == "adaptive_downscale"
 }
@@ -334,16 +334,18 @@ mod tests {
 
     #[test]
     fn detect_kind_accepts_the_post_ccm_tail_downscale() {
-        // FUSED: the tail block is the RgbDownscaleBlock, which no canonical
-        // FUSED chain has.
+        // FUSED: the tail block is the AdaptiveDownscaleBlock, which no
+        // canonical FUSED chain has.
         let mut blocks = downscaled_chain(PipelineKind::Fused, 64, 48, (16, 12));
         let head = blocks.remove(0);
         let (kind, _) = detect_kind(head.as_ref(), &blocks).expect("downscaled FUSED chain");
         assert_eq!(kind, PipelineKind::Fused);
 
-        // LITE: the tail block is the AdaptiveDownscaleBlock (opset 0), and
-        // the canonical LITE chain's own working-size RgbDownscaleBlock is
-        // stripped from both sides of the match.
+        // LITE: the tail block is the AdaptiveDownscaleBlock (primitive opset);
+        // the canonical LITE chain's own identity working-size
+        // RgbDownscaleBlock sits at the same position with a different id, so
+        // the strict match misses and the stripped retry accepts it (both ids
+        // are tail downscale ids).
         let mut blocks = downscaled_chain(PipelineKind::Lite, 64, 48, (16, 12));
         let head = blocks.remove(0);
         let (kind, _) = detect_kind(head.as_ref(), &blocks).expect("downscaled LITE chain");

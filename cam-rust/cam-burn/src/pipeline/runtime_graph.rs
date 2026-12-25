@@ -485,7 +485,9 @@ fn restores_to_f32(interpreter_fp16: bool, dt: DType) -> bool {
 /// Primitive mode keeps it lowerable, and `PackedRgb` without
 /// `pack_two_pixels` is the one-word-per-pixel layout the AHB and presenter
 /// use. Geometry and the declared row pitch are carried over unchanged.
-fn packed_display_block(block: &dyn cam_isp::contracts::IspBlock) -> Option<DisplayBlock> {
+pub(crate) fn packed_display_block(
+    block: &dyn cam_isp::contracts::IspBlock,
+) -> Option<DisplayBlock> {
     if block.id() != "display" {
         return None;
     }
@@ -1040,6 +1042,15 @@ impl<'a> Interpreter<'a> {
                 let x = self.take(&desc.input)?;
                 self.insert(&desc.out, float_rank!(x, |t| t.recip()));
             }
+            // `Floor` quantizes each display channel to an integer byte before
+            // the packed-word weighted sum (DisplayBlock PackedRgb:
+            // Mul(255) -> Floor -> Clip -> Mul(weights) -> ReduceSum -> Cast).
+            // The runtime graph now keeps that pack chain as the display output
+            // (int32 word), so the interpreter must execute it.
+            FloatOperationIr::Floor(desc) => {
+                let x = self.take(&desc.input)?;
+                self.insert(&desc.out, float_rank!(x, |t| t.floor()));
+            }
             FloatOperationIr::Tanh(desc) => {
                 let x = self.take(&desc.input)?;
                 self.insert(&desc.out, float_rank!(x, |t| t.tanh()));
@@ -1438,7 +1449,17 @@ impl RuntimeSession {
             .and_then(|bytes| crate::onnx_compat::lift_concat_shapes(&bytes))
             .and_then(|bytes| crate::onnx_compat::cast_bool_comparisons(&bytes))
             .map_err(|error| IspError::Config(format!("runtime graph: normalize ONNX: {error}")))?;
-        let pruned = crate::onnx_compat::select_graph_outputs(&normalized, kind.outputs())
+        // Prune to the RUNTIME output contract, not the generated models'
+        // `kind.outputs()`: the two differ exactly at the display slot. The
+        // runtime graph substitutes the display block with the `PackedRgb`
+        // word producer (`packed_display_block` -> `DisplayBlock/frame`, int32
+        // [1,1,H,W]), and `runtime_outputs()` swaps the generated model's f32
+        // display tap (`aux_hook_out/out`) for it. Pruning to `outputs()` keeps
+        // the f32 tap and prunes the int32 pack chain as dead code, so decode
+        // receives f32 planes and re-packs them; pruning to `runtime_outputs()`
+        // keeps the int32 word the extractor (and the AHB/presenter contract)
+        // expect. The stats outputs are identical in both lists.
+        let pruned = crate::onnx_compat::select_graph_outputs(&normalized, &kind.runtime_outputs())
             .map_err(|error| IspError::Config(format!("runtime graph: prune ONNX: {error}")))?;
 
         let optimize = burn_ir_opt_enabled();
@@ -1731,7 +1752,8 @@ mod tests {
         apply_runtime_inputs, canonical_blocks, canonical_blocks_at, canonical_blocks_with,
         BurnPipeline,
     };
-    use cam_isp::contracts::{IspController, OutputFormat, ProcessParams};
+    use cam_isp::contracts::{BlockOpsetMode, IspController, OutputFormat, ProcessParams};
+    use cam_isp::profile::PipelineProfile;
     use cam_types::isp_params::IspParams;
     use std::sync::Mutex;
 
@@ -1943,7 +1965,8 @@ mod tests {
     }
 
     /// A3a: the app runs the Burn display tail at the preview extent. The
-    /// chain carries the post-CCM `RgbDownscaleBlock` (`post_ccm_downscale`),
+    /// chain carries the post-CCM `AdaptiveDownscaleBlock`
+    /// (`post_ccm_downscale`, primitive opset after the retarget),
     /// `detect_kind` accepts it, and the runtime graph — composed from this
     /// very chain — executes it, so the decoded display extent is the tail
     /// extent, not the demosaic RGB size. The production path end to end:
@@ -1953,7 +1976,8 @@ mod tests {
         let device = ndarray();
         let width = 64u32;
         let height = 48u32;
-        // 64x48 sensor -> 32x24 demosaic RGB -> /2 exact-factor tail.
+        // 64x48 sensor -> 32x24 demosaic RGB -> 16x12 tail (exact /2 here;
+        // the relaxed `post_ccm_downscale` aspect-fits at any ratio).
         let tail = (16u32, 12u32);
 
         let mut profile = PipelineProfile::FUSED;

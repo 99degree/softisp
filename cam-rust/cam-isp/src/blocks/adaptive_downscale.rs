@@ -42,7 +42,7 @@
 //! IspController for scene-adaptive tolerance (edge density feedback).
 
 use crate::onnx::proto::Proto;
-use crate::pipeline::{BlockOpsetMode, IspBlock};
+use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
 
 #[derive(Debug)]
 pub struct AdaptiveDownscaleBlock {
@@ -304,6 +304,9 @@ impl AdaptiveDownscaleBlock {
 // ── IspBlock trait implementation ──
 
 impl IspBlock for AdaptiveDownscaleBlock {
+    fn kinds(&self) -> &'static [BlockKind] {
+        &[BlockKind::Downscale]
+    }
     fn id(&self) -> &str {
         &self.id
     }

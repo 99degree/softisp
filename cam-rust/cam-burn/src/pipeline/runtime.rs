@@ -131,12 +131,15 @@ pub(super) fn apply_runtime_inputs(
     let tone_stage = inputs.has("ToneBlock/contrast");
     let tone = &context.isp_tone;
 
-    // `RgbDownscaleBlock/sizes` (LITE's declared working size, or the app's
-    // post-CCM tail extent) needs no per-frame binding here: `Inputs` is built
-    // from the actual chain (`BurnPipeline::new`), so the spec already carries
-    // the downscale block's own baked extent — the value the graph's static
-    // shapes expect. Deriving it from the frame instead would force the tail
-    // to half the sensor, which is wrong for a tail downscaled further (A3a).
+    // The tail downscale (LITE's declared working size, or the app's post-CCM
+    // tail extent) needs no per-frame binding here: `Inputs` is built from the
+    // actual chain (`BurnPipeline::new`), so the spec already carries the
+    // block's own baked geometry — the value the graph's static shapes expect
+    // (`RgbDownscaleBlock` declares its `sizes` input with a block default;
+    // `AdaptiveDownscaleBlock` emits its scales as an initializer, and its
+    // fused form's `/hw` comes from `extra_input_defaults`). Deriving the
+    // extent from the frame instead would force the tail to half the sensor,
+    // which is wrong for a tail downscaled further (A3a).
 
     for name in BAYER_WB_GAINS_ALIASES {
         inputs.set_f32(name, &context.bayer);

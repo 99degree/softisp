@@ -182,20 +182,30 @@ impl PipelineProfile {
         let (tail_w, tail_h) = if ds_w > 0 && ds_h > 0 && (ds_w != rgb_w || declare_working_size) {
             info!("  post-CCM downscale: {rgb_w}x{rgb_h} -> {ds_w}x{ds_h}");
 
-            // Fused: one `isp.downscale` dispatch instead of a `Resize` node.
-            //
-            // The shader does bilinear + aspect-fit + letterbox, which is what
-            // this stage wants. `AdaptiveDownscaleBlock` also offers `crop` and
-            // an EIS margin, and the shader understands neither — so those
-            // configurations keep the primitive form rather than quietly
-            // changing the geometry.
+            // AdaptiveDownscaleBlock is the RGB downscale *stage* for every
+            // *real* post-CCM downscale — it is not the tail. The tail is the
+            // run of cosmetic stages that ends at the `DisplayBlock` (the last
+            // block of the main chain, whose output is the presented artifact);
+            // this downscale shrinks the frame *before* that run, setting the
+            // extent the tail runs at. The fused form emits the same single
+            // `isp.downscale` dispatch (bilinear + aspect-fit + letterbox — the
+            // shader understands neither `crop` nor an EIS margin, so those keep
+            // the primitive form via `fused()`); the primitive form adds `crop`,
+            // an EIS margin and codec alignment, and its `out_dims` reproduces
+            // MNN's `floor(scale * input)` Resize arithmetic, so a non-integer
+            // source->target ratio is MNN-safe.
             let fused = self
                 .fuse_stages
                 .allows(self.opset_mode, self.fuse_stages.tail_downscale);
-            if fused || declare_working_size {
-                // `declare_working_size` uses the primitive form: LITE runs
-                // opset 0, and the point is a declared `Resize`, not the fused
-                // shader.
+            if declare_working_size {
+                // LITE's identity working-size declaration: the scale is 1.0
+                // and the point is the *declared* `Resize` plus its `sizes`
+                // graph input — the committed LITE model's input list consumes
+                // it (`rgb_downscale_block_sizes`). `AdaptiveDownscaleBlock`'s
+                // scales-initializer form declares no such input, so this
+                // identity stage keeps the `RgbDownscaleBlock` primitive form;
+                // every real downscale (the `else` branch) runs the universal
+                // block.
                 let mut ds = RgbDownscaleBlock::new(ds_w as i64, ds_h as i64)
                     .with_concrete_dims(rgb_h as i64, rgb_w as i64);
                 if !fused {
@@ -204,14 +214,23 @@ impl PipelineProfile {
                 blocks.push(Box::new(ds));
                 (ds_w, ds_h)
             } else {
-                let ds = AdaptiveDownscaleBlock::new(ds_w as i64, ds_h as i64, 0, "edge", "fit")
-                    .with_concrete_dims(rgb_h as i64, rgb_w as i64);
-                // Use the block's *own* idea of its output size, not the
-                // requested target: MNN derives the Resize extent as
-                // `scale * input` in float, so an inexact ratio lands a pixel or
-                // two away and every downstream shape check would disagree with
-                // the tensor.
-                let (tail_h_i, tail_w_i) = ds.out_dims();
+                let mut ds =
+                    AdaptiveDownscaleBlock::new(ds_w as i64, ds_h as i64, 0, "edge", "fit")
+                        .with_concrete_dims(rgb_h as i64, rgb_w as i64);
+                if fused {
+                    ds = ds.with_opset_mode(BlockOpsetMode::MnnIspMin);
+                }
+                // The fused shader always writes exactly the target size (it
+                // pads the margins with black); the primitive form ends at the
+                // fitted content size, which for an inexact ratio is a pixel or
+                // two away from the nominal target because MNN floors
+                // `scale * input`. Use the block's own idea of its output size
+                // so every downstream shape check agrees with the tensor.
+                let (tail_h_i, tail_w_i) = if fused {
+                    (ds.target_h, ds.target_w)
+                } else {
+                    ds.out_dims()
+                };
                 blocks.push(Box::new(ds));
                 (tail_w_i as u32, tail_h_i as u32)
             }
@@ -232,17 +251,19 @@ mod tests {
     /// demosaic RGB size stays the no-downscale default.
     #[test]
     fn post_ccm_downscale_sets_the_tail_geometry() {
-        // 2592x1940 sensor -> 1296x970 demosaic RGB; the display-fitted /2
-        // exact-factor tail is 648x485 (the FUSED fused-opset form: one
-        // RgbDownscaleBlock).
+        // 2592x1940 sensor -> 1296x970 demosaic RGB; the display-fitted tail
+        // is 648x485 (the FUSED form: AdaptiveDownscaleBlock at the fused
+        // opset — one `isp.downscale` dispatch, exact target size).
         let mut profile = PipelineProfile::FUSED;
         profile.post_ccm_downscale = (648, 485);
         let mut blocks = Vec::new();
         let (tail_w, tail_h) = profile.push_core_stages(&mut blocks, 2592, 1940, 0, 2592, 1940);
         assert_eq!((tail_w, tail_h), (648, 485));
         assert!(
-            blocks.iter().any(|block| block.id() == "rgb_downscale"),
-            "the FUSED tail downscale must be the RgbDownscaleBlock"
+            blocks
+                .iter()
+                .any(|block| block.id() == "adaptive_downscale"),
+            "the FUSED tail downscale must be the AdaptiveDownscaleBlock"
         );
 
         // Without the downscale the tail stays at the demosaic RGB size and
@@ -252,6 +273,25 @@ mod tests {
         let (tail_w, tail_h) = plain.push_core_stages(&mut blocks, 2592, 1940, 0, 2592, 1940);
         assert_eq!((tail_w, tail_h), (1296, 970));
         assert!(!blocks.iter().any(|block| block.id() == "rgb_downscale"));
+    }
+
+    /// LITE's identity working-size declaration stays the `RgbDownscaleBlock`:
+    /// its declared `Resize` + `sizes` graph input is the committed LITE
+    /// model's contract (`rgb_downscale_block_sizes`), which the
+    /// AdaptiveDownscaleBlock's scales-initializer form does not declare.
+    #[test]
+    fn lite_identity_working_size_is_the_rgb_downscale_block() {
+        let profile = PipelineProfile::LITE;
+        assert_eq!(profile.post_ccm_downscale, (0, 0));
+        let mut blocks = Vec::new();
+        // 64x48 sensor -> 32x24 demosaic RGB; the identity declaration is the
+        // same size (scale 1.0), and the block still declares it.
+        let (tail_w, tail_h) = profile.push_core_stages(&mut blocks, 64, 48, 0, 64, 48);
+        assert_eq!((tail_w, tail_h), (32, 24));
+        assert!(
+            blocks.iter().any(|block| block.id() == "rgb_downscale"),
+            "LITE's identity working size must be the RgbDownscaleBlock"
+        );
     }
 
     /// The primitive-opset profiles (LITE here) take the AdaptiveDownscaleBlock
