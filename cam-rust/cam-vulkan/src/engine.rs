@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cam_isp::controller::IspController;
-use cam_isp::engine::{AhbEngine, EngineCapabilities, EngineFactory, IspEngine, ProcessParams};
+use cam_isp::engine::{AhbEngine, ChainRequest, EngineCapabilities, EngineFactory, IspEngine, ProcessParams};
 use cam_isp::error::{IspError, IspResult};
 use cam_isp::pipeline::types::{IspAuxOutput, IspFrame};
 use cam_isp::pipeline::IspBlock;
@@ -195,6 +195,58 @@ impl IspEngine for DirectVulkanEngine {
         // once here: which stages it contains, and which of those have no
         // direct-Vulkan form yet.
         self.plan = DirectVulkanPlan::from_blocks(pipeline_head.as_ref(), &aux_blocks);
+        if !self.plan.unsupported.is_empty() {
+            log::warn!(
+                "DirectVulkanEngine: stages without a direct Vulkan form are not applied: {:?}",
+                self.plan.unsupported
+            );
+        }
+        self.loaded = true;
+        info!(
+            "DirectVulkanEngine ready — direct vulkan profile: {} mode={} plan={:?} display_extent={:?}",
+            self.profile.summary, self.profile.mode, self.plan.stages, self.plan.display_extent
+        );
+        Ok(())
+    }
+
+    /// C5 S3: build from a plain-data `ChainRequest`. Constructs the chain
+    /// from `req.profile` via the shared builder, then runs the existing
+    /// `DirectVulkanPlan::from_blocks` unchanged.
+    fn build_from(&mut self, req: crate::engine::ChainRequest) -> IspResult<()> {
+        if self.context.is_none() {
+            self.context = Some(DirectVulkanContext::new().map_err(IspError::Pipeline)?);
+        }
+        self.profile = Self::profile_of(&self.context, 0);
+
+        // Build the chain from the descriptor's profile.
+        let mut all: Vec<Box<dyn IspBlock>> = if req.profile.label == "STATS" {
+            req.profile
+                .build_stats_only_blocks(req.width, req.height, req.bayer_pattern)
+        } else {
+            let mut blocks = req.profile.build_blocks(req.width, req.height, req.bayer_pattern);
+            blocks.extend(req.profile.build_aux_blocks(req.height as i64, req.width as i64));
+            blocks
+        };
+
+        // Split head from aux.
+        let head = all.remove(0);
+        let aux_blocks = all;
+
+        // Derive the decode contract from the chain shape.
+        let mut chain: Vec<&dyn IspBlock> = Vec::with_capacity(1 + aux_blocks.len());
+        let mut current: Option<&dyn IspBlock> = Some(head.as_ref());
+        while let Some(block) = current {
+            chain.push(block);
+            current = block.next().map(|b| b.as_ref());
+        }
+        for aux in &aux_blocks {
+            chain.push(aux.as_ref());
+        }
+
+        // The fused shader runs the chain as one pass, so the chain is read
+        // once here: which stages it contains, and which of those have no
+        // direct-Vulkan form yet.
+        self.plan = DirectVulkanPlan::from_blocks(head.as_ref(), &aux_blocks);
         if !self.plan.unsupported.is_empty() {
             log::warn!(
                 "DirectVulkanEngine: stages without a direct Vulkan form are not applied: {:?}",
