@@ -2,9 +2,32 @@
 //! graph and the context they are derived from. Split out of
 //! `pipeline/mod.rs`.
 
-use super::*;
+#![allow(unused_imports)]
+#![allow(unused_variables)]
+
+use super::{shape, Inputs};
+use crate::telemetry;
+use burn::prelude::{Device, Int, Tensor};
+use burn::tensor::TensorData;
 use cam_engine_common::folding;
+use cam_engine_common::isp_params_layout::{IspParamsLayout, ISP_PARAMS_LEN};
+use cam_isp::blocks::VignettingBlock;
+use cam_isp::error::{IspError, IspResult};
+use cam_types::frame::ExternalBuffer;
+use cam_types::frame_bytes::FrameBytes;
 use cam_types::isp_params::ToneParams as IspToneParams;
+use cam_types::tensor_names::{
+    ccm_matrix_aliases, BAYER_PATTERN_ALIASES, BAYER_WB_GAINS_ALIASES, BLC_VALS_ALIASES,
+    CLIP_ONE_ALIASES, CLIP_ZERO_ALIASES, DEMOSAIC_CCM_B_ALIASES, DEMOSAIC_CCM_W_ALIASES,
+    ISP_WHITE_LEVEL_ALIASES, TONE_BRIGHTNESS_ALIASES, TONE_CONTRAST_ALIASES, TONE_EXPOSURE_ALIASES,
+    TONE_INV_GAMMA_ALIASES,
+};
+
+/// Copy `vals` into `isp` at `offset`. Used to pack per-frame ISP parameters
+/// into a single tensor (A3c).
+fn push_at(isp: &mut [f32], offset: usize, vals: &[f32]) {
+    isp[offset..offset + vals.len()].copy_from_slice(vals);
+}
 
 pub(super) struct RuntimeInputs<'a> {
     pub(super) inputs: &'a Inputs,
@@ -120,6 +143,9 @@ pub(super) fn apply_runtime_inputs(
     context: &RuntimeContext,
     runtime_graph: bool,
 ) {
+    let layout = IspParamsLayout::new();
+    let mut isp_params = vec![0.0f32; ISP_PARAMS_LEN];
+
     let pattern = context.bayer_pattern.clamp(0, 3) as usize;
     // Shared with MNN (`folding::demo_table`); the clamped pattern is already
     // in 0..=3, so the two-bit mask is a no-op and the selection is
@@ -141,6 +167,7 @@ pub(super) fn apply_runtime_inputs(
     // extent from the frame instead would force the tail to half the sensor,
     // which is wrong for a tail downscaled further (A3a).
 
+    push_at(&mut isp_params, layout.bayer_wb_gains, &context.bayer);
     for name in BAYER_WB_GAINS_ALIASES {
         inputs.set_f32(name, &context.bayer);
     }
@@ -158,6 +185,8 @@ pub(super) fn apply_runtime_inputs(
             wb_folded,
             tone_stage,
         );
+        push_at(&mut isp_params, layout.ccm_w, &fused);
+        push_at(&mut isp_params, layout.ccm_b, &bias);
         for name in DEMOSAIC_CCM_W_ALIASES {
             inputs.set_f32(name, &fused);
         }
@@ -169,6 +198,8 @@ pub(super) fn apply_runtime_inputs(
     // Shared with MNN (`folding::demosaic_wb_fold`, moved verbatim); `apply`
     // is the resolved sink condition.
     let demo_wb = folding::demosaic_wb_fold(&demo, &context.bayer, wb_folded && !fused_ccm);
+    push_at(&mut isp_params, layout.demosaic_w, &demo_wb);
+    push_at(&mut isp_params, layout.demosaic_b, &[0.0f32; 3]);
     inputs.set_f32("DemosaicBlock/w", &demo_wb);
     inputs.set_f32("DemosaicBlock/b", &[0.0f32; 3]);
 
@@ -180,6 +211,7 @@ pub(super) fn apply_runtime_inputs(
         &context.bayer,
         wb_folded && !fused_ccm && !primitive_demosaic,
     );
+    push_at(&mut isp_params, layout.ccm_w, &ccm_matrix);
     for name in ccm_matrix_aliases("ccm") {
         inputs.set_f32(&name, &ccm_matrix);
     }
@@ -192,6 +224,7 @@ pub(super) fn apply_runtime_inputs(
     inputs.set_f32("EeBlock/kernel_ee", &ee_kernel);
     inputs.set_f32("EeBlock/bias_ee", &[0.0f32; 3]);
 
+    // Bayer pattern + max val (per unpack block)
     for namespace in [
         "isp_unpack_blc",
         "isp_unpack16_blc",
@@ -199,6 +232,69 @@ pub(super) fn apply_runtime_inputs(
         "BlcBlock",
         "BlcBlock_dpc",
     ] {
+        push_at(
+            &mut isp_params,
+            layout.bayer_pattern_unpack_blc,
+            &[pattern as f32],
+        );
+        push_at(
+            &mut isp_params,
+            layout.max_val_unpack_blc,
+            &[context.sensor_max.max(1.0)],
+        );
+        push_at(
+            &mut isp_params,
+            layout.bayer_pattern_unpack16_blc,
+            &[pattern as f32],
+        );
+        push_at(
+            &mut isp_params,
+            layout.max_val_unpack16_blc,
+            &[context.sensor_max.max(1.0)],
+        );
+        push_at(
+            &mut isp_params,
+            layout.bayer_pattern_unpack32_blc,
+            &[pattern as f32],
+        );
+        push_at(
+            &mut isp_params,
+            layout.max_val_unpack32_blc,
+            &[context.sensor_max.max(1.0)],
+        );
+        push_at(
+            &mut isp_params,
+            layout.bayer_pattern_blc_block,
+            &[pattern as f32],
+        );
+        push_at(
+            &mut isp_params,
+            layout.max_val_blc_block,
+            &[context.sensor_max.max(1.0)],
+        );
+        push_at(
+            &mut isp_params,
+            layout.bayer_pattern_blc_block_dpc,
+            &[pattern as f32],
+        );
+        push_at(
+            &mut isp_params,
+            layout.max_val_blc_block_dpc,
+            &[context.sensor_max.max(1.0)],
+        );
+
+        // Bayer pattern alias + white level alias
+        push_at(
+            &mut isp_params,
+            layout.bayer_pattern_unpack_blc,
+            &[pattern as f32],
+        );
+        push_at(
+            &mut isp_params,
+            layout.max_val_unpack_blc,
+            &[context.sensor_max.max(1.0)],
+        );
+
         inputs.set_f32(&format!("{namespace}/bayer_pattern"), &[pattern as f32]);
         inputs.set_f32(
             &format!("{namespace}/max_val"),
@@ -220,6 +316,7 @@ pub(super) fn apply_runtime_inputs(
         // Shared (`folding::blc_normalized`, moved verbatim — Burn semantics;
         // MNN keeps raw BLC for its fused heads).
         let normalized = folding::blc_normalized(&blc, context.sensor_max);
+        push_at(&mut isp_params, layout.blc_vals, &normalized);
         for name in BLC_VALS_ALIASES {
             inputs.set_f32(name, &normalized);
         }
@@ -231,6 +328,16 @@ pub(super) fn apply_runtime_inputs(
     // own variants at its call site.
     let scalars =
         folding::tone_scalar_set(tone.gamma, tone.contrast, tone.brightness, context.exposure);
+    push_at(&mut isp_params, layout.tone_inv_gamma, &[scalars.inv_gamma]);
+    push_at(&mut isp_params, layout.tone_contrast, &[scalars.contrast]);
+    push_at(
+        &mut isp_params,
+        layout.tone_brightness,
+        &[scalars.brightness],
+    );
+    push_at(&mut isp_params, layout.tone_exposure, &[scalars.exposure]);
+    push_at(&mut isp_params, layout.tone_clip_zero, &[scalars.clip_zero]);
+    push_at(&mut isp_params, layout.tone_clip_one, &[scalars.clip_one]);
     for name in TONE_INV_GAMMA_ALIASES {
         inputs.set_f32(name, &[scalars.inv_gamma]);
     }
@@ -249,6 +356,10 @@ pub(super) fn apply_runtime_inputs(
     for name in CLIP_ONE_ALIASES {
         inputs.set_f32(name, &[scalars.clip_one]);
     }
+
+    // Zero/one constants
+    push_at(&mut isp_params, layout.zero, &[0.0]);
+    push_at(&mut isp_params, layout.one, &[1.0]);
     for namespace in [
         "BayerWbBlock",
         "CcmBlock_ccm",
@@ -259,6 +370,28 @@ pub(super) fn apply_runtime_inputs(
         inputs.set_f32(&format!("{namespace}/one"), &[1.0]);
     }
 
+    // Saturation + sharpen + Ldci + FCS
+    push_at(
+        &mut isp_params,
+        layout.saturation_scale,
+        &folding::saturation_scale(context.isp_saturation),
+    );
+    push_at(
+        &mut isp_params,
+        layout.sharpen_strength,
+        &[context.isp_sharpen],
+    );
+    push_at(
+        &mut isp_params,
+        layout.ldci_strength,
+        &[context.ldci_strength],
+    );
+    push_at(
+        &mut isp_params,
+        layout.fcs_gain,
+        &[context.ccm[0], context.ccm[4], context.ccm[8]],
+    );
+    push_at(&mut isp_params, layout.fcs_bias, &[tone.brightness; 3]);
     inputs.set_f32(
         "saturation/scale",
         &folding::saturation_scale(context.isp_saturation),
@@ -282,9 +415,18 @@ pub(super) fn apply_runtime_inputs(
             } else {
                 context.lsc_strength
             };
+            push_at(&mut isp_params, layout.vignetting_strength_lsc, &[strength]);
+            push_at(
+                &mut isp_params,
+                layout.vignetting_strength_display,
+                &[strength],
+            );
             inputs.set_f32(name, &[strength]);
         }
     }
+
+    // Pack all per-frame ISP params into one tensor for a single GPU upload.
+    inputs.set_f32("isp_params", &isp_params);
 
     if !runtime_graph {
         for (name, channels, scale) in [

@@ -6,7 +6,7 @@ use super::*;
 /// The FUSED display chain without the aux/stats blocks
 /// (`PipelineProfile::FUSED.with_stats(false)`). It has no committed
 /// generated model, so it runs only on the IR-IR runtime graph.
-const FUSED_NO_STATS_INPUTS: &[&str] = &["raw_frame"];
+const FUSED_NO_STATS_INPUTS: &[&str] = &["raw_frame", "isp_params"];
 /// The no-stats chain's only graph output: the display RGB tensor. Its
 /// position (0) is the whole output contract, unlike the stats-bearing
 /// kinds whose display sits at index 1 behind the calibration tensor.

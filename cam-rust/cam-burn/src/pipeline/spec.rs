@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// Total number of f32 values in the `isp_params` batched parameter tensor
+/// (A3c). Must match the number of `push_*` calls in
+/// [`cam_burn::pipeline::runtime::apply_runtime_inputs`].
+pub(super) const ISP_PARAMS_LEN: usize = 136;
+
 #[derive(Debug, Clone)]
 pub(super) struct TensorSpec {
     pub(super) dims: Vec<i64>,
@@ -74,6 +79,22 @@ impl Inputs {
                 continue;
             }
             let key = tensor_key(name);
+            // `isp_params` is declared by the chain infrastructure (A3c),
+            // not by individual blocks. It carries all per-frame ISP
+            // parameters packed into one f32 tensor; blocks read slices of
+            // it via ONNX `Slice` nodes instead of dedicated graph inputs.
+            if key == tensor_key("isp_params") {
+                specs.insert(
+                    "isp_params".to_string(),
+                    TensorSpec {
+                        dims: vec![ISP_PARAMS_LEN as i64],
+                        f32_values: vec![0.0; ISP_PARAMS_LEN],
+                        int_values: Vec::new(),
+                    },
+                );
+                canonical_by_key.insert(key, name.to_string());
+                continue;
+            }
             let Some((elem_type, dims)) = declared.remove(&key) else {
                 // The kind's input list comes from the committed model's
                 // metadata, and the chain's blocks no longer declare all of
