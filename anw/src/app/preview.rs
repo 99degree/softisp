@@ -3,7 +3,7 @@
 use super::*;
 use crate::black_screen_trap::{should_trap, BlackScreenConfig};
 use crate::startup::{self as startup, Phase};
-use cam_isp::pipeline::IspBlock;
+use cam_isp::engine::ChainRequest;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Whether the AHB sink should present this frame.
@@ -94,10 +94,6 @@ struct EnginesBuilt {
     controller: Arc<Mutex<IspController>>,
 }
 
-/// One engine's assembled chain: the head, then the blocks handed to
-/// `IspEngine::build` as its `aux_blocks`.
-type BuiltChain = (Box<dyn IspBlock>, Vec<Box<dyn IspBlock>>);
-
 /// The default post-CCM tail extent: display-fitted, for every engine.
 ///
 /// The surface aspect-fits the (possibly rotated) frame into the window, so
@@ -115,33 +111,6 @@ fn display_fitted_tail_extent(
     let edge_cap = display_fitted_edge(tail_w, tail_h, window, rotate)
         .map_or(TAIL_MAX_EDGE, |edge| edge.min(TAIL_MAX_EDGE));
     post_ccm_downscale(tail_w, tail_h, edge_cap)
-}
-
-/// Assemble one engine's chain: the head, then the blocks passed to
-/// `IspEngine::build` as its `aux_blocks`.
-///
-/// The stats-only profile builds its dedicated head → stats-tap → aux chain
-/// (no display tail, see [`PipelineProfile::build_stats_only_blocks`]); every
-/// other profile builds the display chain and appends its aux/stats blocks.
-/// Both shapes feed the engine identically: head split off, the rest as aux.
-fn build_chain(
-    profile: PipelineProfile,
-    width: u32,
-    height: u32,
-    bayer_pattern: i32,
-) -> Result<BuiltChain, String> {
-    let mut blocks = if profile.label == "STATS" {
-        profile.build_stats_only_blocks(width, height, bayer_pattern)
-    } else {
-        let mut blocks = profile.build_blocks(width, height, bayer_pattern);
-        blocks.extend(profile.build_aux_blocks(height as i64, width as i64));
-        blocks
-    };
-    if blocks.is_empty() {
-        return Err(format!("profile {} produced no blocks", profile.label));
-    }
-    let head = blocks.remove(0);
-    Ok((head, blocks))
 }
 
 impl Preview {
@@ -283,22 +252,22 @@ impl Preview {
         // in 0..1, and every pixel lands 8x too large in the wrong channel.
         profile.output_format = crate::pipeline::OUTPUT_FORMAT;
 
-        // Build the pipeline blocks, then one engine per worker. The default
-        // is two identical chains for dual-GPU ping-pong (engine A / engine
-        // B); a single-worker run (`SOFTISP_PIPELINE_WORKERS=1`) builds only
-        // engine A, so it does not pay the second graph build, warm-up or
-        // session memory.
-        let (head_a, blocks) = build_chain(
-            profile,
-            ctx.pipeline_width,
-            ctx.pipeline_height,
-            ctx.bayer_pattern,
-        )?;
-
         // One 3A controller for all workers. Engine A measures stats and
         // advances it; engine B (when built) skips the GPU->host readback and
         // consumes the same tuned AWB/CCM/tone state on the next frame.
         let shared_controller = Arc::new(Mutex::new(IspController::new()));
+
+        // C5: build one ChainRequest per engine from the same profile. The
+        // descriptor carries the same mutated profile the core used to hand
+        // the chain builder, so every engine sees identical inputs.
+        let build_req = ChainRequest {
+            profile,
+            width: ctx.pipeline_width,
+            height: ctx.pipeline_height,
+            bayer_pattern: ctx.bayer_pattern,
+            output_format: crate::pipeline::OUTPUT_FORMAT,
+            opset_version: 21,
+        };
 
         // Tell the engine whether the chain divides by `sensor_max` up front.
         // With `normalize_at_display` there is no NormalizeBlock, so the graph
@@ -310,9 +279,10 @@ impl Preview {
 
         log_build_resources("engine A build start");
         engine
-            .build(head_a, blocks, None, 21)
-            .map_err(|e| format!("engine.build failed: {e}"))?;
+            .build_from(build_req)
+            .map_err(|e| format!("engine.build_from failed: {e}"))?;
         log_build_resources("engine A build done");
+
         // Compile the graph's kernels now, during engine build, instead of
         // stalling the first camera frame. On by default; opt out with
         // SOFTISP_BURN_WARM_UP=0 to trade a smooth first frame for a faster
@@ -326,13 +296,6 @@ impl Preview {
         // The second engine (and its identical chain) exists only when the
         // knob asks for more than one worker.
         if workers > 1 {
-            let (head_b, blocks_b) = build_chain(
-                profile,
-                ctx.pipeline_width,
-                ctx.pipeline_height,
-                ctx.bayer_pattern,
-            )?;
-
             let mut engine_b: Box<dyn IspEngine> = select_engine_by_name(engine_name)
                 .or_else(cam_isp::engine::select_engine)
                 .ok_or_else(|| format!("no ISP engine matching '{engine_name}'"))?;
@@ -341,8 +304,8 @@ impl Preview {
             engine_b.set_stats_enabled(false);
             log_build_resources("engine B build start");
             engine_b
-                .build(head_b, blocks_b, None, 21)
-                .map_err(|e| format!("engine.build failed: {e}"))?;
+                .build_from(build_req)
+                .map_err(|e| format!("engine.build_from failed: {e}"))?;
             log_build_resources("engine B build done");
             // Warm B too: its stream is separate, and a cold first B frame
             // would stall the ping-pong right after A's warm frame. Warm-up
