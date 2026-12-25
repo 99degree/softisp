@@ -1122,38 +1122,27 @@ impl LoweringContext {
         output: &Argument,
         config: &onnx_ir::node::resize::ResizeConfig,
     ) -> Result<(), LowerError> {
-        use onnx_ir::node::resize::{CoordinateTransformMode, ResizeMode, ResizeSizes};
+        use onnx_ir::node::resize::{
+            CoordinateTransformMode, ResizeMode, ResizeScales, ResizeSizes,
+        };
 
         let x = self.input("", inputs, 0)?;
-        let (rank, output_size) = match output.ty.static_shape_known() {
-            Some(shape) => {
-                if shape.len() != 4 {
-                    return Err(LowerError::Invalid {
-                        node: output.name.clone(),
-                        message: format!("resize of rank {} is not supported", shape.len()),
-                    });
-                }
-                (4usize, [shape[2], shape[3]])
-            }
-            None => {
-                // ONNX's shape inference can leave resize output dynamic. Recover the spatial
-                // output size from static resize sizes.
-                let sizes = match &config.sizes {
-                    Some(ResizeSizes::Static(sizes)) => sizes.clone(),
-                    _ => {
-                        return Err(LowerError::DynamicShape {
-                            name: output.name.clone(),
-                            ty: format!("{:?}", output.ty),
-                        });
-                    }
-                };
+        // The output extent of an ONNX Resize comes from the `sizes` operand
+        // (the explicit output extent), else the `scales` operand times the
+        // input extent. onnx-ir 0.22's Resize `infer_types` is `same_as_input`
+        // (`node.outputs[0].ty = node.inputs[0].ty`), so the inferred output's
+        // static shape is the *input's* shape, not the resized extent — trusting
+        // it would turn every real downscale into an identity. Derive the target
+        // from the operands; use the inferred shape only as a last resort (a
+        // runtime scales/sizes operand, which is not a compile-time constant).
+        let input_spatial = output.ty.static_shape_known();
+        let (rank, output_size) = match (&config.sizes, &config.scales) {
+            (Some(ResizeSizes::Static(sizes)), _) => {
                 // onnx-ir 0.22's extract_sizes_input strips the batch+channel
                 // dims ("ignore the first two items from sizes because they are
                 // the batch and channel dimensions" — onnx-ir-0.22.0/src/node/
                 // resize.rs): ResizeSizes::Static holds the spatial [H, W] pair,
-                // not the full [N, C, H, W] operand. This path was unreachable
-                // until a graph produced a symbolic resize output with static
-                // sizes (the LITE gpu_split head's chain does).
+                // not the full [N, C, H, W] operand.
                 if sizes.len() != 2 {
                     return Err(LowerError::Invalid {
                         node: output.name.clone(),
@@ -1166,6 +1155,60 @@ impl LoweringContext {
                 }
                 (4usize, [sizes[0], sizes[1]])
             }
+            (None, Some(ResizeScales::Static(scales))) => {
+                // Scales only: output = floor(scale * input), exactly MNN's
+                // Interp shape arithmetic and what `AdaptiveDownscaleBlock::
+                // out_dims` declares, so the Burn output matches the tail
+                // geometry the chain was built at. The input's spatial extent is
+                // the inferred shape (same_as_input => output shape == input
+                // shape).
+                if scales.len() != 2 {
+                    return Err(LowerError::Invalid {
+                        node: output.name.clone(),
+                        message: format!(
+                            "static resize scales must be the spatial [H, W] pair; got {} values {:?}",
+                            scales.len(),
+                            scales
+                        ),
+                    });
+                }
+                match input_spatial {
+                    Some(shape) if shape.len() == 4 => {
+                        let extent = |scale: f32, dim: usize| -> usize {
+                            (scale * dim as f32).floor() as usize
+                        };
+                        (
+                            4usize,
+                            [extent(scales[0], shape[2]), extent(scales[1], shape[3])],
+                        )
+                    }
+                    _ => {
+                        return Err(LowerError::DynamicShape {
+                            name: output.name.clone(),
+                            ty: format!("{:?}", output.ty),
+                        });
+                    }
+                }
+            }
+            // Runtime scales/sizes (or neither): the operand is not a
+            // compile-time constant, so fall back to the inferred output shape.
+            _ => match input_spatial {
+                Some(shape) => {
+                    if shape.len() != 4 {
+                        return Err(LowerError::Invalid {
+                            node: output.name.clone(),
+                            message: format!("resize of rank {} is not supported", shape.len()),
+                        });
+                    }
+                    (4usize, [shape[2], shape[3]])
+                }
+                None => {
+                    return Err(LowerError::DynamicShape {
+                        name: output.name.clone(),
+                        ty: format!("{:?}", output.ty),
+                    });
+                }
+            },
         };
         if rank != 4 {
             return Err(LowerError::Invalid {
