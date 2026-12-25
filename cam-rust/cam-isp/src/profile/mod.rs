@@ -17,6 +17,15 @@ pub use types::*;
 pub struct PipelineProfile {
     /// Human-readable label.
     pub label: &'static str,
+    /// This profile is a **stats-only** workload: it has no display chain and
+    /// its output is statistics only (built by `build_stats_only_blocks`).
+    ///
+    /// Display-last enforcement (`ensure_display_last`) must never
+    /// force-append a display stage to such a profile — the main chain ends at
+    /// the DisplayBlock for every display-bearing profile, but a stats-only
+    /// profile deliberately does not. `STATS` sets this; every display-bearing
+    /// profile leaves it `false`.
+    pub stats_only: bool,
     /// Feature level for controller gating.
     pub level: PipelineLevel,
     /// Input type: "raw" for Bayer RAW, "yuv" for YUV formats.
@@ -327,6 +336,7 @@ impl PipelineProfile {
     /// Minimal pipeline: raw → norm → CFA → BLC → WB → demosaic → CCM → tone → display.
     pub const LITE: Self = Self {
         label: "LITE",
+        stats_only: false,
         level: PipelineLevel::Lite,
         input_type: "raw",
         use_unpack: true,
@@ -378,6 +388,7 @@ impl PipelineProfile {
     /// Medium: adds bad pixel correction + unsharp mask.
     pub const MED: Self = Self {
         label: "MED",
+        stats_only: false,
         level: PipelineLevel::Medium,
         input_type: "raw",
         use_unpack: true,
@@ -441,6 +452,7 @@ impl PipelineProfile {
     ///     that and drops to fp32 with a warning.
     pub const FUSED: Self = Self {
         label: "FUSED",
+        stats_only: false,
         level: PipelineLevel::Medium,
         input_type: "raw",
         use_unpack: true,
@@ -536,6 +548,7 @@ impl PipelineProfile {
     ///   WHOLE  114.2 ms    2 blocks   mean 0.6019 vs MED's 0.6243
     pub const WHOLE: Self = Self {
         label: "WHOLE",
+        stats_only: false,
         level: PipelineLevel::Medium,
         input_type: "raw",
         // No unpack: `isp.pipeline` reads one sample per pixel, so there is no
@@ -595,6 +608,7 @@ impl PipelineProfile {
     /// Heavy: bad pixel + edge demosaic + local contrast + unsharp + LSC.
     pub const HEAVY: Self = Self {
         label: "HEAVY",
+        stats_only: false,
         level: PipelineLevel::Heavy,
         input_type: "raw",
         use_unpack: true,
@@ -642,6 +656,7 @@ impl PipelineProfile {
     /// Everything-on profile: all available blocks enabled.
     pub const PRO: Self = Self {
         label: "PRO",
+        stats_only: false,
         level: PipelineLevel::Pro,
         input_type: "raw",
         use_unpack: true,
@@ -690,6 +705,7 @@ impl PipelineProfile {
     /// Uses identity/placeholder blocks that skip expensive computation.
     pub const TEST: Self = Self {
         label: "TEST",
+        stats_only: false,
         level: PipelineLevel::Lite,
         input_type: "raw",
         use_unpack: true,
@@ -740,6 +756,7 @@ impl PipelineProfile {
     /// Note: bilateral, vignetting, colorspace are CPU-only, not GPU-fused.
     pub const UNIFIED: Self = Self {
         label: "UNIFIED",
+        stats_only: false,
         level: PipelineLevel::Heavy,
         input_type: "raw",
         use_unpack: true,
@@ -798,6 +815,7 @@ impl PipelineProfile {
     /// Latency: ~100ms ISP + ~20ms HDR = ~120ms total
     pub const HDR: Self = Self {
         label: "HDR",
+        stats_only: false,
         level: PipelineLevel::Heavy,
         input_type: "raw",
         use_unpack: true,
@@ -854,6 +872,7 @@ impl PipelineProfile {
     /// session outright.
     pub const YUV: Self = Self {
         label: "YUV",
+        stats_only: false,
         level: PipelineLevel::Medium,
         input_type: "raw",
         use_unpack: true,
@@ -936,6 +955,7 @@ impl PipelineProfile {
     /// `aux_hook_ds/out` tap this chain does not build.
     pub const STATS: Self = Self {
         label: "STATS",
+        stats_only: true,
         // A 3A-only workload is the lightest class of work the level gates.
         level: PipelineLevel::Lite,
         input_type: "raw",
@@ -1053,6 +1073,10 @@ impl PipelineProfile {
     ) -> Self {
         Self {
             label,
+            // Custom profiles built here are display-bearing chains; the
+            // stats-only shape is the dedicated `STATS` const (built by
+            // `build_stats_only_blocks`), never a user-configured profile.
+            stats_only: false,
             level,
             input_type,
             use_unpack,

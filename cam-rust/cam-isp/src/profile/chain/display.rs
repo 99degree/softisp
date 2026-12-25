@@ -54,6 +54,17 @@ impl PipelineProfile {
         tail_w: u32,
         tail_h: u32,
     ) {
+        // Defensive guard: a stats-only profile has NO display chain by design
+        // (its output is statistics only — `build_stats_only_blocks` never
+        // pushes a display). The display-last rule ("the main chain ends at the
+        // DisplayBlock") applies to every display-bearing profile, never to a
+        // stats-only one, so never force-append a display stage here. Stats-only
+        // is routed through `build_stats_only_blocks` today (which does not call
+        // this); the guard keeps the rule explicit if any future path reaches
+        // `ensure_display_last` with a stats-only profile.
+        if self.stats_only {
+            return;
+        }
         let display = blocks
             .iter()
             .rposition(|block| block.kinds().contains(&crate::pipeline::BlockKind::Display));
