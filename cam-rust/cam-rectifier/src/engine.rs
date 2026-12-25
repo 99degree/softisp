@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cam_isp::contracts::{
-    EngineCapabilities, IspBlock, IspController, IspEngine, IspError, IspFrame, IspParams,
-    IspResult, ProcessParams,
+    ChainRequest, EngineCapabilities, IspBlock, IspController, IspEngine, IspError, IspFrame,
+    IspParams, IspResult, ProcessParams,
 };
 use cam_isp::neural_controller::NeuralController;
 use cam_types::dynamic::{engine_box, EngineBox};
@@ -210,6 +210,13 @@ impl IspEngine for RectifierEngine {
         // There is no image graph to compile: the rectifier's only build
         // artifact is its loaded model. Marking it ready keeps the pipeline's
         // generic build-then-process lifecycle working for a stats engine.
+        self.loaded.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// C5 S3: build from a plain-data `ChainRequest`. Rectifier is chain-less:
+    /// ignores the descriptor, marks loaded — identical to `build`.
+    fn build_from(&mut self, _req: crate::engine::ChainRequest) -> IspResult<()> {
         self.loaded.store(true, Ordering::Release);
         Ok(())
     }
