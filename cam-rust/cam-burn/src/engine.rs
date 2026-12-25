@@ -7,17 +7,17 @@ use std::time::Instant;
 use burn::prelude::Device;
 use cam_engine_common::bayer::gains_by_plane;
 use cam_isp::contracts::{
-    derive_pipeline_mode, register_engine, BlockOpsetMode, EngineCapabilities, EngineFactory,
-    IspBlock, IspController, IspEngine, IspError, IspResult, OutputFormat, PipelineMode,
-    ProcessParams,
+    ChainRequest, derive_pipeline_mode, register_engine, BlockOpsetMode, EngineCapabilities,
+    EngineFactory, IspBlock, IspController, IspEngine, IspError, IspResult, OutputFormat,
+    PipelineMode, ProcessParams,
 };
+use cam_types::runtime_config::Flag;
+use cam_types::{AhbBinding, AhbFenceTokens, FrameFormat};
 use cam_types::frame::{FramePhaseTimings, IspAuxOutput, IspFrame};
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::isp_io::{
     fold_input_row_stride, validate_io_handle, IoBacking, IoFdMapping, IspIo, IspIoBuffer,
 };
-use cam_types::runtime_config::Flag;
-use cam_types::{AhbBinding, AhbFenceTokens, FrameFormat};
 
 use crate::error::BurnEngineError;
 use crate::features::RectifierFeatures;
@@ -1329,6 +1329,132 @@ impl IspEngine for BurnEngine {
             Some(out_rx);
         self.model = Some(model);
         // A rebuilt model invalidates any cached rectifier prediction.
+        *self
+            .cached_rectifier
+            .lock()
+            .map_err(|_| IspError::Config("Burn rectifier cache poisoned".into()))? = None;
+        self.rectifier_frame.store(0, Ordering::Relaxed);
+        self.loaded = true;
+        Ok(())
+    }
+
+    /// C5 S3: build from a plain-data `ChainRequest`. Constructs Burn's
+    /// canonical chain from `req.profile` (profile.label + stats flag →
+    /// PipelineKind), retargets to Primitive, and runs the existing
+    /// `BurnPipeline::new` + kind-detection path.
+    fn build_from(&mut self, req: crate::engine::ChainRequest) -> IspResult<()> {
+        // Build Burn's own canonical chain from the descriptor's profile.
+        let mut all: Vec<Box<dyn IspBlock>> = if req.profile.label == "STATS" {
+            req.profile
+                .build_stats_only_blocks(req.width, req.height, req.bayer_pattern)
+        } else {
+            let mut blocks = req.profile.build_blocks(req.width, req.height, req.bayer_pattern);
+            blocks.extend(req.profile.build_aux_blocks(req.height as i64, req.width as i64));
+            blocks
+        };
+
+        // Split head from aux (head carries next() links for the rest).
+        // build_blocks returns head-first: [head, block2, ..., aux_m].
+        // build_stats_only_blocks also returns head-first.
+        let mut head = all.remove(0);
+        let mut aux_blocks = all;
+
+        // Derive the decode contract from the assembled chain shape.
+        let mut chain: Vec<&dyn IspBlock> = Vec::with_capacity(1 + aux_blocks.len());
+        let mut current: Option<&dyn IspBlock> = Some(head.as_ref());
+        while let Some(block) = current {
+            chain.push(block);
+            current = block.next().map(|b| b.as_ref());
+        }
+        for aux in &aux_blocks {
+            chain.push(aux.as_ref());
+        }
+        self.mode = derive_pipeline_mode(&chain);
+
+        // Burn rejects a GDC warp block.
+        if head.id() == "warp" || aux_blocks.iter().any(|b| b.id() == "warp") {
+            return Err(IspError::Unsupported(
+                "Burn pixel pipeline does not support a GDC warp block".into(),
+            ));
+        }
+
+        // Retarget to Primitive (committed Burn models are primitive form).
+        head.set_opset_mode(BlockOpsetMode::Primitive);
+        for block in &mut aux_blocks {
+            block.set_opset_mode(BlockOpsetMode::Primitive);
+        }
+
+        let device = self.backend_device()?;
+        let runtime_graph = cfg!(feature = "burn-runtime-graph") && runtime_graph_enabled();
+        if cfg!(feature = "burn-runtime-graph") {
+            log::info!(
+                "Burn IR-IR runtime graph: {} (generated fallback is maintenance-only)",
+                if runtime_graph {
+                    "on (default)"
+                } else {
+                    "off, forcing fallback"
+                }
+            );
+        } else {
+            log::warn!(
+                "Burn IR-IR runtime graph feature not compiled; using generated model fallback (maintenance-only)"
+            );
+        }
+        if burn_vk_timing() {
+            telemetry::set_enabled(true);
+        }
+        #[cfg(feature = "wgpu")]
+        if drain_probe_enabled() {
+            log::info!(
+                "burn drain probe ON: the per-frame device poll(wait) is a measurement \
+                 (drain_ms), not production latency - do not compare fps from this run"
+            );
+        }
+        let pipeline = BurnPipeline::new(
+            head.as_ref(),
+            &aux_blocks,
+            device.clone(),
+            req.opset_version,
+            self.backend.quantize_on_gpu(),
+            runtime_graph,
+        )?;
+        #[cfg(feature = "wgpu")]
+        if let Some((_, setup)) = self.wgpu.as_ref() {
+            pipeline.set_wgpu_setup(setup.clone(), self.telemetry_tag);
+        }
+        pipeline.set_stats_stride(stats_stride_from_env());
+        pipeline.set_stats_enabled(self.stats_enabled);
+        self.pipeline = Some(pipeline);
+        // Rectifier setup (same as build's tail).
+        let config = RectifierConfig::default();
+        let model = Arc::new(IspRectifier::new(config));
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<RectifierFeatures>();
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<RectifierOutput>();
+        let worker_model = Arc::clone(&model);
+        let worker_busy = Arc::clone(&self.rectifier_busy);
+        let worker_tag = self.telemetry_tag;
+        std::thread::Builder::new()
+            .name("burn-rectifier".into())
+            .spawn(move || {
+                let _scope = telemetry::scoped(worker_tag);
+                while let Ok(features) = job_rx.recv() {
+                    match worker_model.infer(&features) {
+                        Ok(output) => {
+                            let _ = out_tx.send(output);
+                        }
+                        Err(error) => log::warn!("rectifier inference failed: {error}"),
+                    }
+                    worker_busy.store(false, Ordering::Release);
+                }
+            })
+            .map_err(|error| IspError::Config(format!("spawn rectifier thread: {error}")))?;
+        self.rectifier_jobs = Some(job_tx);
+        *self
+            .rectifier_results
+            .lock()
+            .map_err(|_| IspError::Config("Burn rectifier results mutex poisoned".into()))? =
+            Some(out_rx);
+        self.model = Some(model);
         *self
             .cached_rectifier
             .lock()

@@ -210,7 +210,11 @@ pub type EngineHost = PluginHost<RegisterEngine>;
 /// Revision 7 replaced `GpuEngine`'s raw-pointer handoff (wgpu handles,
 /// buffer views and display tensors) with data-only AHB staging calls, so
 /// every engine shared object must be rebuilt with it.
-pub const ENGINE_ABI_REVISION: u32 = 7;
+/// Revision 8 added `IspEngine::build_from(ChainRequest)` — a plain-data
+/// replacement for `build` that does not cross `Box<dyn IspBlock>` trait
+/// objects over the shared-object boundary. Every engine shared object must
+/// be rebuilt with it.
+pub const ENGINE_ABI_REVISION: u32 = 8;
 
 /// Forwards one log record from a loaded engine library to the host logger.
 ///
