@@ -21,6 +21,7 @@ use crate::engine::{
     PipelineMode, ProcessParams,
 };
 use crate::pipeline::{IspBlock, IspFrame};
+use crate::profile::PipelineProfile;
 
 use crate::demosaic::{bayer_to_quads, demosaic_malvar};
 use crate::isp_ops::{
@@ -138,6 +139,44 @@ impl IspEngine for CpuEngine {
         );
         // Blocks are consumed for compatibility with IspEngine trait
         // (CPU engine doesn't need block composition)
+        self.loaded = true;
+        Ok(())
+    }
+
+    /// C5 S3: build from a plain-data `ChainRequest`. Constructs its own chain
+    /// from `req.profile` (option (a) in §2.4 of the C5 design) so nothing but
+    /// data crosses the shared-object boundary at build time.
+    fn build_from(&mut self, req: crate::engine::ChainRequest) -> crate::error::IspResult<()> {
+        // Build the chain from the profile, mirroring anw's preview.rs logic.
+        let blocks: Vec<Box<dyn IspBlock>> = if req.profile.label == "STATS" {
+            req.profile
+                .build_stats_only_blocks(req.width, req.height, req.bayer_pattern)
+        } else {
+            let mut blocks = req.profile.build_blocks(req.width, req.height, req.bayer_pattern);
+            blocks.extend(req.profile.build_aux_blocks(req.height as i64, req.width as i64));
+            blocks
+        };
+
+        // Split head from the rest; the head carries next() links for the rest.
+        let Some(head) = blocks.into_iter().next() else {
+            return Err(crate::error::IspError::Unsupported(
+                "profile built an empty block chain".into(),
+            ));
+        };
+
+        // Derive the decode contract from the assembled chain shape.
+        let mut chain: Vec<&dyn IspBlock> = Vec::with_capacity(1);
+        let mut current: Option<&dyn IspBlock> = Some(head.as_ref());
+        while let Some(block) = current {
+            chain.push(block);
+            current = block.next().map(|b| b.as_ref());
+        }
+        self.mode = derive_pipeline_mode(&chain);
+
+        info!(
+            "CpuEngine::build_from profile={} width={} height={} mode={:?}",
+            req.profile.label, req.width, req.height, self.mode
+        );
         self.loaded = true;
         Ok(())
     }

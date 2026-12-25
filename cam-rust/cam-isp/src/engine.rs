@@ -358,6 +358,8 @@ pub struct ChainRequest {
     /// as the core sees it). `build_blocks`/`build_stats_only_blocks`
     /// defensive-normalise `< 2` themselves (chain.rs:68-69, :309-310).
     pub width: u32,
+    /// Pipeline input height.
+    pub height: u32,
     /// Android Bayer pattern 0..=3; out-of-range falls back to RGGB with a
     /// log inside the builders (chain.rs:73-82).
     pub bayer_pattern: i32,
