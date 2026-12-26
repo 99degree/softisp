@@ -14,7 +14,7 @@ use crate::telemetry;
 use burn::prelude::{Device, Int, Tensor};
 use burn::tensor::{IntDType, TensorData};
 use cam_engine_common::bayer::{gains_by_plane, planes_to_rgb};
-use cam_isp::blocks::{DisplayBlock, VignettingBlock};
+use cam_isp::blocks::DisplayBlock;
 use cam_isp::contracts::{
     BlockOpsetMode, IspBlock, IspController, IspError, IspResult, OutputFormat, ProcessParams,
 };
@@ -23,12 +23,6 @@ use cam_types::frame::ExternalBuffer;
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::isp_params::IspParams;
 use cam_types::mmap_buffer::{MmapVec, Pod, SharedMmapVec};
-use cam_types::tensor_names::{
-    ccm_matrix_aliases, BAYER_PATTERN_ALIASES, BAYER_WB_GAINS_ALIASES, BLC_VALS_ALIASES,
-    CLIP_ONE_ALIASES, CLIP_ZERO_ALIASES, DEMOSAIC_CCM_B_ALIASES, DEMOSAIC_CCM_W_ALIASES,
-    ISP_WHITE_LEVEL_ALIASES, TONE_BRIGHTNESS_ALIASES, TONE_CONTRAST_ALIASES, TONE_EXPOSURE_ALIASES,
-    TONE_INV_GAMMA_ALIASES,
-};
 
 #[cfg(feature = "wgpu")]
 use crate::ahb_image::GpuOutput;
