@@ -152,8 +152,13 @@ impl IspEngine for CpuEngine {
             req.profile
                 .build_stats_only_blocks(req.width, req.height, req.bayer_pattern)
         } else {
-            let mut blocks = req.profile.build_blocks(req.width, req.height, req.bayer_pattern);
-            blocks.extend(req.profile.build_aux_blocks(req.height as i64, req.width as i64));
+            let mut blocks = req
+                .profile
+                .build_blocks(req.width, req.height, req.bayer_pattern);
+            blocks.extend(
+                req.profile
+                    .build_aux_blocks(req.height as i64, req.width as i64),
+            );
             blocks
         };
 

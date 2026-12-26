@@ -343,41 +343,41 @@ impl Proto {
     }
 
     /// `onnx.NodeProto` for `Slice` (opset 18) — extracts a sub-tensor from
-/// `data` using `starts`/`ends`/`axes`/`steps` 1-D int64 initializers.
-///
-/// Used by `isp_params` slicing so each block reads its slice of the
-/// batched param tensor instead of a dedicated graph input.
-///
-/// # Arguments
-/// * `data` - input tensor name
-/// * `starts` - initializer name for 1-D int64 start indices
-/// * `ends` - initializer name for 1-D int64 end indices
-/// * `axes` - initializer name for 1-D int64 axes (optional, empty = all dims)
-/// * `steps` - initializer name for 1-D int64 steps (optional, empty = all 1s)
-/// * `output` - output tensor name
-pub fn slice(
-    data: &str,
-    starts: &str,
-    ends: &str,
-    axes: &str,
-    steps: &str,
-    output: &str,
-) -> Vec<u8> {
-    let mut buf = Self::string(1, "Slice");
-    buf.extend_from_slice(&Self::raw_bytes(1, data.as_bytes()));
-    buf.extend_from_slice(&Self::raw_bytes(2, output.as_bytes()));
-    buf.extend_from_slice(&Self::raw_bytes(5, starts.as_bytes()));
-    buf.extend_from_slice(&Self::raw_bytes(6, ends.as_bytes()));
-    if !axes.is_empty() {
-        buf.extend_from_slice(&Self::raw_bytes(7, axes.as_bytes()));
+    /// `data` using `starts`/`ends`/`axes`/`steps` 1-D int64 initializers.
+    ///
+    /// Used by `isp_params` slicing so each block reads its slice of the
+    /// batched param tensor instead of a dedicated graph input.
+    ///
+    /// # Arguments
+    /// * `data` - input tensor name
+    /// * `starts` - initializer name for 1-D int64 start indices
+    /// * `ends` - initializer name for 1-D int64 end indices
+    /// * `axes` - initializer name for 1-D int64 axes (optional, empty = all dims)
+    /// * `steps` - initializer name for 1-D int64 steps (optional, empty = all 1s)
+    /// * `output` - output tensor name
+    pub fn slice(
+        data: &str,
+        starts: &str,
+        ends: &str,
+        axes: &str,
+        steps: &str,
+        output: &str,
+    ) -> Vec<u8> {
+        let mut buf = Self::string(1, "Slice");
+        buf.extend_from_slice(&Self::raw_bytes(1, data.as_bytes()));
+        buf.extend_from_slice(&Self::raw_bytes(2, output.as_bytes()));
+        buf.extend_from_slice(&Self::raw_bytes(5, starts.as_bytes()));
+        buf.extend_from_slice(&Self::raw_bytes(6, ends.as_bytes()));
+        if !axes.is_empty() {
+            buf.extend_from_slice(&Self::raw_bytes(7, axes.as_bytes()));
+        }
+        if !steps.is_empty() {
+            buf.extend_from_slice(&Self::raw_bytes(8, steps.as_bytes()));
+        }
+        buf
     }
-    if !steps.is_empty() {
-        buf.extend_from_slice(&Self::raw_bytes(8, steps.as_bytes()));
-    }
-    buf
-}
 
-/// `onnx.NodeProto` with an explicit custom-op domain (MNN field 7).
+    /// `onnx.NodeProto` with an explicit custom-op domain (MNN field 7).
     ///
     /// MNN's customized onnx.proto keeps `op_type` at field 4 (like `Proto::node`)
     /// but also exposes the standard `domain` field at field 7.  Custom `isp.*`

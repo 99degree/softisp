@@ -3,7 +3,7 @@
 //! Creates a `FrameProcessor` that routes raw camera frames through
 //! `IspEngine` and can be attached to `AndroidCameraAdapter`.
 
-use cam_isp::engine::{ChainRequest, select_engine};
+use cam_isp::engine::{select_engine, ChainRequest};
 use cam_isp::profile::PipelineProfile;
 use log::info;
 use std::sync::Arc;

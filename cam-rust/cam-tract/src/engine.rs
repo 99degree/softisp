@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cam_isp::contracts::{
-    ChainRequest, BlockOpsetMode, IspBlock, IspController, IspEngine, IspError, IspFrame,
+    BlockOpsetMode, ChainRequest, IspBlock, IspController, IspEngine, IspError, IspFrame,
     IspResult, PipelineMode, ProcessParams,
 };
 use cam_types::frame_bytes::FrameBytes;
@@ -310,7 +310,11 @@ impl TractEngine {
     /// Shared compose path: retarget the chain to Primitive opset, compose
     /// ONNX, bind parameter inputs, build and optimize the plan. Used by both
     /// `build` (core-supplied chain) and `build_from` (engine-built chain).
-    fn build_from_blocks(&mut self, mut all: Vec<Box<dyn IspBlock>>, opset_version: i64) -> IspResult<()> {
+    fn build_from_blocks(
+        &mut self,
+        mut all: Vec<Box<dyn IspBlock>>,
+        opset_version: i64,
+    ) -> IspResult<()> {
         // Profiles may request MNN's fused `isp.*` ops, but tract executes
         // standard ONNX only - an unknown op parses as an `UnimplementedOp`
         // that cannot be made typed. Retarget the chain to the primitive form
@@ -524,7 +528,10 @@ impl TractEngine {
                     }
                 }
             };
-            inputs.push(Input { name, param: Some(param) });
+            inputs.push(Input {
+                name,
+                param: Some(param),
+            });
         }
 
         // Stats output mapping: which labelled outputs the stats blocks
@@ -1112,7 +1119,6 @@ impl IspEngine for TractEngine {
         self.build_from_blocks(all, opset_version)
     }
 
-
     /// C5 S3: build from a plain-data `ChainRequest`. Constructs the chain
     /// from `req.profile` (mirroring anw's preview.rs logic), then runs the
     /// existing Primitive retarget + ONNX compose path unchanged — byte-identical
@@ -1122,8 +1128,13 @@ impl IspEngine for TractEngine {
             req.profile
                 .build_stats_only_blocks(req.width, req.height, req.bayer_pattern)
         } else {
-            let mut blocks = req.profile.build_blocks(req.width, req.height, req.bayer_pattern);
-            blocks.extend(req.profile.build_aux_blocks(req.height as i64, req.width as i64));
+            let mut blocks = req
+                .profile
+                .build_blocks(req.width, req.height, req.bayer_pattern);
+            blocks.extend(
+                req.profile
+                    .build_aux_blocks(req.height as i64, req.width as i64),
+            );
             blocks
         };
         self.build_from_blocks(all, req.opset_version)
