@@ -200,8 +200,14 @@ mod tests {
     use super::*;
     use cam_isp::blocks::RawInputBlock;
 
-    const WIDTH: u32 = 8;
-    const HEIGHT: u32 = 8;
+    // The canonical geometry every generated model + runtime graph in this
+    // module is built at (`canonical_blocks` = 64x64). The fed frame must match
+    // it: the generated models read their downscale target at run time, so an
+    // 8x8 frame against the 64x64-baked `rgb_downscale_block_sizes` ([1,3,32,32])
+    // made the Resize upscale 4x4 -> 32x32 and the display ran at an extent no
+    // input produced. At 64x64 the frame demosaics natively to the 32x32 display.
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 64;
 
     fn ndarray() -> Device {
         #[allow(deprecated)]
