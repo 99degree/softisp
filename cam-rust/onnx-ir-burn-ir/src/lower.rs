@@ -1,7 +1,7 @@
 use burn_backend::{DType, Shape};
 use burn_ir::{
     ActivationOperationIr, AvgPool2dOpIr, BaseOperationIr, BinaryOpIr, BoolOperationIr, CastOpIr,
-    CatOpIr, Conv2dOpIr, Conv2dOptionsIr, DimOpIr, FloatOperationIr, GridSample2dOpIr,
+    CatOpIr, Conv2dOpIr, Conv2dOptionsIr, DimOpIr, FloatOperationIr, GatherOpIr, GridSample2dOpIr,
     GridSampleOptionsIr, GridSamplePaddingModeIr, IntOperationIr, InterpolateModeIr,
     InterpolateOpIr, InterpolateOptionsIr, MaskWhereOpIr, MatmulOpIr, MaxPool2dOpIr,
     ModuleOperationIr, NumericOperationIr, OperationIr, PermuteOpIr, ReduceDimOpIr, ScalarIr,
@@ -9,6 +9,7 @@ use burn_ir::{
 };
 use onnx_ir::ir::{ArgType, Argument, TensorDataExt};
 use onnx_ir::node::bitshift::Direction;
+use onnx_ir::node::gather::GatherConfig;
 use onnx_ir::node::padding::PaddingConfig2d;
 use onnx_ir::node::reduce::ReduceConfig;
 use onnx_ir::node::reshape::ReshapeInput;
@@ -166,6 +167,7 @@ impl LoweringContext {
             Node::GridSample(n) => self.grid_sample(&n.inputs, &n.outputs[0], &n.config),
             Node::Softmax(n) => self.softmax(&n.inputs, &n.outputs[0], n.config.axis),
             Node::Size(n) => self.size(&n.inputs, &n.outputs[0]),
+            Node::Gather(n) => self.gather(&n.inputs, &n.outputs[0], &n.config),
             Node::Identity(_) | Node::Constant(_) => Ok(()),
             other => Err(LowerError::UnsupportedOp {
                 node: other.name().to_string(),
@@ -1233,6 +1235,37 @@ impl LoweringContext {
         let op = InterpolateOpIr::create(x, output_size, options, || id);
         self.output(output, &op.out);
         self.push(OperationIr::Module(ModuleOperationIr::Interpolate(op)));
+        Ok(())
+    }
+
+    fn gather(
+        &mut self,
+        inputs: &[Argument],
+        output: &Argument,
+        config: &GatherConfig,
+    ) -> Result<(), LowerError> {
+        let data = self.input("", inputs, 0)?;
+        let indices = self.input("", inputs, 1)?;
+        // `GatherOpIr::create` declares `out.shape = indices.shape` — the 1-D
+        // index tensor. An ONNX Gather output has the *rank of the data*: a
+        // 1-D index of length K along `axis` replaces that axis with K and
+        // keeps the other dims. For the reversed-index flips this pipeline
+        // uses, K equals the data's extent, so the output is the data's shape;
+        // declare that so downstream shape inference stays correct. The
+        // interpreter expands the 1-D indices to rank-D at run time. Read the
+        // shapes before `create` moves the operands in.
+        let data_dims = data.shape.as_slice().to_vec();
+        let k = indices.shape.as_slice().first().copied().unwrap_or(0);
+        let id = self.next_id();
+        let mut op = GatherOpIr::create(data, config.axis, indices, || id);
+        if config.axis < data_dims.len() {
+            let mut out_dims = data_dims;
+            out_dims[config.axis] = k;
+            op.out.shape = Shape::from(out_dims);
+        }
+        let dtype = op.out.dtype;
+        self.output(output, &op.out);
+        self.push_base(dtype, BaseOperationIr::Gather(op));
         Ok(())
     }
 

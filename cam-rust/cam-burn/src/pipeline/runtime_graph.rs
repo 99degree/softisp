@@ -368,6 +368,79 @@ fn reshape(value: Value, shape: burn::tensor::Shape) -> IspResult<Value> {
     })
 }
 
+/// ONNX Gather with 1-D indices — the reversed-index flips `RotateBlock`
+/// emits. burn's `gather` has torch semantics: it needs rank-D int indices
+/// shaped exactly like the output. The 1-D ONNX index vector (length K) is
+/// reshaped to a broadcast shape (1s except `dim` = K), expanded to the output
+/// shape (the data's shape with `dim` replaced by K), then gathered. For a
+/// flip K equals the data's extent, so the output is the data's own shape.
+fn gather_value(data: Value, dim: usize, indices: &Value) -> IspResult<Value> {
+    let idx = match indices {
+        Value::Int1(t) => t.clone(),
+        _ => return Err(mismatch("gather indices must be rank-1 int")),
+    };
+    let k = idx.shape().as_slice().first().copied().unwrap_or(0);
+    macro_rules! arms {
+        ($t:expr, $D:literal, $V:ident) => {{
+            if dim >= $D {
+                return Err(unsupported_rank(dim));
+            }
+            let mut out_dims = $t.shape().as_slice().to_vec();
+            out_dims[dim] = k;
+            let mut bcast = [1usize; $D];
+            bcast[dim] = k;
+            let expanded = idx
+                .reshape(bcast)
+                .expand(burn::tensor::Shape::from(out_dims));
+            Value::$V($t.gather(dim, expanded))
+        }};
+    }
+    Ok(match data {
+        Value::Float1(t) => arms!(t, 1, Float1),
+        Value::Float2(t) => arms!(t, 2, Float2),
+        Value::Float3(t) => arms!(t, 3, Float3),
+        Value::Float4(t) => arms!(t, 4, Float4),
+        Value::Int1(t) => arms!(t, 1, Int1),
+        Value::Int2(t) => arms!(t, 2, Int2),
+        Value::Int3(t) => arms!(t, 3, Int3),
+        Value::Int4(t) => arms!(t, 4, Int4),
+        Value::Bool1(t) => arms!(t, 1, Bool1),
+        Value::Bool2(t) => arms!(t, 2, Bool2),
+        Value::Bool3(t) => arms!(t, 3, Bool3),
+        Value::Bool4(t) => arms!(t, 4, Bool4),
+    })
+}
+
+/// Dimension permutation (`Transpose` lowered to `PermuteOpIr`). burn's
+/// `permute` takes the axes as a fixed `[Dim; D]` array, so the IR's
+/// `Vec<usize>` is copied into the rank-matched array per variant.
+fn permute_value(value: Value, axes: &[usize]) -> IspResult<Value> {
+    macro_rules! arms {
+        ($v:expr, $D:literal, $V:ident) => {{
+            if axes.len() != $D {
+                return Err(mismatch("permute axes rank vs tensor rank"));
+            }
+            let mut arr = [0usize; $D];
+            arr.copy_from_slice(axes);
+            Value::$V($v.permute(arr))
+        }};
+    }
+    Ok(match value {
+        Value::Float1(t) => arms!(t, 1, Float1),
+        Value::Float2(t) => arms!(t, 2, Float2),
+        Value::Float3(t) => arms!(t, 3, Float3),
+        Value::Float4(t) => arms!(t, 4, Float4),
+        Value::Int1(t) => arms!(t, 1, Int1),
+        Value::Int2(t) => arms!(t, 2, Int2),
+        Value::Int3(t) => arms!(t, 3, Int3),
+        Value::Int4(t) => arms!(t, 4, Int4),
+        Value::Bool1(t) => arms!(t, 1, Bool1),
+        Value::Bool2(t) => arms!(t, 2, Bool2),
+        Value::Bool3(t) => arms!(t, 3, Bool3),
+        Value::Bool4(t) => arms!(t, 4, Bool4),
+    })
+}
+
 /// Cast any value to a target dtype, keeping its rank.
 fn cast(value: Value, target: DType) -> IspResult<Value> {
     macro_rules! from_float {
@@ -778,6 +851,17 @@ impl<'a> Interpreter<'a> {
                 let lhs = self.take(&desc.lhs)?;
                 let value = equal_elem_rank!(lhs, desc.rhs, |a, s| a.equal_elem(s));
                 self.insert(&desc.out, value);
+            }
+            BaseOperationIr::Gather(desc) => {
+                let data = self.take(&desc.tensor)?;
+                let indices = self.take(&desc.indices)?;
+                let out = gather_value(data, desc.dim, &indices)?;
+                self.insert(&desc.out, out);
+            }
+            BaseOperationIr::Permute(desc) => {
+                let x = self.take(&desc.input)?;
+                let out = permute_value(x, &desc.axes)?;
+                self.insert(&desc.out, out);
             }
             other => return Err(unsupported_operation("base", other)),
         }
@@ -2159,6 +2243,39 @@ mod tests {
         let frame = pipeline.frame_tensor(params).expect("frame");
         let (_tensors, rgb) = program.run(frame, &inputs).expect("runtime run");
         display_values(rgb.expect("display output"))
+    }
+
+    /// The reversed-index `Gather` `RotateBlock` emits must actually reverse
+    /// along the gather dim (the "not blank" app-chain test only proves the
+    /// graph runs, not that the flip is correct).
+    #[test]
+    fn gather_value_reverses_along_the_gather_dim() {
+        let device = ndarray();
+        // [1,1,2,3]: row0 = [1,2,3], row1 = [4,5,6]
+        let data = from_data(
+            TensorData::new(vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [1, 1, 2, 3]),
+            &device,
+        )
+        .expect("data");
+        let indices = from_data(TensorData::new(vec![2i32, 1, 0], [3]), &device).expect("indices");
+        let out = gather_value(data, 3, &indices).expect("gather");
+        let got = value_data(&out).to_vec::<f32>().expect("f32");
+        assert_eq!(got, vec![3.0, 2.0, 1.0, 6.0, 5.0, 4.0]);
+    }
+
+    /// `Transpose` lowered to `Permute` must reorder the dims (rot90/270).
+    #[test]
+    fn permute_value_transposes_the_last_two_dims() {
+        let device = ndarray();
+        let data = from_data(
+            TensorData::new(vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [1, 1, 2, 3]),
+            &device,
+        )
+        .expect("data");
+        // axes [0,1,3,2]: swap H/W -> [1,1,3,2]
+        let out = permute_value(data, &[0, 1, 3, 2]).expect("permute");
+        let got = value_data(&out).to_vec::<f32>().expect("f32");
+        assert_eq!(got, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
     }
 
     /// Read back any held tensor's device bytes (any rank/kind). Used to prove
