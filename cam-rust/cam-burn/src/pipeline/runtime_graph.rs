@@ -17,8 +17,7 @@ use burn_ir::{
     ModuleOperationIr, NumericOperationIr, OperationIr, TensorId, TensorIr, TensorStatus,
 };
 use cam_isp::blocks::DisplayBlock;
-use cam_isp::contracts::{BlockOpsetMode, IspError, IspResult, OutputFormat};
-use cam_isp::profile::PipelineProfile;
+use cam_isp::contracts::{IspError, IspResult, OutputFormat};
 use cam_types::runtime_config::Flag;
 use onnx_ir_burn_ir::{lower, optimize_lowered, LoweredGraph};
 
