@@ -133,22 +133,64 @@ cam-vulkan test-link case, not just the mnn wrapper.
 
 ## 6. Follow-ups
 
-- **PENDING — `blc` fallback, same class of issue**: `plan.rs` `params()`
-  maps `[i.blc.r, i.blc.gr, i.blc.gb, i.blc.b]` (RGGB-named fields) into
-  `blc[site]`, which the shader indexes by *physical* site
-  (`raw16_bgra.comp:240`, same line as `wb[site]`). On GBRG the R/B black
-  levels would land on swapped sites (a Gr/Gb swap is benign since both are
-  green). Caller-supplied `p.blc_values` is presumably already site-ordered,
-  so only the `isp_params` fallback is affected. Needs a semantics check of
-  `IspParams.blc.gr/gb` (site-relative vs channel-relative) before fixing;
-  same one-line-fix shape as `96506225` if confirmed. Recorded in the ROADMAP.
+- **PENDING — `blc` has the same site-order class on BOTH producers** (the
+  logic review refuted this doc's first assumption that caller-supplied
+  `p.blc_values` was already site-ordered): `plan.rs` `params()` passes
+  `p.blc_values` through unreordered into the shader's physical-site-indexed
+  `blc[site]` (`raw16_bgra.comp:240`, same line as `wb[site]`), and anw's
+  producer is documented channel-order — `black_level()`: "Black level per
+  Bayer channel `[R, Gr, Gb, B]` reported by the sensor"
+  (`anw/src/camera/mod.rs:657-658`), passed every frame
+  (`anw/src/pipeline.rs:74`). On GBRG all four slots misplace when the sensor
+  reports non-uniform per-channel black levels (the `isp_params` fallback
+  `[i.blc.r, i.blc.gr, i.blc.gb, i.blc.b]` is channel-named too). CpuEngine
+  consumes `blc_values` in channel order (`apply_blc_wb_raw`'s mapping), so
+  the CPU path is right and the Vulkan path wrong on the same field. Impact
+  is limited by sensors typically reporting uniform/zero black levels
+  (`black_level()` returns zeros when the sensor reports none), but it is the
+  same bug class on the path the device actually runs. Fix shape:
+  pattern-normalise at the `plan.rs` boundary (or fix the producer) — see the
+  widened ROADMAP entry.
+- **PENDING — fused shaders read the pattern from the unmasked `config.y`
+  word** (latent, off the FUSED path): `raw16_bgra.comp:251` compares the
+  whole word to 0..3, but bits ≥2 carry `DV_Y_*` stage selectors (LDCI shift
+  2, bilateral 10/18, AC 20-22, black-crush 23; `sys.rs:227-241`) — any
+  selector set makes `p ≥ 4`, extraction falls to the BGGR else-branch, and
+  site breaks for every pattern (RGGB included: R/B swap). FUSED is unaffected
+  (all selectors false; `profile/mod.rs:453-527`), but a HEAVY/PRO chain via
+  DirectVulkan would silently mis-render. Fix: `p = params.config.y & 3u` in
+  the shader(s) + `.spv` regen — its own change.
+- **PENDING — `ProcessParams.bayer_gains` has two incompatible cross-engine
+  conventions and no doc comment** (latent API contract): physical-plane
+  (TL,TR,BL,BR) in burn/tract/mnn/vulkan vs RGGB-channel `[R,Gr,Gb,B]` in
+  `CpuEngine` (`cam-isp/src/cpu.rs:383-388`). Identical for RGGB, divergent
+  for non-RGGB; no caller crosses engines today.
 - **Device re-shoot gate (user-owned)**: rebuild + push the libs from the
   fixed master, `./shim-debug.sh reload`, re-shoot the same scene. Expected:
   the cast clears to a neutral balance under the same AWB gains. The fix is
   objectively correct regardless (the RGGB hardcode is wrong for GBRG), but
   the re-shoot is the ground truth for *this* screenshot — if the scene was
-  itself green, part of the measured cast was real scene content.
+  itself green, part of the measured cast was real scene content, and a
+  residual cast could also come from the `blc` site-order issue above when
+  the sensor reports non-uniform per-channel black levels (the app log does
+  not print the blc values, so that cannot be ruled out from the log alone).
 - Observation carried from the log analysis (not addressed here): the run
   selected `direct_vulkan_a` (priority 98) over Burn (120), and AHB input
   import failed every frame (rung-4 CPU-copy fallback). Neither is required
   for the WB fix; both remain open device-path questions.
+
+## 7. Parallel logic review (2026-12-28, §1.10) — LAND as-is
+
+A read-only review subagent audited `96506225` against this doc's brief
+before landing. Verdict **LAND as-is**: the reorder matches the physical-site
+convention of all four fused shader variants (`raw16_bgra.comp:240`,
+`raw16_bgra_image.comp:230`, `raw16_bgra_strided.comp:228`,
+`isp_image_in.comp:221`); `plane_channels` ordering is pinned by `bayer.rs`'s
+structural tests and the shader's own SpaceToDepth comment; all three AWB
+sources (`p.awb_gains`, `IspParams.wb` r/g/b, `IspController::get_awb_gains`)
+are `[R,G,B]` channel order; the new test genuinely fails on pre-fix code; the
+sole production caller is `cam-vulkan/src/engine.rs:303`; no golden/checksum
+can move. The review's findings are the first three PENDINGs of §6 (the blc
+entry widened — this doc's original "presumably site-ordered" assumption is
+refuted by `anw/src/camera/mod.rs:657` + `anw/src/pipeline.rs:74`, both
+spot-checked by the parent).
