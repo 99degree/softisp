@@ -594,9 +594,12 @@ impl DirectVulkanPlan {
         let awb = p
             .awb_gains
             .or_else(|| isp.map(|i| [i.wb.r, i.wb.g, i.wb.b]).or(fallback_awb));
+        // The shader indexes `wb` by physical CFA plane (TL/TR/BL/BR), so the
+        // [R, G, B] AWB gains must be reordered by the sensor's pattern; a
+        // hardcoded RGGB order lands on the wrong sites of a GBRG/BGGR sensor.
         let wb = p
             .bayer_gains
-            .or_else(|| awb.map(|g| [g[0], g[1], g[1], g[2]]));
+            .or_else(|| awb.map(|g| cam_isp::bayer_planes::gains_by_plane(&g, p.bayer_pattern)));
 
         let ccm = p
             .ccm_matrix
@@ -928,6 +931,33 @@ mod tests {
         assert_eq!(params.blc, [16.0; 4]);
         assert_eq!(params.wb, [2.0, 1.0, 1.0, 0.5]);
         assert_eq!(params.ccm[0], 0.5);
+    }
+
+    #[test]
+    fn awb_fallback_orders_wb_gains_by_bayer_pattern() {
+        // The AWB fallback (no explicit `bayer_gains`) reorders the [R, G, B]
+        // gains by the sensor's CFA pattern: the shader indexes `wb` by the
+        // physical plane (TL/TR/BL/BR). A hardcoded RGGB order puts the red
+        // gain on a green plane of a GBRG sensor — the device green-cast bug.
+        let plan = walk(PipelineProfile::FUSED);
+        let raw = vec![0u8; 16 * 8 * 2];
+        let mut p = ProcessParams::new(16, 8, &raw);
+        p.bayer_pattern = 2; // GBRG
+        p.awb_gains = Some([1.5, 1.0, 2.0]);
+        let params = plan.params(&p, None);
+        // GBRG planes are G, B, R, G: [g, b, r, g] = [1.0, 2.0, 1.5, 1.0].
+        assert_eq!(params.wb, [1.0, 2.0, 1.5, 1.0]);
+        assert_eq!(
+            params.wb,
+            cam_isp::bayer_planes::gains_by_plane(&[1.5, 1.0, 2.0], 2)
+        );
+
+        // RGGB is unchanged: the pattern-aware order matches the old
+        // hardcoded [R, G, G, B] byte for byte.
+        let mut rggb = ProcessParams::new(16, 8, &raw);
+        rggb.bayer_pattern = 0;
+        rggb.awb_gains = Some([1.5, 1.0, 2.0]);
+        assert_eq!(plan.params(&rggb, None).wb, [1.5, 1.0, 1.0, 2.0]);
     }
 
     #[test]
