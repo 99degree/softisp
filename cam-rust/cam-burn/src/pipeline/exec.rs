@@ -1419,10 +1419,22 @@ impl BurnPipeline {
                 ),
                 (None, Some(output)) => output,
                 (None, None) => {
-                    // The AHB mapping's pitch is authoritative; the display
-                    // block's declared stride is the fallback for callers
-                    // that have no binding (host path).
-                    let ahb_stride = params.output_ahb.map_or(0, |ahb| ahb.row_stride as usize);
+                    // The AHB mapping's pitch is authoritative only when the
+                    // decode writes into the caller's AHB window
+                    // (`output_buffer`): that window is the very mapping the
+                    // presenter walks by the allocation's stride. With no
+                    // window the decode owns a host mapping that travels as
+                    // `IspFrame.data`, and the presenter blits it as tight
+                    // rows - so the display block's declared stride (host
+                    // path) must rule. Using the AHB's gralloc pitch here
+                    // shears the owned buffer row by row (the 970x1296
+                    // device shear: a 5120B AHB pitch met a 3880B tight
+                    // read).
+                    let ahb_stride = if output_slice.is_some() {
+                        params.output_ahb.map_or(0, |ahb| ahb.row_stride as usize)
+                    } else {
+                        0
+                    };
                     let row_stride = if ahb_stride == 0 {
                         self.display_stride
                     } else {
