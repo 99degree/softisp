@@ -518,6 +518,38 @@ mod tests {
         assert_eq!(rotate_mode, Some(1));
     }
 
+    /// The IR-IR runtime graph is composed from the actual chain and executes
+    /// its RotateBlock (the Transpose/Gather steps lower to Permute/Gather), so
+    /// the graph's display output is already post-rotate. The host decode must
+    /// not replay the orientation a second time or the two rotations cancel and
+    /// the frame comes out pre-rotate (the on-device regression). The
+    /// generated-model fallback keeps the mode because its model has no rotate.
+    #[cfg(feature = "burn-runtime-graph")]
+    #[test]
+    fn runtime_graph_pipeline_leaves_rotation_to_the_graph() {
+        let mut blocks = canonical_blocks_with(PipelineKind::Fused, 64, 48, 1, None);
+        let head = blocks.remove(0);
+        // The chain really carries the orientation block, so a `None` below can
+        // only mean the runtime-graph branch dropped it on purpose.
+        let (kind, detected) = detect_kind(head.as_ref(), &blocks).expect("detect kind");
+        assert_eq!(kind, PipelineKind::Fused);
+        assert_eq!(
+            detected,
+            Some(1),
+            "the chain must carry the orientation block"
+        );
+        let pipeline = BurnPipeline::new(head.as_ref(), &blocks, ndarray(), 21, false, true)
+            .expect("the rotated app chain must build");
+        assert!(
+            matches!(pipeline.model, PipelineModel::Runtime(_)),
+            "the runtime graph must be the active model for this assertion to hold"
+        );
+        assert_eq!(
+            pipeline.rotate_mode, None,
+            "the graph rotates the frame; the host decode must not replay it a second time"
+        );
+    }
+
     #[test]
     fn rejects_unsupported_chains_explicitly() {
         let head = RawInputBlock::new();

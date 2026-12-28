@@ -271,7 +271,15 @@ impl BurnPipeline {
                         device,
                         inputs,
                         model: PipelineModel::Runtime(program),
-                        rotate_mode,
+                        // The IR-IR graph is composed from the actual chain and
+                        // executes its RotateBlock (the Transpose/Gather steps
+                        // lower to Permute/Gather), so the graph's display output
+                        // is already post-rotate. Replaying the orientation in the
+                        // host decode would rotate a second time and cancel the
+                        // correction (the frame comes out pre-rotate). The
+                        // generated-model fallback below keeps the mode because
+                        // its model has no rotate.
+                        rotate_mode: None,
                         frame_input_verbatim: kind.frame_input_verbatim(),
                         quantize_on_gpu,
                         stats_rx: Mutex::new(stats_rx),
