@@ -190,6 +190,49 @@ float lsc_gain(float px, float py) {
     return 1.0 / max(1.0 - params.lsc_strength * r2, 0.1);
 }
 
+// One BLC/WB/LSC-corrected RAW sample at an integer sensor position — the
+// per-site correction both demosaic reconstruction paths apply (site from
+// the sample parity, then blc/wb/lsc in the original order).
+float demosaic_tap(int x, int y) {
+    uint site = (uint(y) & 1u) * 2u + (uint(x) & 1u);
+    float v = float(sample_at(uint(x), uint(y)));
+    v = (v - params.blc[site]) * params.wb[site];
+    v *= lsc_gain(float(x) + 0.5, float(y) + 0.5);
+    return v;
+}
+
+// Bilinear reconstruction of one CFA site lattice at (px, py), the core of
+// the interpolated demosaic. The lattice is the sensor positions with
+// x%2 == ox and y%2 == oy (ox, oy in {0, 1}); the two bracketing lattice
+// positions per axis are clamped to the largest in-frame position of the
+// SAME parity (edge replication, the convention the shared tile and EE use),
+// so a footprint reaching past the frame edge neither reads out of bounds
+// nor mixes in a sample of the wrong parity (a collapsed edge pair simply
+// replicates). Requires frame_w, frame_h >= 1; for a 1-px frame the parity
+// clamp degenerates to index 0 rather than an out-of-range fetch.
+float site_bilinear(int ox, int oy, float px, float py, int frame_w, int frame_h) {
+    int x0 = ox + 2 * int(floor((px - float(ox)) * 0.5));
+    int x1 = x0 + 2;
+    float fx = (px - float(x0)) * 0.5;
+    int y0 = oy + 2 * int(floor((py - float(oy)) * 0.5));
+    int y1 = y0 + 2;
+    float fy = (py - float(y0)) * 0.5;
+    int xmax = min(max(ox + 2 * ((frame_w - 1 - ox) >> 1), 0), frame_w - 1);
+    int ymax = min(max(oy + 2 * ((frame_h - 1 - oy) >> 1), 0), frame_h - 1);
+    // Lower bound min(ox, xmax): for a degenerate 1-px frame the parity
+    // ceiling can fall below ox; clamping to [min(ox, xmax), xmax] keeps the
+    // bounds ordered (clamp is undefined otherwise) and still in-frame.
+    x0 = clamp(x0, min(ox, xmax), xmax);
+    x1 = clamp(x1, min(ox, xmax), xmax);
+    y0 = clamp(y0, min(oy, ymax), ymax);
+    y1 = clamp(y1, min(oy, ymax), ymax);
+    float v00 = demosaic_tap(x0, y0);
+    float v10 = demosaic_tap(x1, y0);
+    float v01 = demosaic_tap(x0, y1);
+    float v11 = demosaic_tap(x1, y1);
+    return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+}
+
 // Tone-mapped colour at an output pixel, before saturation. Split out of
 // isp_pixel so the EE pass can evaluate the 3x3 laplacian on it. The output
 // geometry is a parameter, not read from the push block, so the orientation
@@ -231,22 +274,6 @@ vec3 isp_color(uint ox, uint oy, uint out_width, uint out_height) {
     int x1 = min((int(ceil(cx + sx * 0.5)) + 1) & ~1, int(in_w));
     int y1 = min((int(ceil(cy + sy * 0.5)) + 1) & ~1, int(in_h));
 
-    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
-    float cnt[4] = float[4](0.0, 0.0, 0.0, 0.0);
-    for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
-            uint site = (uint(y) & 1u) * 2u + (uint(x) & 1u);
-            float v = float(sample_at(uint(x), uint(y)));
-            v = (v - params.blc[site]) * params.wb[site];
-            v *= lsc_gain(float(x) + 0.5, float(y) + 0.5);
-            acc[site] += v;
-            cnt[site] += 1.0;
-        }
-    }
-    for (int i = 0; i < 4; ++i) {
-        acc[i] = cnt[i] > 0.0 ? acc[i] / cnt[i] : 0.0;
-    }
-
     // Site order is the SpaceToDepth quad: TL, TR, BL, BR.
     uint p = params.config.y;
     uint r_site = p == 0u ? 0u : (p == 1u ? 1u : (p == 2u ? 2u : 3u));
@@ -254,7 +281,69 @@ vec3 isp_color(uint ox, uint oy, uint out_width, uint out_height) {
     uint g0 = (p == 0u || p == 3u) ? 1u : 0u;
     uint g1 = (p == 0u || p == 3u) ? 2u : 3u;
 
-    vec3 rgb = vec3(acc[r_site], (acc[g0] + acc[g1]) * 0.5, acc[b_site]);
+    // Two reconstruction paths over the same window:
+    //  * small window (up to 4x4 sensor px, i.e. up to two 2x2 cells per
+    //    axis) — interpolated demosaic. At scale 2 the window is exactly one
+    //    2x2 cell and per-cell nearest-neighbour extraction takes one R, two
+    //    G and one B sample from that single cell: the three channels land on
+    //    three different 2x2 sensor sublattices, each exposed by ONE sample
+    //    per output pixel — the fine colour grid over the preview (which the
+    //    EE laplacian then amplifies). Instead each channel is reconstructed
+    //    by bilinear interpolation over its parity lattice(s): R and B each
+    //    interpolate their single lattice (4 taps), G interpolates its two
+    //    lattices and averages them (8 taps) — 16 taps per evaluation point,
+    //    evaluated at the window's cell centres and averaged, so the cell-
+    //    centre average IS the downscale's box/area average (interpolation
+    //    and downscale fused, still one dispatch, input sampled directly).
+    //  * larger window (big downscale) — the original per-site box average:
+    //    with >= 4 samples per site the sublattice structure is already
+    //    area-averaged away and the exact box is the cheapest correct form.
+    // An empty or single-pixel window (output pixels past the input geometry,
+    // odd-clamped frame edges) stays on the box path, which renders it black
+    // or single-sampled exactly as before.
+    int wx = x1 - x0;
+    int wy = y1 - y0;
+    vec3 rgb;
+    if (wx >= 2 && wy >= 2 && wx <= 4 && wy <= 4) {
+        int rx = int(r_site) & 1;
+        int ry = int(r_site) >> 1;
+        int bx = int(b_site) & 1;
+        int by = int(b_site) >> 1;
+        int g0x = int(g0) & 1;
+        int g0y = int(g0) >> 1;
+        int g1x = int(g1) & 1;
+        int g1y = int(g1) >> 1;
+        int kx = wx >> 1;
+        int ky = wy >> 1;
+        vec3 acc = vec3(0.0);
+        for (int qy = 0; qy < ky; ++qy) {
+            for (int qx = 0; qx < kx; ++qx) {
+                float px = float(x0) + 2.0 * float(qx) + 1.0;
+                float py = float(y0) + 2.0 * float(qy) + 1.0;
+                float r = site_bilinear(rx, ry, px, py, int(in_w), int(in_h));
+                float g = 0.5 * (site_bilinear(g0x, g0y, px, py, int(in_w), int(in_h))
+                               + site_bilinear(g1x, g1y, px, py, int(in_w), int(in_h)));
+                float b = site_bilinear(bx, by, px, py, int(in_w), int(in_h));
+                acc += vec3(r, g, b);
+            }
+        }
+        rgb = acc / float(kx * ky);
+    } else {
+        float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float cnt[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                uint site = (uint(y) & 1u) * 2u + (uint(x) & 1u);
+                float v = demosaic_tap(x, y);
+                acc[site] += v;
+                cnt[site] += 1.0;
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            acc[i] = cnt[i] > 0.0 ? acc[i] / cnt[i] : 0.0;
+        }
+        rgb = vec3(acc[r_site], (acc[g0] + acc[g1]) * 0.5, acc[b_site]);
+    }
     rgb = clamp(rgb / max(params.sensor_max, 1.0), 0.0, 1.0);
 
     vec3 corrected;
