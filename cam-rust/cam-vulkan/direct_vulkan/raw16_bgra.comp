@@ -274,8 +274,9 @@ vec3 isp_color(uint ox, uint oy, uint out_width, uint out_height) {
     int x1 = min((int(ceil(cx + sx * 0.5)) + 1) & ~1, int(in_w));
     int y1 = min((int(ceil(cy + sy * 0.5)) + 1) & ~1, int(in_h));
 
-    // Site order is the SpaceToDepth quad: TL, TR, BL, BR.
-    uint p = params.config.y;
+    // Site order is the SpaceToDepth quad: TL, TR, BL, BR. config.y packs
+    // the DV_Y_* stage selectors above bit 1, so mask the pattern out.
+    uint p = params.config.y & 3u;
     uint r_site = p == 0u ? 0u : (p == 1u ? 1u : (p == 2u ? 2u : 3u));
     uint b_site = p == 0u ? 3u : (p == 1u ? 2u : (p == 2u ? 1u : 0u));
     uint g0 = (p == 0u || p == 3u) ? 1u : 0u;
