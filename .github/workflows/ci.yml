@@ -77,6 +77,27 @@ jobs:
             exit 1
           fi
 
+      # cabi-feature gate (ROADMAP 2026-12-29): the clippy loop above runs
+      # cam-isp with --features "rectifier" only, so a cabi-only break (the
+      # stats_only E0063 fixed by 53920ec9) could reach master silently.
+      # `cabi = []` in cam-isp/Cargo.toml is a leaf feature — no other
+      # feature, no external libs; deliberately NOT --all-features (that
+      # pulls ort, which has its own coverage notes).
+      - name: Check + clippy cam-isp (cabi feature)
+        working-directory: ./cam-rust
+        run: |
+          ERRORS=0
+          echo "=== check lib: cam-isp (cabi) ==="
+          cargo check -p cam-isp --jobs $CARGO_BUILD_JOBS --lib --features cabi 2>&1 || ERRORS=$((ERRORS+1))
+          echo ""
+          echo "=== clippy lib: cam-isp (cabi) ==="
+          cargo clippy -p cam-isp --jobs $CARGO_BUILD_JOBS --lib --features cabi -- -D warnings 2>&1 || ERRORS=$((ERRORS+1))
+          echo ""
+          if [ "$ERRORS" -ne 0 ]; then
+            echo "❌ cam-isp cabi gate failed"
+            exit 1
+          fi
+
   # Rust linting (fmt + clippy) - with MNN (the cam-mnn crate; no features)
   # Builds MNN from source (cached across runs)
   rust-lint-full:
