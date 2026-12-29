@@ -599,32 +599,33 @@ impl BurnEngine {
         // diagonal clamp must not drive the reset.
         let mut output = raw;
         let cct = controller.estimated_cct.unwrap_or(5500);
-        // Validate the model's RAW matrix first: sanitize_ccm repairs any
-        // matrix into a neutral-preserving one, so a check after it (the
-        // `validated_ccm` gate in tuned_params) can no longer tell a good
-        // prediction from a repaired one. An unusable CCM keeps the
-        // controller's (already sanitized) matrix.
+        // Validate the model's RAW matrix: sanitize_ccm repairs any matrix
+        // into a neutral-preserving one, so only keep the neural CCM if it
+        // passes is_usable_ccm. An unusable CCM keeps the controller CCM.
         if !is_usable_ccm(&output.ccm) && neural_ccm_warn_due() {
             log::warn!(
                 "neural CCM {:?} is not usable; keeping the controller CCM",
                 output.ccm
             );
         }
-        let repaired = usable_ccm_or(&output.ccm, &controller.get_ccm());
-        output.ccm = repaired;
+        // NOTE: do NOT replace output.ccm with controller CCM here — keep the
+        // neural CCM prediction so that apply_runtime_inputs can tell whether
+        // the neural CCM was usable via is_usable_ccm(&predicted.ccm).
         let mut flags = 0;
         let mut cct_ref = cct;
-        cam_isp::ccm_engine::sanitize_ccm(
-            &mut output.ccm,
-            cct,
-            "burn",
-            Some(&mut flags),
-            Some(&mut cct_ref),
-        );
-        let reaction = cam_isp::ccm_engine::neural_reaction_flags(flags);
-        if reaction != 0 {
-            controller.clamp_flags |= reaction;
-            controller.clamp_cct_ref = cct;
+        if is_usable_ccm(&output.ccm) {
+            cam_isp::ccm_engine::sanitize_ccm(
+                &mut output.ccm,
+                cct,
+                "burn",
+                Some(&mut flags),
+                Some(&mut cct_ref),
+            );
+            let reaction = cam_isp::ccm_engine::neural_reaction_flags(flags);
+            if reaction != 0 {
+                controller.clamp_flags |= reaction;
+                controller.clamp_cct_ref = cct;
+            }
         }
         // Same last gatekeeper for WB: reference G=1, register range,
         // CCT-capped B — the invariants the rule-based path maintains.
@@ -676,29 +677,32 @@ impl BurnEngine {
         let mut tuned_isp = predicted.to_isp_params(isp_params);
         // The bypass switch feeds the controller branch below, which replaces
         // the predicted CCM, AWB and tone with the rule-based ones.
+        let tone = cam_types::isp_params::ToneParams {
+            contrast: controller_tone.contrast,
+            brightness: controller_tone.brightness,
+            gamma: controller_tone.gamma,
+            black_crush: 0.0,
+            white_clip: 1.0,
+            curve_lut: Vec::new(),
+        };
+        tuned_isp.tone = tone;
         let (ccm, wb, process_tone) = match neural {
             Some(ccm) => {
-                // Keep the controller's parametric tone, mirroring the
-                // rectifier-off branch below. The seven sigmoid outputs are
-                // ToneLut curve control points that nothing in cam-burn reads
-                // (`curve_lut` is consumed only by the MNN binder), and
-                // forcing contrast/brightness/gamma neutral here presented a
-                // linear, exposure-only frame while the MNN classical path
-                // applies the controller's gamma/contrast/brightness. The
-                // curve stays reserved for a future ToneLutBlock workstream.
-                tuned_isp.tone = cam_types::isp_params::ToneParams {
-                    contrast: controller_tone.contrast,
-                    brightness: controller_tone.brightness,
-                    gamma: controller_tone.gamma,
-                    black_crush: 0.0,
-                    white_clip: 1.0,
-                    curve_lut: Vec::new(),
-                };
-                (
-                    ccm,
-                    normalize_wb(predicted.wb),
-                    predicted.to_process_tone_params(&params.tone_params),
-                )
+                if is_usable_ccm(&ccm) {
+                    // Neural CCM was usable — use neural CCM and neural WB.
+                    (
+                        ccm,
+                        normalize_wb(predicted.wb),
+                        predicted.to_process_tone_params(&params.tone_params),
+                    )
+                } else {
+                    // Neural CCM was not usable — use controller CCM and AWB.
+                    (
+                        controller_ccm,
+                        controller_awb,
+                        predicted.to_process_tone_params(&params.tone_params),
+                    )
+                }
             }
             None => {
                 static WARNED: Once = Once::new();
@@ -710,14 +714,6 @@ impl BurnEngine {
                         );
                     });
                 }
-                tuned_isp.tone = cam_types::isp_params::ToneParams {
-                    contrast: controller_tone.contrast,
-                    brightness: controller_tone.brightness,
-                    gamma: controller_tone.gamma,
-                    black_crush: 0.0,
-                    white_clip: 1.0,
-                    curve_lut: Vec::new(),
-                };
                 (controller_ccm, controller_awb, controller_tone)
             }
         };
@@ -1967,6 +1963,7 @@ fn validated_ccm(predicted: &[f32; 9]) -> Option<[f32; 9]> {
 
 /// The neural CCM when it is usable, else the controller's (already
 /// sanitized) matrix.
+#[allow(dead_code)]
 fn usable_ccm_or(neural: &[f32; 9], controller: &[f32; 9]) -> [f32; 9] {
     if is_usable_ccm(neural) {
         *neural
