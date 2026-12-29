@@ -142,26 +142,6 @@ fn pack_dims(width: u32, height: u32, rotate: i32) -> [u32; 4] {
     [target_width, target_height, rotate as u32, width]
 }
 
-/// The buffer pitch (bytes) a buffer-to-texture copy must use for `width`
-/// pixel rows of a 4-byte-per-pixel (RGBA8888) display.
-///
-/// `copy_buffer_to_texture` rejects a `bytes_per_row` that is not a multiple of
-/// [`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`] (256 B): the tight `width * 4` pitch
-/// of a packed-word display fails that check for most widths — the device's
-/// 970-px frame is 3880 B/row (3880 % 256 = 40) — and wgpu's default error
-/// handler panics on the resulting `UnalignedBytesPerRow` validation error when
-/// no error scope or uncaptured handler is installed (the SIGABRT the
-/// runtime-graph app path hit on its first zero-copy device run; the offscreen
-/// bench's 1920-px width is 7680 B/row = 30 x 256, accidentally aligned, which
-/// is why the bench passed). Round the pitch up to the alignment; the caller
-/// stages the tight rows into a buffer with that pitch when it differs from the
-/// tight one. [`diagnose_pack`] pads its readback buffer the same way.
-fn padded_row_bytes(width: u32) -> u64 {
-    (width as u64)
-        .saturating_mul(4)
-        .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64)
-}
-
 /// Validate the display tensor range before binding it.
 ///
 /// The fragment shader reads three f32 planes of `width * height` values, so
@@ -250,6 +230,45 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let r = clamp(rgb[index], 0.0, 1.0);
     let g = clamp(rgb[count + index], 0.0, 1.0);
     let b = clamp(rgb[2u * count + index], 0.0, 1.0);
+    return vec4<f32>(r, g, b, 1.0);
+}
+"#;
+
+/// The pack shader for the INT32 `Words` display tensor (the `PackedRgb`
+/// path). The word layout is `B | G<<8 | R<<16 | A<<24` (little-endian BGRA,
+/// the same contract `pipeline::decode`'s `copy_i32_words_as_bgra_bytes`
+/// relies on), and the AHB image is `R8G8B8A8`: R and B swap relative to the
+/// word, and alpha is forced opaque like every other display path.
+///
+/// This is a render pass, not a buffer-to-texture copy: wgpu requires a
+/// copy's `bytes_per_row` to be a multiple of `COPY_BYTES_PER_ROW_ALIGNMENT`
+/// (256), which a tight 970-pixel row (3880 B) violates — the default error
+/// sink turns that validation error into a panic (the device crash this
+/// shader replaces). A render pass writes texels directly and has no
+/// row-alignment constraint, so every width works.
+const INT_PACK_SHADER: &str = r#"
+@group(0) @binding(0) var<storage, read> words: array<u32>;
+// .x: source width, .y: source height.
+@group(0) @binding(1) var<uniform> dims: vec4<u32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(index) - 1) * 2.0;
+    let y = f32(i32(index & 1u)) * 4.0 - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let x = i32(position.x);
+    let y = i32(position.y);
+    if (x >= i32(dims.x) || y >= i32(dims.y)) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let word = words[u32(y) * dims.x + u32(x)];
+    let r = f32((word >> 16u) & 0xffu) / 255.0;
+    let g = f32((word >> 8u) & 0xffu) / 255.0;
+    let b = f32(word & 0xffu) / 255.0;
     return vec4<f32>(r, g, b, 1.0);
 }
 "#;
@@ -432,6 +451,212 @@ impl DisplayPack {
     }
 }
 
+/// The fullscreen-triangle pipeline that unpacks packed BGRA words into the
+/// AHB image — the INT/`Words` counterpart of [`DisplayPack`], sharing its
+/// deferred-submit contract ([`PackSubmission`]).
+struct IntWordPack {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    dims: wgpu::Buffer,
+    /// The `(width, height)` currently uploaded to `dims`, packed `width<<32 |
+    /// height`; `0` (an impossible extent) is the "never written" sentinel.
+    /// The output extent is constant across frames, so `submit` re-uploads the
+    /// uniform only when it changes instead of doing a redundant 16-byte
+    /// `write_buffer` every frame.
+    last_dims: std::cell::Cell<u64>,
+}
+
+impl IntWordPack {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ahb-int-pack"),
+            source: wgpu::ShaderSource::Wgsl(INT_PACK_SHADER.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ahb-int-pack"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ahb-int-pack"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ahb-int-pack"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: IMAGE_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let dims = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ahb-int-pack-dims"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipeline,
+            layout,
+            dims,
+            last_dims: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Submit the unpack render pass and return its submission token WITHOUT
+    /// waiting — the same deferred-wait contract as
+    /// [`DisplayPack::pack_submit`]. `width`/`height` are the source tensor
+    /// extent; the words are already oriented by the graph, so there is no
+    /// rotation here (see [`GpuOutput::write_display_int`]).
+    // Mirrors [`DisplayPack::pack_submit`]'s allow: a wgpu render-pass submit legitimately takes the device/queue/buffer/target/dims args.
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src: &wgpu::Buffer,
+        offset: u64,
+        size: u64,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<PackSubmission, String> {
+        // The same source-range contract as the float pack's `check_source`,
+        // at one word (4 B) per pixel instead of three f32 planes.
+        let alignment = device.limits().min_storage_buffer_offset_alignment as u64;
+        if alignment == 0 || !offset.is_multiple_of(alignment) {
+            return Err(format!(
+                "display tensor offset {offset} is not {alignment}-aligned"
+            ));
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| format!("display tensor range {offset}+{size} overflows"))?;
+        if end > src.size() {
+            return Err(format!(
+                "display tensor range {offset}+{size} exceeds buffer {}",
+                src.size()
+            ));
+        }
+        let needed = width as u64 * height as u64 * 4;
+        if size < needed {
+            return Err(format!(
+                "int pack {width}x{height} needs {needed} input bytes of {size}"
+            ));
+        }
+        if trace_enabled() {
+            static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if LOGGED.set(()).is_ok() {
+                log::info!(
+                    "burn AHB image: int pack {width}x{height} ({} words)",
+                    width as u64 * height as u64
+                );
+            }
+        }
+
+        // The output extent is constant across frames, so re-upload the dims
+        // uniform only when it changes — a per-frame `write_buffer` here was a
+        // redundant 16-byte copy every frame. `queue.write_buffer` is FIFO
+        // ordered ahead of this frame's render-pass submit, and the buffer
+        // keeps the last written value, so skipping a redundant write is safe.
+        let dims_key = ((width as u64) << 32) | height as u64;
+        if self.last_dims.get() != dims_key {
+            queue.write_buffer(
+                &self.dims,
+                0,
+                [width, height, 0, 0].map(u32::to_le_bytes).as_flattened(),
+            );
+            self.last_dims.set(dims_key);
+        }
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ahb-int-pack"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: src,
+                        offset,
+                        size: NonZeroU64::new(size),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.dims.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ahb-int-pack"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ahb-int-pack"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // Every pixel inside the frame extent is written; the
+                        // clear only covers the impossible remainder.
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        Ok(PackSubmission {
+            submission_index: queue.submit(Some(encoder.finish())),
+        })
+    }
+}
+
 /// A submitted display pack: the submission index the scoped wait targets.
 ///
 /// The A1b split keeps the submit on the worker's critical path and the wait
@@ -484,6 +709,9 @@ pub(crate) struct GpuOutput {
     setup: burn_wgpu::WgpuSetup,
     images: Mutex<Vec<AhbImage>>,
     pack: Mutex<Option<DisplayPack>>,
+    /// The INT/`Words` counterpart of [`pack`]: the fullscreen-triangle unpack
+    /// render pass for the packed display path (see [`IntWordPack`]).
+    int_pack: Mutex<Option<IntWordPack>>,
     /// Submitted-but-unwaited display packs, oldest first (see
     /// [`MAX_PENDING`]).
     pending: Mutex<Vec<PendingPack>>,
@@ -497,6 +725,7 @@ impl GpuOutput {
             setup,
             images: Mutex::new(Vec::new()),
             pack: Mutex::new(None),
+            int_pack: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
             tag,
         }
@@ -708,21 +937,20 @@ impl GpuOutput {
         }
     }
 
-    /// Write a packed INT32 `Words` display tensor (RGBA8888) into the output
-    /// AHB via a straight GPU buffer-to-texture copy — no shader, no
-    /// conversion: the words are transported byte-for-byte (dumb transport), so
-    /// the AHB shows correct colour only for a `DisplayPattern` whose bytes
-    /// already match the fixed `R8G8B8A8` AHB (`Rgba`; `Rgbx` with the alpha
-    /// caveat) — the default `Bgra` is R/B-swapped there (the AHB crux, a
-    /// separate user-call decision; see
-    /// `docs/isp/20261229-display-pattern-configurable.md`).
+    /// Write a packed INT32 `Words` display tensor into the output AHB via the
+    /// [`IntWordPack`] fullscreen-triangle unpack render pass.
+    ///
+    /// A render pass, not a buffer-to-texture copy: wgpu requires a copy's
+    /// `bytes_per_row` to be a multiple of 256, which a tight row (e.g. the
+    /// device's 970 px = 3880 B) violates — the copy's validation error then
+    /// panics in the default error sink. The shader unpacks the packed BGRA
+    /// word (`B | G<<8 | R<<16 | A<<24`) straight into the `R8G8B8A8` image,
+    /// with no row-alignment constraint, so every width works.
     ///
     /// This is the `PackedRgb` counterpart of [`write_display`]: `Words` data
     /// is produced already-oriented by the graph (the orienting stages run
     /// before the display block), so `rotate` is a no-op here — the AHB extent
-    /// must match the frame extent exactly. The copy's `bytes_per_row` is
-    /// rounded up to wgpu's 256-B alignment via [`padded_row_bytes`]; widths
-    /// whose tight pitch is already aligned copy straight through.
+    /// must match the frame extent exactly.
     pub(crate) fn write_display_int(
         &self,
         words: Tensor<4, Int>,
@@ -787,79 +1015,35 @@ impl GpuOutput {
             width: image_width,
             height: image_height,
         };
-        let (texture, _view) = self.image_view(key)?;
+        let (_texture, view) = self.image_view(key)?;
         let device = &self.setup.device;
         let queue = &self.setup.queue;
         self.flush_if_backpressured();
-        // SAFETY: reclaim the boxed buffer clone once; a failed copy drops `src`
-        // instead of leaking it (see `write_display`).
+        // SAFETY: reclaim the boxed buffer clone once; a failed submit drops
+        // `src` instead of leaking it (see `write_display`).
         let src = unsafe { *Box::from_raw(buffer.raw as *mut wgpu::Buffer) };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ahb-int-copy"),
-        });
-        // `copy_buffer_to_texture` requires a 256-B-aligned `bytes_per_row`
-        // (`COPY_BYTES_PER_ROW_ALIGNMENT`); the tight `width * 4` pitch fails
-        // that check for most widths and wgpu's default error handler panics on
-        // it (see [`padded_row_bytes`]). Aligned widths copy straight through;
-        // the rest stage the tight rows into a padded-pitch buffer first, so the
-        // image copy itself stays a single well-aligned command.
-        let row_bytes = (width as u64) * 4;
-        let pitch = padded_row_bytes(width);
-        let staged: Option<wgpu::Buffer> = if pitch == row_bytes {
-            None
-        } else {
-            let staged = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ahb-int-copy-staging"),
-                size: pitch * height as u64,
-                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            for row in 0..height {
-                encoder.copy_buffer_to_buffer(
-                    &src,
-                    buffer.offset + row as u64 * row_bytes,
-                    &staged,
-                    row as u64 * pitch,
-                    row_bytes,
-                );
-            }
-            Some(staged)
-        };
-        let (copy_source, copy_offset, copy_pitch) = match staged.as_ref() {
-            Some(staged) => (staged, 0u64, pitch),
-            None => (&src, buffer.offset, row_bytes),
-        };
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: copy_source,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: copy_offset,
-                    // pitch ≤ width*4 + 255; display widths fit u32 by
-                    // construction (a wider row could not be allocated).
-                    bytes_per_row: Some(copy_pitch as u32),
-                    rows_per_image: None,
-                },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
+        let result = {
+            let mut pack = self
+                .int_pack
+                .lock()
+                .map_err(|_| "AHB int pack mutex poisoned")?;
+            let pack = pack.get_or_insert_with(|| IntWordPack::new(device));
+            let submit_started = std::time::Instant::now();
+            let submitted = pack.submit(
+                device,
+                queue,
+                &src,
+                buffer.offset,
+                buffer.size,
+                &view,
                 width,
                 height,
-                depth_or_array_layers: 1,
-            },
-        );
-        drop(src);
-        let submission = PackSubmission {
-            submission_index: queue.submit(Some(encoder.finish())),
+            );
+            telemetry::note_decode_image_submit(submit_started.elapsed().as_nanos() as u64);
+            submitted
         };
-        // The staging buffer's destruction is deferred by Vulkan until this
-        // submission completes (the rule the source tensor handle's drop relies
-        // on), so releasing it here is safe.
-        drop(staged);
+        drop(src);
+        let submission = result?;
         let mut pending = self
             .pending
             .lock()
@@ -868,8 +1052,6 @@ impl GpuOutput {
             tensor: Box::new(keep_alive),
             submission,
         });
-        trace_write(image_width, image_height, buffer.offset, buffer.size);
-        diagnose_pack(device, queue, &texture, image_width, image_height);
         Ok(Some((image_width, image_height)))
     }
     ///
@@ -1285,47 +1467,6 @@ mod tests {
         assert_eq!(image_extent(0, 0, 960, 540, 0), Some((960, 540)));
         // An empty frame never renders.
         assert_eq!(image_extent(0, 0, 0, 10, 0), None);
-    }
-
-    #[test]
-    fn padded_row_bytes_is_256_aligned_and_covers_the_device_widths() {
-        // The invariant `write_display_int`'s copy relies on: the pitch is a
-        // multiple of wgpu's COPY_BYTES_PER_ROW_ALIGNMENT (256 B), never below
-        // the tight `width * 4`, and never more than one alignment step above.
-        for width in [
-            0u32, 1, 2, 63, 64, 65, 97, 970, 1296, 1919, 1920, 1921, 3840,
-        ] {
-            let tight = (width as u64) * 4;
-            let pitch = padded_row_bytes(width);
-            assert_eq!(
-                pitch % 256,
-                0,
-                "width {width}: pitch {pitch} not 256-aligned"
-            );
-            assert!(
-                pitch >= tight,
-                "width {width}: pitch {pitch} < tight {tight}"
-            );
-            assert!(
-                pitch < tight + 256,
-                "width {width}: pitch {pitch} overshoots"
-            );
-            // The branch decision: staging is needed exactly when the tight
-            // pitch is not already aligned.
-            assert_eq!(pitch == tight, tight % 256 == 0, "width {width}");
-        }
-        // The device's rotated FUSED display (970x1296) and its pre-rotate
-        // twin (1296x970) are BOTH unaligned — the tight 3880 B / 5184 B rows
-        // are what made wgpu's default error handler panic on the first
-        // zero-copy device run.
-        assert_eq!(padded_row_bytes(970), 4096);
-        assert_eq!(padded_row_bytes(1296), 5376);
-        // The offscreen bench's FHD width is accidentally aligned (the reason
-        // the bench passed while the device panicked).
-        assert_eq!(padded_row_bytes(1920), 7680);
-        assert_eq!(padded_row_bytes(64), 256);
-        // A zero width stays zero (the extent gate rejects it before the copy).
-        assert_eq!(padded_row_bytes(0), 0);
     }
 
     #[test]
