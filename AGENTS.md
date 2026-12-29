@@ -354,13 +354,21 @@ Every PR must pass `ci.yml`. All cargo commands run from the **workspace root** 
 cargo fmt --all -- --check
 
 # Clippy — per-crate loop, warnings are errors (-D warnings).
-# cam-isp gets the `rectifier` feature.
+# cam-isp gets the `rectifier` feature (cabi is gated separately, below).
 for crate in cam-types cam-engine-common cam-hal cam-hal-android cam-hal-linux cam-isp cam-core cam-onnx cam-motion cam-binder cam-native-android; do
   feat=""
   [ "$crate" = "cam-isp" ] && feat="--features rectifier"
   cargo clippy -p "$crate" --lib $feat -- -D warnings 2>&1
 done
 cargo clippy -p softisp-anw --all-features --no-deps -- -D warnings 2>&1
+
+# cabi feature gate (mirrors ci.yml rust-lint's "Check + clippy cam-isp
+# (cabi feature)" step): the loop above exercises cam-isp with `rectifier`
+# only, and `cabi` is a leaf feature (cabi = [] in cam-isp/Cargo.toml), so
+# gate it explicitly — a cabi-only break (stats_only E0063, fixed by
+# 53920ec9) would otherwise reach master silently.
+cargo check -p cam-isp --lib --features cabi 2>&1
+cargo clippy -p cam-isp --lib --features cabi -- -D warnings 2>&1
 
 # Unit / lib tests (hermetic — no network, no API keys)
 for crate in cam-types cam-engine-common cam-hal cam-core cam-onnx cam-motion cam-native-android; do
