@@ -115,6 +115,19 @@ pub const ENGINE: Flag = Flag::new("SOFTISP_ENGINE", "debug.softisp.engine", Non
 /// enable, it cannot carry a value), exactly like `SOFTISP_ENGINE` and
 /// `/sdcard/download/softisp-engine`; see `anw/src/app/profile_select.rs`.
 pub const PROFILE: Flag = Flag::new("SOFTISP_PROFILE", "debug.softisp.profile", None);
+/// Display output word pattern: a number `0`-`5` (`0`=rgba, `1`=bgra,
+/// `2`=argb, `3`=abgr, `4`=rgbx, `5`=xrgb) or the name itself, matched
+/// case-insensitively. Unset keeps `Bgra` — the layout every engine emitted
+/// before the pattern existed, so an unset knob changes nothing. A plain
+/// `/sdcard/download/softisp-display-format` file carrying the value is read
+/// *before* this flag (a `Flag` marker can only enable, it cannot carry a
+/// value), exactly like `SOFTISP_ENGINE`/`SOFTISP_PROFILE`; see
+/// `anw/src/app/display_format_select.rs`.
+pub const DISPLAY_FORMAT: Flag = Flag::new(
+    "SOFTISP_DISPLAY_FORMAT",
+    "debug.softisp.display_format",
+    None,
+);
 /// Number of ISP pipeline workers. `1` forces a single-worker pipeline — the
 /// A0 re-baseline A/B that isolates the multi-worker queue-wait contribution
 /// to the ~500 ms/frame (two workers on one in-order wgpu queue multiply the
@@ -235,6 +248,7 @@ pub const ALL: &[(&str, &Flag)] = &[
     ("burn_warm_up", &BURN_WARM_UP),
     ("engine", &ENGINE),
     ("profile", &PROFILE),
+    ("display_format", &DISPLAY_FORMAT),
     ("pipeline_workers", &PIPELINE_WORKERS),
     ("hal_3a_ref", &HAL_3A_REF),
     ("hal_controller", &HAL_CONTROLLER),

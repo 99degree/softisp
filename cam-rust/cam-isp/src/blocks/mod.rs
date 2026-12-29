@@ -162,7 +162,7 @@ pub use stats::{
 };
 
 // ── Output, composition and input adapters ──────────────────────────────
-pub use display::DisplayBlock;
+pub use display::{DisplayBlock, DisplayPattern};
 pub use identity::{BridgeIdentityBlock, FastDemosaicBlock, IdentityBlock};
 pub use pipeline_all::{PipelineAllBlock, PipelineStages};
 pub use plugin::PluginBlock;

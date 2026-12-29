@@ -566,6 +566,10 @@ pub(crate) fn packed_display_block(
     let ((_, _), (out_h, out_w)) = block.declared_extents()?;
     let mut display = DisplayBlock::new(out_w.max(1) as u32)
         .with_output_format(OutputFormat::PackedRgb)
+        // Carry the calibrated word pattern over: the replacement stands in
+        // for the profile's display block, so dropping it here would silently
+        // revert the graph to the default Bgra pack.
+        .with_display_pattern(block.display_pattern().unwrap_or_default())
         .with_opset_mode(0)
         .with_concrete_dims(out_h.max(1), out_w.max(1));
     // The upstream edge is wired by the composer from `input_source`; the

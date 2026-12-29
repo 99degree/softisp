@@ -34,6 +34,7 @@
 //! void softisp_free(uint8_t* bytes, size_t len);
 //! ```
 
+use crate::blocks::DisplayPattern;
 use crate::engine::OutputFormat;
 use crate::pipeline::GraphComposer;
 use crate::pipeline::{BlockOpsetMode, IspBlock};
@@ -207,6 +208,9 @@ impl From<CustomProfile> for PipelineProfile {
             tile_count_y: c.tile_count_y,
             tile_overlap: c.tile_overlap,
             output_format: c.output_format,
+            // The C ABI surface has no display-pattern knob yet; the default
+            // Bgra pack is what every C ABI consumer gets until it does.
+            display_pattern: DisplayPattern::Bgra,
             opset_mode: 0,
             fuse_stages: FuseStages::NONE,
         }

@@ -3,6 +3,7 @@
 //! Each profile defines which blocks are enabled, trading off image quality vs
 //! processing cost. Ported from `com.camcore.isp.pipeline.PipelineProfile` (Java).
 
+use crate::blocks::DisplayPattern;
 use crate::engine::OutputFormat;
 
 pub mod chain;
@@ -172,6 +173,12 @@ pub struct PipelineProfile {
     pub tile_overlap: u32,
     /// Output pixel format.
     pub output_format: OutputFormat,
+    /// Byte order of the packed display word (`PackedRgb` output), baked
+    /// into the graph by the display stage at build time. Runtime config
+    /// (`/sdcard/download/softisp-display-format`) overrides it per launch;
+    /// the default `Bgra` is the layout every engine emitted before the
+    /// pattern existed.
+    pub display_pattern: DisplayPattern,
     /// Opset mode for ONNX emission: 0=Primitive, 1=Custom, 2=MnnIspMin.
     /// Default is 0 (Primitive) for maximum compatibility.
     pub opset_mode: i32,
@@ -381,6 +388,7 @@ impl PipelineProfile {
         tile_count_y: 1,
         tile_overlap: 0,
         output_format: OutputFormat::PackedRgb,
+        display_pattern: DisplayPattern::Bgra,
         opset_mode: 0, // Primitive by default
         fuse_stages: FuseStages::NONE,
     };
@@ -429,6 +437,7 @@ impl PipelineProfile {
         tile_count_y: 1,
         tile_overlap: 0,
         output_format: OutputFormat::Bgra,
+        display_pattern: DisplayPattern::Bgra,
         opset_mode: 0, // Primitive by default
         fuse_stages: FuseStages::NONE,
     };
@@ -516,6 +525,7 @@ impl PipelineProfile {
         tile_count_y: 1,
         tile_overlap: 0,
         output_format: OutputFormat::Bgra,
+        display_pattern: DisplayPattern::Bgra,
         // MnnIspMin is what lets `fuse_stages` have any effect at all.
         opset_mode: 2,
         fuse_stages: FuseStages::ALL,
@@ -598,6 +608,7 @@ impl PipelineProfile {
         // The op emits planar RGB in 0..1; `FloatRgb` is the consumer that means
         // exactly that.
         output_format: OutputFormat::FloatRgb,
+        display_pattern: DisplayPattern::Bgra,
         opset_mode: 2,
         fuse_stages: FuseStages {
             whole_pipeline: true,
@@ -649,6 +660,7 @@ impl PipelineProfile {
         tile_count_y: 1,
         tile_overlap: 0,
         output_format: OutputFormat::PackedRgb,
+        display_pattern: DisplayPattern::Bgra,
         opset_mode: 0, // Primitive by default
         fuse_stages: FuseStages::NONE,
     };
@@ -697,6 +709,7 @@ impl PipelineProfile {
         tile_count_y: 1,
         tile_overlap: 0,
         output_format: OutputFormat::PackedRgb,
+        display_pattern: DisplayPattern::Bgra,
         opset_mode: 0, // Primitive by default
         fuse_stages: FuseStages::NONE,
     };
@@ -746,6 +759,7 @@ impl PipelineProfile {
         tile_count_y: 1,
         tile_overlap: 0,
         output_format: OutputFormat::PackedRgb,
+        display_pattern: DisplayPattern::Bgra,
         opset_mode: 0, // Primitive by default
         fuse_stages: FuseStages::NONE,
     };
@@ -797,6 +811,7 @@ impl PipelineProfile {
         tile_count_y: 2,
         tile_overlap: 2,
         output_format: OutputFormat::Bgra,
+        display_pattern: DisplayPattern::Bgra,
         opset_mode: 2, // MnnIspMin for Vulkan GPU backend
         fuse_stages: FuseStages::ALL,
     };
@@ -856,6 +871,7 @@ impl PipelineProfile {
         tile_count_y: 1,
         tile_overlap: 0,
         output_format: OutputFormat::PackedRgb,
+        display_pattern: DisplayPattern::Bgra,
         opset_mode: 0, // Primitive by default
         fuse_stages: FuseStages::NONE,
     };
@@ -913,6 +929,7 @@ impl PipelineProfile {
         tile_count_y: 1,
         tile_overlap: 0,
         output_format: OutputFormat::Bgra,
+        display_pattern: DisplayPattern::Bgra,
         opset_mode: 0, // Primitive by default
         fuse_stages: FuseStages::NONE,
     };
@@ -1010,6 +1027,7 @@ impl PipelineProfile {
         // No display stage emits, so no format is produced; PackedRgb is the
         // inert default the other no-display paths fall back to.
         output_format: OutputFormat::PackedRgb,
+        display_pattern: DisplayPattern::Bgra,
         // Primitive: the stats-only chain must run on every engine that
         // accepts arbitrary chains (tract, direct_vulkan, MNN), and fused
         // `isp.*` ops are a display-chain optimisation this profile does not
@@ -1118,6 +1136,7 @@ impl PipelineProfile {
             tile_count_y,              // vertical tile count
             tile_overlap,              // overlap pixels
             output_format: OutputFormat::PackedRgb,
+            display_pattern: DisplayPattern::Bgra,
             opset_mode,
         }
     }

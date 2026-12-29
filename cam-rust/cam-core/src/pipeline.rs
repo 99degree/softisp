@@ -11,6 +11,12 @@ pub struct PipelineConfig {
     pub target_width: u32,
     pub opset_version: i64,
     pub bayer_pattern: i32,
+    /// Display output word pattern, the `bayer_pattern` idiom: a small int
+    /// (0-5, see `DisplayPattern`) selecting the packed display word's byte
+    /// order at graph-build time. Out-of-range falls back to Bgra. Default
+    /// `1` (Bgra) = the layout every engine emitted before the pattern
+    /// existed.
+    pub display_pattern: i32,
 }
 
 impl Default for PipelineConfig {
@@ -18,7 +24,8 @@ impl Default for PipelineConfig {
         Self {
             target_width: 1280,
             opset_version: 16,
-            bayer_pattern: 2, // GBRG (common on Qualcomm)
+            bayer_pattern: 2,   // GBRG (common on Qualcomm)
+            display_pattern: 1, // Bgra (the pre-pattern default)
         }
     }
 }
@@ -49,7 +56,11 @@ impl PipelineManager {
         let demosaic = Box::new(blocks::DemosaicBlock::new(self.config.bayer_pattern));
         let ccm = Box::new(blocks::CcmBlock::new());
         let tone = Box::new(blocks::ToneBlock::new());
-        let display = Box::new(blocks::DisplayBlock::new(self.config.target_width));
+        let display = Box::new(
+            blocks::DisplayBlock::new(self.config.target_width).with_display_pattern(
+                blocks::DisplayPattern::from_i32(self.config.display_pattern),
+            ),
+        );
 
         let blocks: Vec<Box<dyn IspBlock>> = vec![
             raw_input, normalize, cfa, blc, bayer_wb, demosaic, ccm, tone, display,

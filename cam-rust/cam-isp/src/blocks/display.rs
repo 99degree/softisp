@@ -11,6 +11,10 @@
 //!   default; `.with_pack_rgba(true)` opts the primitive path into the legacy
 //!   two-pixels-per-word pack (`[1,1,H,W/2]`). The fused
 //!   `isp.display_uint32_bgra` path always emits one BGRA uint32 per pixel.
+//!   The word's byte order is selected by `.with_display_pattern()` and
+//!   baked into the pack at graph-build time (see [`DisplayPattern`]); the
+//!   fused shader is fixed BGRA, so a non-default pattern falls back to the
+//!   primitive pack.
 //! - `Bgra`:      same Conv as FloatBgra → `[1,4,H,W]` f32 BGRA `[0,255]`
 //! - `Rgba`:      Conv(1×1) identity permutation + alpha=255 → `[1,4,H,W]` f32 RGBA `[0,255]`
 //! - `Argb`:      Conv(1×1) alpha-first permutation → `[1,4,H,W]` f32 ARGB `[0,255]`
@@ -23,6 +27,170 @@
 use crate::engine::OutputFormat;
 use crate::onnx::proto::Proto;
 use crate::pipeline::{BlockKind, BlockOpsetMode, IspBlock};
+
+/// Display output word pattern — the byte order of one packed display pixel.
+///
+/// Numbered like [`BayerPattern`](crate::blocks::BayerPattern): selected at
+/// graph-build time and carried as a small int (the `bayer_pattern` idiom)
+/// from the runtime config to the [`DisplayBlock`], which bakes the matching
+/// pack into the graph. The default [`DisplayPattern::Bgra`] is today's
+/// `isp.display_uint32_bgra` layout, so there is zero behaviour change until
+/// a display is calibrated to another pattern.
+///
+/// Each variant names the four memory bytes of one packed pixel in address
+/// order (the little-endian INT32 word is `byte3<<24 | byte2<<16 | byte1<<8
+/// | byte0`):
+///
+/// | variant | byte0 | byte1 | byte2 | byte3   |
+/// |---------|-------|-------|-------|---------|
+/// | `Rgba`  | R     | G     | B     | A = 255 |
+/// | `Bgra`  | B     | G     | R     | A = 255 |
+/// | `Argb`  | A = 255 | R   | G     | B       |
+/// | `Abgr`  | A = 255 | B   | G     | R       |
+/// | `Rgbx`  | R     | G     | B     | unused, written 0 |
+/// | `Xrgb`  | unused, written 0 | R | G | B       |
+///
+/// `Rgba` is the layout the fixed `R8G8B8A8_UNORM` output AHB samples with
+/// byte0 -> R, so it is the pattern that shows correct colour on the
+/// zero-copy GPU output path; `Bgra` is the legacy host-blit layout
+/// (Android `RGBA_8888` is BGRA in memory).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayPattern {
+    /// Bytes `[R, G, B, A=255]` — correct colour into an `R8G8B8A8_UNORM`
+    /// AHB (byte0 samples the R channel).
+    Rgba = 0,
+    /// Bytes `[B, G, R, A=255]` — the legacy host-blit layout and the
+    /// default: what `isp.display_uint32_bgra` and the primitive pack emit
+    /// today.
+    #[default]
+    Bgra = 1,
+    /// Bytes `[A=255, R, G, B]`.
+    Argb = 2,
+    /// Bytes `[A=255, B, G, R]`.
+    Abgr = 3,
+    /// Bytes `[R, G, B, unused]` — the unused byte is written as 0.
+    Rgbx = 4,
+    /// Bytes `[unused, R, G, B]` — the unused byte is written as 0.
+    Xrgb = 5,
+}
+
+impl DisplayPattern {
+    /// Number of variants: the config accepts the numbers `0..COUNT`.
+    pub const COUNT: i32 = 6;
+
+    /// The discriminant as carried in config (`i32`), like `bayer_pattern`.
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    /// Inverse of [`Self::as_i32`]; out-of-range falls back to
+    /// [`DisplayPattern::Bgra`] (the builders log nothing — the runtime
+    /// config parser is where a typo must be reported).
+    pub fn from_i32(value: i32) -> Self {
+        Self::try_from_i32(value).unwrap_or(Self::Bgra)
+    }
+
+    /// Like [`Self::from_i32`] but reports out-of-range instead of falling
+    /// back, so the marker/config parser can warn on a typo.
+    pub fn try_from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Rgba),
+            1 => Some(Self::Bgra),
+            2 => Some(Self::Argb),
+            3 => Some(Self::Abgr),
+            4 => Some(Self::Rgbx),
+            5 => Some(Self::Xrgb),
+            _ => None,
+        }
+    }
+
+    /// Parse a config value: a number `0..=COUNT` or a case-insensitive
+    /// name (`rgba`, `bgra`, `argb`, `abgr`, `rgbx`, `xrgb`).
+    pub fn parse(value: &str) -> Option<Self> {
+        let text = value.trim();
+        if let Ok(number) = text.parse::<i32>() {
+            return Self::try_from_i32(number);
+        }
+        match text.to_ascii_lowercase().as_str() {
+            "rgba" => Some(Self::Rgba),
+            "bgra" => Some(Self::Bgra),
+            "argb" => Some(Self::Argb),
+            "abgr" => Some(Self::Abgr),
+            "rgbx" => Some(Self::Rgbx),
+            "xrgb" => Some(Self::Xrgb),
+            _ => None,
+        }
+    }
+
+    /// Lower-case name, for logs and the startup dump.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rgba => "rgba",
+            Self::Bgra => "bgra",
+            Self::Argb => "argb",
+            Self::Abgr => "abgr",
+            Self::Rgbx => "rgbx",
+            Self::Xrgb => "xrgb",
+        }
+    }
+
+    /// Per-channel float weights `[R, G, B]` of the low-24-bit weighted pack
+    /// (`DisplayBlock::nodes`): each channel times its byte place-value.
+    ///
+    /// A channel that lands in byte 3 weighs 0 here — the float sum must stay
+    /// below `2^24` to stay exact in f32, so that channel is added by the
+    /// high-byte extension after the INT32 cast (see
+    /// [`Self::high_channel`]).
+    pub fn pack_weights(self) -> [f32; 3] {
+        let shift = |byte: u32| (1u32 << (byte * 8)) as f32;
+        match self {
+            // [R, G, B, A]: R@0, G@1, B@2.
+            Self::Rgba => [shift(0), shift(1), shift(2)],
+            // [B, G, R, A]: B@0, G@1, R@2 — the current BGRA pack.
+            Self::Bgra => [shift(2), shift(1), shift(0)],
+            // [A, R, G, B]: R@1, G@2, B@3 (high-byte extension).
+            Self::Argb => [shift(1), shift(2), 0.0],
+            // [A, B, G, R]: B@1, G@2, R@3 (high-byte extension).
+            Self::Abgr => [0.0, shift(1), shift(2)],
+            // [R, G, B, unused]: R@0, G@1, B@2.
+            Self::Rgbx => [shift(0), shift(1), shift(2)],
+            // [unused, R, G, B]: R@1, G@2, B@3 (high-byte extension).
+            Self::Xrgb => [shift(1), shift(2), 0.0],
+        }
+    }
+
+    /// Constant added after the INT32 cast for the fixed byte-0 slot (the
+    /// alpha byte of `Argb`/`Abgr`), or `None` when byte 0 is a channel or
+    /// unused.
+    pub fn byte0_const(self) -> Option<i32> {
+        match self {
+            Self::Argb | Self::Abgr => Some(255),
+            _ => None,
+        }
+    }
+
+    /// Fixed word added after the cast when byte 3 is opaque alpha
+    /// (`Bgra`/`Rgba`): `0xFF000000` as the signed word an INT32 cast yields
+    /// (the same value [`DisplayBlock::PACKED_RGB_ALPHA`] carries).
+    pub fn alpha_word(self) -> Option<i32> {
+        match self {
+            Self::Bgra | Self::Rgba => Some((255u32 << 24) as i32),
+            _ => None,
+        }
+    }
+
+    /// The channel index (0=R, 1=G, 2=B) whose byte is the word's byte 3,
+    /// completed by the high-byte extension (one-hot Conv extract -> INT32
+    /// cast -> BitShift into byte 3), or `None` when byte 3 is fixed (alpha
+    /// or unused).
+    pub fn high_channel(self) -> Option<usize> {
+        match self {
+            Self::Argb | Self::Xrgb => Some(2), // B
+            Self::Abgr => Some(0),              // R
+            _ => None,
+        }
+    }
+}
 
 /// DisplayBlock — final format conversion.
 ///
@@ -42,6 +210,11 @@ pub struct DisplayBlock {
     pub in_w: Option<i64>,
     /// Output pixel format — determines the ONNX subgraph (Conv, Mul, Cast, etc.).
     pub output_format: OutputFormat,
+    /// Byte order of the packed display word (`PackedRgb` output): selected
+    /// at graph-build time and baked into the pack nodes, exactly like
+    /// `bayer_pattern` selects the demosaic weights. Default `Bgra` = the
+    /// layout `isp.display_uint32_bgra` emits, so the default changes nothing.
+    pub display_pattern: DisplayPattern,
     /// PackedRgb stores two RGBA pixels per INT32 word when explicitly enabled
     /// on the primitive path: lower 16 bits = pixel0.R|G, upper 16 bits =
     /// pixel1.B|A. The fused shader ignores this and writes one BGRA uint32 per
@@ -89,6 +262,7 @@ impl DisplayBlock {
             in_h: None,
             in_w: None,
             output_format: OutputFormat::default(),
+            display_pattern: DisplayPattern::default(),
             pack_two_pixels: false,
             output_stride: 0,
             postprocess_output: None,
@@ -108,6 +282,17 @@ impl DisplayBlock {
     /// bytes in exactly this layout — engine reads them raw, no conversion.
     pub fn with_output_format(mut self, fmt: OutputFormat) -> Self {
         self.output_format = fmt;
+        self
+    }
+
+    /// Select the packed display word's byte order (`PackedRgb` output).
+    ///
+    /// Baked into the graph at build time (the pack weights and the
+    /// byte-3 extension follow the pattern); the engines transport the words
+    /// unchanged. Default [`DisplayPattern::Bgra`]: byte-identical to the
+    /// pack this block emitted before the pattern existed.
+    pub fn with_display_pattern(mut self, pattern: DisplayPattern) -> Self {
+        self.display_pattern = pattern;
         self
     }
     /// Enable post-processing output: additional `[1,3,H,W]` float32 tensor in `[0,1]` range.
@@ -249,9 +434,13 @@ impl DisplayBlock {
         // pixel (BGRA bytes), not two pixels per word: its `pack_two_pixels`
         // attribute is ignored. Declaring W/2 here would allocate half the
         // words the shader writes and `copyToHostTensor` would return half a
-        // frame. The primitive PackedRgb path does pack two pixels per word.
+        // frame. The primitive PackedRgb path does pack two pixels per word
+        // — but only for the default BGRA pattern: the pair pack bakes the
+        // BGRA byte order in, so a calibrated pattern falls back to the
+        // per-pixel pack (one word per pixel either way).
         if self.output_format == OutputFormat::PackedRgb
             && self.pack_two_pixels
+            && self.display_pattern == DisplayPattern::Bgra
             && self.opset_mode() != BlockOpsetMode::MnnIspMin
         {
             (width / 2).max(1)
@@ -263,8 +452,23 @@ impl DisplayBlock {
     fn can_pack_two_pixels(&self) -> bool {
         self.output_format == OutputFormat::PackedRgb
             && self.pack_two_pixels
+            && self.display_pattern == DisplayPattern::Bgra
             && self.in_h.is_some()
             && self.in_w.is_some()
+    }
+
+    /// Whether the fused `isp.display_*` op is emitted.
+    ///
+    /// MNN ISP min mode fuses the display stage — except the packed word with
+    /// a non-default pattern: the fused shader is fixed BGRA
+    /// (`isp.display_uint32_bgra`), so a calibrated pattern falls back to the
+    /// primitive pack, which bakes the pattern at graph-build time. Every
+    /// other format keeps its fused op (the pattern only reorders the packed
+    /// word).
+    fn uses_fused_display(&self) -> bool {
+        self.opset_mode() == BlockOpsetMode::MnnIspMin
+            && !(self.output_format == OutputFormat::PackedRgb
+                && self.display_pattern != DisplayPattern::Bgra)
     }
 
     /// Return the effective input tensor name: `input_source` if set,
@@ -400,6 +604,9 @@ impl IspBlock for DisplayBlock {
     fn display_output_stride(&self) -> Option<u32> {
         (self.output_stride != 0).then_some(self.output_stride)
     }
+    fn display_pattern(&self) -> Option<DisplayPattern> {
+        Some(self.display_pattern)
+    }
     fn prev(&self) -> Option<&Box<dyn IspBlock>> {
         self.prev.as_ref()
     }
@@ -497,8 +704,11 @@ impl IspBlock for DisplayBlock {
 
     fn nodes(&self) -> Vec<Vec<u8>> {
         // MNN ISP min mode emits one `isp.display_*` dispatch for format
-        // conversion; the per-step nodes below do not apply.
-        if self.opset_mode() == BlockOpsetMode::MnnIspMin {
+        // conversion; the per-step nodes below do not apply. The packed word
+        // with a calibrated pattern is the exception — the fused shader is
+        // fixed BGRA, so it falls through to the primitive pack (see
+        // `uses_fused_display`).
+        if self.uses_fused_display() {
             return self.emit_mnn_isp_min_nodes();
         }
 
@@ -630,11 +840,20 @@ impl IspBlock for DisplayBlock {
                         nodes.push(Proto::node("Identity", &[&cast_out], &[final_output], &[]));
                     }
                 } else {
-                    // Per-pixel pack, matching the fused shader's ARGB8888
-                    // word: Mul(255) -> Floor -> Clip(0,255) ->
-                    // Mul(weights [65536,256,1])
-                    // -> ReduceSum -> Cast(INT32) -> Add(0xFF000000).
-                    // Output: [1,1,H,W] INT32, little-endian bytes B,G,R,A.
+                    // Per-pixel pack, pattern-driven (the `display_pattern`
+                    // selects the byte order at graph-build time, the
+                    // `bayer_pattern` idiom):
+                    //
+                    //   Mul(255) -> Floor -> Clip(0,255)          [quantize]
+                    //   Mul(pack_w) -> ReduceSum -> Cast(INT32)   [low 24 bits]
+                    //   [Add(byte0)]                              [fixed byte 0]
+                    //   [Conv(high) -> Cast -> BitShift -> Add]   [byte-3 channel]
+                    //   [Add(alpha)]                              [fixed byte 3]
+                    //
+                    // Output: [1,1,H,W] INT32, one word per pixel in the
+                    // pattern's byte order (default Bgra: little-endian bytes
+                    // B,G,R,A — byte-identical to what this block emitted
+                    // before the pattern existed).
                     //
                     // The Floor quantizes each channel to an integer byte
                     // *before* the weighted sum, exactly as the fused
@@ -656,6 +875,30 @@ impl IspBlock for DisplayBlock {
                     // next byte: the same fractional-bleed class, now on R. Clip
                     // is already used by the identity path and is lowered
                     // natively by MNN and burn.
+                    //
+                    // The float sum stays exact for every pattern: the
+                    // byte-3 channel weighs 0 in `pack_w` (its weight would
+                    // need 32 bits), so the sum is below 2^24 — f32
+                    // represents every integer that size exactly. The byte-3
+                    // slot is completed after the Cast instead:
+                    // - fixed alpha (Bgra/Rgba): `Add(0xFF000000)` — the
+                    //   word does not fit a positive i32, so it is added
+                    //   after the cast (unchanged from before);
+                    // - a colour channel (Argb/Abgr/Xrgb): the channel is
+                    //   extracted with a one-hot Conv(1×1) — the same
+                    //   initializer-weights mechanism the Conv formats use —
+                    //   cast to INT32 and BitShift-ed LEFT into byte 3. The
+                    //   shift wraps for values >= 128, which is exactly the
+                    //   two's-complement byte the word needs (LLVM `shl` and
+                    //   WGSL `<<` are both defined to discard shifted-out
+                    //   bits);
+                    // - unused (Rgbx): nothing — byte 3 stays 0.
+                    //
+                    // Every post-cast Add keeps the intermediate inside i32:
+                    // the low part is <= 0x00FFFFFF and the byte-3 term is
+                    // either <= 0x7F000000 or negative (the wrapped shift),
+                    // so no checked-add overflows — the same invariant the
+                    // alpha add has always relied on.
                     let scale_255 = format!("{}/scale_255", ns);
                     let scaled = format!("{}/scaled", ns);
                     let floored = format!("{}/floored", ns);
@@ -666,7 +909,6 @@ impl IspBlock for DisplayBlock {
                     let wweighted = format!("{}/wweighted", ns);
                     let rsum = format!("{}/rsum", ns);
                     let cast_out = format!("{}/cast", ns);
-                    let alpha = format!("{}/alpha", ns);
                     let packed = format!("{}/packed", ns);
                     nodes.push(Proto::node("Mul", &[&prev, &scale_255], &[&scaled], &[]));
                     nodes.push(Proto::node("Floor", &[&scaled], &[&floored], &[]));
@@ -694,12 +936,75 @@ impl IspBlock for DisplayBlock {
                         &[&cast_out],
                         &[Proto::attribute_int("to", 6)],
                     ));
-                    // Alpha is added after the cast: 0xFF000000 does not fit
-                    // an i32 positive value, so doing it in f32 first would
-                    // lose the low bits of the colour.
-                    nodes.push(Proto::node("Add", &[&cast_out, &alpha], &[&packed], &[]));
-                    if &packed != final_output {
-                        nodes.push(Proto::node("Identity", &[&packed], &[final_output], &[]));
+                    // The accumulator walks the post-cast steps in the order
+                    // that keeps every intermediate inside i32: fixed byte 0
+                    // first, then the byte-3 channel (possibly negative),
+                    // then the fixed alpha word (negative, Bgra/Rgba).
+                    let mut acc = cast_out.clone();
+                    if self.display_pattern.byte0_const().is_some() {
+                        let byte0 = format!("{}/byte0", ns);
+                        let byte0_add = format!("{}/byte0_add", ns);
+                        nodes.push(Proto::node("Add", &[&acc, &byte0], &[&byte0_add], &[]));
+                        tensor_pool.push(byte0_add.clone());
+                        acc = byte0_add;
+                    }
+                    if self.display_pattern.high_channel().is_some() {
+                        let conv_high_w = format!("{}/conv_high_w", ns);
+                        let conv_high_b = format!("{}/conv_high_b", ns);
+                        let high_f = format!("{}/high_f", ns);
+                        let high_i = format!("{}/high_i", ns);
+                        let shift_high = format!("{}/shift_high", ns);
+                        let high_s = format!("{}/high_s", ns);
+                        let high_add = format!("{}/high_add", ns);
+                        // One-hot Conv(1×1): the byte-3 channel, extracted as
+                        // [1,1,H,W] float. Weights/bias are initializers (the
+                        // `conv_weights` rule: MNN's Vulkan Conv zero-fills a
+                        // kernel that arrives as a graph input).
+                        nodes.push(Proto::node(
+                            "Conv",
+                            &[&clipped, &conv_high_w, &conv_high_b],
+                            &[&high_f],
+                            &[
+                                Proto::attribute_ints("kernel_shape", &[1, 1]),
+                                Proto::attribute_int("group", 1),
+                            ],
+                        ));
+                        tensor_pool.push(high_f.clone());
+                        tensor_pool.push(high_i.clone());
+                        tensor_pool.push(high_s.clone());
+                        nodes.push(Proto::node(
+                            "Cast",
+                            &[&high_f],
+                            &[&high_i],
+                            &[Proto::attribute_int("to", 6)],
+                        ));
+                        // BitShift LEFT by 24 places the channel byte in the
+                        // word's top byte; the shift wraps for >= 128, which
+                        // is the two's-complement byte the word needs.
+                        nodes.push(Proto::node(
+                            "BitShift",
+                            &[&high_i, &shift_high],
+                            &[&high_s],
+                            &[Proto::attribute_string("direction", "LEFT")],
+                        ));
+                        nodes.push(Proto::node("Add", &[&acc, &high_s], &[&high_add], &[]));
+                        tensor_pool.push(high_add.clone());
+                        acc = high_add;
+                    }
+                    if self.display_pattern.alpha_word().is_some() {
+                        // Alpha is added after the cast: 0xFF000000 does not
+                        // fit an i32 positive value, so doing it in f32 first
+                        // would lose the low bits of the colour.
+                        let alpha = format!("{}/alpha", ns);
+                        nodes.push(Proto::node("Add", &[&acc, &alpha], &[&packed], &[]));
+                        if &packed != final_output {
+                            nodes.push(Proto::node("Identity", &[&packed], &[final_output], &[]));
+                        }
+                    } else if &acc != final_output {
+                        // Rgbx (and any pattern without a fixed alpha word):
+                        // the accumulator IS the packed tensor; an Identity
+                        // renames it to the block's output tensor.
+                        nodes.push(Proto::node("Identity", &[&acc], &[final_output], &[]));
                     }
                 }
             }
@@ -725,28 +1030,59 @@ impl IspBlock for DisplayBlock {
 
     fn initializers(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        // The per-pixel PackedRgb path adds the alpha byte after the INT32
-        // cast; a constant initializer avoids a per-frame upload. clip_min /
-        // clip_max bound the per-channel `Floor` output to [0, 255] so the
-        // weighted sum can never bleed a channel past 255 (defensive clamp;
-        // see the `Clip` node in `nodes()`).
+        // The per-pixel PackedRgb path completes the word after the INT32
+        // cast; every constant it adds is an initializer, so no per-frame
+        // upload is needed. clip_min / clip_max bound the per-channel `Floor`
+        // output to [0, 255] so the weighted sum can never bleed a channel
+        // past 255 (defensive clamp; see the `Clip` node in `nodes()`). The
+        // pattern decides which byte-3/byte-0 constants exist:
+        // - `alpha`: the fixed 0xFF000000 word (Bgra/Rgba byte 3);
+        // - `byte0`: the fixed alpha byte 0 constant (Argb/Abgr);
+        // - `conv_high_w`/`conv_high_b`/`shift_high`: the one-hot Conv that
+        //   extracts the byte-3 channel + the INT32 shift placing it in byte
+        //   3 (Argb/Abgr/Xrgb). The Conv weights are initializers by the same
+        //   rule as `conv_weights`: MNN's Vulkan Conv zero-fills a kernel
+        //   that arrives as a graph input.
         if self.output_format == OutputFormat::PackedRgb && !self.can_pack_two_pixels() {
-            out.push(Proto::tensor_proto_int32_scalar(
-                &format!("{}/alpha", self.tensor_ns()),
-                Self::PACKED_RGB_ALPHA,
-            ));
+            let ns = self.tensor_ns();
+            if let Some(word) = self.display_pattern.alpha_word() {
+                out.push(Proto::tensor_proto_int32_scalar(
+                    &format!("{ns}/alpha"),
+                    word,
+                ));
+            }
+            if let Some(byte0) = self.display_pattern.byte0_const() {
+                out.push(Proto::tensor_proto_int32_scalar(
+                    &format!("{ns}/byte0"),
+                    byte0,
+                ));
+            }
+            if let Some(channel) = self.display_pattern.high_channel() {
+                let mut weights = [0.0f32; 3];
+                weights[channel] = 1.0;
+                out.push(Proto::tensor_proto_float(
+                    &format!("{ns}/conv_high_w"),
+                    &[1, 3, 1, 1],
+                    &weights,
+                ));
+                out.push(Proto::tensor_proto_float_scalar(
+                    &format!("{ns}/conv_high_b"),
+                    0.0f32,
+                ));
+                out.push(Proto::tensor_proto_int32_scalar(
+                    &format!("{ns}/shift_high"),
+                    24,
+                ));
+            }
             out.push(Proto::tensor_proto_float_scalar(
-                &format!("{}/clip_min", self.tensor_ns()),
+                &format!("{ns}/clip_min"),
                 0.0f32,
             ));
             out.push(Proto::tensor_proto_float_scalar(
-                &format!("{}/clip_max", self.tensor_ns()),
+                &format!("{ns}/clip_max"),
                 255.0f32,
             ));
-            out.push(Proto::tensor_proto_int64(
-                &format!("{}/rsum_axes", self.tensor_ns()),
-                &[1],
-            ));
+            out.push(Proto::tensor_proto_int64(&format!("{ns}/rsum_axes"), &[1]));
         }
         // The Conv(1×1) permutation must be a constant: MNN's Vulkan backend
         // reads kernels from the operator, and zero-fills when they are absent
@@ -775,8 +1111,10 @@ impl IspBlock for DisplayBlock {
         let mut inputs = Vec::new();
         // The fused rule takes gamma as an extra input; declare it for every
         // format so `set_extra_inputs` can write it regardless of which path
-        // the graph composer picks.
-        if self.opset_mode() == BlockOpsetMode::MnnIspMin {
+        // the graph composer picks. Only when the fused op is actually
+        // emitted: a calibrated packed-word pattern falls back to the
+        // primitive pack, which has no gamma input.
+        if self.uses_fused_display() {
             inputs.push((format!("{}/gamma", ns).to_string(), 1, vec![1]));
         }
         match self.output_format {
@@ -876,16 +1214,17 @@ impl IspBlock for DisplayBlock {
                             .collect::<Vec<u8>>(),
                     ));
                 } else if !self.can_pack_two_pixels() {
+                    // The pattern's channel place-values (R, G, B); the
+                    // byte-3 channel weighs 0 and is added after the cast.
+                    // Default Bgra: [1<<16, 1<<8, 1] — byte-identical to the
+                    // constant this default carried before the pattern existed.
+                    let weights = self.display_pattern.pack_weights();
                     defaults.push((
                         format!("{}/pack_w", ns).to_string(),
-                        [
-                            (1u32 << Self::PACKED_RGB_SHIFT_R) as f32,
-                            (1u32 << Self::PACKED_RGB_SHIFT_G) as f32,
-                            1.0f32,
-                        ]
-                        .iter()
-                        .flat_map(|v| v.to_ne_bytes())
-                        .collect::<Vec<u8>>(),
+                        weights
+                            .iter()
+                            .flat_map(|v| v.to_ne_bytes())
+                            .collect::<Vec<u8>>(),
                     ));
                 }
             }
@@ -1115,5 +1454,228 @@ mod tests {
         assert!(names.iter().any(|n| n.ends_with("/gamma_exp")), "{names:?}");
         assert!(names.iter().any(|n| n.ends_with("/zero")), "{names:?}");
         assert!(names.iter().any(|n| n.ends_with("/one")), "{names:?}");
+    }
+
+    /// The numbering mirrors `BayerPattern`: fixed discriminants, an `i32`
+    /// carry, and a parser accepting both the number and the name.
+    #[test]
+    fn display_pattern_numbering_and_parsing() {
+        assert_eq!(DisplayPattern::Rgba.as_i32(), 0);
+        assert_eq!(DisplayPattern::Bgra.as_i32(), 1);
+        assert_eq!(DisplayPattern::Argb.as_i32(), 2);
+        assert_eq!(DisplayPattern::Abgr.as_i32(), 3);
+        assert_eq!(DisplayPattern::Rgbx.as_i32(), 4);
+        assert_eq!(DisplayPattern::Xrgb.as_i32(), 5);
+        assert_eq!(DisplayPattern::COUNT, 6);
+        for pattern in [
+            DisplayPattern::Rgba,
+            DisplayPattern::Bgra,
+            DisplayPattern::Argb,
+            DisplayPattern::Abgr,
+            DisplayPattern::Rgbx,
+            DisplayPattern::Xrgb,
+        ] {
+            assert_eq!(DisplayPattern::from_i32(pattern.as_i32()), pattern);
+            assert_eq!(DisplayPattern::parse(pattern.name()).unwrap(), pattern);
+            assert_eq!(
+                DisplayPattern::parse(&pattern.as_i32().to_string()).unwrap(),
+                pattern
+            );
+        }
+        // Out-of-range numbers and unknown names are reported, not guessed.
+        assert_eq!(DisplayPattern::try_from_i32(6), None);
+        assert_eq!(DisplayPattern::try_from_i32(-1), None);
+        assert_eq!(DisplayPattern::parse("6"), None);
+        assert_eq!(DisplayPattern::parse("nope"), None);
+        // The config carry falls back to the default instead of failing.
+        assert_eq!(DisplayPattern::from_i32(99), DisplayPattern::Bgra);
+        // Case- and whitespace-insensitive, like the profile marker.
+        assert_eq!(
+            DisplayPattern::parse("  RGBA\n").unwrap(),
+            DisplayPattern::Rgba
+        );
+        assert_eq!(DisplayPattern::parse("Bgra").unwrap(), DisplayPattern::Bgra);
+    }
+
+    /// The default pattern must be byte-identical to the pack that existed
+    /// before `DisplayPattern`: BGRA weights, the alpha word after the cast,
+    /// and no byte-0 constant or high-byte extension.
+    #[test]
+    fn bgra_pattern_is_the_byte_identical_default() {
+        assert_eq!(DisplayBlock::new(640).display_pattern, DisplayPattern::Bgra);
+        let pattern = DisplayPattern::Bgra;
+        // The old constant: [1<<16, 1<<8, 1] for R, G, B.
+        assert_eq!(
+            pattern.pack_weights(),
+            [
+                (1u32 << DisplayBlock::PACKED_RGB_SHIFT_R) as f32,
+                (1u32 << DisplayBlock::PACKED_RGB_SHIFT_G) as f32,
+                1.0f32,
+            ]
+        );
+        assert_eq!(pattern.alpha_word(), Some(DisplayBlock::PACKED_RGB_ALPHA));
+        assert_eq!(pattern.byte0_const(), None);
+        assert_eq!(pattern.high_channel(), None);
+        // The graph shape is unchanged: alpha add after the cast, no
+        // BitShift/Conv extension.
+        let block = DisplayBlock::new(640).with_output_format(OutputFormat::PackedRgb);
+        let nodes = block.nodes();
+        let ops: Vec<&str> = nodes.iter().map(|node| op_type(node)).collect();
+        assert!(!ops.contains(&"BitShift"), "{ops:?}");
+        assert!(ops.contains(&"Add"), "{ops:?}");
+        let defaults = block.extra_input_defaults();
+        let pack_w = defaults
+            .iter()
+            .find(|(name, _)| name.ends_with("/pack_w"))
+            .expect("pack_w default");
+        let bytes: Vec<f32> = pack_w
+            .1
+            .chunks(4)
+            .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(bytes, pattern.pack_weights());
+    }
+
+    /// `Rgba` keeps the float sum exact (every channel in bytes 0..2) and
+    /// only reorders the weights; the alpha word still completes byte 3.
+    #[test]
+    fn rgba_pattern_reorders_the_pack_weights() {
+        let pattern = DisplayPattern::Rgba;
+        assert_eq!(
+            pattern.pack_weights(),
+            [(1u32 << 0) as f32, (1u32 << 8) as f32, (1u32 << 16) as f32]
+        );
+        assert_eq!(pattern.alpha_word(), Some(DisplayBlock::PACKED_RGB_ALPHA));
+        assert_eq!(pattern.high_channel(), None);
+        let block = DisplayBlock::new(640).with_output_format(OutputFormat::PackedRgb);
+        let nodes = block.nodes();
+        let ops: Vec<&str> = nodes.iter().map(|node| op_type(node)).collect();
+        assert!(!ops.contains(&"BitShift"), "{ops:?}");
+        // Same node count as the Bgra pack: the pattern only moves weights.
+        let bgra_nodes = DisplayBlock::new(640)
+            .with_output_format(OutputFormat::PackedRgb)
+            .nodes();
+        assert_eq!(nodes.len(), bgra_nodes.len());
+    }
+
+    /// The byte-3-channel patterns (Argb/Abgr/Xrgb) emit the high-byte
+    /// extension: one-hot Conv extract -> INT32 cast -> BitShift -> add, with
+    /// the Conv weights, bias and shift as initializers. Argb/Abgr also add
+    /// the fixed byte-0 alpha constant.
+    #[test]
+    fn high_byte_patterns_emit_the_channel_extension() {
+        for pattern in [
+            DisplayPattern::Argb,
+            DisplayPattern::Abgr,
+            DisplayPattern::Xrgb,
+        ] {
+            let block = DisplayBlock::new(640)
+                .with_output_format(OutputFormat::PackedRgb)
+                .with_display_pattern(pattern);
+            let nodes = block.nodes();
+            let ops: Vec<&str> = nodes.iter().map(|node| op_type(node)).collect();
+            assert!(ops.contains(&"Conv"), "{pattern:?} {ops:?}");
+            assert!(ops.contains(&"BitShift"), "{pattern:?} {ops:?}");
+            // Two casts: the low sum and the extracted channel.
+            assert_eq!(
+                ops.iter().filter(|&&op| op == "Cast").count(),
+                2,
+                "{pattern:?} {ops:?}"
+            );
+            let inits = block.initializers();
+            let blob: Vec<u8> = inits.into_iter().flatten().collect();
+            let text = String::from_utf8_lossy(&blob);
+            assert!(text.contains("/conv_high_w"), "{pattern:?}");
+            assert!(text.contains("/conv_high_b"), "{pattern:?}");
+            assert!(text.contains("/shift_high"), "{pattern:?}");
+            if pattern.byte0_const().is_some() {
+                assert!(text.contains("/byte0"), "{pattern:?}");
+            }
+            // The byte-3 channel weighs 0 in the float pack (exactness).
+            assert!(
+                pattern.pack_weights().contains(&0.0),
+                "{pattern:?} keeps the float sum under 2^24"
+            );
+        }
+    }
+
+    /// `Rgbx` writes byte 3 as 0: no alpha word, no extension, one fewer
+    /// initializer than the alpha patterns.
+    #[test]
+    fn rgbx_pattern_leaves_byte_three_empty() {
+        let pattern = DisplayPattern::Rgbx;
+        assert_eq!(pattern.alpha_word(), None);
+        assert_eq!(pattern.byte0_const(), None);
+        assert_eq!(pattern.high_channel(), None);
+        let block = DisplayBlock::new(640)
+            .with_output_format(OutputFormat::PackedRgb)
+            .with_display_pattern(pattern);
+        let nodes = block.nodes();
+        let ops: Vec<&str> = nodes.iter().map(|node| op_type(node)).collect();
+        assert!(!ops.contains(&"BitShift"), "{ops:?}");
+        // clip_min, clip_max, rsum_axes — no alpha, no extension constants.
+        assert_eq!(block.initializers().len(), 3);
+    }
+
+    /// The fused `isp.display_*` shader is fixed BGRA: MNN ISP min mode keeps
+    /// it only for the default pattern. A calibrated pattern falls back to
+    /// the primitive pack (and drops the fused gamma input).
+    #[test]
+    fn fused_display_requires_the_default_pattern() {
+        let fused = DisplayBlock::new(640)
+            .with_output_format(OutputFormat::PackedRgb)
+            .with_opset_mode(2)
+            .with_concrete_dims(480, 640);
+        assert!(fused.uses_fused_display());
+        let nodes = fused.nodes();
+        assert_eq!(nodes.len(), 1);
+        assert!(op_type(&nodes[0]).starts_with("isp.display_"));
+        assert!(fused
+            .extra_inputs()
+            .iter()
+            .any(|(n, _, _)| n.ends_with("/gamma")));
+
+        let calibrated = DisplayBlock::new(640)
+            .with_output_format(OutputFormat::PackedRgb)
+            .with_display_pattern(DisplayPattern::Rgba)
+            .with_opset_mode(2)
+            .with_concrete_dims(480, 640);
+        assert!(!calibrated.uses_fused_display());
+        let nodes = calibrated.nodes();
+        assert!(nodes.len() > 1, "the primitive pack, not one fused op");
+        assert!(
+            !nodes
+                .iter()
+                .any(|node| op_type(node).starts_with("isp.display_")),
+            "no fused op for a calibrated pattern"
+        );
+        assert!(
+            !calibrated
+                .extra_inputs()
+                .iter()
+                .any(|(n, _, _)| n.ends_with("/gamma")),
+            "the primitive pack has no gamma input"
+        );
+    }
+
+    /// The legacy two-pixels-per-word pack bakes the BGRA byte order in, so
+    /// it stays a default-pattern-only opt-in: a calibrated pattern falls
+    /// back to the one-word-per-pixel pack.
+    #[test]
+    fn two_pixel_pack_is_bgra_only() {
+        let bgra = DisplayBlock::new(640)
+            .with_output_format(OutputFormat::PackedRgb)
+            .with_packed_two_pixels(true)
+            .with_concrete_dims(480, 640);
+        assert!(bgra.can_pack_two_pixels());
+        assert_eq!(bgra.packed_output_width(640), 320);
+
+        let rgba = DisplayBlock::new(640)
+            .with_output_format(OutputFormat::PackedRgb)
+            .with_packed_two_pixels(true)
+            .with_display_pattern(DisplayPattern::Rgba)
+            .with_concrete_dims(480, 640);
+        assert!(!rgba.can_pack_two_pixels());
+        assert_eq!(rgba.packed_output_width(640), 640);
     }
 }

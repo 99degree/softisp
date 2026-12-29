@@ -19,6 +19,7 @@ use crate::ahb_output::AhbView;
 use crate::camera::{take_fatal_camera_error, CameraSession, RawFrame};
 use crate::crashlog::{self, write_line};
 mod activity;
+mod display_format_select;
 mod engine_select;
 use engine_select::*;
 mod preview;
@@ -38,6 +39,7 @@ use cam_isp::profile::PipelineProfile;
 use cam_isp::{release_native_window, set_native_window};
 use cam_types::frame_bytes::FrameBytes;
 use cam_types::mmap_buffer::MmapVec;
+use display_format_select::configured_pattern;
 use preview::*;
 use profile_select::{apply_override, configured_profile, default_profile};
 

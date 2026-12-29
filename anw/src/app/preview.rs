@@ -252,6 +252,19 @@ impl Preview {
         // in 0..1, and every pixel lands 8x too large in the wrong channel.
         profile.output_format = crate::pipeline::OUTPUT_FORMAT;
 
+        // The display word pattern is baked into the graph at build time too
+        // (the display stage's packed-word pack selects its byte order from
+        // it); the engines transport the words unchanged, so there is no
+        // engine-side counterpart to keep in agreement. Resolved from
+        // /sdcard/download/softisp-display-format or SOFTISP_DISPLAY_FORMAT;
+        // the default Bgra is the layout every engine emitted before the
+        // pattern existed.
+        profile.display_pattern = configured_pattern();
+        log::info!(
+            "display output pattern: {} (baked into the graph's display pack)",
+            profile.display_pattern.name()
+        );
+
         // One 3A controller for all workers. Engine A measures stats and
         // advances it; engine B (when built) skips the GPU->host readback and
         // consumes the same tuned AWB/CCM/tone state on the next frame.

@@ -26,6 +26,7 @@ impl PipelineProfile {
         blocks.push(Box::new(
             DisplayBlock::new(display_w as u32)
                 .with_output_format(self.output_format)
+                .with_display_pattern(self.display_pattern)
                 .with_opset_mode(if self.display_opset_mode() == BlockOpsetMode::MnnIspMin {
                     2
                 } else {

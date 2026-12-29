@@ -159,6 +159,17 @@ pub trait IspBlock: Send + std::fmt::Debug {
         None
     }
 
+    /// The packed display word's byte pattern this block bakes into its
+    /// output, or `None` for blocks that do not produce packed display words.
+    ///
+    /// Only [`DisplayBlock`](crate::blocks::DisplayBlock) reports one. A
+    /// consumer that replaces the display block (Burn's runtime graph) must
+    /// carry the pattern over, or the replacement silently reverts to the
+    /// default `Bgra` pack.
+    fn display_pattern(&self) -> Option<crate::blocks::DisplayPattern> {
+        None
+    }
+
     /// Constructor values a fused single-pass engine needs from this block.
     ///
     /// A block's behaviour normally lives in its `nodes()` ONNX fragment,
