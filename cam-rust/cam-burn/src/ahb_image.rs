@@ -21,11 +21,13 @@
 //! (`flush_pending_display`) — and the AHB is only read after the matching
 //! wait, so the handoff stays safe.
 
+use std::any::Any;
 use std::ffi::c_void;
 use std::num::NonZeroU64;
 use std::sync::Mutex;
 
 use burn::prelude::Tensor;
+use burn::tensor::Int;
 use burn_wgpu::wgpu::{self, hal};
 
 use cam_isp::engine::DisplayCompletion;
@@ -447,7 +449,7 @@ struct PendingPack {
     /// Keep-alive handle: exists solely to keep the source allocation alive
     /// until the pack ran. It is destructed (and dropped) with the entry after
     /// the wait — never inspected for its contents.
-    tensor: Tensor<4>,
+    tensor: Box<dyn Any + Send>,
     submission: PackSubmission,
 }
 
@@ -672,7 +674,7 @@ impl GpuOutput {
                     .lock()
                     .map_err(|_| "AHB pack pending mutex poisoned")?;
                 pending.push(PendingPack {
-                    tensor: keep_alive,
+                    tensor: Box::new(keep_alive),
                     submission,
                 });
                 trace_write(image_width, image_height, buffer.offset, buffer.size);
@@ -686,7 +688,124 @@ impl GpuOutput {
         }
     }
 
-    /// The render-target view for `key`, importing the AHB on first use.
+    /// Write a packed INT32 `Words` display tensor (RGBA8888) into the output
+    /// AHB via a straight GPU buffer-to-texture copy — no shader, no
+    /// conversion, since the words are already in `Rgba8Unorm` byte order.
+    ///
+    /// This is the `PackedRgb` counterpart of [`write_display`]: `Words` data
+    /// is produced already-oriented by the graph (the orienting stages run
+    /// before the display block), so `rotate` is a no-op here — the AHB extent
+    /// must match the frame extent exactly.
+    pub(crate) fn write_display_int(
+        &self,
+        words: Tensor<4, Int>,
+        binding: AhbBinding,
+    ) -> Result<Option<(u32, u32)>, String> {
+        let dims = words.dims();
+        if dims.len() != 4 || dims[0] != 1 || dims[1] != 1 {
+            return Err(format!(
+                "words tensor has unexpected shape {dims:?}; expected [1,1,H,W]"
+            ));
+        }
+        let (height, width) = (dims[2] as u32, dims[3] as u32);
+        if binding.ptr.is_null() {
+            static NO_HANDLE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            warn_once(
+                &NO_HANDLE,
+                format_args!("burn: output AHB binding carries no handle; using the host decode"),
+            );
+            return Ok(None);
+        }
+        let Some((image_width, image_height)) =
+            image_extent(binding.width, binding.height, width, height, 0)
+        else {
+            static STALE_EXTENT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            warn_once(
+                &STALE_EXTENT,
+                format_args!(
+                    "burn: output AHB extent {}x{} does not match frame {width}x{height}; using the host decode",
+                    binding.width, binding.height
+                ),
+            );
+            return Ok(None);
+        };
+        if binding.len < width as usize * height as usize * 4 {
+            static UNDERSIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            warn_once(
+                &UNDERSIZED,
+                format_args!(
+                    "burn: output AHB holds {} bytes, needs {}; using the host decode",
+                    binding.len,
+                    width as usize * height as usize * 4
+                ),
+            );
+            return Ok(None);
+        }
+
+        let keep_alive = words.clone();
+        let buffer_result = crate::wgpu_output::wgpu_tensor_buffer_int(words);
+        let Some(buffer) = buffer_result else {
+            static NOT_WGPU: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            warn_once(
+                &NOT_WGPU,
+                format_args!(
+                    "burn: words tensor is not on the wgpu backend; using the host decode"
+                ),
+            );
+            return Ok(None);
+        };
+        let key = ImageKey {
+            ahb: binding.ptr as usize,
+            generation: binding.generation(),
+            width: image_width,
+            height: image_height,
+        };
+        let (texture, _view) = self.image_view(key)?;
+        let device = &self.setup.device;
+        let queue = &self.setup.queue;
+        self.flush_if_backpressured();
+        // SAFETY: reclaim the boxed buffer clone once; a failed copy drops `src`
+        // instead of leaking it (see `write_display`).
+        let src = unsafe { *Box::from_raw(buffer.raw as *mut wgpu::Buffer) };
+        let bytes_per_row = width * 4;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ahb-int-copy"),
+        });
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &src,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: buffer.offset,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        drop(src);
+        let submission = PackSubmission {
+            submission_index: queue.submit(Some(encoder.finish())),
+        };
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| "AHB pack pending mutex poisoned")?;
+        pending.push(PendingPack {
+            tensor: Box::new(keep_alive),
+            submission,
+        });
+        Ok(Some((image_width, image_height)))
+    }
     ///
     /// The texture handle is returned alongside the view for the one-shot
     /// content probe: a view cannot be copied from, only the texture.
@@ -902,18 +1021,14 @@ unsafe fn import_ahb_texture(
 
     // The content probe is a device-test aid: only the traced run adds
     // COPY_SRC, so the production image keeps exactly the usage the render
-    // pass needs.
-    let probe = trace_enabled();
-    let hal_usage = if probe {
-        wgpu::TextureUses::COLOR_TARGET | wgpu::TextureUses::COPY_SRC
-    } else {
-        wgpu::TextureUses::COLOR_TARGET
-    };
-    let wgpu_usage = if probe {
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
-    } else {
-        wgpu::TextureUsages::RENDER_ATTACHMENT
-    };
+    // pass needs. COPY_DST is always included so buffer-to-texture copies
+    // (used by the INT/Words write path) work.
+    let _probe = trace_enabled();
+    let hal_usage =
+        wgpu::TextureUses::COLOR_TARGET | wgpu::TextureUses::COPY_SRC | wgpu::TextureUses::COPY_DST;
+    let wgpu_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST;
     let hal_texture = hal_device.texture_from_raw(
         raw_image,
         &hal::TextureDescriptor {

@@ -1314,24 +1314,34 @@ impl BurnPipeline {
         #[cfg(feature = "wgpu")]
         if want_display
             && params.output_buffer.is_none()
-            && params.output_format == OutputFormat::PackedRgb
+            && matches!(
+                params.output_format,
+                OutputFormat::PackedRgb | OutputFormat::FloatRgb
+            )
             && params.output_ahb.is_some()
-            && words.is_none()
         {
-            // The image pass orients the gather itself: the graph output is
-            // pre-rotate and the AHB is allocated at the presented extent.
+            // `Planes` (Float4) goes through `write_display` with rotation;
+            // `Words` (INT32 packed RGBA8888) is already oriented by the graph
+            // and goes through `write_display_int` with a straight copy.
             let rotate = self.rotate_mode.unwrap_or(0);
             // Sub-phase telemetry: the whole image-write branch (import check,
             // encoder, submit, scoped poll) lands in `decode_image_ms`.
             let image = telemetry::bracket();
             if let Some(binding) = params.output_ahb {
                 let written = match self.gpu_output.lock() {
-                    Ok(output) => match (output.as_ref(), planes.clone()) {
-                        (Some(output), Some(planes)) => {
+                    Ok(output) => match (output.as_ref(), planes.clone(), words.clone()) {
+                        (Some(output), Some(planes), None) => {
                             Some(output.write_display(planes, binding, rotate))
                         }
-                        (Some(_), None) => None,
-                        (None, _) => {
+                        (Some(output), None, Some(words)) => {
+                            Some(output.write_display_int(words.clone(), binding))
+                        }
+                        (Some(_), None, None) => None,
+                        // Both set should not happen, but if it does prefer Planes.
+                        (Some(output), Some(planes), Some(_)) => {
+                            Some(output.write_display(planes, binding, rotate))
+                        }
+                        (None, _, _) => {
                             static NO_SETUP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
                             if NO_SETUP.set(()).is_ok() {
                                 log::warn!(
@@ -1381,8 +1391,7 @@ impl BurnPipeline {
             && !image_slot
             && params.output_ahb.is_some()
             && params.output_buffer.is_none()
-            && params.output_format == OutputFormat::PackedRgb
-            && words.is_none()
+            && params.output_format == OutputFormat::FloatRgb
         {
             // Sub-phase telemetry: the stage branch (reshape pair + the
             // `wgpu_tensor_buffer` flush) lands in `decode_stage_ms`.
