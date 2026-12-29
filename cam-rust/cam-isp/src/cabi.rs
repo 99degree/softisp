@@ -168,6 +168,7 @@ impl From<CustomProfile> for PipelineProfile {
     fn from(c: CustomProfile) -> Self {
         Self {
             label: c.label,
+            stats_only: false,
             level: c.level,
             input_type: "raw",
             use_unpack: c.use_unpack,
