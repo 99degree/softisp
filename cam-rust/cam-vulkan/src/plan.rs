@@ -47,6 +47,28 @@ fn colorspace_selector(mode: ColorSpace) -> u32 {
     }
 }
 
+/// Reorder channel-ordered black levels `[R, Gr, Gb, B]` into physical plane
+/// order (TL, TR, BL, BR) — the order the fused shader indexes `blc[site]`
+/// by. R and B follow [`cam_isp::bayer_planes::plane_channels`]; the two
+/// green planes are the diagonal pair (one per row), and the convention both
+/// blc producers document is Gr = the green in R's row, Gb = the green in
+/// B's row. RGGB reduces to the identity.
+fn blc_by_plane(blc: &[f32; 4], pattern: i32) -> [f32; 4] {
+    let planes = cam_isp::bayer_planes::plane_channels(pattern);
+    let red_row = planes.iter().position(|&c| c == 0).unwrap_or(0) >> 1;
+    std::array::from_fn(|plane| match planes[plane] {
+        0 => blc[0],
+        2 => blc[3],
+        _ => {
+            if plane >> 1 == red_row {
+                blc[1]
+            } else {
+                blc[2]
+            }
+        }
+    })
+}
+
 /// Stages of a block chain the direct Vulkan fused shader can apply.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DirectVulkanStages {
@@ -587,9 +609,15 @@ impl DirectVulkanPlan {
 
         let isp = p.isp_params.as_ref();
 
+        // Both blc producers are channel-ordered [R, Gr, Gb, B] (anw's
+        // `black_level()` and the isp_params fallback alike), while the
+        // shader indexes `blc` by physical CFA site — reorder by the
+        // sensor's pattern (the same class as the WB fix below; RGGB is
+        // the identity).
         let blc = p
             .blc_values
-            .or_else(|| isp.map(|i| [i.blc.r, i.blc.gr, i.blc.gb, i.blc.b]));
+            .or_else(|| isp.map(|i| [i.blc.r, i.blc.gr, i.blc.gb, i.blc.b]))
+            .map(|b| blc_by_plane(&b, p.bayer_pattern));
 
         let awb = p
             .awb_gains
@@ -958,6 +986,37 @@ mod tests {
         rggb.bayer_pattern = 0;
         rggb.awb_gains = Some([1.5, 1.0, 2.0]);
         assert_eq!(plan.params(&rggb, None).wb, [1.5, 1.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn blc_values_are_reordered_by_bayer_pattern() {
+        // Both blc producers are channel-ordered [R, Gr, Gb, B] (anw's
+        // `black_level()` and the isp_params fallback), while the shader
+        // indexes `blc` by the physical plane (TL/TR/BL/BR) — the same
+        // order class as the WB fix. Distinct values per channel so a
+        // misplaced slot shows up as a wrong value.
+        let plan = walk(PipelineProfile::FUSED);
+        let raw = vec![0u8; 16 * 8 * 2];
+        let mut p = ProcessParams::new(16, 8, &raw);
+        p.bayer_pattern = 2; // GBRG
+        p.blc_values = Some([10.0, 20.0, 30.0, 40.0]);
+        let params = plan.params(&p, None);
+        // GBRG planes are Gb, B, R, Gr: [30.0, 40.0, 10.0, 20.0].
+        assert_eq!(params.blc, [30.0, 40.0, 10.0, 20.0]);
+
+        // The isp_params fallback is channel-ordered too.
+        let mut fallback = ProcessParams::new(16, 8, &raw);
+        fallback.bayer_pattern = 2;
+        let mut isp = cam_isp::isp_params::IspParams::identity();
+        isp.blc = cam_isp::isp_params::BlcParams::new(10.0, 20.0, 30.0, 40.0);
+        fallback.isp_params = Some(isp);
+        assert_eq!(plan.params(&fallback, None).blc, [30.0, 40.0, 10.0, 20.0]);
+
+        // RGGB is unchanged: channel order IS plane order there.
+        let mut rggb = ProcessParams::new(16, 8, &raw);
+        rggb.bayer_pattern = 0;
+        rggb.blc_values = Some([10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(plan.params(&rggb, None).blc, [10.0, 20.0, 30.0, 40.0]);
     }
 
     #[test]
