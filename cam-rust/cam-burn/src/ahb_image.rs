@@ -142,6 +142,26 @@ fn pack_dims(width: u32, height: u32, rotate: i32) -> [u32; 4] {
     [target_width, target_height, rotate as u32, width]
 }
 
+/// The buffer pitch (bytes) a buffer-to-texture copy must use for `width`
+/// pixel rows of a 4-byte-per-pixel (RGBA8888) display.
+///
+/// `copy_buffer_to_texture` rejects a `bytes_per_row` that is not a multiple of
+/// [`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`] (256 B): the tight `width * 4` pitch
+/// of a packed-word display fails that check for most widths — the device's
+/// 970-px frame is 3880 B/row (3880 % 256 = 40) — and wgpu's default error
+/// handler panics on the resulting `UnalignedBytesPerRow` validation error when
+/// no error scope or uncaptured handler is installed (the SIGABRT the
+/// runtime-graph app path hit on its first zero-copy device run; the offscreen
+/// bench's 1920-px width is 7680 B/row = 30 x 256, accidentally aligned, which
+/// is why the bench passed). Round the pitch up to the alignment; the caller
+/// stages the tight rows into a buffer with that pitch when it differs from the
+/// tight one. [`diagnose_pack`] pads its readback buffer the same way.
+fn padded_row_bytes(width: u32) -> u64 {
+    (width as u64)
+        .saturating_mul(4)
+        .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64)
+}
+
 /// Validate the display tensor range before binding it.
 ///
 /// The fragment shader reads three f32 planes of `width * height` values, so
@@ -690,12 +710,19 @@ impl GpuOutput {
 
     /// Write a packed INT32 `Words` display tensor (RGBA8888) into the output
     /// AHB via a straight GPU buffer-to-texture copy — no shader, no
-    /// conversion, since the words are already in `Rgba8Unorm` byte order.
+    /// conversion: the words are transported byte-for-byte (dumb transport), so
+    /// the AHB shows correct colour only for a `DisplayPattern` whose bytes
+    /// already match the fixed `R8G8B8A8` AHB (`Rgba`; `Rgbx` with the alpha
+    /// caveat) — the default `Bgra` is R/B-swapped there (the AHB crux, a
+    /// separate user-call decision; see
+    /// `docs/isp/20261229-display-pattern-configurable.md`).
     ///
     /// This is the `PackedRgb` counterpart of [`write_display`]: `Words` data
     /// is produced already-oriented by the graph (the orienting stages run
     /// before the display block), so `rotate` is a no-op here — the AHB extent
-    /// must match the frame extent exactly.
+    /// must match the frame extent exactly. The copy's `bytes_per_row` is
+    /// rounded up to wgpu's 256-B alignment via [`padded_row_bytes`]; widths
+    /// whose tight pitch is already aligned copy straight through.
     pub(crate) fn write_display_int(
         &self,
         words: Tensor<4, Int>,
@@ -767,16 +794,49 @@ impl GpuOutput {
         // SAFETY: reclaim the boxed buffer clone once; a failed copy drops `src`
         // instead of leaking it (see `write_display`).
         let src = unsafe { *Box::from_raw(buffer.raw as *mut wgpu::Buffer) };
-        let bytes_per_row = width * 4;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ahb-int-copy"),
         });
+        // `copy_buffer_to_texture` requires a 256-B-aligned `bytes_per_row`
+        // (`COPY_BYTES_PER_ROW_ALIGNMENT`); the tight `width * 4` pitch fails
+        // that check for most widths and wgpu's default error handler panics on
+        // it (see [`padded_row_bytes`]). Aligned widths copy straight through;
+        // the rest stage the tight rows into a padded-pitch buffer first, so the
+        // image copy itself stays a single well-aligned command.
+        let row_bytes = (width as u64) * 4;
+        let pitch = padded_row_bytes(width);
+        let staged: Option<wgpu::Buffer> = if pitch == row_bytes {
+            None
+        } else {
+            let staged = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ahb-int-copy-staging"),
+                size: pitch * height as u64,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            for row in 0..height {
+                encoder.copy_buffer_to_buffer(
+                    &src,
+                    buffer.offset + row as u64 * row_bytes,
+                    &staged,
+                    row as u64 * pitch,
+                    row_bytes,
+                );
+            }
+            Some(staged)
+        };
+        let (copy_source, copy_offset, copy_pitch) = match staged.as_ref() {
+            Some(staged) => (staged, 0u64, pitch),
+            None => (&src, buffer.offset, row_bytes),
+        };
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
-                buffer: &src,
+                buffer: copy_source,
                 layout: wgpu::TexelCopyBufferLayout {
-                    offset: buffer.offset,
-                    bytes_per_row: Some(bytes_per_row),
+                    offset: copy_offset,
+                    // pitch ≤ width*4 + 255; display widths fit u32 by
+                    // construction (a wider row could not be allocated).
+                    bytes_per_row: Some(copy_pitch as u32),
                     rows_per_image: None,
                 },
             },
@@ -796,6 +856,10 @@ impl GpuOutput {
         let submission = PackSubmission {
             submission_index: queue.submit(Some(encoder.finish())),
         };
+        // The staging buffer's destruction is deferred by Vulkan until this
+        // submission completes (the rule the source tensor handle's drop relies
+        // on), so releasing it here is safe.
+        drop(staged);
         let mut pending = self
             .pending
             .lock()
@@ -804,6 +868,8 @@ impl GpuOutput {
             tensor: Box::new(keep_alive),
             submission,
         });
+        trace_write(image_width, image_height, buffer.offset, buffer.size);
+        diagnose_pack(device, queue, &texture, image_width, image_height);
         Ok(Some((image_width, image_height)))
     }
     ///
@@ -1219,6 +1285,47 @@ mod tests {
         assert_eq!(image_extent(0, 0, 960, 540, 0), Some((960, 540)));
         // An empty frame never renders.
         assert_eq!(image_extent(0, 0, 0, 10, 0), None);
+    }
+
+    #[test]
+    fn padded_row_bytes_is_256_aligned_and_covers_the_device_widths() {
+        // The invariant `write_display_int`'s copy relies on: the pitch is a
+        // multiple of wgpu's COPY_BYTES_PER_ROW_ALIGNMENT (256 B), never below
+        // the tight `width * 4`, and never more than one alignment step above.
+        for width in [
+            0u32, 1, 2, 63, 64, 65, 97, 970, 1296, 1919, 1920, 1921, 3840,
+        ] {
+            let tight = (width as u64) * 4;
+            let pitch = padded_row_bytes(width);
+            assert_eq!(
+                pitch % 256,
+                0,
+                "width {width}: pitch {pitch} not 256-aligned"
+            );
+            assert!(
+                pitch >= tight,
+                "width {width}: pitch {pitch} < tight {tight}"
+            );
+            assert!(
+                pitch < tight + 256,
+                "width {width}: pitch {pitch} overshoots"
+            );
+            // The branch decision: staging is needed exactly when the tight
+            // pitch is not already aligned.
+            assert_eq!(pitch == tight, tight % 256 == 0, "width {width}");
+        }
+        // The device's rotated FUSED display (970x1296) and its pre-rotate
+        // twin (1296x970) are BOTH unaligned — the tight 3880 B / 5184 B rows
+        // are what made wgpu's default error handler panic on the first
+        // zero-copy device run.
+        assert_eq!(padded_row_bytes(970), 4096);
+        assert_eq!(padded_row_bytes(1296), 5376);
+        // The offscreen bench's FHD width is accidentally aligned (the reason
+        // the bench passed while the device panicked).
+        assert_eq!(padded_row_bytes(1920), 7680);
+        assert_eq!(padded_row_bytes(64), 256);
+        // A zero width stays zero (the extent gate rejects it before the copy).
+        assert_eq!(padded_row_bytes(0), 0);
     }
 
     #[test]
