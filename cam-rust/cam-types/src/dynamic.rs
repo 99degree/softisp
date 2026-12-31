@@ -214,7 +214,12 @@ pub type EngineHost = PluginHost<RegisterEngine>;
 /// replacement for `build` that does not cross `Box<dyn IspBlock>` trait
 /// objects over the shared-object boundary. Every engine shared object must
 /// be rebuilt with it.
-pub const ENGINE_ABI_REVISION: u32 = 8;
+/// Revision 9 changed the deferred-pack flush contract: both
+/// `IspEngine::flush_pending_display` and `GpuEngine::flush_pending_display`
+/// now return whether every pack wait completed in bound (a `false` frame is
+/// not presentable), and the never-wired `GpuEngine::display_completion` slot
+/// was retired. Every engine shared object must be rebuilt with it.
+pub const ENGINE_ABI_REVISION: u32 = 9;
 
 /// Forwards one log record from a loaded engine library to the host logger.
 ///

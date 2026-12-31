@@ -412,6 +412,26 @@ impl BurnEngine {
                     .graphics_api(burn_dispatch::devices::WgpuBackend::Vulkan)
                     .init_with_setup()
                     .map_err(|error| to_isp_error(BurnEngineError::Backend(error.to_string())))?;
+                // Which Vulkan ICD the engine actually loaded: the softisp
+                // vulkan_loader picks between the staged Mesa Turnip HAL and
+                // the vendor Adreno ICD, and "which driver handled this run"
+                // is the first question a freeze/stall log has to answer
+                // (design doc §6 follow-up (a)). Log the adapter/driver once,
+                // from the app side, so the ICD is attributable without
+                // logcat. Only the creating worker reaches this line (the
+                // `WGPU_SETUP` fast paths above return first).
+                let adapter = setup.adapter.get_info();
+                log::info!(
+                    "burn wgpu: Vulkan adapter {} ({:?}, vendor 0x{:04x} device 0x{:04x}), \
+                     driver {} ({}), backend {:?}",
+                    adapter.name,
+                    adapter.device_type,
+                    adapter.vendor,
+                    adapter.device,
+                    adapter.driver,
+                    adapter.driver_info,
+                    adapter.backend,
+                );
                 let _ = WGPU_SETUP.set((device.clone(), setup.clone()));
                 self.wgpu = Some((device.clone(), setup));
                 Ok(device)
@@ -1055,10 +1075,10 @@ impl BurnEngine {
         // nest inside it, so they do not add to the frame total); the buffer
         // column contains the flush that also feeds `fwd_ms`. The final
         // `pack_wait_ms` is the deferred image-pack wait: the wall the next
-        // frame's backpressure valve, the consumer's `DisplayCompletion` wait,
-        // or teardown spent completing a pack this engine submitted without
-        // waiting inline — it never folds into `wait_ms` (that contract is
-        // same-frame waits). `decode_image_reshape_ms` /
+        // frame's backpressure valve, the per-frame `flush_pending_display`
+        // flush, or teardown spent completing a pack this engine submitted
+        // without waiting inline — it never folds into `wait_ms` (that
+        // contract is same-frame waits). `decode_image_reshape_ms` /
         // `decode_image_flush_ms` / `decode_image_submit_ms` then split
         // `decode_image_ms` itself (they nest inside it): the permuted-layout
         // reshape copy, the `wgpu_tensor_buffer` resolve (whose flush also feeds
@@ -1187,13 +1207,14 @@ impl IspEngine for BurnEngine {
         self
     }
 
-    fn flush_pending_display(&self) {
+    fn flush_pending_display(&self) -> bool {
         // The deferred image-path pack waits live behind the wgpu setup;
         // without it every pack waited inline and there is nothing pending.
         #[cfg(feature = "wgpu")]
         if let Some(pipeline) = self.pipeline.as_ref() {
-            pipeline.flush_pending_display();
+            return pipeline.flush_pending_display();
         }
+        true
     }
 
     fn build(
@@ -1872,14 +1893,8 @@ impl cam_isp::engine::GpuEngine for BurnEngine {
         Ok(())
     }
 
-    fn flush_pending_display(&self) {
-        cam_isp::engine::IspEngine::flush_pending_display(self);
-    }
-
-    fn display_completion(&self) -> Option<std::sync::Arc<dyn cam_isp::engine::DisplayCompletion>> {
-        self.pipeline
-            .as_ref()
-            .and_then(|pipeline| pipeline.display_completion())
+    fn flush_pending_display(&self) -> bool {
+        cam_isp::engine::IspEngine::flush_pending_display(self)
     }
 
     fn pack_display_to_ahb(&self) -> Result<Option<(u32, u32)>, String> {

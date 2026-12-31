@@ -15,11 +15,17 @@
 //! wait it flagged as the follow-up): waiting inside the pack made `decode`
 //! absorb the frame's whole GPU tail (~200 ms), because the pack is queued
 //! behind this frame's forward on the shared queue. The wait instead happens
-//! where the pixels are needed — the consumer's acquire point
-//! (`DisplayCompletion`, once it can travel to the presenting thread), the
-//! backpressure valve in `write_display`, or teardown
-//! (`flush_pending_display`) — and the AHB is only read after the matching
-//! wait, so the handoff stays safe.
+//! where the pixels are needed — the worker's per-frame flush
+//! (`flush_pending_display`), the backpressure valve in `write_display`, or
+//! teardown — and the AHB is only read after the matching wait, so the
+//! handoff stays safe.
+//!
+//! The deferred waits are BOUNDED ([`pack_wait_timeout`]): the unbounded
+//! `device.poll(Wait)` turned one stalled pack into an 8-10 s
+//! pipeline-killing freeze (design `docs/isp/20261231-ahb-native-design.md`
+//! §1.3). An expired wait keeps its pending entry — the keep-alive tensor
+//! must outlive the still-in-flight pass — logs once per episode, and the
+//! frame is dropped instead of presented over an unfinished AHB.
 
 use std::any::Any;
 use std::ffi::c_void;
@@ -30,7 +36,7 @@ use burn::prelude::Tensor;
 use burn::tensor::Int;
 use burn_wgpu::wgpu::{self, hal};
 
-use cam_isp::engine::DisplayCompletion;
+use cam_types::runtime_config::Flag;
 use cam_types::AhbBinding;
 
 use crate::telemetry;
@@ -73,6 +79,102 @@ fn trace_write(width: u32, height: u32, offset: u64, size: u64) {
 fn warn_once(slot: &'static std::sync::OnceLock<()>, message: std::fmt::Arguments<'_>) {
     if slot.set(()).is_ok() {
         log::warn!("{message}");
+    }
+}
+
+/// Default bound for a deferred display-pack wait: 500 ms, matching the
+/// `bounded_poll` precedent (commit `6673c189`). The unbounded wait on the
+/// shared queue is what turned one stalled pack into an 8-10 s
+/// pipeline-killing freeze (design doc §1.3). Tunable: env
+/// `SOFTISP_BURN_PACK_WAIT_TIMEOUT_MS`, then the Android property
+/// `debug.softisp.burn_pack_wait_timeout_ms` (milliseconds); an unparseable
+/// or non-positive value keeps the default.
+const PACK_WAIT_TIMEOUT_MS: u64 = 500;
+
+const PACK_WAIT_TIMEOUT: Flag = Flag::new(
+    "SOFTISP_BURN_PACK_WAIT_TIMEOUT_MS",
+    "debug.softisp.burn_pack_wait_timeout_ms",
+    None,
+);
+
+/// The latched pack-wait bound, read once per process: the wait runs on the
+/// frame critical path, and re-resolving the switch per wait would be a
+/// property/env read per frame.
+fn pack_wait_timeout() -> std::time::Duration {
+    use std::sync::OnceLock;
+    static TIMEOUT: OnceLock<std::time::Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        PACK_WAIT_TIMEOUT
+            .value()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|&millis| millis > 0)
+            .map_or_else(
+                || std::time::Duration::from_millis(PACK_WAIT_TIMEOUT_MS),
+                std::time::Duration::from_millis,
+            )
+    })
+}
+
+/// The H1/H2 stall watchdog (design doc §2 experiment 2), default OFF: env
+/// `SOFTISP_BURN_STALL_WATCHDOG`, the Android property
+/// `debug.softisp.burn_stall_watchdog`, or the
+/// `/sdcard/download/softisp-burn-stall-watchdog` marker.
+const STALL_WATCHDOG: Flag = Flag::new(
+    "SOFTISP_BURN_STALL_WATCHDOG",
+    "debug.softisp.burn_stall_watchdog",
+    Some("/sdcard/download/softisp-burn-stall-watchdog"),
+);
+
+/// A non-waiting `PollType::Poll` only runs cleanups and callbacks and checks
+/// fence status, so it normally returns in well under a millisecond; a probe
+/// poll that takes longer than this was blocked on a host-side wgpu-core
+/// lock — the H2 signature (design doc §2).
+///
+/// Caveat: in the H2 case the probe itself can block INDEFINITELY (lock
+/// acquisition has no timeout) — with the watchdog ON the bounded property
+/// does not hold for the expiring thread, which trades a bounded wait for an
+/// unbounded diagnostic probe; the "poll blocked" line then appears at an
+/// arbitrarily late time (correctly labeled, late timeline).
+const PROBE_BLOCKED: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The marker-gated H1/H2 discriminator, run INLINE on the thread whose pack
+/// wait just expired — no watchdog thread: `PollType::Poll` never blocks on
+/// GPU work, this thread holds no wgpu lock at that point (the expired wait
+/// has returned), and a thread would add a synchronization surface for a
+/// diagnostic that is off by default.
+///
+/// A probe that also blocks ⇒ the host-side wgpu-core locks are the culprit
+/// (H2); a probe that returns fast with work in flight ⇒ the GPU/driver is
+/// stalled (H1).
+fn probe_stall(device: &wgpu::Device, tag: usize) {
+    if !STALL_WATCHDOG.enabled() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let probe = device.poll(wgpu::PollType::Poll);
+    let elapsed = started.elapsed();
+    match probe {
+        Ok(wgpu::PollStatus::QueueEmpty) => log::warn!(
+            "burn AHB stall watchdog (engine tag {tag}): poll returned after {elapsed:?} \
+             with an empty queue — the timed-out pack is not in flight (fence bookkeeping \
+             suspect)"
+        ),
+        Ok(_) => {
+            if elapsed >= PROBE_BLOCKED {
+                log::warn!(
+                    "burn AHB stall watchdog (engine tag {tag}): poll blocked ({elapsed:?}) \
+                     — host lock contention (H2)"
+                );
+            } else {
+                log::warn!(
+                    "burn AHB stall watchdog (engine tag {tag}): poll returned fast \
+                     ({elapsed:?}) with work in flight — GPU-side stall (H1)"
+                );
+            }
+        }
+        Err(error) => {
+            log::warn!("burn AHB stall watchdog (engine tag {tag}): poll failed: {error}")
+        }
     }
 }
 
@@ -669,21 +771,48 @@ struct PackSubmission {
 }
 
 impl PackSubmission {
-    /// Wait for this pack's own completion, attributing the wall to engine
-    /// `tag`'s deferred-pack column (`pack_wait_ms` — never the same-frame
-    /// `wait_ms`, whose contract is same-frame waits). Consumes the
-    /// submission; the caller's keep-alive tensor (held alongside in
-    /// [`PendingPack`]) must outlive this call, which the callers guarantee by
-    /// dropping it only after the wait returns.
-    fn wait(self, device: &wgpu::Device, tag: usize) {
+    /// Bounded wait for this pack's own completion, attributing the wall to
+    /// engine `tag`'s deferred-pack column (`pack_wait_ms` — never the
+    /// same-frame `wait_ms`, whose contract is same-frame waits). Returns
+    /// whether the pack completed in bound.
+    ///
+    /// On expiry the pack is NOT completed: the timeout is logged once per
+    /// episode (the caller's `logged` flag — the pending entry is kept and
+    /// re-waited by the backpressure valve or the next flush until the pass
+    /// completes), and when the stall watchdog is enabled the H1/H2 probe
+    /// poll runs inline. The caller's keep-alive tensor (held alongside in
+    /// [`PendingPack`]) must outlive this call, which the callers guarantee
+    /// by dropping the entry only after a completed wait.
+    fn wait(&self, device: &wgpu::Device, tag: usize, logged: &std::cell::Cell<bool>) -> bool {
         let started = std::time::Instant::now();
-        // A poll error cannot happen on a live device; the pass is no longer
-        // "pending" as far as bookkeeping goes either way.
-        let _ = device.poll(wgpu::PollType::Wait {
-            submission_index: Some(self.submission_index),
-            timeout: None,
+        let result = device.poll(wgpu::PollType::Wait {
+            submission_index: Some(self.submission_index.clone()),
+            timeout: Some(pack_wait_timeout()),
         });
         telemetry::note_pack_wait(tag, started.elapsed().as_nanos() as u64);
+        match result {
+            Ok(_) => true,
+            Err(wgpu::PollError::Timeout) => {
+                if logged.replace(true) {
+                    return false;
+                }
+                log::warn!(
+                    "burn AHB pack wait exceeded {} ms (engine tag {tag}, submission {:?}): \
+                     the pack stays pending and the frame is not presented via AHB",
+                    pack_wait_timeout().as_millis(),
+                    self.submission_index,
+                );
+                probe_stall(device, tag);
+                false
+            }
+            Err(error) => {
+                // A poll error other than the timeout cannot happen on a live
+                // device; treat it as not-completed so the frame is dropped
+                // rather than presented over a pass that did not complete.
+                log::warn!("burn AHB pack wait failed (engine tag {tag}): {error}");
+                false
+            }
+        }
     }
 }
 
@@ -693,14 +822,27 @@ impl PackSubmission {
 struct PendingPack {
     /// Keep-alive handle: exists solely to keep the source allocation alive
     /// until the pack ran. It is destructed (and dropped) with the entry after
-    /// the wait — never inspected for its contents.
+    /// a COMPLETED wait — never inspected for its contents. A timed-out wait
+    /// keeps the entry (and the tensor) pending until the pass completes:
+    /// dropping it would let cubecl's pool recycle the source allocation
+    /// mid-read. Never read by design — the field's existence IS the mechanism
+    /// (RAII keep-alive), hence the allow.
+    #[allow(dead_code)]
     tensor: Box<dyn Any + Send>,
     submission: PackSubmission,
+    /// Whether this pack's bounded-wait timeout was already logged: the
+    /// episode flag the retry paths share, so a stalled pack logs once while
+    /// the valve and the flush keep re-waiting it.
+    timeout_logged: std::cell::Cell<bool>,
 }
 
 /// Backpressure cap on unwaited packs: `write_display` waits the oldest when
 /// this many are already in flight, so a consumer that never waits cannot
-/// grow the keep-alive set (and the queue) without bound.
+/// grow the keep-alive set (and the queue) without bound. A pack whose wait
+/// expired stays pending (its keep-alive must outlive the in-flight pass), so
+/// during a GPU stall the set grows by one pack per frame until the queue
+/// unstalls — bounded by the stall, not by this cap; the per-frame flush
+/// drops the frame instead of presenting an unfinished AHB.
 const MAX_PENDING: usize = 2;
 
 /// The Burn-device half of the display output: the wgpu runtime, the imported
@@ -732,28 +874,38 @@ impl GpuOutput {
     }
 
     /// Wait for every submitted-but-unwaited display pack: teardown, the end
-    /// of a bench loop, a retiring slot, and — while no [`DisplayCompletion`]
-    /// handle travels to the presenter — right after `process()` and before
-    /// the frame's AHB is handed on. Each wait feeds `pack_wait_ms` only.
-    pub(crate) fn flush_pending(&self) {
+    /// of a bench loop, a retiring slot, and right after `process()` and
+    /// before the frame's AHB is handed on. Each wait feeds `pack_wait_ms`
+    /// only.
+    ///
+    /// Returns whether every pack completed in bound. Waiting stops at the
+    /// first timeout: the shared queue is in-order (wgpu-hal serializes every
+    /// submission through relay semaphores), so a later pack cannot complete
+    /// before an earlier one — waiting the rest would pay the bound per pack
+    /// for a foregone conclusion. The timed-out pack and every later one stay
+    /// pending (the keep-alive tensors must outlive the still-in-flight
+    /// passes); the backpressure valve and the next flush retry them.
+    pub(crate) fn flush_pending(&self) -> bool {
         let entries: Vec<PendingPack> = self
             .pending
             .lock()
             .map(|mut pending| std::mem::take(&mut *pending))
             .unwrap_or_default();
-        for PendingPack {
-            tensor: _tensor,
-            submission,
-        } in entries
-        {
-            // `_tensor` (the keep-alive) drops at the end of this iteration,
-            // after the wait completed.
-            submission.wait(&self.setup.device, self.tag);
-        }
+        let (completed, unfinished) = drain_packs(entries, |entry| {
+            entry
+                .submission
+                .wait(&self.setup.device, self.tag, &entry.timeout_logged)
+        });
+        // `drain_packs` dropped the completed head: each keep-alive tensor
+        // was released only after its wait completed.
+        self.keep_pending(unfinished);
+        completed
     }
 
     /// Backpressure valve: wait the oldest pack when too many are in flight,
-    /// bounding the keep-alive set for consumers that never wait.
+    /// bounding the keep-alive set for consumers that never wait. A pack whose
+    /// wait expired goes back to the front of the set (its keep-alive must
+    /// outlive the in-flight pass) and the next frame retries it.
     fn flush_if_backpressured(&self) {
         let over = self
             .pending
@@ -769,26 +921,32 @@ impl GpuOutput {
                 Some(pending.remove(0))
             }
         });
-        if let Some(PendingPack {
-            tensor: _tensor,
-            submission,
-        }) = oldest
-        {
-            submission.wait(&self.setup.device, self.tag);
+        if let Some(entry) = oldest {
+            if !entry
+                .submission
+                .wait(&self.setup.device, self.tag, &entry.timeout_logged)
+            {
+                self.keep_pending(vec![entry]);
+            }
         }
     }
 
-    /// The newest submitted-but-unwaited pack, for the frame's consumer to wait
-    /// at its acquire point. `None` when every pack was already waited.
-    pub(crate) fn completion(&self) -> Option<std::sync::Arc<dyn DisplayCompletion>> {
-        let pending = self.pending.lock().ok()?;
-        let last = pending.last()?;
-        Some(std::sync::Arc::new(PackCompletion {
-            device: self.setup.device.clone(),
-            submission_index: last.submission.submission_index.clone(),
-            tag: self.tag,
-            waited: std::sync::atomic::AtomicBool::new(false),
-        }))
+    /// Return unfinished packs to the front of the pending set (oldest
+    /// first), so the next valve/flush retry sees them in FIFO order.
+    fn keep_pending(&self, unfinished: Vec<PendingPack>) {
+        if unfinished.is_empty() {
+            return;
+        }
+        match self.pending.lock() {
+            Ok(mut pending) => {
+                pending.splice(0..0, unfinished);
+            }
+            Err(_) => log::warn!(
+                "burn AHB pack pending mutex poisoned; dropping {} \
+                 still-in-flight pack keep-alive(s)",
+                unfinished.len()
+            ),
+        }
     }
 
     /// Write the `[1,3,H,W]` display tensor into the AHB, rotated by `rotate`.
@@ -915,9 +1073,9 @@ impl GpuOutput {
         match result {
             Ok(submission) => {
                 // Deferred wait: record the pack (with the source tensor kept
-                // alive) so the consumer's completion handle, the backpressure
-                // valve, or teardown completes it later. The AHB is never read
-                // before the matching wait.
+                // alive) so the backpressure valve, the per-frame flush, or
+                // teardown completes it later. The AHB is never read before
+                // the matching wait.
                 let mut pending = self
                     .pending
                     .lock()
@@ -925,6 +1083,7 @@ impl GpuOutput {
                 pending.push(PendingPack {
                     tensor: Box::new(keep_alive),
                     submission,
+                    timeout_logged: std::cell::Cell::new(false),
                 });
                 trace_write(image_width, image_height, buffer.offset, buffer.size);
                 diagnose_pack(device, queue, &texture, image_width, image_height);
@@ -1051,6 +1210,7 @@ impl GpuOutput {
         pending.push(PendingPack {
             tensor: Box::new(keep_alive),
             submission,
+            timeout_logged: std::cell::Cell::new(false),
         });
         Ok(Some((image_width, image_height)))
     }
@@ -1095,31 +1255,25 @@ impl GpuOutput {
     }
 }
 
-/// One frame's deferred display-pack wait, handed to the frame's consumer.
-///
-/// Idempotent: the first `wait` blocks until the pack's writes reached the AHB
-/// (and records the wait in `pack_wait_ms`); every later caller returns at
-/// once. The device handle is a cheap clone, so the consumer can hold it past
-/// the engine's own pending bookkeeping.
-struct PackCompletion {
-    device: burn_wgpu::wgpu::Device,
-    submission_index: wgpu::SubmissionIndex,
-    tag: usize,
-    waited: std::sync::atomic::AtomicBool,
-}
-
-impl DisplayCompletion for PackCompletion {
-    fn wait(&self) {
-        if self.waited.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return;
-        }
-        let started = std::time::Instant::now();
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(self.submission_index.clone()),
-            timeout: None,
-        });
-        telemetry::note_pack_wait(self.tag, started.elapsed().as_nanos() as u64);
+/// The drain-with-keep-on-timeout bookkeeping, factored out of
+/// [`GpuOutput::flush_pending`] so the timeout behavior is hermetically
+/// testable without a GPU: `entries` are the pending packs oldest-first,
+/// `wait` reports whether each pack completed in bound. Waiting stops at the
+/// first timeout (the queue is in-order: a later pack cannot complete before
+/// an earlier one) and returns `(all_completed, unfinished)` — the completed
+/// head is dropped here (its keep-alives go with it, after their waits
+/// completed), the unfinished tail goes back to the pending set in FIFO
+/// order.
+fn drain_packs<S, F>(mut entries: Vec<S>, mut wait: F) -> (bool, Vec<S>)
+where
+    F: FnMut(&S) -> bool,
+{
+    let mut completed = 0;
+    while completed < entries.len() && wait(&entries[completed]) {
+        completed += 1;
     }
+    let unfinished = entries.split_off(completed);
+    (unfinished.is_empty(), unfinished)
 }
 
 impl Drop for GpuOutput {
@@ -1127,7 +1281,22 @@ impl Drop for GpuOutput {
         // Last-resort drain: never leave a submitted pack pointing at a source
         // tensor this teardown is about to recycle, and never leave the queue
         // holding work nobody will ever wait for.
-        self.flush_pending();
+        //
+        // The drain LOOPS the bounded waits to completion, because "the
+        // process is exiting" is false: anw's TerminateWindow rebuilds the
+        // Preview on app switch/minimize with the process alive, and
+        // WGPU_SETUP is a non-resettable OnceLock — the device and the
+        // cubecl AuxiliaryMemory pool survive the rebuild. Dropping a
+        // keep-alive with its pass still in flight would return the source
+        // page to a pool the next engine immediately reuses (the UAF the
+        // keep-alive exists to prevent). Teardown is not the frame-critical
+        // path; a permanently wedged GPU hangs teardown — the
+        // pre-bounded-wait contract, unchanged. Each iteration re-waits the
+        // remaining entries; the per-episode timeout log attributes the
+        // residual once.
+        while !self.flush_pending() {
+            // Re-wait the entries the bounded drain left unfinished.
+        }
     }
 }
 
@@ -1613,5 +1782,41 @@ mod tests {
             completed.push(done);
         }
         assert_eq!(completed, (0..12).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn a_full_drain_completes_every_pack() {
+        // The healthy path: every wait completes in bound, nothing goes back
+        // pending, and the completed head (the keep-alive tensors) drops.
+        let (completed, unfinished) = drain_packs(vec![1u32, 2, 3], |_| true);
+        assert!(completed);
+        assert!(unfinished.is_empty());
+    }
+
+    #[test]
+    fn an_empty_pending_set_is_vacuously_complete() {
+        // Engines that wait inline (or before the first deferred pack) flush
+        // with nothing pending: the frame stays presentable.
+        let (completed, unfinished) = drain_packs(Vec::<u32>::new(), |_| true);
+        assert!(completed);
+        assert!(unfinished.is_empty());
+    }
+
+    #[test]
+    fn a_timed_out_pack_stops_the_drain_and_goes_back_pending() {
+        // The stall bookkeeping (design doc §4 stage 1): waiting stops at the
+        // first timeout — the queue is in-order, so the later packs cannot
+        // have completed either — and the unfinished tail (the timed-out pack
+        // included) comes back in FIFO order for the caller to keep pending.
+        let waited = std::cell::Cell::new(0);
+        let (completed, unfinished) = drain_packs(vec![10u32, 20, 30, 40], |&pack| {
+            waited.set(waited.get() + 1);
+            pack != 20
+        });
+        assert!(!completed);
+        assert_eq!(unfinished, vec![20, 30, 40]);
+        // The packs behind the timeout are not waited: one bound per flush,
+        // not one per pending pack.
+        assert_eq!(waited.get(), 2);
     }
 }

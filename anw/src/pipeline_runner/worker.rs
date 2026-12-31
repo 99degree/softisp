@@ -1364,6 +1364,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                 data: FrameBytes::default(),
                 presented: false,
                 ahb: None,
+                ahb_dropped: false,
                 width: frame.width,
                 height: frame.height,
                 kind: FrameKind::Bgra,
@@ -1422,6 +1423,12 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         // the same signal MNN raises through `external_data`.
         #[cfg(feature = "burn")]
         let mut burn_ahb_written = false;
+        // Whether the worker dropped this frame's AHB handoff: the engine's
+        // deferred display pack wait exceeded its bound, so the AHB write may
+        // not have completed. The frame carries no pixels (the lease is
+        // released, `Done.ahb` dropped) and the preview keeps the last good
+        // frame, so a stalled pack costs one frame, never a tear.
+        let mut ahb_dropped = false;
         // Whether this frame marked the output AHB slot busy.
         let mut ahb_bound = false;
         // Which ring slot this frame leased (`ahb_lease` was taken from it).
@@ -1754,7 +1761,20 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         // every outstanding pack before this frame's AHB (the
                         // ring slot the presenter is about to read) travels on.
                         // No-op for engines that wait inline (the default).
-                        engine.flush_pending_display();
+                        // A pack whose bounded wait expired stays pending in
+                        // the engine (its keep-alive must outlive the
+                        // in-flight pass); this frame is then not presented
+                        // via AHB - the lease is released and the preview
+                        // keeps the last good frame.
+                        let pack_wait_ok = engine.flush_pending_display();
+                        if !pack_wait_ok {
+                            log::warn!(
+                                "worker {worker}: display pack wait exceeded its bound; \
+                                 frame {s} is not presented via AHB"
+                            );
+                            ahb_dropped = true;
+                            release_lease(&mut ahb_lease);
+                        }
                         let kind = if config.float_output() {
                             FrameKind::PlanarRgbF32
                         } else {
@@ -1778,14 +1798,19 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             error: None,
                             data: out.data,
                             presented: false,
-                            ahb: ahb_lease.take().map(|lease| AhbFrame {
-                                view: state
-                                    .ahb_ring
-                                    .get(leased_slot.expect("an output lease implies a slot"))
-                                    .expect("an output lease implies a live ring slot")
-                                    .view(),
-                                lease,
-                            }),
+                            ahb_dropped,
+                            ahb: if ahb_dropped {
+                                None
+                            } else {
+                                ahb_lease.take().map(|lease| AhbFrame {
+                                    view: state
+                                        .ahb_ring
+                                        .get(leased_slot.expect("an output lease implies a slot"))
+                                        .expect("an output lease implies a live ring slot")
+                                        .view(),
+                                    lease,
+                                })
+                            },
                             width: out.width,
                             height: out.height,
                             kind,
@@ -1817,6 +1842,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             data: FrameBytes::default(),
                             presented: false,
                             ahb: None,
+                            ahb_dropped: false,
                             width: frame.width,
                             height: frame.height,
                             kind: FrameKind::Bgra,
@@ -1891,6 +1917,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                         error: None,
                         data: out.data,
                         presented: false,
+                        ahb_dropped: false,
                         ahb: if pixels_in_ahb {
                             ahb_lease.take().map(|lease| AhbFrame {
                                 // The view comes from the slot this frame's
@@ -1958,8 +1985,20 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
                             // without waiting it (the deferred image path):
                             // force every outstanding pack before this frame's
                             // AHB travels to the presenter. No-op for engines
-                            // that wait inline (the default).
-                            engine.flush_pending_display();
+                            // that wait inline (the default). A pack whose
+                            // bounded wait expired stays pending in the
+                            // engine; this frame is then not presented via AHB
+                            // (the lease is released below, `Done.ahb`
+                            // dropped) and the preview keeps the last good
+                            // frame.
+                            let pack_wait_ok = engine.flush_pending_display();
+                            if !pack_wait_ok {
+                                log::warn!(
+                                    "worker {worker}: display pack wait exceeded its bound; \
+                                     frame {s} is not presented via AHB"
+                                );
+                                ahb_dropped = true;
+                            }
                             if let Some(gpu) = gpu_engine {
                                 let ahb_written = out.external_data.is_some();
                                 if gpu_ahb_used {
@@ -2036,12 +2075,13 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
         }
 
         #[cfg(feature = "burn")]
-        let gpu_pixels_in_ahb = burn_ahb_written;
+        let gpu_pixels_in_ahb = burn_ahb_written && !ahb_dropped;
         #[cfg(not(feature = "burn"))]
         let gpu_pixels_in_ahb = false;
         // A bound slot is presented (and released by the presenter) only when
-        // the frame carries its handle. On an engine error nothing presents
-        // it, so release it here or the next frame waits forever.
+        // the frame carries its handle. On an engine error, or when the worker
+        // dropped the AHB handoff (the pack wait exceeded its bound), nothing
+        // presents it, so release it here or the next frame waits forever.
         if ahb_bound && !gpu_pixels_in_ahb {
             release_lease(&mut ahb_lease);
         }
@@ -2058,6 +2098,7 @@ pub(super) fn worker_loop(worker: usize, engine: Box<dyn IspEngine>, shared: Wor
             error,
             data,
             presented: surface_presented,
+            ahb_dropped,
             ahb: if gpu_pixels_in_ahb && !surface_presented {
                 // The view comes from the slot this frame's lease was taken
                 // on, not `first()`: with a ring the first slot may still be

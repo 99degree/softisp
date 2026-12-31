@@ -660,6 +660,17 @@ impl Preview {
             return;
         }
 
+        // The worker dropped this frame's AHB handoff: the engine's deferred
+        // display pack wait exceeded its bound, so the AHB write may not have
+        // completed and the frame carries no pixels (no host data, no AHB,
+        // lease released). Present nothing — the screen keeps the last
+        // SurfaceFlinger-latched buffer and `last_frame` stays the last good
+        // frame, so the next idle turn repaints it instead of tearing in an
+        // unfinished frame.
+        if done.ahb_dropped {
+            return;
+        }
+
         if self.frames == 0 || self.frames.is_multiple_of(STATS_INTERVAL_FRAMES) {
             write_line(
                 "INFO",

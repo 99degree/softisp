@@ -146,6 +146,7 @@ mod tests {
             data: FrameBytes::default(),
             presented: false,
             ahb: None,
+            ahb_dropped: false,
             width: 4,
             height: 4,
             kind: FrameKind::Bgra,

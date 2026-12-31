@@ -775,28 +775,16 @@ impl BurnPipeline {
     /// Wait for every display pack this engine submitted but has not waited
     /// on yet (the image path's deferred pack waits): teardown, the end of a
     /// bench loop, a retiring slot. No-op without a wgpu setup.
+    ///
+    /// Returns whether every wait completed in bound (see
+    /// [`crate::ahb_image::GpuOutput::flush_pending`]).
     #[cfg(feature = "wgpu")]
-    pub(crate) fn flush_pending_display(&self) {
-        if let Ok(output) = self.gpu_output.lock() {
-            if let Some(output) = output.as_ref() {
-                output.flush_pending();
-            }
-        }
-    }
-
-    /// The newest submitted-but-unwaited display pack (the frame just
-    /// processed, when it took the deferred image path), for the frame's
-    /// consumer to wait at its acquire point. `None` without a wgpu setup or
-    /// when every pack was already waited.
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn display_completion(
-        &self,
-    ) -> Option<std::sync::Arc<dyn cam_isp::engine::DisplayCompletion>> {
-        self.gpu_output.lock().ok().and_then(|output| {
-            output
-                .as_ref()
-                .and_then(crate::ahb_image::GpuOutput::completion)
-        })
+    pub(crate) fn flush_pending_display(&self) -> bool {
+        self.gpu_output
+            .lock()
+            .ok()
+            .and_then(|output| output.as_ref().map(|output| output.flush_pending()))
+            .unwrap_or(true)
     }
 
     /// Stage the display tensor for the AHB pack pass instead of reading it back.

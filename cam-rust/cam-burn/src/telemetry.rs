@@ -533,6 +533,11 @@ pub fn note_wait(ns: u64) {
 /// `pack_wait_ms` column — never `wait_ms`/`sync_points`, whose contract is
 /// same-frame waits (this wait belongs to the frame that performed it, not
 /// the frame that submitted the pack).
+///
+/// During a stall episode the column includes the bounded-wait timeout wall
+/// (up to `PACK_WAIT_TIMEOUT` per timed-out pack): values at/above the bound
+/// are the expected stall signature, not GPU time (design
+/// `docs/isp/20261231-ahb-native-design.md` §4 stage 1).
 pub fn note_pack_wait(tag: usize, ns: u64) {
     let tag = tag % MAX_ENGINE_TAGS;
     if enabled() && !SUPPRESSED[tag].load(Ordering::Relaxed) {

@@ -475,11 +475,18 @@ fn run_variant(
     // The display packs were submitted without inline waits (the deferred
     // image path): drain them before the AHBs are unlocked/released, exactly
     // where production waits before the presenter reads the frame.
-    engine.flush_pending_display();
-
-    ahb::unlock(in_ahb_ptr);
-    ahb::release(in_ahb_ptr);
-    ahb::release(out_ahb_ptr);
+    if !engine.flush_pending_display() {
+        // A timed-out pack is still in flight: unlocking/releasing now would
+        // race the deferred write and the bench would report garbage. The
+        // bench is exiting — let the OS reclaim the AHBs instead.
+        println!(
+            "  WARNING: display pack drain timed out — skipping AHB unlock/release (packs still in flight)"
+        );
+    } else {
+        ahb::unlock(in_ahb_ptr);
+        ahb::release(in_ahb_ptr);
+        ahb::release(out_ahb_ptr);
+    }
 
     let avg_ms = if frames > 0 {
         sum_ms / frames as f64

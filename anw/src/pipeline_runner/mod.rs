@@ -98,6 +98,12 @@ pub(crate) struct Done {
     /// this view's mapping; the lease travels with the view so the preview can
     /// release it after presenting (or hand it to the compositor callback).
     pub(crate) ahb: Option<AhbFrame>,
+    /// The worker dropped this frame's AHB handoff: the engine's deferred
+    /// display pack wait exceeded its bound, so the AHB write may not have
+    /// completed. The frame carries no pixels (`data` empty, `ahb` `None`,
+    /// the slot lease released by the worker); the preview must present
+    /// nothing and keep the last good frame.
+    pub(crate) ahb_dropped: bool,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) kind: FrameKind,
@@ -669,6 +675,7 @@ mod tests {
             data: produced.data.clone(),
             presented: false,
             ahb: None,
+            ahb_dropped: false,
             width: produced.width,
             height: produced.height,
             kind: FrameKind::Bgra,
@@ -725,6 +732,7 @@ mod tests {
             data: FrameBytes::default(),
             presented: false,
             ahb: None,
+            ahb_dropped: false,
             width: 4,
             height: 4,
             kind: FrameKind::Bgra,
