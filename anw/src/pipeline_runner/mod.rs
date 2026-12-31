@@ -336,7 +336,13 @@ impl PipelineRunner {
 
     pub(crate) fn poll(&mut self) -> Option<Done> {
         while let Ok(done) = self.rx.try_recv() {
-            self.pending.push(done);
+            if !self.pending.push(done) {
+                // A resync moved `next` past this late frame. It never
+                // entered the queue, so release the `queued` entry the
+                // worker took at send time, or capture stays throttled
+                // against a frame that is already gone.
+                self.queued.fetch_sub(1, Ordering::AcqRel);
+            }
         }
         let done = self.pending.pop();
         if done.is_some() {
