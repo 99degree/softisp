@@ -72,14 +72,30 @@ pattern needs the pattern-aware shader (follow-up).
   dead code — the render pass supersedes the staging that used them.)
 - `cargo clippy -p cam-burn --features wgpu,burn-runtime-graph --lib -D warnings` ✓
   (only the vendored `cubecl-wgpu` unsafe warning).
-- **Device gate: PENDING** — reload with the render-pass lib + Bgra default;
-  confirm `decode_image_ms` drops from the ~30 ms staging to a single dispatch,
-  `gpu_display=1`, and correct colour.
+- **Device gate: PASSED 2026-12-31.** Session loaded `rev 699258ee0080`;
+  `imported 970x1296 as a render target` + `int pack 970x1296 (1257120 words)`
+  logged; every live frame `gpu_display=1`, `decode_host_ms=0`,
+  `readback_bytes=80` (the ~5 MB display readback gone). `decode_image_ms`:
+  first pack frame 41-57 ms (pipeline creation), steady state **4.5-25 ms**
+  (vs staging 15-48 ms); submit 1.1-2.8 ms. The one `gpu_display=0 /
+  decode_host_ms=47` frame is the clean-shutdown host-decode path (AHB still
+  leased by the presenter at TerminateWindow), not a fallback. No crash.
+- **User report: "a bit sluggish live frame."** Log diagnosis: steady state
+  ~500-870 ms/frame — `frame took` lines show inference 500-667 ms dominant
+  (`gpu_ms` 165-205 ms × 2 workers sharing one in-order queue) ≈ 1.2-2 fps.
+  This is the known inference bottleneck (realtime-redesign plan, A0-A3),
+  NOT the display path — the render pass removed its staging cost as intended.
+  One anomaly recorded as a ROADMAP PENDING: a single `frame took 10303.5 ms`
+  line with inference 292.9 / present 1.1 (~10 s unaccounted in
+  capture/prepare/post wait; one-off, unreproduced).
 
 ## Follow-ups
 
 1. **Pattern-aware zero-copy shader** — read the configured `DisplayPattern` so
    calibrated patterns work with zero-copy (today the shader hardcodes BGRA).
-2. **Device gate** — confirm the `decode_image_ms` drop + Bgra colour.
+2. ~~**Device gate**~~ — PASSED 2026-12-31 (see Verification above).
 3. The decode-stage → dumb-transport / `wgpu_pack.rs` retirement cleanup remains
    open (unrelated to this change).
+4. **10.3 s single-frame stall** (one-off, 2026-12-31 device run) — recorded as
+   a ROADMAP PENDING; instrument the loop frame timer's capture/prepare/post
+   sub-brackets if it reproduces.
